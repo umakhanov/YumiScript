@@ -1,0 +1,1347 @@
+// Profile v3 runtime, part 0: MEMORY MANAGEMENT.  Allocator + garbage collector of every v3 program (replaces the 0.4.9 bump allocator
+// that never freed strings, lists, maps or temporaries).
+//
+// ============================================================================================================================
+// STEP 1: which mechanism, and why (evaluated against THIS design: tagged words, 8-aligned heap pointers with a header word, sticky
+// H_SHARED copy-on-write flag, no stack maps in the code generator, a runtime written in a RAW subset, exceptions through a handler
+// chain, values immutable by semantics)
+//
+//  * Reference counting.  Every place that copies a value word (register moves, spills, argument passing, list/map element stores,
+//    the handler chain, rt_share / rt_unshare, `unwind`, the RAW runtime itself) would need an increment or a decrement.  Code
+//    generation has no ownership information (values are plain words in registers and frame slots), a throw crosses frames without
+//    running any code (counts of everything alive in the skipped frames leak or, worse, are released twice), and cycles cannot be
+//    formed by value semantics but the handler/exception value and builders (mutable, with identity) can still hold values.
+//    Verdict: every value operation of ir3, codegen and 2000 lines of RAW runtime would change, and a missed decrement leaks while
+//    a missed increment is a use-after-free.  REJECTED: highest bug surface, slows every assignment.
+//  * Phase arenas.  Cheap, but the compiler is one long-lived program whose phases interleave (the token list lives until the IR is
+//    built, the symbol maps live through lowering), and a runtime that must survive user programs of unknown shape has no phase
+//    boundaries.  Freeing an arena while any value still points into it is a silent use-after-free.  REJECTED as the general
+//    mechanism (it could only be an explicit unsafe optimisation).
+//  * Copy-on-write ownership / escape analysis.  The sticky H_SHARED flag already gives COW *copying* semantics, but a flag that is
+//    never cleared says nothing about when an object is DEAD: ownership would have to be tracked per reference, which is reference
+//    counting again.  Escape analysis in the lowering would need a whole-program points-to analysis over a language with
+//    first-class containers; it can free nothing that is stored in a container and is undecidable in general.  REJECTED for
+//    reclamation (the flag stays what it is: a COW marker).
+//  * Moving / copying tracing collector.  Needs exact roots: either stack maps (codegen has none) or a handle discipline for every
+//    pointer held by RAW runtime code.  Conservative stack roots cannot be moved.  REJECTED for this design.
+//  * NON-MOVING mark-sweep with CONSERVATIVE roots (machine stack, saved callee-saved registers, global slots) and PRECISE heap
+//    tracing through headers.  CHOSEN.  It needs no change to any value operation (nothing is counted or annotated), works across
+//    exceptions (the handler records are plain words in frames, scanned like everything on the stack; the thrown value sits in the
+//    `exc_value` global), keeps all pointers stable (RAW code may keep interior pointers, `ld(d, i)` loops), and is local to this
+//    file plus the allocation entry points.  Cost: a conservative root may keep a dead object alive (never frees a live one);
+//    the pause is proportional to the live heap and happens only every `threshold` allocated bytes.
+//
+// STEP 2: design in this file
+//  * Heap = 64 KiB aligned PAGES.  A small page (objects up to 12288 bytes) serves ONE size class and ONE kind; its first 1088 bytes
+//    are the page header: kind, object size, object count, live count, mark bitmap and "free at GC start" bitmap (one bit per
+//    object).  38 size classes (16-byte steps up to 256, then 4 per doubling).  A large object (> 12288 bytes) has its own
+//    mapping (4 KiB granularity, 64-byte header at a 64 KiB aligned address) and is munmapped when it dies.  Pages of the small
+//    heap that die go to a pool and are reused by any class.  A two level radix table (address >> 16) maps every heap page to its
+//    page header: this is how a candidate word is validated (interior pointers into any object are accepted).
+//  * Object KINDS (chosen at allocation time, they live in the page): OBJ (first word is a value header, traced by its tag), RAW
+//    (never scanned: byte arrays, map index arrays), WORDS (every word is scanned conservatively: builder arrays, map entry
+//    arrays, scratch arrays).  Tags: str (1), float (7), bigint (8), bytes (10) are raw and must be self-contained (no pointers);
+//    list (2: elements inline or via its data block), map (3), list_builder (4), string_builder (5), byte_buffer (6) trace their
+//    data blocks; closure (9), tag 0 (not yet initialised) and every unknown tag are scanned conservatively word by word.
+//  * Free memory: per (kind, class) singly linked free lists threaded through the first word; allocation pops and zeroes the object
+//    (memory handed out is always zero: the 0.4.9 contract).  Sweep rebuilds the lists address-ordered per page; a page without a
+//    live object returns to the pool.  rt_blk_free is an explicit early release of a block with exactly one owner (growth arrays,
+//    scratch space); it is an optimisation that is checked (only exact object starts of heap objects are accepted).
+//  * Trigger: when a free list is empty and more than `threshold` bytes were allocated since the last collection (threshold =
+//    max(1 MiB, live bytes), at most heap-limit / 4), or when the heap limit would be crossed (collect first, then fail with
+//    `YumiScript error: out of memory`, exit status 1, exactly the message of 0.4.9).  --heap-limit counts the bytes of mapped heap
+//    pages and large objects; the collector's own tables (radix table, mark stack: about 2 MiB virtual plus the mark stack) are
+//    not counted.
+//  * Roots: the stack from the collector's stack pointer up to the initial stack pointer, the five callee-saved registers
+//    (stored by a pseudo system call), and every global slot of the program (runtime and user globals).  Values live in
+//    caller-saved registers never cross an allocation (the register allocator treats alloc/call as clobbering them).
+//  * Debug knobs (read from the initial stack at the first allocation; the compiled program otherwise ignores its environment):
+//    YUMI_GC_STRESS=N collects at every N-th allocation.  YUMI_HEAP_CHECK=1 is the runtime's sanitizer mode (SEC-09 of 0.6.1):
+//    every free object is filled with a poison pattern (word 0xA5A5...A5 after its first word, which links the free list); taking an
+//    object from a free list checks the pattern (a write after free is reported), rt_blk_free refuses a block that is already
+//    poisoned (double free), and after every collection the free lists are walked and checked (page, class, slot, no cycle).  A
+//    finding prints `YumiScript heap check: ...` and ends the program with status 70.
+//
+// RULES FOR RAW RUNTIME CODE (other rt files)
+//  * `alloc(n)` is `rt_alloc(n)`: an OBJ.  The first word must hold the header (or stay 0) before the NEXT allocation.
+//  * rt_blk_alloc(n, zero) is a WORDS block, rt_blk_alloc_raw(n, zero) a RAW block (bytes, never scanned: must not be the only
+//    holder of a pointer).  rt_alloc_words(n) is a WORDS block that is not meant to be freed explicitly.
+//  * Objects with a raw tag (7, 8, 10) must not contain pointers.  Pointers may be held anywhere that is scanned (stack, registers,
+//    globals, OBJ/WORDS objects) in any form that points into the object (base or interior); a pointer that is stored only as an
+//    offset, or XOR-ed / tagged, is invisible to the collector.
+// ============================================================================================================================
+//
+// Pseudo system calls (code generator): sys(-1, 0) heap limit, sys(-1, 1) address of the first global slot, sys(-1, 2) number of
+// global slots, sys(-1, 3) initial stack pointer, sys(-2) current stack pointer, sys(-3, buf) store rbx r12 r13 r14 r15 at buf,
+// sys(-4, p, n) store n zero words at p.
+
+let MEM_PAGE = 65536
+let MEM_PMASK = -65536
+// the first table of the heap: one word for every GiB of the addresses that a kernel gives out.  Linux on ARM64 goes up to 2 ** 48, on x86-64 to 2 ** 47: 2 ** 18 words for all
+let MEM_TOP_SIZE = 2097152
+let MEM_HDR = 1088
+let MEM_LHDR = 64
+let MEM_NCLASS = 40
+let MEM_SMALL_MAX = 12288
+let MEM_CHUNK_PAGES = 64
+let MEM_MIN_THRESHOLD = 4194304
+let MEM_PG_SMALL = 1
+let MEM_PG_LARGE = 2
+let MEM_PG_FREE = 3
+let MEM_K_OBJ = 0
+let MEM_K_RAW = 1
+let MEM_K_WORDS = 2
+// page header words
+let PH_KIND = 0
+let PH_SIZE = 8
+let PH_COUNT = 16
+let PH_OKIND = 24
+let PH_LIVE = 32
+let PH_NEXT = 40
+let PH_PREV = 48
+let PH_CLASS = 56
+let PH_MARKS = 64
+let PH_FREES = 576
+let PH_NFREE = 48
+
+var mem_inited = 0
+var mem_in_gc = 0
+var mem_limit = 0
+var mem_top = 0
+var mem_cur_top = 0                  // the top of the stack the program runs on (mem_top, or the top of a green thread's stack: rt/coro.yus)
+var mem_glo = 0
+var mem_gn = 0
+var mem_heads = 0
+var mem_rest = 0                  // for every list: [the next object of its newest page that is in no list yet, the end of the page]
+var mem_cinv = 0
+var mem_csize = 0
+var mem_ctab = 0
+var mem_regs = 0
+var mem_l1 = 0
+var mem_lo = 0
+var mem_hi = 0
+var mem_pages = 0
+var mem_pool = 0
+var mem_larges = 0
+var mem_chunk_next = 0
+var mem_chunk_end = 0
+var mem_mapped = 0
+// SEC-02, gradual growth: the SOFT limit (heap limit minus 1/8, at least 8 MiB below it).  When the live heap passes it the flag
+// mem_pressure is set; every loop round of compiled YumiScript code (user code and the library written in YumiScript, never the runtime)
+// checks the flag and calls rt_mem_poll, which collects and, when the live heap is still above the soft limit, throws a catchable
+// "out of memory" at that safe point.  The headroom lets the program handle the error; the heap limit itself stays the last resort.
+var mem_soft = 0
+var mem_pressure = 0
+// 0.6.2: the attention flag that every loop round of the program's own code reads (ir3 emit_mem_poll; it was mem_pressure itself in 0.6.1).
+// Set by the memory pressure below and by the tick signal handler of rt/coro.yus (CPU budgets, interrupting deadlines); rt_attn_poll serves both
+var rt_attn = 0
+var mem_thrown = 0
+// a mapping made by rt_mem_reserve for the next large allocation (0: none) and its length
+var mem_rsv = 0
+var mem_rsv_len = 0
+var mem_gc_at = 0
+var mem_first = 0                 // the first collections of a program that says so come later (rt_mem_first)
+var mem_threshold = 0
+var mem_stress = 0
+var mem_check = 0
+// coverage map of a program built with `yumic build --coverage` (see ir3.yus): 1 MiB, one byte per block number
+let COV_SIZE = 1048576
+var cov_path = 0
+var cov_map = 0
+var cov_state = 0
+let POISON = -6510615555426900571     // 0xA5A5A5A5A5A5A5A5
+var mem_stress_n = 0
+var mem_ms = 0
+var mem_ms_n = 0
+var mem_ms_cap = 0
+// statistics (see rt_mem_stats)
+var st_alloc = 0
+var st_freed = 0
+var st_peak_live = 0
+var mem_boxes = 0                      // the free list of 16-byte objects
+var mem_plain = 0                      // 1: initialised, no collector stress, no heap check
+var st_peak_mapped = 0
+var st_count = 0
+var st_gcs = 0
+var st_cow = 0
+
+// ---------------------------------------------------------------------------------------------- setup
+
+fn mem_oom() {
+    rt_write(2, "YumiScript error: out of memory\n")
+    rt_exit(1)
+    return 0
+}
+
+// 0.6.2 (SEC-02, the case 0.6.1 left fatal: a kernel limit below the heap limit).  (1) Once the heap passes 32 MiB the heap limit is lowered to 3/4 of the
+// address-space limit (RLIMIT_AS, `ulimit -v`) and of the cgroup v2 memory limit (/sys/fs/cgroup/memory.max, a container), so the soft limit
+// and its catchable "out of memory" come before the kernel refuses.  (2) An emergency reserve of address space (mapped at start, never touched,
+// so it costs no memory) is given back when the kernel refuses the collector's own tables, so a collection can still run; the heap limit then
+// becomes what is mapped and the memory pressure begins.  (3) Large allocations map their memory before anything changes (rt_mem_can), so a
+// refusal there is the catchable error too.
+let MEM_EMERG = 16777216
+var mem_emerg = 0
+// 1 once a kernel limit is known (RLIMIT_AS / cgroup found, or the kernel refused memory): only then do large allocations map ahead (rt_mem_can)
+var mem_os_known = 0
+
+// raw anonymous read/write mapping; 0 when the kernel refuses
+fn mem_sys_map(n) {
+    let r = sys(9, 0, n, 3, 34, -1, 0)
+    if r < 0 and r > -4096 { return 0 }
+    return r
+}
+
+// the limits of the kernel: RLIMIT_AS and the cgroup v2 memory limit; the heap limit becomes at most 3/4 of the smaller one
+fn mem_os_cap() {
+    let buf = mem_sys_map(4096)
+    if buf == 0 { return 0 }
+    var cap = 0
+    if sys(97, 9, buf) == 0 {
+        let cur = ld(buf, 0)
+        if cur > 0 { cap = cur }
+    }
+    let path = "/sys/fs/cgroup/memory.max"
+    let n = shr(ld(path, 0), 16)
+    memcpy(buf + 64, path + 8, n)
+    stb(buf, 64 + n, 0)
+    let fd = sys(2, buf + 64, 524288, 0)
+    if fd >= 0 {
+        let got = sys(0, fd, buf + 256, 64)
+        sys(3, fd)
+        var v = 0
+        var i = 0
+        while i < got and ldb(buf + 256, i) >= 48 and ldb(buf + 256, i) <= 57 {
+            v = v * 10 + ldb(buf + 256, i) - 48
+            i = i + 1
+        }
+        if i > 0 and (cap == 0 or v < cap) { cap = v }
+    }
+    sys(11, buf, 4096)
+    if cap > 0 {
+        mem_os_known = 1
+        let usable = cap - shr(cap, 2)
+        if usable < mem_limit { mem_limit = usable }
+    }
+    return 0
+}
+
+// the kernel refused memory below the heap limit: the limit becomes the mapped heap plus the released reserve, and the soft limit 7/8 of
+// the live heap, so the pressure starts now and ends when the program has let go of an eighth of what it holds
+fn mem_os_limit() {
+    mem_os_known = 1
+    let lim = mem_mapped + MEM_EMERG
+    if lim < mem_limit { mem_limit = lim }
+    let live = st_alloc - st_freed
+    let soft = live - shr(live, 3)
+    if soft < mem_soft { mem_soft = soft }
+    mem_set_pressure(1)
+    return 0
+}
+
+// memory for the collector's own tables (not counted against the heap limit)
+fn mem_meta(n) {
+    var r = mem_sys_map(band(n + 4095, -4096))
+    if r == 0 and mem_emerg != 0 {
+        sys(11, mem_emerg, MEM_EMERG)
+        mem_emerg = 0
+        mem_os_limit()
+        r = mem_sys_map(band(n + 4095, -4096))
+    }
+    if r == 0 { mem_oom() }
+    return r
+}
+
+fn mem_build_classes() {
+    var n = 0
+    var s = 16
+    while s <= 256 {
+        st(mem_csize, n * 8, s)
+        n = n + 1
+        s = s + 16
+    }
+    var base = 256
+    while base < 8192 {
+        let step = shr(base, 2)
+        var k = 1
+        while k <= 4 {
+            st(mem_csize, n * 8, base + step * k)
+            n = n + 1
+            k = k + 1
+        }
+        base = base * 2
+    }
+    st(mem_csize, n * 8, 10240)
+    n = n + 1
+    st(mem_csize, n * 8, 12288)
+    var idx = 0
+    var c = 0
+    while idx <= 768 {
+        while ld(mem_csize, c * 8) < idx * 16 { c = c + 1 }
+        stb(mem_ctab, idx, c)
+        idx = idx + 1
+    }
+    return 0
+}
+
+fn mem_prefix(s, lit) {
+    let n = shr(ld(lit, 0), 16)
+    var i = 0
+    while i < n {
+        if ldb(s, i) != ldb(lit + 8, i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn mem_atoi(start) {
+    var p = start
+    var v = 0
+    while ldb(p, 0) >= 48 and ldb(p, 0) <= 57 {
+        v = v * 10 + ldb(p, 0) - 48
+        p = p + 1
+    }
+    return v
+}
+
+// the only environment variable a compiled program reads: the GC stress knob
+fn mem_read_env() {
+    let argc = ld(mem_top, 0)
+    var p = mem_top + 8 + (argc + 1) * 8
+    while ld(p, 0) != 0 {
+        let s = ld(p, 0)
+        if mem_prefix(s, "YUMI_GC_STRESS=") == 1 { mem_stress = mem_atoi(s + 15) }
+        if mem_prefix(s, "YUMI_HEAP_CHECK=1") == 1 { mem_check = 1 }
+        if mem_prefix(s, "YUMI_COVERAGE_OUT=") == 1 { cov_path = s + 18 }
+        p = p + 8
+    }
+    return 0
+}
+
+// a program that ends soon and lets go of little: no collection before `bytes` are taken (the compiler, driver.yus fill_store)
+fn rt_mem_first(bytes) {
+    if mem_inited == 0 { mem_init() }
+    mem_first = bytes
+    mem_threshold = mem_calc_threshold(0)
+    return 0
+}
+
+fn mem_calc_threshold(live) {
+    var t = live
+    if t < MEM_MIN_THRESHOLD { t = MEM_MIN_THRESHOLD }
+    if t < mem_first { t = mem_first }
+    let cap = shr(mem_limit, 2)
+    if t > cap { t = cap }
+    if t < 65536 { t = 65536 }
+    return t
+}
+
+fn mem_init() {
+    mem_inited = 1
+    mem_limit = sys(-1, 0)
+    mem_top = sys(-1, 3)
+    mem_cur_top = mem_top
+    mem_glo = sys(-1, 1)
+    mem_gn = sys(-1, 2)
+    let meta = mem_meta(8192)
+    mem_heads = meta
+    mem_csize = meta + 1024
+    mem_ctab = meta + 1408
+    mem_regs = meta + 2304
+    mem_rest = meta + 2944
+    mem_l1 = mem_meta(MEM_TOP_SIZE)
+    mem_build_classes()
+    // 2 ** 32 / size, rounded up: off * inverse >> 32 is off / size for every offset inside a page
+    mem_cinv = meta + 2560
+    var c = 0
+    while c < MEM_NCLASS {
+        let size = ld(mem_csize, c * 8)
+        if size > 0 { st(mem_cinv, c * 8, wdiv(4294967296 + size - 1, size)) }
+        c = c + 1
+    }
+    mem_read_env()
+    mem_threshold = mem_calc_threshold(0)
+    mem_emerg = mem_sys_map(MEM_EMERG)
+    mem_set_soft()
+    mem_boxes = mem_heads + (MEM_K_OBJ * MEM_NCLASS + ldb(mem_ctab, 1)) * 8
+    if mem_stress == 0 and mem_check == 0 and ld(mem_csize, ldb(mem_ctab, 1) * 8) == 16 { mem_plain = 1 }
+    return 0
+}
+
+// the soft limit of SEC-02: the heap limit minus 1/8 of it, at least 8 MiB below it
+fn mem_set_soft() {
+    var headroom = shr(mem_limit, 3)
+    if headroom < 8388608 { headroom = 8388608 }
+    mem_soft = mem_limit - headroom
+    if mem_soft < 0 { mem_soft = 0 }
+    return 0
+}
+
+// ---------------------------------------------------------------------------------------------- page table
+
+// the page header that owns the 64 KiB page at address pg (0: not a heap page)
+fn mem_lookup(pg) {
+    let p = shr(pg, 16)
+    let l2 = ld(mem_l1, shr(p, 14) * 8)
+    if l2 == 0 { return 0 }
+    return ld(l2, band(p, 16383) * 8)
+}
+
+fn mem_register(pg, head) {
+    let p = shr(pg, 16)
+    var l2 = ld(mem_l1, shr(p, 14) * 8)
+    if l2 == 0 {
+        l2 = mem_meta(131072)
+        st(mem_l1, shr(p, 14) * 8, l2)
+    }
+    st(l2, band(p, 16383) * 8, head)
+    return 0
+}
+
+fn mem_range(lo, hi) {
+    if mem_lo == 0 or lo < mem_lo { mem_lo = lo }
+    if hi > mem_hi { mem_hi = hi }
+    return 0
+}
+
+// ---------------------------------------------------------------------------------------------- pages
+
+// the kernel's limits are read once the heap passes 32 MiB (a small program makes no system call for them: its trace stays write, exit,
+// mmap and one getrlimit)
+var mem_capped = 0
+fn mem_note_mapped() {
+    if mem_mapped > st_peak_mapped { st_peak_mapped = mem_mapped }
+    if mem_capped == 0 and mem_mapped > 33554432 {
+        mem_capped = 1
+        let before = mem_limit
+        mem_os_cap()
+        if mem_limit < before { mem_set_soft() }
+    }
+    return 0
+}
+
+// map `npages` more pages for the small heap (aligned to 64 KiB); 0 when the limit or the kernel says no
+fn mem_map_chunk(npages) {
+    let m = (npages + 1) * MEM_PAGE
+    let a = mem_sys_map(m)
+    if a == 0 { return 0 }
+    // the alignment slack (less than 64 KiB, never touched) stays mapped: an ordinary program makes mmap calls only
+    let start = band(a + 65535, MEM_PMASK)
+    mem_chunk_next = start
+    mem_chunk_end = start + npages * MEM_PAGE
+    mem_mapped = mem_mapped + npages * MEM_PAGE
+    if mem_mapped > 67108864 { sys(-10, start, npages * MEM_PAGE) }
+    mem_note_mapped()
+    return 1
+}
+
+// a page for the small heap, or 0 (pool first, then the current chunk, then a new chunk if the limit allows)
+fn mem_take_page() {
+    if mem_pool != 0 {
+        let pg = mem_pool
+        mem_pool = ld(pg, PH_SIZE)
+        return pg
+    }
+    if mem_chunk_next >= mem_chunk_end {
+        var np = shr(mem_limit - mem_mapped, 16)
+        if np > MEM_CHUNK_PAGES { np = MEM_CHUNK_PAGES }
+        if np <= 0 { return 0 }
+        if mem_map_chunk(np) == 0 {
+            mem_os_limit()
+            return 0
+        }
+    }
+    let pg = mem_chunk_next
+    mem_chunk_next = pg + MEM_PAGE
+    st(pg, PH_KIND, MEM_PG_FREE)
+    st(pg, PH_NEXT, mem_pages)
+    mem_pages = pg
+    mem_register(pg, pg)
+    mem_range(pg, pg + MEM_PAGE)
+    return pg
+}
+
+// make page pg a small page of class c / kind and put all its objects on the free list of that class
+// ---- coverage (programs built with --coverage; YUMI_COVERAGE_OUT=FILE names the map, nothing is recorded without it)
+fn rt_cov_hit(k) {
+    if cov_state == 1 {
+        stb(cov_map, k, 1)
+        return 0
+    }
+    if cov_state == 2 { return 0 }
+    cov_state = 2
+    if mem_inited == 0 { mem_init() }
+    if cov_path == 0 { return 0 }
+    // open(path, O_RDWR | O_CREAT | O_TRUNC, 0600), filled with zero bytes, then mapped shared: the bytes reach the file as they are set
+    let fd = sys(2, cov_path, 578, 384)
+    if fd < 0 { return 0 }
+    let zeros = mem_meta(65536)
+    var left = COV_SIZE
+    while left > 0 {
+        let w = sys(1, fd, zeros, 65536)
+        if w <= 0 {
+            sys(3, fd)
+            return 0
+        }
+        left = left - w
+    }
+    sys(11, zeros, 65536)
+    let m = sys(9, 0, COV_SIZE, 3, 1, fd, 0)
+    sys(3, fd)
+    if m < 0 { return 0 }
+    cov_map = m
+    cov_state = 1
+    stb(cov_map, k, 1)
+    return 0
+}
+
+// ---- heap check mode (YUMI_HEAP_CHECK=1)
+fn mem_check_fail(what) {
+    rt_write(2, "YumiScript heap check: ")
+    rt_write(2, what)
+    rt_write(2, "\n")
+    rt_exit(70)
+    return 0
+}
+
+fn mem_poison(o, size) {
+    var w = 8
+    while w < size {
+        st(o, w, POISON)
+        w = w + 8
+    }
+    return 0
+}
+
+// 1 when every word after the first still holds the poison pattern
+fn mem_poisoned(o, size) {
+    var w = 8
+    while w < size {
+        if ld(o, w) != POISON { return 0 }
+        w = w + 8
+    }
+    return 1
+}
+
+// every free list: each entry is a slot of a small page of the list's kind and class; a cycle or a foreign entry is a corruption
+fn mem_check_lists() {
+    var hi = 0
+    while hi < 3 * MEM_NCLASS {
+        var p = ld(mem_heads, hi * 8)
+        var steps = 0
+        while p != 0 {
+            let pg = band(p, MEM_PMASK)
+            if mem_lookup(pg) != pg { return mem_check_fail("free list points outside the heap (corrupted free list)") }
+            if ld(pg, PH_KIND) != MEM_PG_SMALL { return mem_check_fail("free list points into a page that is not a small page") }
+            if ld(pg, PH_OKIND) * MEM_NCLASS + ld(pg, PH_CLASS) != hi { return mem_check_fail("free list entry of another size class") }
+            let off = p - pg - MEM_HDR
+            if off < 0 or wrem(off, ld(pg, PH_SIZE)) != 0 { return mem_check_fail("free list entry not at an object start") }
+            if mem_poisoned(p, ld(pg, PH_SIZE)) == 0 { return mem_check_fail("write to freed memory (found during collection)") }
+            steps = steps + 1
+            if steps > 268435456 { return mem_check_fail("cycle in a free list (double free)") }
+            p = ld(p, 0)
+        }
+        hi = hi + 1
+    }
+    return 0
+}
+
+fn mem_carve(pg, c, kind) {
+    let size = ld(mem_csize, c * 8)
+    let n = wdiv(MEM_PAGE - MEM_HDR, size)
+    st(pg, PH_KIND, MEM_PG_SMALL)
+    st(pg, PH_SIZE, size)
+    st(pg, PH_COUNT, n)
+    st(pg, PH_OKIND, kind)
+    st(pg, PH_LIVE, 0)
+    st(pg, PH_CLASS, c)
+    sys(-4, pg + PH_MARKS, 128)
+    let rest = mem_rest + (kind * MEM_NCLASS + c) * 16
+    st(rest, 0, pg + MEM_HDR)
+    st(rest, 8, pg + MEM_HDR + n * size)
+    mem_cut(kind * MEM_NCLASS + c, size, if mem_check == 1 { MEM_PAGE } else { 4096 })
+    return 0
+}
+
+// the next objects of the page that was taken last for this list, `bytes` of them or one: a page is written where it is used, not from end to end at once
+fn mem_cut(hi, size, bytes) {
+    let rest = mem_rest + hi * 16
+    let from = ld(rest, 0)
+    let end = ld(rest, 8)
+    var to = from + size
+    while to < end and to + size - from <= bytes { to = to + size }
+    st(rest, 0, to)
+    var head = ld(mem_heads, hi * 8)
+    var o = to - size
+    while o >= from {
+        st(o, 0, head)
+        if mem_check == 1 { mem_poison(o, size) }
+        head = o
+        o = o - size
+    }
+    st(mem_heads, hi * 8, head)
+    return 0
+}
+
+// before a collection every free object stands in its list
+fn mem_cut_all() {
+    var hi = 0
+    while hi < 3 * MEM_NCLASS {
+        let rest = mem_rest + hi * 16
+        if ld(rest, 0) < ld(rest, 8) {
+            // (behind what is in the list already: the order stays that of the addresses)
+            let kept = ld(mem_heads, hi * 8)
+            st(mem_heads, hi * 8, 0)
+            mem_cut(hi, ld(mem_csize, wrem(hi, MEM_NCLASS) * 8), MEM_PAGE)
+            if kept != 0 {
+                var last = kept
+                while ld(last, 0) != 0 { last = ld(last, 0) }
+                st(last, 0, ld(mem_heads, hi * 8))
+                st(mem_heads, hi * 8, kept)
+            }
+        }
+        hi = hi + 1
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------------------------------- allocation
+
+fn mem_since_gc() { return st_alloc - mem_gc_at }
+
+// take one object from the list of (class, kind), growing the heap or collecting when it is empty
+fn mem_refill(hi, c, kind) {
+    if ld(mem_rest + hi * 16, 0) < ld(mem_rest + hi * 16, 8) {
+        mem_cut(hi, ld(mem_csize, c * 8), 4096)
+        let p = ld(mem_heads, hi * 8)
+        st(mem_heads, hi * 8, ld(p, 0))
+        return p
+    }
+    if st_alloc - st_freed > mem_soft { mem_set_pressure(1) }
+    var tried = 0
+    if mem_in_gc == 0 and mem_since_gc() >= mem_threshold {
+        mem_collect()
+        tried = 1
+    }
+    while true {
+        let p = ld(mem_heads, hi * 8)
+        if p != 0 {
+            if mem_check == 1 and mem_poisoned(p, ld(mem_csize, c * 8)) == 0 { mem_check_fail("write to freed memory (found at allocation)") }
+            st(mem_heads, hi * 8, ld(p, 0))
+            return p
+        }
+        let pg = mem_take_page()
+        if pg != 0 {
+            mem_carve(pg, c, kind)
+        } else if tried == 0 and mem_in_gc == 0 {
+            mem_collect()
+            tried = 1
+        } else {
+            mem_oom()
+        }
+    }
+    return 0
+}
+
+fn mem_zeroed(p, size) {
+    sys(-4, p, shr(size, 3))
+    return p
+}
+
+fn mem_zero(p, size) {
+    if size <= 128 {
+        var i = 0
+        while i < size {
+            st(p, i, 0)
+            i = i + 8
+        }
+        return 0
+    }
+    sys(-4, p, shr(size, 3))
+    return 0
+}
+
+// n bytes of zeroed memory of the given kind; zero = 0 only for RAW blocks whose caller initialises them
+// the largest live size so far is noted when something is about to be freed (and when somebody asks): between two releases the live size only grows
+fn mem_note_peak() {
+    let live = st_alloc - st_freed
+    if live > st_peak_live { st_peak_live = live }
+    return 0
+}
+
+fn mem_alloc_k(n, kind, zero) {
+    // the usual case: a small block from its free list, no collector stress and no heap check
+    if mem_plain == 1 and n <= MEM_SMALL_MAX {
+        let c = ldb(mem_ctab, shr(n + 15, 4))
+        let hi = kind * MEM_NCLASS + c
+        let p = ld(mem_heads, hi * 8)
+        if p != 0 {
+            let size = ld(mem_csize, c * 8)
+            st(mem_heads, hi * 8, ld(p, 0))
+            st_alloc = st_alloc + size
+            st_count = st_count + 1
+            if kind == MEM_K_RAW and zero != 1 {
+                st(p, 0, 0)
+                return p
+            }
+            if size > 128 { return mem_zeroed(p, size) }
+            var i = 0
+            while i < size {
+                st(p + i, 0, 0)
+                st(p + i, 8, 0)
+                i = i + 16
+            }
+            return p
+        }
+    }
+    if mem_inited == 0 { mem_init() }
+    if n > MEM_SMALL_MAX { return mem_alloc_large(n, kind, zero) }
+    if mem_stress != 0 {
+        mem_stress_n = mem_stress_n + 1
+        if mem_stress_n >= mem_stress {
+            mem_stress_n = 0
+            mem_collect()
+        }
+    }
+    var c = 0
+    if n > 0 { c = ldb(mem_ctab, shr(n + 15, 4)) }
+    let size = ld(mem_csize, c * 8)
+    let hi = kind * MEM_NCLASS + c
+    var p = ld(mem_heads, hi * 8)
+    if p == 0 {
+        p = mem_refill(hi, c, kind)
+    } else {
+        if mem_check == 1 and mem_poisoned(p, size) == 0 { mem_check_fail("write to freed memory (found at allocation)") }
+        st(mem_heads, hi * 8, ld(p, 0))
+    }
+    if zero == 1 or kind != MEM_K_RAW {
+        mem_zero(p, size)
+    } else {
+        st(p, 0, 0)
+        // heap check: an object handed out without zeroing must not still look freed (it would be taken for a double free when it is
+        // released before every word was written): its words get a different pattern, 0x5A5A...5A
+        if mem_check == 1 {
+            var w = 8
+            while w < size {
+                st(p, w, 6510615555426900570)
+                w = w + 8
+            }
+        }
+    }
+    st_alloc = st_alloc + size
+    st_count = st_count + 1
+    return p
+}
+
+// ---- large blocks that were released a moment ago: up to MEM_KEPT of them (MEM_KEPT_MAX bytes in all) stay mapped and serve the next large allocations of their size.  A program
+// that makes and drops a big list again and again would otherwise pay for new pages every time (the kernel hands them out one by one).  They do not count as mapped memory: they
+// are given back before the kernel refuses anything.  A kept block is a list node: PH_NEXT the next one, PH_COUNT its bytes.
+let MEM_KEPT = 16
+let MEM_KEPT_MAX = 16777216
+var mem_kept = 0
+var mem_kept_n = 0
+var mem_kept_bytes = 0
+
+// Blocks of up to MEM_BIN_PAGES pages of 4 KiB wait in lists by their size (a collection may release hundreds of them at once: texts, lists and numbers of some 10 KB).  Up to
+// MEM_KEPT_MAX bytes in all; what comes after that goes back to the kernel at once.
+let MEM_BIN_PAGES = 64
+var mem_bins = 0
+var mem_binned = 0
+
+fn mem_unbin() {
+    var k = 0
+    while mem_bins != 0 and k <= MEM_BIN_PAGES {
+        var at = ld(mem_bins, k * 8)
+        while at != 0 {
+            let next = ld(at, PH_NEXT)
+            sys(11, at, ld(at, PH_COUNT))
+            at = next
+        }
+        st(mem_bins, k * 8, 0)
+        k = k + 1
+    }
+    mem_binned = 0
+    return 0
+}
+
+fn mem_keep(head, total) {
+    if mem_plain == 0 or total > shr(mem_limit, 5) { return 0 }
+    if total > MEM_KEPT_MAX { return 0 }
+    if total <= MEM_BIN_PAGES * 4096 {
+        if mem_binned + total > MEM_KEPT_MAX { return 0 }
+        if mem_bins == 0 { mem_bins = mem_meta(4096) }
+        if mem_bins == 0 { return 0 }
+        let k = shr(total, 12)
+        st(head, PH_NEXT, ld(mem_bins, k * 8))
+        st(head, PH_COUNT, total)
+        st(mem_bins, k * 8, head)
+        mem_binned = mem_binned + total
+        return 1
+    }
+    // the ones that have waited longest go first
+    while mem_kept_n >= MEM_KEPT or mem_kept_bytes + total > MEM_KEPT_MAX { mem_unkeep_last() }
+    st(head, PH_NEXT, mem_kept)
+    st(head, PH_COUNT, total)
+    mem_kept = head
+    mem_kept_n = mem_kept_n + 1
+    mem_kept_bytes = mem_kept_bytes + total
+    return 1
+}
+
+fn mem_unkeep_last() {
+    var before = 0
+    var at = mem_kept
+    while ld(at, PH_NEXT) != 0 {
+        before = at
+        at = ld(at, PH_NEXT)
+    }
+    if before == 0 { mem_kept = 0 } else { st(before, PH_NEXT, 0) }
+    let size = ld(at, PH_COUNT)
+    mem_kept_n = mem_kept_n - 1
+    mem_kept_bytes = mem_kept_bytes - size
+    sys(11, at, size)
+    return 0
+}
+
+fn mem_unkeep() {
+    mem_unbin()
+    while mem_kept != 0 { mem_unkeep_last() }
+    return 0
+}
+
+// a kept block of `total` bytes, or up to a quarter more (its PH_COUNT); 0: none
+fn mem_kept_take(total) {
+    if total <= MEM_BIN_PAGES * 4096 {
+        if mem_binned == 0 { return 0 }
+        var k = shr(total, 12)
+        var last = k + shr(k, 2)
+        if last > MEM_BIN_PAGES { last = MEM_BIN_PAGES }
+        while k <= last {
+            let one = ld(mem_bins, k * 8)
+            if one != 0 {
+                st(mem_bins, k * 8, ld(one, PH_NEXT))
+                mem_binned = mem_binned - ld(one, PH_COUNT)
+                return one
+            }
+            k = k + 1
+        }
+        return 0
+    }
+    var before = 0
+    var at = mem_kept
+    while at != 0 {
+        let size = ld(at, PH_COUNT)
+        if size >= total and size <= total + shr(total, 2) {
+            if before == 0 { mem_kept = ld(at, PH_NEXT) } else { st(before, PH_NEXT, ld(at, PH_NEXT)) }
+            mem_kept_n = mem_kept_n - 1
+            mem_kept_bytes = mem_kept_bytes - size
+            return at
+        }
+        before = at
+        at = ld(at, PH_NEXT)
+    }
+    return 0
+}
+
+fn mem_alloc_large(n, kind, zero) {
+    if n < 0 or n > mem_limit { return mem_oom() }
+    var total = band(n + MEM_LHDR + 4095, -4096)
+    var tried = 0
+    if mem_in_gc == 0 and (mem_since_gc() >= mem_threshold or mem_stress != 0) {
+        mem_collect()
+        tried = 1
+    }
+    var head = 0
+    if (mem_kept != 0 or mem_binned != 0) and mem_mapped + total + shr(total, 2) <= mem_limit {
+        head = mem_kept_take(total)
+        if head != 0 {
+            total = ld(head, PH_COUNT)
+            if zero == 1 or kind != MEM_K_RAW { sys(-4, head, shr(total, 3)) } else { sys(-4, head, shr(MEM_LHDR + 8, 3)) }
+        }
+    }
+    while head == 0 {
+        if mem_mapped + total <= mem_limit {
+            head = mem_map_large(total)
+            if head == 0 and (mem_kept != 0 or mem_binned != 0) {
+                mem_unkeep()
+                head = mem_map_large(total)
+            }
+        }
+        if head == 0 {
+            if tried == 0 and mem_in_gc == 0 {
+                mem_collect()
+                tried = 1
+            } else {
+                mem_oom()
+            }
+        }
+    }
+    let size = total - MEM_LHDR
+    st(head, PH_KIND, MEM_PG_LARGE)
+    st(head, PH_SIZE, size)
+    st(head, PH_COUNT, total)
+    st(head, PH_OKIND, kind)
+    st(head, PH_LIVE, 0)
+    st(head, PH_NEXT, mem_larges)
+    st(head, PH_PREV, 0)
+    if mem_larges != 0 { st(mem_larges, PH_PREV, head) }
+    mem_larges = head
+    var p = head
+    while p < head + total {
+        mem_register(p, head)
+        p = p + MEM_PAGE
+    }
+    mem_range(head, head + total)
+    mem_mapped = mem_mapped + total
+    mem_note_mapped()
+    if st_alloc - st_freed + total > mem_soft { mem_set_pressure(1) }
+    st_alloc = st_alloc + size
+    st_count = st_count + 1
+    return head + MEM_LHDR
+}
+
+// a fresh mapping of `total` bytes starting at a 64 KiB aligned address; 0 when the kernel refuses
+fn mem_map_large(total) {
+    var m = total + MEM_PAGE
+    var a = 0
+    if mem_rsv != 0 and m <= mem_rsv_len {
+        a = mem_rsv
+        m = mem_rsv_len
+        mem_rsv = 0
+    } else {
+        a = mem_sys_map(m)
+        if a == 0 {
+            mem_os_limit()
+            return 0
+        }
+    }
+    let start = band(a + 65535, MEM_PMASK)
+    let end = start + total
+    if start > a { sys(11, a, start - a) }
+    if a + m > end { sys(11, end, a + m - end) }
+    if total >= 4194304 { sys(-10, start, total) }
+    return start
+}
+
+fn mem_large_release(head) {
+    let prev = ld(head, PH_PREV)
+    let next = ld(head, PH_NEXT)
+    if prev != 0 { st(prev, PH_NEXT, next) } else { mem_larges = next }
+    if next != 0 { st(next, PH_PREV, prev) }
+    let total = ld(head, PH_COUNT)
+    mem_note_peak()
+    st_freed = st_freed + ld(head, PH_SIZE)
+    var p = head
+    while p < head + total {
+        mem_register(p, 0)
+        p = p + MEM_PAGE
+    }
+    mem_mapped = mem_mapped - total
+    if mem_keep(head, total) == 0 { sys(11, head, total) }
+    return 0
+}
+
+// ---------------------------------------------------------------------------------------------- entry points of the runtime
+
+// alloc(n): an object whose first word becomes a value header
+// For operations whose result size comes from the program's data (repetition `x * n`): 1 when a block of `n` bytes can be
+// allocated now (a collection is run first when the heap limit would be crossed), 0 when not.  The mapping is made here and kept
+// for the next large allocation, so that allocation cannot fail afterwards; the caller turns 0 into a catchable "out of memory"
+// error BEFORE it changes anything (the allocator itself still ends the program when memory runs out elsewhere).
+fn rt_mem_reserve(n) {
+    if mem_inited == 0 { mem_init() }
+    if n <= MEM_SMALL_MAX { return 1 }
+    if n < 0 or n > mem_limit { return 0 }
+    let total = band(n + MEM_LHDR + 4095, -4096)
+    if mem_mapped + total > mem_limit and mem_in_gc == 0 { mem_collect() }
+    if mem_mapped + total > mem_limit { return 0 }
+    if mem_rsv != 0 {
+        sys(11, mem_rsv, mem_rsv_len)
+        mem_rsv = 0
+    }
+    let m = total + MEM_PAGE
+    var a = mem_sys_map(m)
+    if a == 0 and mem_in_gc == 0 {
+        mem_collect()
+        a = mem_sys_map(m)
+    }
+    if a == 0 { return 0 }
+    mem_rsv = a
+    mem_rsv_len = m
+    return 1
+}
+
+// SEC-02: growth of a container (map, list builder, byte buffer) or a large new text / list made from program data checks first that
+// `n` more bytes fit under the heap limit (a collection is run first when they would not); 0: the caller throws a catchable
+// "out of memory" BEFORE it changes anything.  Small requests are always allowed (they are served by the heap pages).
+fn rt_mem_can(n) {
+    if mem_inited == 0 { mem_init() }
+    if n <= MEM_SMALL_MAX { return 1 }
+    if n < 0 or n > mem_limit { return 0 }
+    let total = band(n + MEM_LHDR + 4095, -4096)
+    if mem_mapped + total > mem_limit and mem_in_gc == 0 { mem_collect() }
+    if mem_mapped + total > mem_limit { return 0 }
+    // 0.6.2: under a kernel limit, map it now (handed to the next large allocation), so that a kernel refusal below the heap limit is this
+    // catchable answer too.  Without one nothing is mapped ahead: the heap limit is then the only bound, and a reservation that the next
+    // allocation does not take would be one more map and unmap per growth (and fragments a WebAssembly host's memory, which cannot shrink)
+    if mem_os_known == 0 { return 1 }
+    return rt_mem_reserve(n + 65536)
+}
+
+// the loop-round check of SEC-02 (see mem_soft): called only when mem_pressure is set
+fn rt_mem_poll() {
+    if mem_pressure == 0 or mem_in_gc != 0 { return NULL }
+    if mem_thrown == 1 or st_alloc - mem_gc_at >= 65536 {
+        mem_thrown = 0
+        mem_collect()
+    }
+    if mem_pressure == 0 { return NULL }
+    // with green threads the error goes to the one that allocated the most since the pressure began (a thread that only waits is not hit for another one's growth)
+    if co_n > 1 {
+        if co_heaviest() == 0 { return NULL }
+        // the thrower starts again from zero, so it is not hit a second time while it unwinds (its memory is freed once it has)
+        co_alloc_restart()
+    }
+    mem_thrown = 1
+    return rt_fail("out of memory")
+}
+
+// the pressure begins: the per-green-thread allocation counters start from zero
+fn mem_set_pressure(on) {
+    if mem_pressure == 0 and on == 1 { co_alloc_reset() }
+    mem_pressure = on
+    if on == 1 { rt_attn = 1 }
+    return 0
+}
+
+// a loop round saw rt_attn: a tick (CPU budget / interrupting deadline of the running green thread), then the memory pressure (SEC-02)
+fn rt_attn_poll() {
+    let what = rt_attn
+    rt_attn = 0
+    if what == 2 { return rt_stopped() }      // the number of the signal: Ctrl+C
+    if co_watch != 0 { co_watch_check() }
+    if mem_pressure != 0 {
+        rt_attn = 1
+        return rt_mem_poll()
+    }
+    return NULL
+}
+
+// a wait was interrupted: by Ctrl+C?
+fn rt_attn_stop() {
+    if rt_attn == 2 { return rt_stopped() }
+    return NULL
+}
+
+fn rt_alloc(n) { return mem_alloc_k(n, MEM_K_OBJ, 1) }
+
+// a block whose words are all scanned (never freed by rt_blk_free)
+fn rt_alloc_words(n) { return mem_alloc_k(n, MEM_K_WORDS, 1) }
+
+// growth / scratch arrays that may hold values (zeroed; `zero` kept for compatibility)
+fn rt_blk_alloc(n, zero) { return mem_alloc_k(n, MEM_K_WORDS, 1) }
+
+// byte arrays and index arrays: never scanned; zeroed only when zero == 1
+fn rt_blk_alloc_raw(n, zero) { return mem_alloc_k(n, MEM_K_RAW, zero) }
+
+// the capacity (bytes) that rt_blk_alloc(n, _) hands out
+fn rt_class_size(n) {
+    if mem_inited == 0 { mem_init() }
+    if n > MEM_SMALL_MAX { return band(n + MEM_LHDR + 4095, -4096) - MEM_LHDR }
+    var c = 0
+    if n > 0 { c = ldb(mem_ctab, shr(n + 15, 4)) }
+    return ld(mem_csize, c * 8)
+}
+
+// early release of a block that has exactly one owner and is no longer referenced; anything that is not the exact start of a
+// live heap object is ignored
+fn rt_blk_free(p, n) {
+    if p == 0 or mem_inited == 0 or mem_in_gc != 0 { return 0 }
+    let pg = band(p, MEM_PMASK)
+    if mem_lookup(pg) != pg { return 0 }
+    let k = ld(pg, PH_KIND)
+    if k == MEM_PG_SMALL {
+        let size = ld(pg, PH_SIZE)
+        let off = p - pg - MEM_HDR
+        if off < 0 { return 0 }
+        let idx = shr(off * ld(mem_cinv, ld(pg, PH_CLASS) * 8), 32)
+        if idx * size != off or idx >= ld(pg, PH_COUNT) { return 0 }
+        if mem_check == 1 {
+            if size >= 24 and mem_poisoned(p, size) == 1 { return mem_check_fail("double free of a heap block") }
+            mem_poison(p, size)
+        }
+        mem_note_peak()
+        st_freed = st_freed + size
+        let hi = ld(pg, PH_OKIND) * MEM_NCLASS + ld(pg, PH_CLASS)
+        st(p, 0, ld(mem_heads, hi * 8))
+        st(mem_heads, hi * 8, p)
+        return 0
+    }
+    if k == MEM_PG_LARGE and p == pg + MEM_LHDR { mem_large_release(pg) }
+    return 0
+}
+
+// ---------------------------------------------------------------------------------------------- collector
+
+// clear the mark / free bitmaps, then record every object that sits on a free list as free (those are not live and never scanned)
+fn mem_prepare() {
+    var pg = mem_pages
+    while pg != 0 {
+        if ld(pg, PH_KIND) == MEM_PG_SMALL {
+            sys(-4, pg + PH_MARKS, 128)
+            st(pg, PH_LIVE, 0)
+            st(pg, PH_NFREE, 0)
+        }
+        pg = ld(pg, PH_NEXT)
+    }
+    var l = mem_larges
+    while l != 0 {
+        st(l, PH_LIVE, 0)
+        l = ld(l, PH_NEXT)
+    }
+    var hi = 0
+    while hi < 3 * MEM_NCLASS {
+        var p = ld(mem_heads, hi * 8)
+        while p != 0 {
+            let page = band(p, MEM_PMASK)
+            let idx = shr((p - page - MEM_HDR) * ld(mem_cinv, ld(page, PH_CLASS) * 8), 32)
+            let w = page + PH_FREES + shr(idx, 6) * 8
+            st(w, 0, bor(ld(w, 0), shl(1, band(idx, 63))))
+            st(page, PH_NFREE, ld(page, PH_NFREE) + 1)
+            p = ld(p, 0)
+        }
+        hi = hi + 1
+    }
+    return 0
+}
+
+fn mem_ms_grow() {
+    var cap = mem_ms_cap * 2
+    if cap == 0 { cap = 16384 }
+    let fresh = mem_meta(cap * 8)
+    if mem_ms_n > 0 { memcpy(fresh, mem_ms, mem_ms_n * 8) }
+    if mem_ms != 0 { sys(11, mem_ms, mem_ms_cap * 8) }
+    mem_ms = fresh
+    mem_ms_cap = cap
+    return 0
+}
+
+fn mem_push(o) {
+    if mem_ms_n == mem_ms_cap { mem_ms_grow() }
+    st(mem_ms, mem_ms_n * 8, o)
+    mem_ms_n = mem_ms_n + 1
+    return 0
+}
+
+// candidate word w: if it points into (or at) an allocated heap object that is not marked yet, mark it and queue it for scanning
+fn mem_mark(w) {
+    if w < mem_lo or w >= mem_hi { return 0 }
+    let pg = band(w, MEM_PMASK)
+    let p = shr(pg, 16)
+    let l2 = ld(mem_l1, shr(p, 14) * 8)
+    if l2 == 0 { return 0 }
+    let head = ld(l2, band(p, 16383) * 8)
+    if head == 0 { return 0 }
+    let k = ld(head, PH_KIND)
+    if k == MEM_PG_SMALL {
+        let off = w - head - MEM_HDR
+        if off < 0 { return 0 }
+        let size = ld(head, PH_SIZE)
+        let idx = shr(off * ld(mem_cinv, ld(head, PH_CLASS) * 8), 32)
+        if idx >= ld(head, PH_COUNT) { return 0 }
+        let wo = shr(idx, 6) * 8
+        let bit = shl(1, band(idx, 63))
+        if band(ld(head, PH_FREES + wo), bit) != 0 { return 0 }
+        let m = ld(head, PH_MARKS + wo)
+        if band(m, bit) != 0 { return 0 }
+        st(head, PH_MARKS + wo, bor(m, bit))
+        st(head, PH_LIVE, ld(head, PH_LIVE) + 1)
+        if ld(head, PH_OKIND) != MEM_K_RAW { mem_push(head + MEM_HDR + idx * size) }
+        return 0
+    }
+    if k == MEM_PG_LARGE {
+        if w < head + MEM_LHDR { return 0 }
+        // the last page is not used up to its end, and the kernel puts other mappings there: the start of a green thread's stack is no reference to the object before it
+        if w >= head + ld(head, PH_COUNT) { return 0 }
+        if ld(head, PH_LIVE) != 0 { return 0 }
+        st(head, PH_LIVE, 1)
+        if ld(head, PH_OKIND) != MEM_K_RAW { mem_push(head + MEM_LHDR) }
+    }
+    return 0
+}
+
+// every word may be a pointer (stack, registers, globals): no alignment filter
+fn mem_scan_roots(from, end) {
+    var p = from
+    while p < end {
+        let w = ld(p, 0)
+        if w >= mem_lo { mem_mark(w) }
+        p = p + 8
+    }
+    return 0
+}
+
+// words stored in heap objects: values are even when they are pointers
+fn mem_scan_words(from, end) {
+    var p = from
+    while p < end {
+        let w = ld(p, 0)
+        if band(w, 1) == 0 and w >= mem_lo { mem_mark(w) }
+        p = p + 8
+    }
+    return 0
+}
+
+fn mem_scan_object(o) {
+    let pg = band(o, MEM_PMASK)
+    let size = ld(pg, PH_SIZE)
+    let end = o + size
+    if ld(pg, PH_OKIND) == MEM_K_WORDS {
+        mem_scan_words(o, end)
+        return 0
+    }
+    let t = band(ld(o, 0), 255)
+    if t == 2 {
+        let d = ld(o, 24)
+        if d == o + 32 {
+            var n = ld(o, 8)
+            if n > shr(size - 32, 3) { n = shr(size - 32, 3) }
+            if n > 0 { mem_scan_words(d, d + n * 8) }
+        } else {
+            mem_mark(d)
+        }
+        return 0
+    }
+    if t == 3 {
+        mem_mark(ld(o, 24))
+        mem_mark(ld(o, 32))
+        return 0
+    }
+    if t == 18 or t == 19 {
+        mem_mark(ld(o, 24) - APART)
+        return 0
+    }
+    if t == 4 or t == 5 or t == 6 {
+        mem_mark(ld(o, 24))
+        return 0
+    }
+    if t == 1 or t == 7 or t == 8 or t == 10 { return 0 }
+    mem_scan_words(o + 8, end)
+    return 0
+}
+
+fn mem_drain() {
+    while mem_ms_n > 0 {
+        mem_ms_n = mem_ms_n - 1
+        mem_scan_object(ld(mem_ms, mem_ms_n * 8))
+    }
+    return 0
+}
+
+// free the unmarked objects: rebuild the free lists, return empty pages to the pool, unmap dead large objects
+fn mem_sweep() {
+    var hi = 0
+    while hi < 3 * MEM_NCLASS {
+        st(mem_heads, hi * 8, 0)
+        hi = hi + 1
+    }
+    var pg = mem_pages
+    while pg != 0 {
+        let next = ld(pg, PH_NEXT)
+        if ld(pg, PH_KIND) == MEM_PG_SMALL {
+            let size = ld(pg, PH_SIZE)
+            let n = ld(pg, PH_COUNT)
+            let live = ld(pg, PH_LIVE)
+            mem_note_peak()
+            st_freed = st_freed + (n - ld(pg, PH_NFREE) - live) * size
+            if live == 0 {
+                st(pg, PH_KIND, MEM_PG_FREE)
+                st(pg, PH_SIZE, mem_pool)
+                mem_pool = pg
+            } else {
+                let h = ld(pg, PH_OKIND) * MEM_NCLASS + ld(pg, PH_CLASS)
+                var head = ld(mem_heads, h * 8)
+                var i = n - 1
+                while i >= 0 {
+                    if band(ld(pg, PH_MARKS + shr(i, 6) * 8), shl(1, band(i, 63))) == 0 {
+                        let o = pg + MEM_HDR + i * size
+                        st(o, 0, head)
+                        if mem_check == 1 { mem_poison(o, size) }
+                        head = o
+                    }
+                    i = i - 1
+                }
+                st(mem_heads, h * 8, head)
+            }
+        }
+        pg = next
+    }
+    var l = mem_larges
+    while l != 0 {
+        let next = ld(l, PH_NEXT)
+        if ld(l, PH_LIVE) == 0 { mem_large_release(l) }
+        l = next
+    }
+    return 0
+}
+
+fn mem_collect() {
+    rt_str_forget()
+    if mem_inited == 0 or mem_in_gc != 0 { return 0 }
+    mem_in_gc = 1
+    st_gcs = st_gcs + 1
+    let sp = sys(-2)
+    sys(-3, mem_regs)
+    mem_cut_all()
+    mem_prepare()
+    mem_scan_roots(sp, mem_cur_top)
+    co_scan_others()
+    mem_scan_roots(mem_regs, mem_regs + 40)
+    mem_scan_roots(mem_glo, mem_glo + mem_gn * 8)
+    mem_drain()
+    mem_sweep()
+    if mem_ms_cap > 4194304 {
+        sys(11, mem_ms, mem_ms_cap * 8)
+        mem_ms = 0
+        mem_ms_cap = 0
+    }
+    mem_gc_at = st_alloc
+    mem_threshold = mem_calc_threshold(st_alloc - st_freed)
+    if st_alloc - st_freed > mem_soft { mem_set_pressure(1) } else { mem_pressure = 0 }
+    if mem_check == 1 { mem_check_lists() }
+    mem_in_gc = 0
+    return 0
+}
+
+// ---------------------------------------------------------------------------------------------- program-visible hooks
+
+// native_gc(): collect now
+fn rt_gc() {
+    mem_collect()
+    return 0
+}
+
+fn rt_mem_put(m, key, v) { return rt_map_put(m, key, shl(v, 1) + 1) }
+
+// native_mem_stats(): a map of integers (bytes unless noted); allocated - freed = live
+fn rt_mem_stats() {
+    mem_note_peak()
+    let a = st_alloc
+    let f = st_freed
+    let pl = st_peak_live
+    let pm = st_peak_mapped
+    let mp = mem_mapped
+    let c = st_count
+    let g = st_gcs
+    let w = st_cow
+    let m = rt_map_new()
+    rt_mem_put(m, "allocated_bytes", a)
+    rt_mem_put(m, "freed_bytes", f)
+    rt_mem_put(m, "live_bytes", a - f)
+    rt_mem_put(m, "peak_live_bytes", pl)
+    rt_mem_put(m, "mapped_bytes", mp)
+    rt_mem_put(m, "peak_heap_bytes", pm)
+    rt_mem_put(m, "alloc_count", c)
+    rt_mem_put(m, "collection_copies", w)
+    rt_mem_put(m, "gc_cycles", g)
+    return m
+}

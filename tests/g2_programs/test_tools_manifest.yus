@@ -1,0 +1,403 @@
+// Direct YumiScript port of tests/test_native_manifest_tools.py (G.3): the recorded tool sessions (tests/manifests/tools/*.json) are well formed and name no machine,
+// every one replays with selfhost/build/replay_tools.yus (built here by the seed) with the recorded result, and a mutated manifest (expected output, standard
+// error, exit status, file hash, a file the tool no longer writes, an extra file, a permission bit, a broken fixture) is red, only in the mutated session.
+// The manifests are read and changed with std.json (the Python test uses json + copy.deepcopy; here a manifest is parsed again for every copy).
+// One YumiScript test per Python method, with the same name.  test_every_recorded_session_replays_with_the_recorded_result replays ALL sessions (several minutes):
+// a session whose result depends on the tree (a copy of selfhost/, the size of a compiler built from it) must be recorded again after such a change
+// (devtools/rerecord_tools.py, devengine/rerecord_tree.sh).
+// Run: testrun --yus tests/g2_programs/test_tools_manifest.yus
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.files as files
+import std.json as json
+import std.regex as regex
+import std.string as string
+import std.system as system
+
+fn mdir() { return pl.root() + "/tests/manifests/tools" }
+
+fn manifest_paths() {
+    var out = []
+    for n in tl.names(mdir()) {
+        if string.ends_with(n, ".json") { out = out + [mdir() + "/" + n] }
+    }
+    return out
+}
+
+fn load(path) { return json.parse(string.replace(files.read_text(path), "\\u2063", "")) }
+
+fn load_all() {
+    var out = []
+    for p in manifest_paths() { out = out + [load(p)] }
+    return out
+}
+
+fn rest(path) {
+    var out = []
+    var i = 1
+    while i < len(path) {
+        out = out + [path[i]]
+        i = i + 1
+    }
+    return out
+}
+
+// a copy of obj with the value at path (keys / indexes) replaced
+fn setp(obj, path, value) {
+    if len(path) == 0 { return value }
+    var c = obj
+    if len(path) == 1 {
+        c[path[0]] = value
+        return c
+    }
+    c[path[0]] = setp(obj[path[0]], rest(path), value)
+    return c
+}
+
+fn without(m, key) {
+    var out = {}
+    for pair in collections.items(m) {
+        if pair[0] != key { out[pair[0]] = pair[1] }
+    }
+    return out
+}
+
+fn small(manifest, sessions) {
+    var data = manifest
+    data["sessions"] = sessions
+    data["excluded"] = []
+    return data
+}
+
+var REPLAY = ""
+
+fn replayer() {
+    if REPLAY == "" { REPLAY = pl.build_program(tl.scratch(), "selfhost/build/replay_tools.yus", "replay_tools") }
+    return REPLAY
+}
+
+fn replay(paths, extra) {
+    return procs.run([replayer()] + paths + ["--compiler", pl.compiler(), "--root", pl.root()] + extra, {"cwd": pl.root(), "env": {"PATH": "/usr/bin:/bin", "TMPDIR": pl.scratch_base()}, "timeout_ms": 3000000})
+}
+
+fn write(data, name) {
+    let p = tl.scratch() + "/" + name
+    files.write_text(p, json.encode(data))
+    return p
+}
+
+// {session id: verdict} (with whole: `manifest:id`) of the replayer's lines `NAME:sN [..] ... ok|FAIL|ERROR|skipped`
+fn verdicts(text, whole = false) {
+    var found = {}
+    for line in string.split(text, "\n") {
+        if regex.matches("\\S+:s\\d+ \\[[^\\]]*\\] \\.\\.\\. (ok|FAIL|ERROR|skipped).*", line) {
+            let key = string.split(line, " ")[0]
+            let verdict = string.split(string.split(line, "] ... ", 1)[1], " ")[0]
+            if whole {
+                found[key] = verdict
+            } else {
+                let parts = string.split(key, ":")
+                found[parts[len(parts) - 1]] = verdict
+            }
+        }
+    }
+    return found
+}
+
+fn tail(text, n) {
+    if len(text) <= n { return text }
+    return string.slice(text, len(text) - n, len(text))
+}
+
+// ------------------------------------------------------------------------------------------------ ManifestShape
+
+fn test_well_formed() {
+    let paths = manifest_paths()
+    mt.assert_true(len(paths) > 0)
+    for p in paths { mt.assert_true(files.size(p) < 8 * 1024 * 1024, "std.files.read_text reads at most 8 MiB: " + p) }
+    for m in load_all() {
+        mt.assert_equal([m["format"], m["kind"]], [2, "tools"])
+        mt.assert_true(len(m["sessions"]) > 0 or len(m["excluded"]) > 0)
+        var ids = []
+        for s in m["sessions"] { ids = ids + [s["id"]] }
+        mt.assert_equal(len(ids), len(collections.unique(ids)))
+        for s in m["sessions"] {
+            mt.assert_true(len(s["steps"]) > 0, s["id"])
+            mt.assert_equal(len(s["root_names"]), s["roots"], s["id"])
+            for step in s["steps"] {
+                for key in ["tool", "argv", "cwd", "env", "inherit", "stdin", "merge", "setup", "code", "stdout", "stderr", "after"] { mt.assert_true(collections.contains(step, key), s["id"] + ": " + key) }
+                mt.assert_in(step["tool"], s["tools"], s["id"])
+                for op in step["setup"] {
+                    mt.assert_in(op["op"], ["write", "mkdir", "remove", "symlink"])
+                    if op["op"] == "write" and collections.contains(op, "blob") { mt.assert_true(collections.contains(m["blobs"], op["blob"]), op["blob"]) }
+                }
+            }
+        }
+    }
+}
+
+fn test_nothing_names_this_machine() {
+    // split: the release scan (test_release_clean.yus) refuses the literal
+    var needles = ["/opt/" + "yumiscript-dev", "/root/"]
+    // the isolated root of the independence run keeps the tree at /src, a place the recordings of that run name on purpose: there the root is not a needle
+    if pl.root() != "/src" { needles = [pl.root()] + needles }
+    for p in manifest_paths() {
+        let text = files.read_text(p)
+        for needle in needles { mt.assert_equal(len(string.split(text, needle)), 1, needle + " in " + p) }
+    }
+}
+
+fn test_excluded_sessions_are_counted_with_a_reason() {
+    for m in load_all() {
+        for e in m["excluded"] { mt.assert_true(len(e["tests"]) > 0 and e["reason"] != "", json.encode(e)) }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ Replay
+
+fn ops_of(s) {
+    var ops = []
+    for step in s["steps"] { ops = ops + step["setup"] }
+    return ops
+}
+
+// sessions that use one tool, no input files and no symlinks, so that a mutation test takes a second (quick_sessions of the Python test)
+fn quick_sessions(m, count = 3) {
+    var picks = []
+    for s in m["sessions"] {
+        if len(picks) < count {
+            var simple = true
+            for op in ops_of(s) {
+                if op["op"] != "write" and op["op"] != "mkdir" { simple = false }
+            }
+            if len(s["tools"]) <= 5 and len(s["steps"]) > 0 and collections.contains([0, 1, 2], s["steps"][0]["code"]) and simple and len(s["steps"]) <= 3 {
+                var talks = false
+                for step in s["steps"] {
+                    if step["stdout"] != "" or step["stderr"] != "" { talks = true }
+                }
+                if talks { picks = picks + [s] }
+            }
+        }
+    }
+    return picks
+}
+
+fn written(step) {
+    for pair in collections.items(step["after"]["0"]) {
+        if string.starts_with(pair[1], "t:") { return true }
+    }
+    return false
+}
+
+fn has_file(s) {
+    for st in s["steps"] {
+        if collections.contains(st["after"], "0") and written(st) { return true }
+    }
+    return false
+}
+
+fn ordered(m) {
+    var first = []
+    var second = []
+    for s in quick_sessions(m) {
+        if has_file(s) { first = first + [s] } else { second = second + [s] }
+    }
+    return first + second
+}
+
+var CHOSEN = null
+
+// the manifest of the Python setUpClass: the first with three quick sessions, the first of which writes a file
+fn chosen() {
+    if CHOSEN == null {
+        for m in load_all() {
+            if CHOSEN == null and len(quick_sessions(m)) >= 3 and has_file(ordered(m)[0]) { CHOSEN = m }
+        }
+        if CHOSEN == null { mt.skip("no manifest has quick sessions (NOT MEASURED)") }
+    }
+    return CHOSEN
+}
+
+fn picks() { return ordered(chosen()) }
+
+fn mutated(name, change) {
+    let data = small(chosen(), change(picks()))
+    let done = replay([write(data, name + ".json")], [])
+    return [done, verdicts(done["out"]), data["sessions"]]
+}
+
+fn only_first_red(r) {
+    let done = r[0]
+    let seen = r[1]
+    let sessions = r[2]
+    mt.assert_equal(done["code"], 1, done["out"])
+    mt.assert_equal(seen[sessions[0]["id"]], "FAIL", done["out"])
+    var i = 1
+    while i < len(sessions) {
+        mt.assert_equal(seen[sessions[i]["id"]], "ok", done["out"])
+        i = i + 1
+    }
+}
+
+fn test_every_recorded_session_replays_with_the_recorded_result() {
+    let done = replay(manifest_paths(), ["--timeout-ms", "120000"])
+    let seen = verdicts(done["out"], true)
+    var total = 0
+    for m in load_all() { total = total + len(m["sessions"]) }
+    mt.assert_equal(len(seen), total, tail(done["out"], 2000))
+    var bad = {}
+    var skipped = []
+    for pair in collections.items(seen) {
+        if pair[1] == "skipped" { skipped = skipped + [pair[0]] } else if pair[1] != "ok" { bad[pair[0]] = pair[1] }
+    }
+    mt.assert_equal(bad, {}, tail(done["out"], 4000))
+    mt.assert_equal(done["code"], 0, tail(done["out"], 2000))
+    // a session the replayer could not measure (its line names the facility this host lacks: ln, git, openssl, sqlite3, python3 ...) makes the method NOT
+    // MEASURED, never a pass; every other session was green
+    if len(skipped) > 0 { mt.skip(str(len(skipped)) + " of " + str(total) + " sessions need a facility this host lacks (not measured): " + string.join(", ", skipped)) }
+}
+
+fn test_unchanged_slice_is_green() {
+    let done = replay([write(small(chosen(), picks()), "same.json")], [])
+    mt.assert_equal(done["code"], 0, done["out"])
+    var values = []
+    for pair in collections.items(verdicts(done["out"])) { values = values + [pair[1]] }
+    mt.assert_equal(collections.unique(values), ["ok"])
+}
+
+fn first_step_with(sessions, key) {
+    var j = 0
+    for st in sessions[0]["steps"] {
+        if st[key] != "" { return j }
+        j = j + 1
+    }
+    return -1
+}
+
+fn first_written_step(sessions) {
+    var j = 0
+    for st in sessions[0]["steps"] {
+        if written(st) { return j }
+        j = j + 1
+    }
+    return -1
+}
+
+fn first_written_key(step) {
+    for pair in collections.items(step["after"]["0"]) {
+        if string.starts_with(pair[1], "t:") { return pair[0] }
+    }
+    return ""
+}
+
+fn change_out(sessions) {
+    let j = first_step_with(sessions, "stdout")
+    return setp(sessions, [0, "steps", j, "stdout"], sessions[0]["steps"][j]["stdout"] + "x")
+}
+
+fn change_err(sessions) {
+    var j = first_step_with(sessions, "stderr")
+    if j < 0 { j = 0 }
+    return setp(sessions, [0, "steps", j, "stderr"], sessions[0]["steps"][j]["stderr"] + "x")
+}
+
+fn change_code(sessions) { return setp(sessions, [0, "steps", 0, "code"], sessions[0]["steps"][0]["code"] + 3) }
+
+fn change_hash(sessions) {
+    let j = first_written_step(sessions)
+    let k = first_written_key(sessions[0]["steps"][j])
+    let v = sessions[0]["steps"][j]["after"]["0"][k]
+    var last = "0"
+    if string.slice(v, len(v) - 1, len(v)) == "0" { last = "1" }
+    return setp(sessions, [0, "steps", j, "after", "0", k], string.slice(v, 0, len(v) - 1) + last)
+}
+
+fn last_step(sessions) { return len(sessions[0]["steps"]) - 1 }
+
+fn change_missing(sessions) { return setp(sessions, [0, "steps", last_step(sessions), "after", "0", "never_written_by_the_tool.txt"], "t:644:0000000000000000000") }
+
+fn change_extra(sessions) {
+    let j = last_step(sessions)
+    let files_after = sessions[0]["steps"][j]["after"]["0"]
+    var name = ""
+    for pair in collections.items(files_after) {
+        if name == "" and pair[1] != "d" { name = pair[0] }
+    }
+    return setp(sessions, [0, "steps", j, "after", "0"], without(files_after, name))
+}
+
+fn change_mode(sessions) {
+    let j = first_written_step(sessions)
+    let k = first_written_key(sessions[0]["steps"][j])
+    var parts = string.split(sessions[0]["steps"][j]["after"]["0"][k], ":")
+    if parts[1] != "755" { parts[1] = "755" } else { parts[1] = "644" }
+    return setp(sessions, [0, "steps", j, "after", "0", k], string.join(":", parts))
+}
+
+fn test_changed_expected_stdout_is_red() { only_first_red(mutated("m_out", change_out)) }
+fn test_changed_expected_standard_error_is_red() { only_first_red(mutated("m_err", change_err)) }
+fn test_changed_expected_exit_status_is_red() { only_first_red(mutated("m_code", change_code)) }
+fn test_changed_expected_file_hash_is_red() { only_first_red(mutated("m_hash", change_hash)) }
+fn test_a_file_the_tool_no_longer_writes_is_red() { only_first_red(mutated("m_missing", change_missing)) }
+fn test_an_extra_file_is_red() { only_first_red(mutated("m_extra", change_extra)) }
+fn test_a_changed_permission_bit_is_red() { only_first_red(mutated("m_mode", change_mode)) }
+
+fn base_name(p) {
+    let parts = string.split(p, "/")
+    return parts[len(parts) - 1]
+}
+
+// the fixture is part of the check: with another content of a file the test wrote, the tool's result no longer matches
+fn test_a_changed_fixture_file_changes_the_result() {
+    let m = load(mdir() + "/test_cli_yumiscript.json")
+    var tried = 0
+    for s in m["sessions"] {
+        if len(s["steps"]) <= 3 {
+            for step in s["steps"] {
+                for op in step["setup"] {
+                    if op["op"] == "write" and collections.contains(op, "blob") and collections.contains(m["blobs"][op["blob"]], "t") and step["code"] == 0 and string.ends_with(op["path"], ".yus") and len(string.split(string.join(" ", step["argv"]), base_name(op["path"]))) > 1 and tried < 8 {
+                        tried = tried + 1
+                        var data = small(m, [s])
+                        var blobs = m["blobs"]
+                        blobs["mutated"] = {"t": m["blobs"][op["blob"]]["t"] + "\nlet = = broken_by_the_test\n"}
+                        data["blobs"] = blobs
+                        // the first write of the same blob to the same path in the copy
+                        var at = []
+                        var j = 0
+                        for st in data["sessions"][0]["steps"] {
+                            var k = 0
+                            for o in st["setup"] {
+                                if len(at) == 0 and o["op"] == "write" and collections.contains(o, "blob") and o["blob"] == op["blob"] and o["path"] == op["path"] { at = [j, k] }
+                                k = k + 1
+                            }
+                            j = j + 1
+                        }
+                        data = setp(data, ["sessions", 0, "steps", at[0], "setup", at[1], "blob"], "mutated")
+                        let done = replay([write(data, "m_fixture" + str(tried) + ".json")], [])
+                        if done["code"] == 1 { return null }
+                    }
+                }
+            }
+        }
+    }
+    mt.assert_true(tried > 0, "no suitable fixture in the manifest")
+    mt.fail("none of " + str(tried) + " broken fixtures changed the tool's result")
+}
+
+mt.test("test_well_formed", test_well_formed)
+mt.test("test_nothing_names_this_machine", test_nothing_names_this_machine)
+mt.test("test_excluded_sessions_are_counted_with_a_reason", test_excluded_sessions_are_counted_with_a_reason)
+mt.test("test_every_recorded_session_replays_with_the_recorded_result", test_every_recorded_session_replays_with_the_recorded_result)
+mt.test("test_unchanged_slice_is_green", test_unchanged_slice_is_green)
+mt.test("test_changed_expected_stdout_is_red", test_changed_expected_stdout_is_red)
+mt.test("test_changed_expected_standard_error_is_red", test_changed_expected_standard_error_is_red)
+mt.test("test_changed_expected_exit_status_is_red", test_changed_expected_exit_status_is_red)
+mt.test("test_changed_expected_file_hash_is_red", test_changed_expected_file_hash_is_red)
+mt.test("test_a_file_the_tool_no_longer_writes_is_red", test_a_file_the_tool_no_longer_writes_is_red)
+mt.test("test_an_extra_file_is_red", test_an_extra_file_is_red)
+mt.test("test_a_changed_permission_bit_is_red", test_a_changed_permission_bit_is_red)
+mt.test("test_a_changed_fixture_file_changes_the_result", test_a_changed_fixture_file_changes_the_result)
+system.exit(mt.run())

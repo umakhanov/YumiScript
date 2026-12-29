@@ -1,0 +1,2917 @@
+// ecosystem/http: HTTP/1.1 for native YumiScript programs (profile v3 subset), over std.net (and over the yhp-tls helper pipe for HTTPS).
+// Plain functions and maps only: no closures, no classes.  Interface notes: docs/stages/h.md.
+//
+// SERVER (one thread, many connections: std.net.poll; keep-alive; the handler runs between I/O rounds, so a handler that blocks stalls the loop):
+//   let srv = http.server_new("127.0.0.1", 0, http.default_limits())     // srv["port"] is the bound port
+//   while true {
+//       let ex = http.accept_request(srv)          // {"conn": handle, "req": request, "srv": srv}; malformed, oversized and too slow requests are answered inside
+//       var resp = null
+//       try { resp = route(ex["req"]) } catch e { resp = http.text(500, "internal error") }
+//       http.reply(ex, resp)                       // queued and sent without blocking; the connection then serves the next request (keep-alive) or closes
+//   }
+//   Event form (streams, WebSockets, timers): let ev = http.next_event(srv, timeout_ms) -> {"type": "request", ...} | {"type": "closed", "conn"} | {"type": "ws_data", "conn"} | {"type": "timeout"}
+//   Streams: http.begin_stream / send_chunk / end_stream (SSE); upgrade() for WebSocket.  send_chunk never blocks: data is queued (limit "max_out" unsent bytes, then the client is dropped).
+//   Limits (default_limits() + server_new fills the rest): max_head 16384, max_line 8192, max_headers 100, max_body 1048576, timeout_ms 10000 (a whole request, head and body, must arrive
+//   within it; also the stall limit for writes), idle_ms 5000 (keep-alive idle), max_conns 200 (more get 503; at most MAX_CONNS_CAP, see server_new), max_requests 1000 per connection, backlog 1024 (listen queue; the old default of 128 made connection bursts wait for SYN retransmits, 1 s each),
+//   max_out 4194304, linger_ms 500.  "make_room": true -- when all places are taken a new visitor gets the place of one whose request is not whole after PATIENCE_MS (std.web); without it he gets 503.
+//   "proxy_protocol": true -- the first line of every connection must be a PROXY protocol v1 header (`PROXY TCP4 SRC DST SPORT DPORT`, or `PROXY UNKNOWN`); the address in it becomes the
+//   request's client address (req["peer"]).  For a TLS terminator on the loopback (std.web https); a server that is reachable by untrusted clients directly must NOT enable it, anyone could then claim any address.
+//   Optional "body_cap": fn(request head) -> the largest body the application will take for this request (-1: no cap below max_body).  A Content-Length body
+//   over it is read and DISCARDED as it arrives (never buffered), and the request is delivered with "body_bytes" [] and "body_dropped" = its length, so that
+//   the application answers it from the head (std.web: the 413 of its pipeline, unchanged on the wire).  "body_text": false leaves "body" empty (the application
+//   decodes "body_bytes" itself).  "body_as_text": fn(request head) -> true: a valid UTF-8 Content-Length body comes as "body_text" (with "body_size", its
+//   length in bytes) and "body_bytes" stays []; invalid UTF-8 comes as "body_bytes" as usual.  Received bytes are kept in byte buffers (one byte per
+//   byte); "body_bytes" is built once, when the body is complete.
+//   request  = {"method", "target", "path" (decoded), "raw_query", "query" (map), "version", "headers" (lower-case names), "body" (text), "body_bytes" (list of ints), "peer"}
+//   response = {"status", "headers" (map), "body" (text or list of ints)}   build with http.text / http.html / http.json_response / http.bytes_response / http.response
+// CLIENT:
+//   let r = http.request("POST", "http://127.0.0.1:8080/x?y=1", {"Content-Type": "application/json"}, "{}", {"timeout_ms": 5000})
+//   r = {"status", "reason", "headers", "body" (text), "body_bytes"}; transport failures and protocol violations are thrown as texts "http: ..."
+import std._bytes as raw_bytes
+import std.net as net
+import std.process as process
+import std.string as string
+import std.encoding as encoding
+import std.collections as collections
+import std.json as json
+import std.time as time
+import std.crypto as nc
+import "../codec.yus" as codec
+import "log.yus" as log
+import "../helpers/helpers.yus" as helpers
+
+let HEX = "0123456789ABCDEF"
+
+fn default_limits() {
+    return {"max_head": 16384, "max_line": 8192, "max_headers": 100, "max_body": 1048576, "timeout_ms": 10000}
+}
+
+fn reason_of(status) {
+    let table = {"100": "Continue", "200": "OK", "201": "Created", "202": "Accepted", "204": "No Content", "206": "Partial Content", "301": "Moved Permanently", "302": "Found", "303": "See Other", "304": "Not Modified", "307": "Temporary Redirect", "308": "Permanent Redirect", "400": "Bad Request", "401": "Unauthorized", "403": "Forbidden", "404": "Not Found", "405": "Method Not Allowed", "408": "Request Timeout", "409": "Conflict", "411": "Length Required", "413": "Payload Too Large", "414": "URI Too Long", "415": "Unsupported Media Type", "416": "Range Not Satisfiable", "422": "Unprocessable Entity", "429": "Too Many Requests", "431": "Request Header Fields Too Large", "500": "Internal Server Error", "501": "Not Implemented", "502": "Bad Gateway", "503": "Service Unavailable", "505": "HTTP Version Not Supported"}
+    let k = str(status)
+    if collections.contains(table, k) { return table[k] }
+    return "Status"
+}
+
+fn fail(status, message) {
+    return {"ok": false, "status": status, "message": message}
+}
+
+fn opt(opts, key, fallback) {
+    if collections.contains(opts, key) { return opts[key] }
+    return fallback
+}
+
+// ---------------------------------------------------------------- transport: kind 0 = std.net connection, kind 1 = std.process handle (the TLS helper)
+fn pull(t, max) {
+    if t["k"] == 0 { return net.read_bytes(t["h"], max) }
+    // the pipe of the TLS helper has no time-out of its own: a server that says nothing more (the network went away) would hold the program for ever
+    if collections.contains(t, "ms") and len(net.poll([t["h"]], t["ms"])) == 0 { throw "http: no data within the time-out" }
+    return process.read_bytes(t["h"], max)
+}
+
+fn push_out(t, data) {
+    if t["k"] == 0 { return net.send(t["h"], data) }
+    return process.write(t["h"], data)
+}
+
+// append one read (up to 64 KiB) to the builder; returns the number of bytes, 0 at the end of the stream
+fn fill(t, buf) {
+    let chunk = pull(t, 65536)
+    buf.extend(chunk)
+    return len(chunk)
+}
+
+// ---------------------------------------------------------------- byte and text helpers
+fn is_token_char(c) {
+    if c >= "a" and c <= "z" { return true }
+    if c >= "A" and c <= "Z" { return true }
+    if c >= "0" and c <= "9" { return true }
+    return c == "-" or c == "_" or c == "." or c == "!" or c == "#" or c == "$" or c == "%" or c == "&" or c == "'" or c == "*" or c == "+" or c == "^" or c == "`" or c == "|" or c == "~"
+}
+
+fn is_token(s) {
+    if len(s) == 0 { return false }
+    for c in s {
+        if not is_token_char(c) { return false }
+    }
+    return true
+}
+
+fn hexval(b) {
+    if b >= 48 and b <= 57 { return b - 48 }
+    if b >= 65 and b <= 70 { return b - 55 }
+    if b >= 97 and b <= 102 { return b - 87 }
+    return -1
+}
+
+fn has_char(s, ch) {
+    for c in s {
+        if c == ch { return true }
+    }
+    return false
+}
+
+fn all_digits(s) {
+    if len(s) == 0 { return false }
+    for c in s {
+        if c < "0" or c > "9" { return false }
+    }
+    return true
+}
+
+fn strip_cr(line) {
+    if len(line) > 0 and line[len(line) - 1] == "\r" { return string.slice(line, 0, len(line) - 1) }
+    return line
+}
+
+fn valid_utf8(bytes) {
+    return codec.valid_utf8(bytes)
+}
+
+// the body of a request as text for a format that must be UTF-8 (JSON): throws when the bytes are not.  req["body"] alone has every invalid byte replaced with U+FFFD
+// (req["body_bytes"] is exact), which is right for display and wrong for anything that gets parsed or signed.
+fn body_text(req) {
+    if not req["body_utf8"] { throw "http: the request body is not valid UTF-8" }
+    return req["body"]
+}
+
+// percent-decoding of a URL component; returns null for a bad escape; plus_space turns "+" into a space (query strings)
+fn percent_decode(s, plus_space) {
+    if not has_char(s, "%") and not (plus_space and has_char(s, "+")) { return s }
+    var bytes = collections.list_builder()
+    let n = len(s)
+    var i = 0
+    while i < n {
+        let c = s[i]
+        if c == "%" {
+            if i + 2 >= n { return null }
+            let hi = hexval(encoding.utf8(s[i + 1])[0])
+            let lo = hexval(encoding.utf8(s[i + 2])[0])
+            if hi < 0 or lo < 0 { return null }
+            bytes.push(hi * 16 + lo)
+            i = i + 3
+        } else if c == "+" and plus_space {
+            bytes.push(32)
+            i = i + 1
+        } else {
+            bytes.extend(encoding.utf8(c))
+            i = i + 1
+        }
+    }
+    let all = bytes.to_list()
+    if not valid_utf8(all) { return null }
+    return encoding.text(all)
+}
+
+// percent-encoding for query values and path segments (everything but unreserved characters)
+fn url_encode(s) {
+    let out = collections.string_builder()
+    for b in encoding.utf8(s) {
+        var keep = false
+        if b >= 48 and b <= 57 { keep = true }
+        if b >= 65 and b <= 90 { keep = true }
+        if b >= 97 and b <= 122 { keep = true }
+        if b == 45 or b == 46 or b == 95 or b == 126 { keep = true }
+        if keep {
+            out.push(codec.ascii_char(b))
+        } else {
+            out.push("%")
+            out.push(string.slice(HEX, int(b / 16), int(b / 16) + 1))
+            out.push(string.slice(HEX, b % 16, b % 16 + 1))
+        }
+    }
+    return out.to_string()
+}
+
+fn parse_query(raw) {
+    var q = {}
+    if raw == "" { return q }
+    for pair in string.split(raw, "&") {
+        if pair == "" { continue }
+        let kv = string.split(pair, "=", 1)
+        let k = percent_decode(kv[0], true)
+        var v = ""
+        if len(kv) == 2 { v = percent_decode(kv[1], true) }
+        if k == null or v == null { return null }
+        q[k] = v
+    }
+    return q
+}
+
+fn query_string(params) {
+    var parts = []
+    for k in collections.sorted(collections.items(params)) {
+        parts = parts + [url_encode(k[0]) + "=" + url_encode(str(k[1]))]
+    }
+    return string.join("&", parts)
+}
+
+// ---------------------------------------------------------------- reading a message head
+// {"ok": true, "head": bytes (up to and including the blank line), "rest": bytes that followed it}
+// or {"ok": false, "status": N, "message": text}; status 0 = nothing was received (close silently)
+fn read_head(t, max_head, max_line, pre) {
+    let acc = collections.list_builder()
+    let rest = collections.list_builder()
+    var nl = 0
+    var done = false
+    var first_done = false
+    var skipped = 0
+    var carried = pre
+    while not done {
+        var chunk = []
+        try {
+            if len(carried) > 0 {
+                chunk = carried
+                carried = []
+            } else {
+                chunk = pull(t, 8192)
+            }
+        } catch e {
+            if acc.len() == 0 { return fail(0, str(e)) }
+            return fail(408, "timed out while reading the request head")
+        }
+        if len(chunk) == 0 {
+            if acc.len() == 0 { return fail(0, "closed") }
+            return fail(400, "connection closed inside the request head")
+        }
+        var i = 0
+        let n = len(chunk)
+        while i < n and not done {
+            let b = chunk[i]
+            i = i + 1
+            if acc.len() == 0 and (b == 10 or b == 13) {
+                skipped = skipped + 1
+                if skipped > 16 { return fail(400, "too many empty lines before the request") }
+                continue
+            }
+            acc.push(b)
+            if b == 10 {
+                first_done = true
+                if nl >= 1 { done = true }
+                nl = 1
+            } else if b == 13 {
+                if nl == 1 { nl = 2 }
+            } else {
+                nl = 0
+            }
+            if not done {
+                if acc.len() > max_head { return fail(431, "request head too large") }
+                if not first_done and acc.len() > max_line { return fail(414, "request line too long") }
+            }
+        }
+        if done {
+            while i < n {
+                rest.push(chunk[i])
+                i = i + 1
+            }
+        }
+    }
+    return {"ok": true, "head": acc.to_list(), "rest": rest.to_list()}
+}
+
+// header lines (text lines from `start`) up to the blank line -> {"ok": true, "headers": map} or a failure
+fn parse_headers(lines, start, max_headers) {
+    var headers = {}
+    var count = 0
+    var i = start
+    while i < len(lines) {
+        let line = strip_cr(lines[i])
+        i = i + 1
+        if line == "" { break }
+        let c0 = line[0]
+        if c0 == " " or c0 == "\t" { return fail(400, "obsolete header line folding") }
+        let at = string.split(line, ":", 1)
+        if len(at) != 2 { return fail(400, "malformed header line") }
+        let name = string.lower(at[0])
+        if not is_token(name) { return fail(400, "malformed header name") }
+        let value = string.trim(at[1])
+        if has_char(value, "\r") or has_char(value, "\u0000") { return fail(400, "control character in a header value") }
+        count = count + 1
+        if count > max_headers { return fail(431, "too many header fields") }
+        if collections.contains(headers, name) {
+            if name == "content-length" or name == "host" or name == "transfer-encoding" {
+                if headers[name] != value { return fail(400, "conflicting " + name + " headers") }
+            } else {
+                headers[name] = headers[name] + ", " + value
+            }
+        } else {
+            headers[name] = value
+        }
+    }
+    return {"ok": true, "headers": headers}
+}
+
+// ---------------------------------------------------------------- reading bodies
+// exactly n bytes: the bytes already received (rest) plus reads; returns the bytes or throws
+fn read_fixed(t, rest, n) {
+    let buf = collections.list_builder()
+    buf.extend(rest)
+    while buf.len() < n {
+        var ask = n - buf.len()
+        if ask > 262144 { ask = 262144 }
+        let chunk = pull(t, ask)
+        if len(chunk) == 0 { throw "http: connection closed inside the body" }
+        buf.extend(chunk)
+    }
+    if buf.len() == n { return buf.take() }
+    var out = collections.list_builder()
+    var i = 0
+    while i < n {
+        out.push(buf.get(i))
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+// everything until the end of the stream, at most max bytes (null when more)
+fn read_to_end(t, rest, max) {
+    let buf = collections.list_builder()
+    buf.extend(rest)
+    while buf.len() <= max {
+        let chunk = pull(t, 65536)
+        if len(chunk) == 0 { return buf.to_list() }
+        buf.extend(chunk)
+    }
+    return null
+}
+
+// the index of the next LF in buf at or after from, searching at most limit bytes; -1 when absent
+fn find_lf(buf, from, limit) {
+    var i = from
+    let end = buf.len()
+    while i < end and i - from < limit {
+        if buf.get(i) == 10 { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+// chunked transfer coding (RFC 9112 7.1); returns {"ok": true, "body": bytes} or a failure (413 for a body over max_body, 400 for bad framing)
+fn read_chunked(t, rest, max_body) {
+    let buf = collections.list_builder()
+    buf.extend(rest)
+    let out = collections.list_builder()
+    var pos = 0
+    var trailer_bytes = 0
+    while true {
+        var lf = find_lf(buf, pos, 64)
+        while lf < 0 {
+            if buf.len() - pos >= 64 { return fail(400, "chunk size line too long") }
+            if fill(t, buf) == 0 { return fail(400, "connection closed inside a chunked body") }
+            lf = find_lf(buf, pos, 64)
+        }
+        // the size: hexadecimal digits up to ";" (extension, ignored) or the end of the line
+        var size = 0
+        var digits = 0
+        var j = pos
+        var in_ext = false
+        while j < lf {
+            let b = buf.get(j)
+            j = j + 1
+            if in_ext or b == 13 { continue }
+            if b == 59 {
+                in_ext = true
+                continue
+            }
+            let v = hexval(b)
+            if v < 0 { return fail(400, "bad chunk size") }
+            digits = digits + 1
+            if digits > 12 { return fail(413, "chunk too large") }
+            size = size * 16 + v
+        }
+        if digits == 0 { return fail(400, "bad chunk size") }
+        pos = lf + 1
+        if size == 0 {
+            // trailer fields until a blank line (ignored, bounded)
+            while true {
+                var tl = find_lf(buf, pos, 8192)
+                while tl < 0 {
+                    if buf.len() - pos >= 8192 { return fail(431, "trailer too large") }
+                    if fill(t, buf) == 0 { return fail(400, "connection closed inside the chunked trailer") }
+                    tl = find_lf(buf, pos, 8192)
+                }
+                let linelen = tl - pos
+                trailer_bytes = trailer_bytes + linelen + 1
+                if trailer_bytes > 16384 { return fail(431, "trailer too large") }
+                let blank = linelen == 0 or (linelen == 1 and buf.get(pos) == 13)
+                pos = tl + 1
+                if blank { return {"ok": true, "body": out.to_list()} }
+            }
+        }
+        if out.len() + size > max_body { return fail(413, "body too large") }
+        while buf.len() < pos + size + 2 {
+            if fill(t, buf) == 0 { return fail(400, "connection closed inside a chunk") }
+        }
+        var k = 0
+        while k < size {
+            out.push(buf.get(pos + k))
+            k = k + 1
+        }
+        pos = pos + size
+        if buf.get(pos) == 13 and buf.get(pos + 1) == 10 {
+            pos = pos + 2
+        } else {
+            return fail(400, "chunk not followed by CRLF")
+        }
+    }
+    return fail(400, "unreachable")
+}
+
+// ---------------------------------------------------------------- server: requests
+fn parse_target(target) {
+    return parse_target_nul(target, false)
+}
+
+// allow_nul: a decoded path may hold NUL (%00); the application decides (std.web answers it like the reference: no route or a refused static name gives 404)
+fn parse_target_nul(target, allow_nul) {
+    // origin-form only: "/path?query"
+    let q = string.split(target, "?", 1)
+    let path = percent_decode(q[0], false)
+    if path == null { return fail(400, "bad percent-encoding in the path") }
+    if not allow_nul and has_char(path, "\u0000") { return fail(400, "NUL in the path") }
+    var raw_query = ""
+    if len(q) == 2 { raw_query = q[1] }
+    let query = parse_query(raw_query)
+    if query == null { return fail(400, "bad percent-encoding in the query") }
+    return {"ok": true, "path": path, "raw_query": raw_query, "query": query}
+}
+
+fn response(status, headers, body) {
+    return {"status": status, "headers": headers, "body": body}
+}
+
+fn text(status, body) {
+    return response(status, {"Content-Type": "text/plain; charset=utf-8"}, body)
+}
+
+fn html(status, body) {
+    return response(status, {"Content-Type": "text/html; charset=utf-8"}, body)
+}
+
+fn json_response(status, value) {
+    return response(status, {"Content-Type": "application/json"}, json.encode(value))
+}
+
+fn bytes_response(status, content_type, bytes) {
+    return response(status, {"Content-Type": content_type}, bytes)
+}
+
+fn redirect(status, location) {
+    return response(status, {"Location": location, "Content-Type": "text/plain; charset=utf-8"}, "redirect")
+}
+
+fn clean_header(v) {
+    var s = str(v)
+    if has_char(s, "\r") or has_char(s, "\n") or has_char(s, "\u0000") {
+        s = string.replace(s, "\r", " ")
+        s = string.replace(s, "\n", " ")
+        s = string.replace(s, "\u0000", " ")
+    }
+    return s
+}
+
+fn two(n) {
+    if n < 10 { return "0" + str(n) }
+    return str(n)
+}
+
+// RFC 9110 IMF-fixdate, e.g. "Sun, 06 Nov 1994 08:49:37 GMT"
+fn http_date(unix) {
+    let days = int(unix / 86400)
+    let secs = unix - days * 86400
+    let wd = (days + 4) % 7
+    // civil from days (H. Hinnant)
+    let z = days + 719468
+    let era = int(z / 146097)
+    let doe = z - era * 146097
+    let yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)
+    var y = yoe + era * 400
+    let doy = doe - (365 * yoe + int(yoe / 4) - int(yoe / 100))
+    let mp = int((5 * doy + 2) / 153)
+    let d = doy - int((153 * mp + 2) / 5) + 1
+    var m = mp + 3
+    if m > 12 { m = m - 12 }
+    if m <= 2 { y = y + 1 }
+    let names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    return names[wd] + ", " + two(d) + " " + months[m - 1] + " " + str(y) + " " + two(int(secs / 3600)) + ":" + two(int((secs % 3600) / 60)) + ":" + two(secs % 60) + " GMT"
+}
+
+fn body_length(body) {
+    if len(body) == 0 { return 0 }
+    try {
+        let s: str = body
+        let b = collections.byte_buffer()
+        b.put_text(s)
+        return b.len()
+    } catch e {
+    }
+    return len(body)
+}
+
+fn body_is_text(body) {
+    try {
+        let s: str = body
+        return true
+    } catch e {
+        return false
+    }
+}
+
+// The serialised response (text, or bytes when the body is bytes).  head_only: the answer to HEAD (headers of the full response, no body).
+fn send_quiet(c, data) {
+    try { net.send(c, data) } catch e { return false }
+    return true
+}
+
+fn close_quiet(c) {
+    try { net.close(c) } catch e { }
+}
+
+// Parses a complete request head (bytes up to and including the blank line).  {"ok": true, "req": request, "length": n, "chunked": bool, "expect": bool} or a failure.
+fn parse_head(head, limits) {
+    // the request line must be UTF-8 (it holds the path and the query); header lines may carry any bytes (RFC 9110 obs-text, Latin-1 clients): their invalid bytes become
+    // U+FFFD, which no header name (token) and no number can contain, so such a header is refused where it matters and is just an unknown value where it does not
+    let line_bytes = collections.list_builder()
+    var eol = 0
+    while eol < len(head) and head[eol] != 10 {
+        line_bytes.push(head[eol])
+        eol = eol + 1
+    }
+    if not codec.valid_utf8(line_bytes.to_list()) { return fail(400, "the request line is not valid UTF-8") }
+    let text = codec.text_lossy(head)
+    let lines = string.split(text, "\n")
+    let first = strip_cr(lines[0])
+    let parts = string.split(first, " ")
+    if len(parts) != 3 { return fail(400, "malformed request line") }
+    let method = parts[0]
+    let target = parts[1]
+    let version = parts[2]
+    if not is_token(method) { return fail(400, "malformed method") }
+    if not string.starts_with(version, "HTTP/") { return fail(400, "malformed protocol version") }
+    if version != "HTTP/1.1" and version != "HTTP/1.0" { return fail(505, "only HTTP/1.0 and HTTP/1.1 are supported") }
+    if target == "" or target[0] != "/" { return fail(400, "only origin-form request targets are supported") }
+    for c in target {
+        if c < " " or c == "\u007f" { return fail(400, "control character in the request target") }
+    }
+    let hp = parse_headers(lines, 1, limits["max_headers"])
+    if not hp["ok"] { return hp }
+    let headers = hp["headers"]
+    if version == "HTTP/1.1" and not collections.contains(headers, "host") { return fail(400, "missing Host header") }
+    var req = {"method": method, "target": target, "version": version, "headers": headers, "body": "", "body_utf8": true, "body_bytes": [], "peer": "", "extra": []}
+    let tp = parse_target_nul(target, collections.contains(limits, "allow_nul_path") and limits["allow_nul_path"] == true)
+    if not tp["ok"] { return tp }
+    req["path"] = tp["path"]
+    req["raw_query"] = tp["raw_query"]
+    req["query"] = tp["query"]
+    var chunked = false
+    if collections.contains(headers, "transfer-encoding") {
+        if version == "HTTP/1.0" { return fail(400, "Transfer-Encoding in an HTTP/1.0 request") }
+        if string.lower(headers["transfer-encoding"]) != "chunked" { return fail(501, "unsupported Transfer-Encoding") }
+        if collections.contains(headers, "content-length") { return fail(400, "both Transfer-Encoding and Content-Length") }
+        chunked = true
+    }
+    var length = 0
+    if collections.contains(headers, "content-length") {
+        let cl = headers["content-length"]
+        if not all_digits(cl) or len(cl) > 15 { return fail(400, "bad Content-Length") }
+        length = int(cl)
+        if length > limits["max_body"] { return fail(413, "body too large") }
+    }
+    var expect = false
+    if (chunked or length > 0) and collections.contains(headers, "expect") and string.lower(headers["expect"]) == "100-continue" and version == "HTTP/1.1" { expect = true }
+    return {"ok": true, "req": req, "length": length, "chunked": chunked, "expect": expect}
+}
+
+// ---------------------------------------------------------------- server: responses
+fn serialize_with(resp, head_only, keep) {
+    let status = resp["status"]
+    let body = resp["body"]
+    let n = body_length(body)
+    var head = "HTTP/1.1 " + str(status) + " " + reason_of(status) + "\r\n"
+    var has_type = false
+    for pair in collections.items(resp["headers"]) {
+        let name = string.lower(str(pair[0]))
+        if name == "content-length" or name == "connection" or name == "date" or name == "transfer-encoding" { continue }
+        if name == "content-type" { has_type = true }
+        head = head + clean_header(pair[0]) + ": " + clean_header(pair[1]) + "\r\n"
+    }
+    if not has_type { head = head + "Content-Type: text/plain; charset=utf-8\r\n" }
+    var conn = "close"
+    if keep { conn = "keep-alive" }
+    head = head + "Content-Length: " + str(n) + "\r\nConnection: " + conn + "\r\nServer: yumiscript-http\r\nDate: " + http_date(int(time.unix())) + "\r\n\r\n"
+    if head_only or n == 0 { return head }
+    if body_is_text(body) { return head + body }
+    return encoding.utf8(head) + body
+}
+
+fn serialize(resp, head_only) {
+    return serialize_with(resp, head_only, false)
+}
+
+fn as_bytes(data) {
+    if body_is_text(data) { return encoding.utf8(data) }
+    return data
+}
+
+// ---------------------------------------------------------------- server: the event loop (std.net.poll; one thread, many connections)
+// A connection is a map of shared builders (so the loop, the handler and the application see the same state):
+//   {"h": handle, "buf": bytes received and not yet consumed, "st": integer slots (ST_*), "pend": [partial request], "cout": chunked body so far, "out": [bytes waiting to be sent]}
+let ST_STATE = 0
+let ST_DEADLINE = 1
+let ST_REQS = 2
+let ST_KEEP = 3
+let ST_NL = 4
+let ST_SCAN = 5
+let ST_FIRST_LF = 6
+let ST_HEADEND = 7
+let ST_LEN = 8
+let ST_CHUNKED = 9
+let ST_STARTED = 10
+let ST_SKIPPED = 11
+let ST_CPOS = 12
+let ST_TRAIL = 13
+let ST_AFTER = 14
+let ST_LINGERED = 15
+let ST_WDL = 16
+let ST_DIRTY = 17
+let ST_OUTN = 18
+let ST_BTOT = 19
+let ST_BREM = 20
+let ST_BSTAGE = 21
+let ST_BERR = 22
+let ST_BDONE = 23
+let ST_BEXPECT = 24
+let ST_BSTREAM = 25
+let ST_DISC = 26      // 1: the body of this request is discarded (over limits["body_cap"])
+let ST_DGOT = 27      // bytes of that body discarded so far
+let ST_PROXY = 28    // 1: the first line of the connection is a PROXY protocol v1 header (limits["proxy_protocol"]); the client address goes to c["peer"]
+let ST_OUTCHUNK = 29    // 1: the streamed answer of this connection is sent with chunked framing
+let ST_GRACE = 30    // how often this request got time back for a small piece that had waited for the server (see returned_time)
+let ST_REPLY = 31    // of a helper: when its last answer came
+let ST_NSLOTS = 32
+// states
+let C_READ = 0
+let C_BUSY = 1
+let C_WRITE = 2
+let C_STREAM = 3
+let C_LINGER = 4
+let C_WS = 5
+let C_BODY = 6
+let MAX_CONNS_CAP = 7680   // H4: upper bound of limits["max_conns"] (the runtime's table of handles holds 8192, see server_new)
+let C_DEAD = 7       // dropped; the entry stays in srv["conns"] until the list is compacted (H4: dropping a connection must not copy the whole list)
+// what to do when the answer has been written
+let A_KEEP = 0
+let A_CLOSE = 1
+let A_LINGER = 2
+
+fn now_ms() {
+    return int(time.monotonic() * 1000)
+}
+
+fn server_new(host, port, limits) {
+    var backlog = 1024
+    if collections.contains(limits, "backlog") { backlog = limits["backlog"] }
+    // limits["reuse_port"] = true: SO_REUSEPORT before bind (several processes of one program on one port; the kernel spreads the connections), see docs/stages/h.md round 9
+    var l = null
+    if collections.contains(limits, "reuse_port") and limits["reuse_port"] == true {
+        l = net.listen(host, port, backlog, {"reuse_port": true})
+    } else {
+        l = net.listen(host, port, backlog)
+    }
+    var lim = {"max_conns": 200, "idle_ms": 5000, "max_requests": 1000, "max_out": 4194304, "linger_ms": 500, "rate_per_sec": 0, "rate_burst": 0, "ip_header": "", "make_room": false, "access_log": 0, "request_id": 1, "max_stream_body": 1073741824, "body_window": 262144}
+    for pair in collections.items(limits) { lim[pair[0]] = pair[1] }
+    // H4: the runtime's table of handles holds 8192 entries (HS_MAX in rt/proc.yus) shared by the listener, signals, files, outgoing connections and these
+    // connections; a limit above MAX_CONNS_CAP would let accept fail on a full table (the listener stays readable and the loop would spin), so it is capped
+    if lim["max_conns"] > MAX_CONNS_CAP { lim["max_conns"] = MAX_CONNS_CAP }
+    // streamed request bodies: limits["stream_body"] = fn(req) -> bool decides per request (after the head) whether its body is read by the application with body_chunk; the head is
+    // parsed with the larger limit of such servers and the ordinary limit (max_body) is applied afterwards to the requests that are not streamed
+    if collections.contains(lim, "stream_body") {
+        var wide = {}
+        for pair in collections.items(lim) { wide[pair[0]] = pair[1] }
+        wide["max_body"] = lim["max_stream_body"]
+        lim["parse_limits"] = wide
+    }
+    let counters = collections.list_builder()
+    counters.push(0)
+    counters.push(0)
+    counters.push(0)        // 2: the time of the next check of deadlines (expire runs at most every EXPIRE_MS)
+    counters.push(0)        // 3: connections dropped but still in the list
+    counters.push(now_ms()) // 4: when the sockets were looked at last
+    return {"listener": l, "port": net.local_port(l), "limits": lim, "conns": collections.list_builder(), "events": collections.list_builder(), "jobs": collections.list_builder(), "counters": counters, "dirty": collections.list_builder()}
+}
+
+fn server_close(srv) {
+    for c in srv["conns"].to_list() { close_quiet(c["h"]) }
+    srv["conns"].clear()
+    for j in srv["jobs"].to_list() { job_release(srv, j) }
+    close_quiet(srv["listener"])
+}
+
+fn conn_new(srv, h) {
+    let st = collections.list_builder()
+    var i = 0
+    while i < ST_NSLOTS {
+        st.push(0)
+        i = i + 1
+    }
+    st.set(ST_FIRST_LF, -1)
+    st.set(ST_HEADEND, -1)
+    st.set(ST_LEN, -1)
+    st.set(ST_DEADLINE, now_ms() + srv["limits"]["timeout_ms"])
+    if collections.contains(srv["limits"], "proxy_protocol") and srv["limits"]["proxy_protocol"] == true { st.set(ST_PROXY, 1) }
+    return {"h": h, "buf": collections.byte_buffer(), "st": st, "pend": collections.list_builder(), "cout": collections.byte_buffer(), "peer": collections.list_builder(), "out": collections.list_builder(), "max_body": srv["limits"]["max_body"], "dq": srv["dirty"]}
+}
+
+// The connection of a handle, or null.  srv["conns"] is in the order of accepting and handles are never reused and grow with every handle made, so the list is
+// sorted by handle and a binary search finds the entry; when the order is not what is expected the search falls back to a scan (slower, never wrong).
+fn find_conn(srv, h) {
+    let cs = srv["conns"]
+    var lo = 0
+    var hi = cs.len() - 1
+    while lo <= hi {
+        let mid = int((lo + hi) / 2)
+        let c = cs.get(mid)
+        let k = c["h"]
+        if k == h {
+            if c["st"].get(ST_STATE) == C_DEAD { return null }
+            return c
+        }
+        if k < h { lo = mid + 1 } else { hi = mid - 1 }
+    }
+    var i = 0
+    while i < cs.len() {
+        let c = cs.get(i)
+        if c["h"] == h and c["st"].get(ST_STATE) != C_DEAD { return c }
+        i = i + 1
+    }
+    return null
+}
+
+fn conn_count(srv) {
+    return srv["conns"].len() - srv["counters"].get(3)
+}
+
+// marks the connections as dirty (bytes to parse) in the list the loop works through
+fn mark_dirty(c) {
+    let st = c["st"]
+    if st.get(ST_DIRTY) == 0 { c["dq"].push(c) }
+    st.set(ST_DIRTY, 1)
+}
+
+// the entries of dropped connections leave the list when they are many (one pass, not one per drop)
+fn compact_conns(srv) {
+    let cs = srv["conns"]
+    let dead = srv["counters"].get(3)
+    if dead == 0 { return null }
+    if dead < 32 and dead * 4 < cs.len() { return null }
+    let live = collections.list_builder()
+    var i = 0
+    while i < cs.len() {
+        let c = cs.get(i)
+        if c["st"].get(ST_STATE) != C_DEAD { live.push(c) }
+        i = i + 1
+    }
+    cs.clear()
+    cs.extend(live.to_list())
+    srv["counters"].set(3, 0)
+    return null
+}
+
+// closes and forgets a connection; streams and WebSockets that were open produce a "closed" event
+fn drop_conn(srv, c) {
+    let h = c["h"]
+    let st = c["st"]
+    let was = st.get(ST_STATE)
+    if was == C_DEAD { return null }
+    close_quiet(h)
+    st.set(ST_STATE, C_DEAD)
+    st.set(ST_OUTN, 0)
+    st.set(ST_DIRTY, 0)
+    c["out"].clear()
+    c["buf"].clear()
+    srv["counters"].set(3, srv["counters"].get(3) + 1)
+    if was == C_STREAM or was == C_WS or was == C_BODY {
+        srv["events"].push({"type": "closed", "conn": h})
+    }
+}
+
+// how much to ask the socket for: more while a long body is coming, and never past the end of a body of known length (so that the buffer ends where the body ends)
+fn read_size(c) {
+    let st = c["st"]
+    if st.get(ST_STATE) == C_BODY {
+        if st.get(ST_CHUNKED) == 0 {
+            let left = st.get(ST_BREM) - c["buf"].len()
+            if left > 65536 { return 65536 }
+            if left < 1 { return 1 }
+            return left
+        }
+        return 65536
+    }
+    if st.get(ST_STATE) == C_READ and st.get(ST_HEADEND) >= 0 and st.get(ST_CHUNKED) == 0 and st.get(ST_LEN) > 0 {
+        let want = st.get(ST_LEN) - st.get(ST_DGOT) - c["buf"].len()
+        if want <= 0 { return 65536 }
+        if want > 524288 { return 524288 }
+        return want
+    }
+    return 65536
+}
+
+fn pending_out(c) {
+    return c["out"].len() > 0
+}
+
+// "out" is a queue of pieces (a piece is a list of bytes, at most OUT_PIECE long unless it is the last one queued as a single list); ST_OUTN is the number of unsent bytes
+let OUT_PIECE = 131072
+
+fn out_size(c) {
+    return c["st"].get(ST_OUTN)
+}
+
+fn drop_front(data, n) {
+    let rest = collections.list_builder()
+    var i = n
+    while i < len(data) {
+        rest.push(data[i])
+        i = i + 1
+    }
+    return rest.to_list()
+}
+
+// the bytes of a list in pieces of OUT_PIECE (one pass over the list: the language has no list slice)
+fn split_pieces(data, from) {
+    let pieces = collections.list_builder()
+    var cur = collections.list_builder()
+    var i = from
+    let n = len(data)
+    while i < n {
+        cur.push(data[i])
+        i = i + 1
+        if cur.len() >= OUT_PIECE {
+            pieces.push(cur.take())
+        }
+    }
+    if cur.len() > 0 { pieces.push(cur.take()) }
+    return pieces.to_list()
+}
+
+// text in pieces of at most OUT_PIECE characters, each encoded on its own (string.slice and encoding.utf8 are bulk operations)
+fn text_pieces(text) {
+    let pieces = collections.list_builder()
+    let n = len(text)
+    var i = 0
+    while i < n {
+        var to = i + OUT_PIECE
+        if to > n { to = n }
+        pieces.push(encoding.utf8(string.slice(text, i, to)))
+        i = to
+    }
+    return pieces.to_list()
+}
+
+// queues bytes for the connection and sends what the socket takes now; false when the connection must be dropped (too much unsent data)
+fn queue_out(srv, c, data) {
+    var total = 0
+    var pieces = []
+    if body_is_text(data) {
+        if len(data) == 0 { return true }
+        if len(data) > OUT_PIECE { pieces = text_pieces(data) } else { pieces = [encoding.utf8(data)] }
+    } else {
+        if len(data) == 0 { return true }
+        pieces = [data]
+    }
+    let q = c["out"]
+    let st = c["st"]
+    if q.len() == 0 { st.set(ST_WDL, now_ms() + srv["limits"]["timeout_ms"]) }
+    for piece in pieces {
+        let m = len(piece)
+        total = total + m
+        // small writes (streams, events) share one piece so that one send takes them together
+        if q.len() > 0 and m < OUT_PIECE and len(q.get(q.len() - 1)) + m <= OUT_PIECE {
+            q.set(q.len() - 1, q.get(q.len() - 1) + piece)
+        } else {
+            q.push(piece)
+        }
+    }
+    st.set(ST_OUTN, st.get(ST_OUTN) + total)
+    if st.get(ST_OUTN) > srv["limits"]["max_out"] + 1048576 { return false }
+    return true
+}
+
+// sends as much as the socket takes; false when the peer is gone
+fn flush_out(srv, c) {
+    let q = c["out"]
+    let st = c["st"]
+    while q.len() > 0 {
+        let data = q.get(0)
+        var k = 0
+        try {
+            k = net.send_some(c["h"], data)
+        } catch e {
+            return false
+        }
+        if k <= 0 { return true }
+        st.set(ST_WDL, now_ms() + srv["limits"]["timeout_ms"])
+        st.set(ST_OUTN, st.get(ST_OUTN) - k)
+        if k >= len(data) {
+            if q.len() == 1 {
+                q.clear()
+                st.set(ST_OUTN, 0)
+            } else {
+                let rest = q.to_list()
+                q.clear()
+                var i = 1
+                while i < len(rest) {
+                    q.push(rest[i])
+                    i = i + 1
+                }
+            }
+        } else {
+            // a partial send: the unsent tail of this piece (a long piece is cut into pieces once, so that later partial sends copy little)
+            let tail = q.to_list()
+            var head = []
+            if len(data) - k > 2 * OUT_PIECE { head = split_pieces(data, k) } else { head = [drop_front(data, k)] }
+            q.clear()
+            q.extend(head)
+            var i = 1
+            while i < len(tail) {
+                q.push(tail[i])
+                i = i + 1
+            }
+            return true
+        }
+    }
+    return true
+}
+
+fn reset_parse(c, idle_ms) {
+    let st = c["st"]
+    st.set(ST_NL, 0)
+    st.set(ST_SCAN, 0)
+    st.set(ST_FIRST_LF, -1)
+    st.set(ST_HEADEND, -1)
+    st.set(ST_LEN, -1)
+    st.set(ST_CHUNKED, 0)
+    st.set(ST_STARTED, 0)
+    st.set(ST_SKIPPED, 0)
+    st.set(ST_CPOS, 0)
+    st.set(ST_TRAIL, 0)
+    st.set(ST_BTOT, 0)
+    st.set(ST_BREM, 0)
+    st.set(ST_BSTAGE, 0)
+    st.set(ST_BERR, 0)
+    st.set(ST_BDONE, 0)
+    st.set(ST_BEXPECT, 0)
+    st.set(ST_BSTREAM, 0)
+    st.set(ST_DISC, 0)
+    st.set(ST_DGOT, 0)
+    st.set(ST_GRACE, 0)
+    st.set(ST_DEADLINE, now_ms() + idle_ms)
+    c["pend"].clear()
+    c["cout"].clear()
+    if c["buf"].len() > 0 { mark_dirty(c) }
+}
+
+// answer an unparsable or oversized request: the error, then a lingering close
+fn fail_conn(srv, c, status, message) {
+    c["st"].set(ST_STATE, C_WRITE)
+    c["st"].set(ST_AFTER, A_LINGER)
+    c["buf"].clear()
+    if not queue_out(srv, c, serialize_with(text(status, message + "\n"), false, false)) { drop_conn(srv, c) }
+}
+
+fn consume(c, n) {
+    // removes the first n bytes of the receive buffer
+    let b = c["buf"]
+    if n <= 0 { return null }
+    if n >= b.len() {
+        b.clear()
+        return null
+    }
+    let rest = b.slice(n, b.len())
+    b.clear()
+    b.extend(rest)
+    return null
+}
+
+// the first n bytes of the byte buffer b as a list (b is emptied when it holds exactly n bytes)
+fn take_prefix(b, n) {
+    if b.len() == n { return b.take() }
+    return b.slice(0, n)
+}
+
+// bytes from .. to of the byte buffer b, as a list
+fn sub_list(b, from, to) {
+    return b.slice(from, to)
+}
+
+// ---- production helpers: request id, client address behind a trusted proxy, per-client rate limit, draining
+// limits: "request_id" 1 (default: every request gets req["id"], a valid incoming X-Request-Id or 16 random hex digits, echoed in the response header), "ip_header" (name of a header that a
+// TRUSTED reverse proxy sets, e.g. "x-forwarded-for": the LAST entry becomes req["ip"]; the native runtime has no getpeername, so without it req["ip"] is ""), "rate_per_sec" (tokens per
+// second per req["ip"], 0 = off) with "rate_burst" (bucket size, default max(rate, 1)): over the limit the answer is 429 with Retry-After and the connection is closed, "access_log" 1.
+var rate_buckets = {}
+var rate_swept = 0
+
+fn valid_request_id(v) {
+    if len(v) < 1 or len(v) > 64 { return false }
+    for ch in string.chars(v) {
+        if not (has_char("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-", ch)) { return false }
+    }
+    return true
+}
+
+fn client_ip(req, header) {
+    if header == "" or not collections.contains(req["headers"], header) { return "" }
+    let parts = string.split(req["headers"][header], ",")
+    let last = string.trim(parts[len(parts) - 1])
+    if len(last) < 1 or len(last) > 45 { return "" }
+    for ch in string.chars(last) {
+        if not (has_char("0123456789abcdefABCDEF:.", ch)) { return "" }
+    }
+    return last
+}
+
+// seconds to wait (0 = allowed now) for the client key; takes one token when allowed
+fn rate_check(srv, key) {
+    let rate = srv["limits"]["rate_per_sec"]
+    if rate <= 0 { return 0 }
+    var burst = srv["limits"]["rate_burst"]
+    if burst < 1 { burst = rate }
+    if burst < 1 { burst = 1 }
+    let now = now_ms()
+    var tokens = burst * 1000
+    if collections.contains(rate_buckets, key) {
+        let b = rate_buckets[key]
+        tokens = b[0] + (now - b[1]) * rate
+        if tokens > burst * 1000 { tokens = burst * 1000 }
+    }
+    if now - rate_swept > 60000 or len(rate_buckets) > 20000 {
+        rate_swept = now
+        var keep = {}
+        for pair in collections.items(rate_buckets) {
+            if now - pair[1][1] < 60000 { keep[pair[0]] = pair[1] }
+        }
+        rate_buckets = keep
+    }
+    if tokens >= 1000 {
+        rate_buckets[key] = [tokens - 1000, now]
+        return 0
+    }
+    rate_buckets[key] = [tokens, now]
+    return int((1000 - tokens) / (rate * 1000)) + 1
+}
+
+fn is_draining(srv) {
+    return srv["counters"].get(1) == 1
+}
+
+// graceful shutdown, step 1: no new connections (the listener is closed), idle keep-alive connections are dropped, running requests finish and are answered with Connection: close.
+// Poll drained(srv) from the loop; then server_close(srv).
+fn drain_begin(srv) {
+    if is_draining(srv) { return null }
+    srv["counters"].set(1, 1)
+    close_quiet(srv["listener"])
+    for c in srv["conns"].to_list() {
+        let st = c["st"]
+        if st.get(ST_STATE) == C_READ and st.get(ST_STARTED) == 0 and not pending_out(c) { drop_conn(srv, c) }
+    }
+    return null
+}
+
+// true when no client connection is left (idle ones are dropped as their answers finish)
+fn drained(srv) {
+    for c in srv["conns"].to_list() {
+        let st = c["st"]
+        if st.get(ST_STATE) == C_READ and st.get(ST_STARTED) == 0 and not pending_out(c) { drop_conn(srv, c) }
+    }
+    return conn_count(srv) == 0
+}
+
+// number of running jobs of a kind (0 fetch, 1 helper pipe, 2 stream)
+fn job_kind_count(srv, kind) {
+    var n = 0
+    for j in srv["jobs"].to_list() {
+        if j["kind"] == kind { n = n + 1 }
+    }
+    return n
+}
+
+fn keep_alive(srv, req, served) {
+    if is_draining(srv) { return false }
+    if served + 1 >= srv["limits"]["max_requests"] { return false }
+    var close = false
+    var keep = false
+    if collections.contains(req["headers"], "connection") {
+        for tok in string.split(string.lower(req["headers"]["connection"]), ",") {
+            let t = string.trim(tok)
+            if t == "close" { close = true }
+            if t == "keep-alive" { keep = true }
+        }
+    }
+    if close { return false }
+    if req["version"] == "HTTP/1.1" { return true }
+    return keep
+}
+
+// the chunked decoder, resumable: the buffer is scanned from ST_CPOS; whole chunks move to "cout".  Returns 0 (need more), 1 (done; ST_CPOS = end of the message) or a status code >= 400
+fn chunk_step(srv, c) {
+    let b = c["buf"]
+    let st = c["st"]
+    let out = c["cout"]
+    let max_body = c["max_body"]
+    var pos = st.get(ST_CPOS)
+    while true {
+        // the size line
+        let end = b.len()
+        var lf = -1
+        var i = pos
+        while i < end and i - pos < 64 {
+            if b.get(i) == 10 {
+                lf = i
+                break
+            }
+            i = i + 1
+        }
+        if lf < 0 {
+            st.set(ST_CPOS, pos)
+            if end - pos >= 64 { return 400 }
+            return 0
+        }
+        var size = 0
+        var digits = 0
+        var in_ext = false
+        var j = pos
+        while j < lf {
+            let x = b.get(j)
+            j = j + 1
+            if in_ext or x == 13 { continue }
+            if x == 59 {
+                in_ext = true
+                continue
+            }
+            let v = hexval(x)
+            if v < 0 { return 400 }
+            digits = digits + 1
+            if digits > 12 { return 413 }
+            size = size * 16 + v
+        }
+        if digits == 0 { return 400 }
+        if size == 0 {
+            // trailer lines up to the blank line (ignored, bounded)
+            var tpos = lf + 1
+            while true {
+                var tl = -1
+                var k = tpos
+                while k < end and k - tpos < 8192 {
+                    if b.get(k) == 10 {
+                        tl = k
+                        break
+                    }
+                    k = k + 1
+                }
+                if tl < 0 {
+                    st.set(ST_CPOS, pos)
+                    if end - tpos >= 8192 { return 431 }
+                    return 0
+                }
+                let linelen = tl - tpos
+                if tl + 1 - (lf + 1) > 16384 { return 431 }
+                let blank = linelen == 0 or (linelen == 1 and b.get(tpos) == 13)
+                tpos = tl + 1
+                if blank {
+                    st.set(ST_CPOS, tpos)
+                    return 1
+                }
+            }
+        }
+        if out.len() + size > max_body { return 413 }
+        let data_start = lf + 1
+        if end < data_start + size + 2 {
+            st.set(ST_CPOS, pos)
+            return 0
+        }
+        if b.get(data_start + size) != 13 or b.get(data_start + size + 1) != 10 { return 400 }
+        var q = 0
+        while q < size {
+            out.push(b.get(data_start + q))
+            q = q + 1
+        }
+        pos = data_start + size + 2
+        st.set(ST_CPOS, pos)
+    }
+    return 400
+}
+
+// Advances the parser of a connection in the READ state; returns a request event or null (need more input, or the connection was answered/dropped)
+fn advance(srv, c) {
+    let st = c["st"]
+    let b = c["buf"]
+    let lim = srv["limits"]
+    st.set(ST_DIRTY, 0)
+    if st.get(ST_PROXY) == 1 {
+        // PROXY protocol v1 (H1: the TLS terminator tells the server the address of the real client): "PROXY TCP4|TCP6 SRC DST SPORT DPORT\r\n", at most 107 bytes,
+        // only as the very first line; "PROXY UNKNOWN ..." keeps the address empty.  Anything else is refused: a server that expects the header never serves a connection without it.
+        var e = -1
+        var k = 0
+        while k < b.len() and k < 108 and e < 0 {
+            if b.get(k) == 10 { e = k }
+            k = k + 1
+        }
+        if e < 0 {
+            if b.len() >= 108 {
+                fail_conn(srv, c, 400, "bad PROXY header")
+                return null
+            }
+            return null
+        }
+        var line = ""
+        try { line = encoding.text(b.slice(0, e)) } catch problem { line = "" }
+        line = string.trim(line)
+        let parts = string.split(line, " ")
+        var ok = len(parts) >= 2 and parts[0] == "PROXY"
+        var who = ""
+        var whoport = ""
+        if ok and (parts[1] == "TCP4" or parts[1] == "TCP6") {
+            ok = len(parts) == 6 and len(parts[2]) >= 2 and len(parts[2]) <= 45
+            if ok {
+                for ch in string.chars(parts[2]) {
+                    if not has_char("0123456789abcdefABCDEF:.", ch) { ok = false }
+                }
+            }
+            var sport = -1
+            if ok { try { sport = int(parts[4]) } catch problem { sport = -1 } }
+            if sport < 0 or sport > 65535 { ok = false }
+            if ok {
+                who = parts[2]
+                whoport = parts[2] + ":" + str(sport)
+            }
+        } else if ok and parts[1] != "UNKNOWN" {
+            ok = false
+        }
+        if not ok {
+            fail_conn(srv, c, 400, "bad PROXY header")
+            return null
+        }
+        c["peer"].push(who)
+        c["peer"].push(whoport)
+        consume(c, e + 1)
+        st.set(ST_PROXY, 0)
+    }
+    if st.get(ST_STARTED) == 0 {
+        var j = 0
+        while j < b.len() and (b.get(j) == 10 or b.get(j) == 13) { j = j + 1 }
+        if j > 0 {
+            st.set(ST_SKIPPED, st.get(ST_SKIPPED) + j)
+            if st.get(ST_SKIPPED) > 16 {
+                fail_conn(srv, c, 400, "too many empty lines before the request")
+                return null
+            }
+            consume(c, j)
+        }
+        if b.len() == 0 { return null }
+        st.set(ST_STARTED, 1)
+        st.set(ST_DEADLINE, now_ms() + lim["timeout_ms"])
+    }
+    if st.get(ST_HEADEND) < 0 {
+        var nl = st.get(ST_NL)
+        var i = st.get(ST_SCAN)
+        var done = false
+        while i < b.len() and not done {
+            let x = b.get(i)
+            i = i + 1
+            if x == 10 {
+                if st.get(ST_FIRST_LF) < 0 { st.set(ST_FIRST_LF, i - 1) }
+                if nl >= 1 { done = true }
+                nl = 1
+            } else if x == 13 {
+                if nl == 1 { nl = 2 }
+            } else {
+                nl = 0
+            }
+            if not done {
+                if i > lim["max_head"] {
+                    fail_conn(srv, c, 431, "request head too large")
+                    return null
+                }
+                if st.get(ST_FIRST_LF) < 0 and i > lim["max_line"] {
+                    fail_conn(srv, c, 414, "request line too long")
+                    return null
+                }
+            }
+        }
+        st.set(ST_NL, nl)
+        st.set(ST_SCAN, i)
+        if not done { return null }
+        var plim = lim
+        if collections.contains(lim, "parse_limits") { plim = lim["parse_limits"] }
+        let ph = parse_head(sub_list(b, 0, i), plim)
+        if not ph["ok"] {
+            fail_conn(srv, c, ph["status"], ph["message"])
+            return null
+        }
+        st.set(ST_LEN, ph["length"])
+        var streamed = false
+        if collections.contains(lim, "parse_limits") and (ph["chunked"] or ph["length"] > 0) {
+            streamed = lim["stream_body"](ph["req"]) == true
+            if not streamed and ph["length"] > lim["max_body"] {
+                fail_conn(srv, c, 413, "body too large")
+                return null
+            }
+        }
+        if streamed {
+            // the head leaves the buffer; the buffer is now the unread part of the body, which the application takes with body_chunk
+            consume(c, i)
+            st.set(ST_HEADEND, 0)
+            st.set(ST_CPOS, 0)
+            st.set(ST_BSTREAM, 1)
+            if ph["chunked"] {
+                st.set(ST_CHUNKED, 1)
+                st.set(ST_BSTAGE, 0)
+            } else {
+                st.set(ST_CHUNKED, 0)
+                st.set(ST_BREM, ph["length"])
+            }
+            if ph["expect"] { st.set(ST_BEXPECT, 1) }
+            var sreq = ph["req"]
+            sreq["body_stream"] = true
+            sreq["body_length"] = -1
+            if not ph["chunked"] { sreq["body_length"] = ph["length"] }
+            c["pend"].clear()
+            c["pend"].push(sreq)
+        } else if ph["chunked"] {
+            st.set(ST_CHUNKED, 1)
+            st.set(ST_HEADEND, i)
+            st.set(ST_CPOS, i)
+        } else if ph["length"] > 0 and collections.contains(lim, "body_cap") and lim["body_cap"](ph["req"]) >= 0 and ph["length"] > lim["body_cap"](ph["req"]) {
+            // SEC-19: a body the application refuses anyway is read and dropped as it arrives (bounded memory), not collected
+            consume(c, i)
+            st.set(ST_HEADEND, 0)
+            st.set(ST_CPOS, 0)
+            st.set(ST_DISC, 1)
+            st.set(ST_DGOT, 0)
+        } else {
+            // a body of known length: the head leaves the buffer now, so that the buffer is the body (and, at the end, can be handed over whole)
+            consume(c, i)
+            st.set(ST_HEADEND, 0)
+            st.set(ST_CPOS, 0)
+        }
+        if not streamed { c["pend"].clear() }
+        if not streamed { c["pend"].push(ph["req"]) }
+        if ph["expect"] and not streamed {
+            if not queue_out(srv, c, "HTTP/1.1 100 Continue\r\n\r\n") {
+                drop_conn(srv, c)
+                return null
+            }
+        }
+    }
+    // the body
+    let head_end = st.get(ST_HEADEND)
+    var req = c["pend"].get(0)
+    var end = head_end
+    if st.get(ST_BSTREAM) == 1 {
+        end = 0
+    } else if st.get(ST_CHUNKED) == 1 {
+        let r = chunk_step(srv, c)
+        if r >= 400 {
+            fail_conn(srv, c, r, "bad chunked body")
+            return null
+        }
+        if r == 0 { return null }
+        req["body_bytes"] = c["cout"].to_list()
+        end = st.get(ST_CPOS)
+    } else if st.get(ST_LEN) > 0 and st.get(ST_DISC) == 1 {
+        var drop = st.get(ST_LEN) - st.get(ST_DGOT)
+        if drop > b.len() { drop = b.len() }
+        consume(c, drop)
+        st.set(ST_DGOT, st.get(ST_DGOT) + drop)
+        if st.get(ST_DGOT) < st.get(ST_LEN) { return null }
+        req["body_bytes"] = []
+        req["body_dropped"] = st.get(ST_LEN)
+        end = 0
+    } else if st.get(ST_LEN) > 0 {
+        end = head_end + st.get(ST_LEN)
+        if b.len() < end { return null }
+        var as_text = null
+        if b.len() == st.get(ST_LEN) and collections.contains(lim, "body_as_text") and lim["body_as_text"](req) == true {
+            // a text body (JSON, form) goes straight from the byte buffer to text: no list of integers at all; invalid UTF-8 takes the list path
+            try { as_text = b.to_text() } catch e { as_text = null }
+        }
+        if b.len() == st.get(ST_LEN) and collections.contains(lim, "body_as_buffer") and lim["body_as_buffer"](req) == true {
+            // a form with files: the buffer itself goes to the application, a byte in it is one byte
+            req["body_bytes"] = []
+            req["body_buffer"] = raw_bytes.move(b)
+        } else if as_text != null {
+            b.clear()
+            req["body_bytes"] = []
+            req["body_text"] = as_text
+            req["body_size"] = st.get(ST_LEN)
+        } else {
+            req["body_bytes"] = take_prefix(b, st.get(ST_LEN))
+        }
+    }
+    if collections.contains(lim, "body_text") and lim["body_text"] == false {
+        // the application decodes "body_bytes" itself (std.web): no second copy of the body as text
+        req["body"] = ""
+    } else {
+        let btext = codec.text_strict(req["body_bytes"])
+        if btext == null {
+            req["body_utf8"] = false
+            req["body"] = codec.text_lossy(req["body_bytes"])
+        } else {
+            req["body_utf8"] = true
+            req["body"] = btext
+        }
+    }
+    req["t0"] = now_ms()
+    if lim["request_id"] == 1 {
+        var rid = ""
+        if collections.contains(req["headers"], "x-request-id") and valid_request_id(req["headers"]["x-request-id"]) { rid = req["headers"]["x-request-id"] } else { rid = codec.hex(nc.random_bytes(8)) }
+        req["id"] = rid
+    }
+    req["ip"] = client_ip(req, lim["ip_header"])
+    if c["peer"].len() > 0 and c["peer"].get(0) != "" {
+        // set by a PROXY protocol header (limits["proxy_protocol"]): the real client; req["peer"] is "ADDRESS:PORT" as std.web reads it
+        req["ip"] = c["peer"].get(0)
+        req["peer"] = c["peer"].get(1)
+    }
+    if lim["rate_per_sec"] > 0 {
+        let wait = rate_check(srv, req["ip"])
+        if wait > 0 {
+            consume(c, end)
+            c["st"].set(ST_STATE, C_WRITE)
+            c["st"].set(ST_AFTER, A_LINGER)
+            c["buf"].clear()
+            let resp = response(429, {"Retry-After": str(wait), "Content-Type": "text/plain; charset=utf-8"}, "too many requests\n")
+            if lim["access_log"] == 1 { log.access(req, 429, 0, 0) }
+            if not queue_out(srv, c, serialize_with(resp, false, false)) { drop_conn(srv, c) }
+            return null
+        }
+    }
+    let served = st.get(ST_REQS)
+    if keep_alive(srv, req, served) { st.set(ST_KEEP, 1) } else { st.set(ST_KEEP, 0) }
+    st.set(ST_REQS, served + 1)
+    consume(c, end)
+    if st.get(ST_BSTREAM) == 1 {
+        st.set(ST_BSTREAM, 0)
+        st.set(ST_STATE, C_BODY)
+        st.set(ST_DEADLINE, now_ms() + lim["timeout_ms"])
+    } else {
+        st.set(ST_STATE, C_BUSY)
+    }
+    c["pend"].clear()
+    c["cout"].clear()
+    return {"type": "request", "conn": c["h"], "req": req, "srv": srv}
+}
+
+// the answer has been written completely: keep-alive, close or linger
+fn after_write(srv, c) {
+    let st = c["st"]
+    if st.get(ST_STATE) != C_WRITE { return null }
+    let a = st.get(ST_AFTER)
+    if a == A_KEEP {
+        st.set(ST_STATE, C_READ)
+        reset_parse(c, srv["limits"]["idle_ms"])
+    } else if a == A_LINGER {
+        try { net.shutdown_write(c["h"]) } catch e { }
+        st.set(ST_STATE, C_LINGER)
+        st.set(ST_LINGERED, 0)
+        st.set(ST_DEADLINE, now_ms() + srv["limits"]["linger_ms"])
+    } else {
+        drop_conn(srv, c)
+    }
+    return null
+}
+
+fn expire(srv, now) {
+    var i = 0
+    let snapshot = srv["conns"].to_list()
+    while i < len(snapshot) {
+        let c = snapshot[i]
+        i = i + 1
+        let st = c["st"]
+        let s = st.get(ST_STATE)
+        if s == C_DEAD { continue }
+        if pending_out(c) and now > st.get(ST_WDL) {
+            drop_conn(srv, c)
+            continue
+        }
+        if s == C_BODY and st.get(ST_BDONE) == 0 and st.get(ST_BERR) == 0 and now > st.get(ST_DEADLINE) {
+            st.set(ST_BERR, 408)
+            srv["events"].push({"type": "body", "conn": c["h"]})
+            continue
+        }
+        if (s == C_READ or s == C_LINGER) and now > st.get(ST_DEADLINE) {
+            if s == C_READ and st.get(ST_STARTED) == 1 and c["out"].len() == 0 {
+                fail_conn(srv, c, 408, "timed out while reading the request")
+            } else {
+                drop_conn(srv, c)
+            }
+        }
+    }
+}
+
+let EXPIRE_MS = 10
+
+// A piece of a request came after its deadline.  When the deadline passed while the server was away (busy with another request, or not let run by the machine),
+// that time is not the visitor's: he gets it back.  Someone who sends in drops could live on that, so small pieces get it only a few times for one request.
+fn returned_time(st, size, seen, away) {
+    let back = away + 2 * EXPIRE_MS
+    if seen - st.get(ST_DEADLINE) > back { return null }
+    if size < 16384 {
+        if st.get(ST_GRACE) >= 8 { return null }
+        st.set(ST_GRACE, st.get(ST_GRACE) + 1)
+    }
+    st.set(ST_DEADLINE, st.get(ST_DEADLINE) + back)
+    return null
+}
+
+// All places are taken.  A visitor who sends half a request and then nothing would keep his until the deadline, and a few hundred of them, from one computer, would shut everybody else
+// out.  So a new visitor gets the place of one who has said nothing whole for a while: first those whose request has no end of its head, then those who still send a body,
+// each time the one who waits longest.  The list is made once for a round of accepting.
+let PATIENCE_MS = 300
+fn who_waits(srv) {
+    let now = now_ms()
+    let lim = srv["limits"]
+    let heads = collections.list_builder()
+    let bodies = collections.list_builder()
+    var i = 0
+    while i < srv["conns"].len() {
+        let c = srv["conns"].get(i)
+        let st = c["st"]
+        if st.get(ST_STATE) == C_READ and c["pend"].len() == 0 and st.get(ST_OUTN) == 0 {
+            let left = st.get(ST_DEADLINE) - now
+            let whole = if c["buf"].len() == 0 and st.get(ST_REQS) > 0 { lim["idle_ms"] } else { lim["timeout_ms"] }
+            if whole - left >= PATIENCE_MS or left < 0 { if st.get(ST_HEADEND) < 0 { heads.push([left, i]) } else { bodies.push([left, i]) } }
+        }
+        i = i + 1
+    }
+    return (collections.sorted(heads.to_list()) + collections.sorted(bodies.to_list())).map(fn(one) => srv["conns"].get(one[1]))
+}
+
+fn accept_new(srv) {
+    var n = 0
+    var waiting = null
+    var taken = 0
+    while n < 64 {
+        n = n + 1
+        var h = null
+        try {
+            h = net.accept_some(srv["listener"])
+        } catch e {
+            return null
+        }
+        if h == null { return null }
+        if conn_count(srv) >= srv["limits"]["max_conns"] {
+            if waiting == null { waiting = if srv["limits"]["make_room"] { who_waits(srv) } else { [] } }
+            if taken < len(waiting) {
+                drop_conn(srv, waiting[taken])
+                taken = taken + 1
+                srv["conns"].push(conn_new(srv, h))
+                continue
+            }
+            try { net.send_some(h, encoding.utf8("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")) } catch e { }
+            // what has come already is taken: closing with unread bytes would reset the connection, and the answer would be lost on the way
+            try {
+                net.shutdown_write(h)
+                net.read_some(h, 65536)
+            } catch e { }
+            close_quiet(h)
+        } else {
+            srv["conns"].push(conn_new(srv, h))
+        }
+    }
+    return null
+}
+
+// One round of the loop: waits at most wait_ms for activity, serves I/O of all connections, appends events to the queue.
+// H4: the work per round is one pass over the connections (the list for poll) plus work for the connections that have something to do;
+// deadlines are checked at most every EXPIRE_MS, dropped connections leave the list in batches, parsing and writing visit only the
+// connections that read something, were marked dirty or have output.
+fn pump(srv, wait_ms) {
+    let now = now_ms()
+    let ctr = srv["counters"]
+    compact_conns(srv)
+    var away = now - ctr.get(4)     // since the last look at the sockets the program did something else: what came meanwhile has waited for it
+    let reads = collections.list_builder()
+    let rc = collections.list_builder()
+    let wl = collections.list_builder()
+    if not is_draining(srv) {
+        reads.push(srv["listener"])
+        rc.push(null)
+    }
+    var any_write = false
+    var earliest = now + wait_ms
+    let snapshot = srv["conns"].to_list()
+    let body_window = srv["limits"]["body_window"]
+    for c in snapshot {
+        let st = c["st"]
+        let s = st.get(ST_STATE)
+        if s == C_DEAD { continue }
+        if s == C_READ or s == C_LINGER or s == C_STREAM or s == C_WS {
+            reads.push(c["h"])
+            rc.push(c)
+        } else if s == C_BODY and st.get(ST_BDONE) == 0 and st.get(ST_BERR) == 0 and c["buf"].len() < body_window and (st.get(ST_CHUNKED) == 1 or c["buf"].len() < st.get(ST_BREM)) {
+            // a streamed body is read only while the application keeps up: the unread part is bounded (limits["body_window"]) and the sender waits (TCP flow control)
+            reads.push(c["h"])
+            rc.push(c)
+        } else if s == C_BODY {
+            st.set(ST_DEADLINE, now + srv["limits"]["timeout_ms"])      // nobody reads: the sender waits for the application
+        }
+        if s == C_BODY and st.get(ST_BDONE) == 0 and st.get(ST_BERR) == 0 and st.get(ST_DEADLINE) < earliest { earliest = st.get(ST_DEADLINE) }
+        if pending_out(c) {
+            any_write = true
+            wl.push(c)
+            if st.get(ST_WDL) < earliest { earliest = st.get(ST_WDL) }
+        } else if s == C_WRITE {
+            wl.push(c)
+        }
+        if (s == C_READ or s == C_LINGER) and st.get(ST_DEADLINE) < earliest { earliest = st.get(ST_DEADLINE) }
+    }
+    var any_dirty = false
+    for c in srv["dirty"].to_list() {
+        let s = c["st"].get(ST_STATE)
+        if c["st"].get(ST_DIRTY) == 1 and (s == C_READ or s == C_WS) { any_dirty = true }
+    }
+    for j in srv["jobs"].to_list() {
+        reads.push(j["h"])
+        rc.push(null)
+        if pending_out(j) { any_write = true }
+        let d = job_deadline(j)
+        if d < earliest { earliest = d }
+    }
+    // deadlines are looked at every EXPIRE_MS: an earlier one does not make the loop spin until then
+    let floor = ctr.get(2)
+    if earliest < floor { earliest = floor }
+    var t = earliest - now
+    if t < 0 { t = 0 }
+    if any_write and t > 5 { t = 5 }
+    if any_dirty or srv["events"].len() > 0 { t = 0 }
+    var ready = []
+    let rlist = reads.to_list()
+    try {
+        ready = net.poll(rlist, t)
+    } catch e {
+        ready = []
+    }
+    let seen = now_ms()
+    if seen > now + t { away = away + seen - now - t }     // the machine did not let the program run
+    ctr.set(4, seen)
+    let fresh = collections.list_builder()
+    let touched = collections.list_builder()
+    // `ready` keeps the order of `rlist`: walk both together
+    var p = 0
+    for h in ready {
+        while p < len(rlist) and rlist[p] != h { p = p + 1 }
+        var c = null
+        if p < len(rlist) { c = rc.get(p) }
+        p = p + 1
+        if h == srv["listener"] {
+            accept_new(srv)
+            continue
+        }
+        if c == null {
+            let jb = find_job(srv, h)
+            if jb != null {
+                // an answer that lay there while the program was away is not late: what reads it gets a moment to go on
+                let late = seen - jb["st"].get(ST_DEADLINE)
+                if late > 0 and late <= away + 2 * EXPIRE_MS { jb["st"].set(ST_DEADLINE, seen + 1000) }
+                job_read(srv, jb)
+            }
+            continue
+        }
+        if c["st"].get(ST_STATE) == C_DEAD { continue }
+        let st = c["st"]
+        let s = st.get(ST_STATE)
+        if s == C_BODY or s == C_READ and st.get(ST_LEN) > 0 and st.get(ST_HEADEND) >= 0 {
+            // a body goes from the socket straight to its buffer
+            var got = null
+            try { got = raw_bytes.receive(h, c["buf"], read_size(c)) } catch e { got = null }
+            if got == null { drop_conn(srv, c) } else if got > 0 {
+                touched.push(c)
+                if s == C_READ {
+                    mark_dirty(c)
+                    if seen > st.get(ST_DEADLINE) { returned_time(st, got, seen, away) }
+                } else {
+                    st.set(ST_DEADLINE, now_ms() + srv["limits"]["timeout_ms"])
+                    fresh.push({"type": "body", "conn": c["h"]})
+                }
+            }
+            continue
+        }
+        var data = []
+        try {
+            data = net.read_some(h, read_size(c))
+        } catch e {
+            drop_conn(srv, c)
+            continue
+        }
+        if data == null {
+            drop_conn(srv, c)
+        } else if len(data) > 0 {
+            touched.push(c)
+            if s == C_READ or s == C_WS {
+                c["buf"].extend(data)
+                mark_dirty(c)
+                if s == C_READ and seen > st.get(ST_DEADLINE) { returned_time(st, len(data), seen, away) }
+            } else if s == C_BODY {
+                c["buf"].extend(data)
+                st.set(ST_DEADLINE, now_ms() + srv["limits"]["timeout_ms"])
+                fresh.push({"type": "body", "conn": c["h"]})
+            } else if s == C_LINGER {
+                st.set(ST_LINGERED, st.get(ST_LINGERED) + len(data))
+                if st.get(ST_LINGERED) > 262144 { drop_conn(srv, c) }
+            } else if s == C_STREAM {
+                // a client talking to a stream: ignored, but bounded
+                st.set(ST_LINGERED, st.get(ST_LINGERED) + len(data))
+                if st.get(ST_LINGERED) > 65536 { drop_conn(srv, c) }
+            }
+        }
+    }
+    // parse what has new bytes (also keep-alive leftovers); a connection that is dirty but not in a state to be parsed stays in the list
+    let dq = srv["dirty"]
+    let work = dq.to_list()
+    dq.clear()
+    for c in work {
+        let st = c["st"]
+        if st.get(ST_DIRTY) != 1 { continue }
+        let s = st.get(ST_STATE)
+        if s == C_READ {
+            touched.push(c)
+            let ev = advance(srv, c)
+            if ev != null { fresh.push(ev) }
+        } else if s == C_WS {
+            st.set(ST_DIRTY, 0)
+            fresh.push({"type": "ws_data", "conn": c["h"]})
+        } else if s != C_DEAD {
+            dq.push(c)
+        }
+    }
+    // write what is pending, finish answers
+    for c in wl.to_list() { write_one(srv, c) }
+    for c in touched.to_list() { write_one(srv, c) }
+    for j in srv["jobs"].to_list() {
+        if pending_out(j) and not flush_out(srv, j) { job_fail(srv, j, "send failed") }
+    }
+    // deadlines last, after what was waiting in the sockets has been read and written: a visitor is late only when the server looked and found nothing
+    if seen >= ctr.get(2) {
+        expire(srv, seen)
+        ctr.set(2, seen + EXPIRE_MS)
+    }
+    expire_jobs(srv, seen)
+    // a LINGER connection that finished its answer is closed at the end of the stream (read_some -> null) or by its deadline
+    var k = fresh.len()
+    while k > 0 {
+        k = k - 1
+        srv["events"].push(fresh.get(k))
+    }
+    return null
+}
+
+// flushes the output of a connection and finishes its answer
+fn write_one(srv, c) {
+    let st = c["st"]
+    if st.get(ST_STATE) == C_DEAD { return null }
+    if pending_out(c) {
+        if not flush_out(srv, c) {
+            drop_conn(srv, c)
+            return null
+        }
+    }
+    if st.get(ST_STATE) == C_WRITE and not pending_out(c) { after_write(srv, c) }
+    return null
+}
+
+// The next event: {"type": "request", "conn", "req", "srv"}, {"type": "closed", "conn"} (a stream / WebSocket ended), WebSocket events (see websocket.yus)
+// or {"type": "timeout"} when nothing happened for timeout_ms.
+fn next_event(srv, timeout_ms) {
+    let deadline = now_ms() + timeout_ms
+    while true {
+        if srv["events"].len() > 0 { return srv["events"].pop() }
+        let left = deadline - now_ms()
+        if left <= 0 { return {"type": "timeout"} }
+        var w = left
+        if w > 1000 { w = 1000 }
+        pump(srv, w)
+    }
+    return null
+}
+
+// Waits for the next well-formed request: {"conn": handle, "req": request, "srv": srv}.  Other events are dropped; malformed requests are answered (4xx/5xx) inside.
+fn accept_request(srv) {
+    while true {
+        let ev = next_event(srv, 1000)
+        if ev["type"] == "request" { return ev }
+    }
+    return null
+}
+
+// answers the request; the connection stays open for the next request (keep-alive) or is closed, as negotiated
+fn reply(ex, resp) {
+    let srv = ex["srv"]
+    let c = find_conn(srv, ex["conn"])
+    if c == null { return null }
+    let st = c["st"]
+    if st.get(ST_STATE) != C_BUSY and st.get(ST_STATE) != C_BODY { return null }
+    // an answer sent before the streamed body was read completely ends the connection (the rest is drained for a moment, then dropped)
+    var unfinished = false
+    if st.get(ST_STATE) == C_BODY and st.get(ST_BDONE) == 0 {
+        unfinished = true
+        st.set(ST_KEEP, 0)
+    }
+    let head_only = ex["req"]["method"] == "HEAD"
+    var keep = st.get(ST_KEEP) == 1
+    if is_draining(srv) {
+        keep = false
+        st.set(ST_KEEP, 0)
+    }
+    var data = ""
+    var out_resp = resp
+    if collections.contains(ex["req"], "id") {
+        var h = {}
+        for pair in collections.items(resp["headers"]) { h[pair[0]] = pair[1] }
+        h["X-Request-Id"] = ex["req"]["id"]
+        out_resp = {"status": resp["status"], "headers": h, "body": resp["body"]}
+    }
+    if srv["limits"]["access_log"] == 1 { log.access(ex["req"], resp["status"], now_ms() - ex["req"]["t0"], body_length(resp["body"])) }
+    try {
+        data = serialize_with(out_resp, head_only, keep)
+    } catch e {
+        data = serialize_with(text(500, "internal error\n"), false, false)
+        st.set(ST_KEEP, 0)
+    }
+    st.set(ST_STATE, C_WRITE)
+    if st.get(ST_KEEP) == 1 { st.set(ST_AFTER, A_KEEP) } else if unfinished { st.set(ST_AFTER, A_LINGER) } else { st.set(ST_AFTER, A_CLOSE) }
+    if not queue_out(srv, c, data) {
+        drop_conn(srv, c)
+        return null
+    }
+    if not flush_out(srv, c) {
+        drop_conn(srv, c)
+        return null
+    }
+    if not pending_out(c) { after_write(srv, c) }
+    return null
+}
+
+// Starts a streamed answer without Content-Length: the head is queued; send_chunk and then end_stream (or abort_stream) follow.  An HTTP/1.1 client gets chunked framing, whose last
+// chunk tells it that the body is whole; for an HTTP/1.0 client the end of the connection is the end of the body, as it has to be.  "Connection: close" in both cases.
+// headers: map (Content-Type etc.).  Returns false when the client is already gone.
+fn begin_stream(ex, status, headers) {
+    let srv = ex["srv"]
+    let c = find_conn(srv, ex["conn"])
+    if c == null { return false }
+    var head = "HTTP/1.1 " + str(status) + " " + reason_of(status) + "\r\n"
+    for pair in collections.items(headers) {
+        let name = string.lower(str(pair[0]))
+        if name == "content-length" or name == "connection" or name == "transfer-encoding" { continue }
+        head = head + clean_header(pair[0]) + ": " + clean_header(pair[1]) + "\r\n"
+    }
+    let framed = ex["req"]["version"] == "HTTP/1.1" and status != 204 and status != 304
+    if framed { head = head + "Transfer-Encoding: chunked\r\n" }
+    head = head + "Connection: close\r\nServer: yumiscript-http\r\nDate: " + http_date(int(time.unix())) + "\r\n\r\n"
+    // the answer to HEAD names the framing but has no body to frame
+    if framed and ex["req"]["method"] != "HEAD" { c["st"].set(ST_OUTCHUNK, 1) } else { c["st"].set(ST_OUTCHUNK, 0) }
+    c["st"].set(ST_STATE, C_STREAM)
+    c["st"].set(ST_LINGERED, 0)
+    if not queue_out(srv, c, head) {
+        drop_conn(srv, c)
+        return false
+    }
+    return flush_out(srv, c)
+}
+
+// a piece of a body (text or bytes) as one chunk of RFC 9112, section 7.1
+fn framed_chunk(data) {
+    var bytes = data
+    if body_is_text(data) { bytes = encoding.utf8(data) }
+    var n = len(bytes)
+    var size = ""
+    while n > 0 {
+        size = "0123456789abcdef"[n % 16] + size
+        n = int((n - n % 16) / 16)
+    }
+    return encoding.utf8(size + "\r\n") + bytes + [13, 10]
+}
+
+// one piece of a streamed body (text or bytes), queued and sent without blocking; false when the client has gone or fell too far behind (max_out unsent bytes: dropped)
+fn send_chunk(ex, data) {
+    let srv = ex["srv"]
+    let c = find_conn(srv, ex["conn"])
+    if c == null { return false }
+    if c["st"].get(ST_STATE) != C_STREAM and c["st"].get(ST_STATE) != C_WS { return false }
+    var piece = data
+    // an empty chunk would be the end of the body
+    if c["st"].get(ST_STATE) == C_STREAM and c["st"].get(ST_OUTCHUNK) == 1 and len(data) > 0 { piece = framed_chunk(data) }
+    if not queue_out(srv, c, piece) {
+        drop_conn(srv, c)
+        return false
+    }
+    if out_size(c) > srv["limits"]["max_out"] {
+        drop_conn(srv, c)
+        return false
+    }
+    if not flush_out(srv, c) {
+        drop_conn(srv, c)
+        return false
+    }
+    return true
+}
+
+// the bytes of an answer or a stream that the client has not taken yet, after another try to send them; -1 when the connection is gone
+fn unsent(ex) {
+    let srv = ex["srv"]
+    let c = find_conn(srv, ex["conn"])
+    if c == null { return -1 }
+    if pending_out(c) and not flush_out(srv, c) {
+        drop_conn(srv, c)
+        return -1
+    }
+    return out_size(c)
+}
+
+// true while the connection of a request / stream / WebSocket is still open
+fn is_open(ex) {
+    return find_conn(ex["srv"], ex["conn"]) != null
+}
+
+// Switches the connection to the WebSocket state: queues the 101 answer `head` and hands the connection's receive buffer (bytes the client already sent behind
+// the request) to the caller.  Returns that buffer (a shared builder) or null when the client is gone.  The loop then reports {"type": "ws_data", "conn"} whenever bytes arrive.
+fn upgrade(ex, head) {
+    let srv = ex["srv"]
+    let c = find_conn(srv, ex["conn"])
+    if c == null { return null }
+    c["st"].set(ST_STATE, C_WS)
+    if c["buf"].len() > 0 { mark_dirty(c) }
+    if not queue_out(srv, c, head) {
+        drop_conn(srv, c)
+        return null
+    }
+    if not flush_out(srv, c) {
+        drop_conn(srv, c)
+        return null
+    }
+    return c["buf"]
+}
+
+// finishes a stream: the last chunk (HTTP/1.1), unsent data is still delivered, then a lingering close
+fn end_stream(ex) {
+    return finish_stream(ex, true)
+}
+
+// ends a stream that is NOT whole (its source failed): what was sent is delivered and the connection closes without the last chunk, so an HTTP/1.1 client sees an incomplete body
+fn abort_stream(ex) {
+    return finish_stream(ex, false)
+}
+
+fn finish_stream(ex, whole) {
+    let srv = ex["srv"]
+    let c = find_conn(srv, ex["conn"])
+    if c == null { return null }
+    if whole and c["st"].get(ST_STATE) == C_STREAM and c["st"].get(ST_OUTCHUNK) == 1 {
+        c["st"].set(ST_OUTCHUNK, 0)
+        if not queue_out(srv, c, "0\r\n\r\n") {
+            drop_conn(srv, c)
+            return null
+        }
+    }
+    c["st"].set(ST_STATE, C_WRITE)
+    c["st"].set(ST_AFTER, A_LINGER)
+    if not flush_out(srv, c) {
+        drop_conn(srv, c)
+        return null
+    }
+    if not pending_out(c) { after_write(srv, c) }
+    return null
+}
+
+// ---------------------------------------------------------------- streamed request bodies (limits["stream_body"], see server_new)
+// let ev = http.next_event(srv, ms) -> {"type": "request", "req": {..., "body_stream": true, "body_length": N or -1 (chunked)}}: the head has been read, the body has NOT
+// been collected.  http.body_chunk(ex, max) takes it in pieces: a non-empty list of bytes (at most max), null when nothing has arrived yet (the loop reports
+// {"type": "body", "conn"} when it does), [] at the end of the body; it throws "http: ..." when the body failed (the client left, a malformed chunked
+// body, more than limits["max_stream_body"] bytes in all, no progress for limits["timeout_ms"]); http.body_error(ex) then names the status that fits (400, 408, 413; 0 when
+// the client is gone).  The unread part of the body in memory is bounded by limits["body_window"]: the loop stops reading the socket beyond it, so a fast sender
+// waits.  `Expect: 100-continue` is answered at the first body_chunk, not before (an application that answers without reading never invites the body).
+// http.reply while the body is unread ends the connection after the answer.  The Content-Length and chunked framing is checked as strictly as in the buffered path.
+
+fn body_error(ex) {
+    let c = find_conn(ex["srv"], ex["conn"])
+    if c == null { return 0 }
+    return c["st"].get(ST_BERR)
+}
+
+fn body_fail(c, status) {
+    c["st"].set(ST_BERR, status)
+    c["buf"].clear()
+    var why = "bad chunked body"
+    if status == 413 { why = "body too large" }
+    if status == 408 { why = "timed out while reading the body" }
+    throw "http: " + why
+}
+
+// the next bytes of a chunked body (at most max), decoded from the receive buffer; sets ST_BDONE at the last chunk
+fn body_pull_chunked(c, max, cap) {
+    let st = c["st"]
+    let b = c["buf"]
+    let out = collections.list_builder()
+    var pos = 0
+    while out.len() < max {
+        let stage = st.get(ST_BSTAGE)
+        if stage == 1 {
+            var n = st.get(ST_BREM)
+            if n > (b.len() - pos) { n = (b.len() - pos) }
+            if n > max - out.len() { n = max - out.len() }
+            if n == 0 { break }
+            var q = 0
+            while q < n {
+                out.push(b.get(pos + q))
+                q = q + 1
+            }
+            pos = pos + n
+            st.set(ST_BREM, st.get(ST_BREM) - n)
+            if st.get(ST_BREM) == 0 { st.set(ST_BSTAGE, 2) }
+        } else if stage == 2 {
+            if (b.len() - pos) < 2 { break }
+            if b.get(pos + 0) != 13 or b.get(pos + 1) != 10 { body_fail(c, 400) }
+            pos = pos + 2
+            st.set(ST_BSTAGE, 0)
+        } else {
+            // a line: the chunk-size line (stage 0) or a trailer line (stage 3)
+            var lf = -1
+            var i = 0
+            var limit = 64
+            if stage == 3 { limit = 8192 }
+            while i < (b.len() - pos) and i < limit {
+                if b.get(pos + i) == 10 {
+                    lf = i
+                    break
+                }
+                i = i + 1
+            }
+            if lf < 0 {
+                if (b.len() - pos) >= limit { body_fail(c, 400) }
+                break
+            }
+            if stage == 3 {
+                st.set(ST_TRAIL, st.get(ST_TRAIL) + lf + 1)
+                if st.get(ST_TRAIL) > 16384 { body_fail(c, 400) }
+                let blank = lf == 0 or (lf == 1 and b.get(pos + 0) == 13)
+                pos = pos + lf + 1
+                if blank {
+                    st.set(ST_BDONE, 1)
+                    break
+                }
+            } else {
+                var size = 0
+                var digits = 0
+                var in_ext = false
+                var j = 0
+                while j < lf {
+                    let x = b.get(pos + j)
+                    j = j + 1
+                    if in_ext or x == 13 { continue }
+                    if x == 59 {
+                        in_ext = true
+                        continue
+                    }
+                    let v = hexval(x)
+                    if v < 0 { body_fail(c, 400) }
+                    digits = digits + 1
+                    if digits > 12 { body_fail(c, 413) }
+                    size = size * 16 + v
+                }
+                if digits == 0 { body_fail(c, 400) }
+                pos = pos + lf + 1
+                if size == 0 {
+                    st.set(ST_BSTAGE, 3)
+                    st.set(ST_TRAIL, 0)
+                } else {
+                    if st.get(ST_BTOT) + out.len() + size > cap { body_fail(c, 413) }
+                    st.set(ST_BREM, size)
+                    st.set(ST_BSTAGE, 1)
+                }
+            }
+        }
+    }
+    consume(c, pos)
+    return out.to_list()
+}
+
+fn body_chunk(ex, max) {
+    if max < 1 or max > 4194304 { throw "http: body_chunk: max must be an integer from 1 to 4194304" }
+    let srv = ex["srv"]
+    let c = find_conn(srv, ex["conn"])
+    if c == null { throw "http: client closed the connection" }
+    let st = c["st"]
+    if st.get(ST_STATE) != C_BODY { throw "http: the request body is not open" }
+    if st.get(ST_BERR) != 0 { body_fail(c, st.get(ST_BERR)) }
+    if st.get(ST_BEXPECT) == 1 {
+        st.set(ST_BEXPECT, 0)
+        if not queue_out(srv, c, "HTTP/1.1 100 Continue\r\n\r\n") or not flush_out(srv, c) {
+            drop_conn(srv, c)
+            throw "http: client closed the connection"
+        }
+    }
+    if st.get(ST_BDONE) == 1 { return [] }
+    var data = []
+    if st.get(ST_CHUNKED) == 1 {
+        data = body_pull_chunked(c, max, srv["limits"]["max_stream_body"])
+    } else {
+        var n = st.get(ST_BREM)
+        if n > c["buf"].len() { n = c["buf"].len() }
+        if n > max { n = max }
+        if n > 0 {
+            data = take_prefix_n(c["buf"], n)
+            consume(c, n)
+            st.set(ST_BREM, st.get(ST_BREM) - n)
+            if st.get(ST_BREM) == 0 { st.set(ST_BDONE, 1) }
+        }
+    }
+    if len(data) > 0 {
+        st.set(ST_BTOT, st.get(ST_BTOT) + len(data))
+        if st.get(ST_BTOT) > srv["limits"]["max_stream_body"] { body_fail(c, 413) }
+        st.set(ST_DEADLINE, now_ms() + srv["limits"]["timeout_ms"])
+        return data
+    }
+    if st.get(ST_BDONE) == 1 { return [] }
+    return null
+}
+
+// the first n bytes of the builder as a list (the builder is left alone)
+fn take_prefix_n(b, n) {
+    return sub_list(b, 0, n)
+}
+
+// ---------------------------------------------------------------- outbound jobs on the same loop (async client, helper processes)
+// A job owns one handle that net.poll watches: a std.net connection (tr 0) or a helper process (tr 1: yhp-tls, yhp-sqlite).  The loop reads, parses and times it out
+// together with the server connections and reports the outcome as an EVENT; nothing blocks.  Two kinds:
+//   fetch  http.fetch(srv, method, url, headers, body, opts) -> job id;  event {"type": "fetch", "id", "tag", "ok": true, "result": {status, reason, headers, body, body_bytes}}
+//          or {"type": "fetch", "id", "tag", "ok": false, "error": "http: ..."}.  opts: "timeout_ms" (whole call, default 10000), "max_body", "tls_helper" (default: found like every helper), "ca", "tag" (any value, echoed back).
+//          http:// to localhost / an IPv4 address connects directly (the connect itself is blocking, loopback/LAN only); everything else goes through the yhp-tls helper process.
+//   pipe   a helper speaking YHP1-TSV lines (yhp-sqlite): pipe_open / pipe_send / pipe_close, events "pipe_ready", "pipe_reply", "pipe_closed" (see below).
+// Writes to a helper's stdin use process.write (blocking if the helper's pipe is full: keep requests under 64 KiB).
+let JS_HELLO = 0
+let JS_HEAD = 1
+let JS_BODY = 2
+let PS_HELLO = 0
+let PS_READY = 1
+let PS_CLOSING = 2
+
+fn job_id_next(srv) {
+    let n = srv["counters"].get(0) + 1
+    srv["counters"].set(0, n)
+    return n
+}
+
+fn job_new(srv, id, kind, tr, h, tag, timeout_ms, max_body) {
+    var j = conn_new(srv, h)
+    j["id"] = id
+    j["kind"] = kind
+    j["tr"] = tr
+    j["tag"] = tag
+    j["max_body"] = max_body
+    j["acc"] = collections.list_builder()
+    j["meta"] = collections.list_builder()
+    j["st"].set(ST_DEADLINE, now_ms() + timeout_ms)
+    return j
+}
+
+fn find_job(srv, h) {
+    let js = srv["jobs"]
+    var i = 0
+    while i < js.len() {
+        let j = js.get(i)
+        if j["h"] == h { return j }
+        i = i + 1
+    }
+    return null
+}
+
+fn find_job_id(srv, id) {
+    let js = srv["jobs"]
+    var i = 0
+    while i < js.len() {
+        let j = js.get(i)
+        if j["id"] == id { return j }
+        i = i + 1
+    }
+    return null
+}
+
+// bytes still queued for sending on all server connections (0 when every answer has gone out)
+fn pending_total(srv) {
+    var n = 0
+    for c in srv["conns"].to_list() { n = n + out_size(c) }
+    return n
+}
+
+fn job_count(srv) {
+    return srv["jobs"].len()
+}
+
+fn job_release(srv, j) {
+    let h = j["h"]
+    if j["tr"] == 0 {
+        close_quiet(h)
+    } else {
+        try { process.close_stdin(h) } catch e { }
+        try { process.kill(h, 9) } catch e { }
+        try { process.close(h) } catch e { }
+        try { process.wait(h) } catch e { }
+    }
+    let rest = collections.list_builder()
+    let js = srv["jobs"]
+    var i = 0
+    while i < js.len() {
+        let o = js.get(i)
+        if o["id"] != j["id"] { rest.push(o) }
+        i = i + 1
+    }
+    js.clear()
+    js.extend(rest.to_list())
+}
+
+fn fetch_done(srv, j, ok, payload) {
+    if ok {
+        var r = payload
+        if j["meta"].len() > 0 { r["tls"] = j["meta"].get(0) }
+        srv["events"].push({"type": "fetch", "id": j["id"], "tag": j["tag"], "ok": true, "result": r})
+    } else {
+        srv["events"].push({"type": "fetch", "id": j["id"], "tag": j["tag"], "ok": false, "error": payload})
+    }
+    job_release(srv, j)
+}
+
+fn build_request(method, host_header, path, headers, body) {
+    var req = method + " " + path + " HTTP/1.1\r\nHost: " + host_header + "\r\nUser-Agent: yumiscript-http/0.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
+    for pair in collections.items(headers) {
+        let name = string.lower(str(pair[0]))
+        if name == "host" or name == "connection" or name == "content-length" or name == "transfer-encoding" { continue }
+        req = req + clean_header(pair[0]) + ": " + clean_header(pair[1]) + "\r\n"
+    }
+    let n = body_length(body)
+    if n > 0 or method == "POST" or method == "PUT" or method == "PATCH" { req = req + "Content-Length: " + str(n) + "\r\n" }
+    req = req + "\r\n"
+    if n == 0 { return encoding.utf8(req) }
+    if body_is_text(body) { return encoding.utf8(req + body) }
+    return encoding.utf8(req) + body
+}
+
+// the status line and header lines of a response head (bytes) -> {"ok": true, "status", "reason", "headers"} or {"ok": false, "message"}
+fn parse_response_bytes(head) {
+    let lines = string.split(codec.text_lossy(head), "\n")
+    let first = strip_cr(lines[0])
+    let parts = string.split(first, " ", 2)
+    if len(parts) < 2 or not string.starts_with(parts[0], "HTTP/1.") or not all_digits(parts[1]) or len(parts[1]) != 3 { return {"ok": false, "message": "bad status line"} }
+    let hp = parse_headers(lines, 1, 1000)
+    if not hp["ok"] { return {"ok": false, "message": hp["message"]} }
+    var reason = ""
+    if len(parts) == 3 { reason = parts[2] }
+    return {"ok": true, "status": int(parts[1]), "reason": reason, "headers": hp["headers"]}
+}
+
+fn fetch_result(j, resp, bytes) {
+    return {"status": resp["status"], "reason": resp["reason"], "headers": resp["headers"], "body": codec.text_lossy(bytes), "body_bytes": bytes}
+}
+
+// advances a fetch job as far as the buffered bytes allow
+fn fetch_advance(srv, j) {
+    let st = j["st"]
+    let b = j["buf"]
+    var again = true
+    while again {
+        again = false
+        let s = st.get(ST_STATE)
+        if s == JS_HELLO {
+            var lf = -1
+            var i = 0
+            while i < b.len() {
+                if b.get(i) == 10 {
+                    lf = i
+                    break
+                }
+                i = i + 1
+            }
+            if lf < 0 {
+                if b.len() > 4096 { fetch_done(srv, j, false, "http: tls helper: greeting too long") }
+                return null
+            }
+            let line = strip_cr(codec.text_lossy(sub_list(b, 0, lf)))
+            consume(j, lf + 1)
+            if not string.starts_with(line, "OK") {
+                fetch_done(srv, j, false, "http: tls helper: " + line)
+                return null
+            }
+            j["meta"].push(line)
+            try {
+                process.write(j["h"], j["pend"].get(0))
+            } catch e {
+                fetch_done(srv, j, false, "http: " + str(e))
+                return null
+            }
+            j["pend"].clear()
+            st.set(ST_STATE, JS_HEAD)
+            again = true
+        } else if s == JS_HEAD {
+            var nl = st.get(ST_NL)
+            var i = st.get(ST_SCAN)
+            var done = false
+            while i < b.len() and not done {
+                let x = b.get(i)
+                i = i + 1
+                if x == 10 {
+                    if nl >= 1 and i > 1 { done = true }
+                    nl = 1
+                } else if x == 13 {
+                    if nl == 1 { nl = 2 }
+                } else {
+                    nl = 0
+                }
+                if not done and i > 65536 {
+                    fetch_done(srv, j, false, "http: bad response: head too large")
+                    return null
+                }
+            }
+            st.set(ST_NL, nl)
+            st.set(ST_SCAN, i)
+            if not done { return null }
+            let rh = parse_response_bytes(sub_list(b, 0, i))
+            if not rh["ok"] {
+                fetch_done(srv, j, false, "http: bad response: " + rh["message"])
+                return null
+            }
+            consume(j, i)
+            st.set(ST_NL, 0)
+            st.set(ST_SCAN, 0)
+            let code = rh["status"]
+            if code >= 100 and code < 200 and code != 101 {
+                again = true
+                continue
+            }
+            let method = j["meta"].get(j["meta"].len() - 1)
+            if method == "HEAD" or code == 204 or code == 304 or (code >= 100 and code < 200) {
+                fetch_done(srv, j, true, fetch_result(j, rh, []))
+                return null
+            }
+            j["pend"].clear()
+            j["pend"].push(rh)
+            st.set(ST_CPOS, 0)
+            let hd = rh["headers"]
+            if collections.contains(hd, "transfer-encoding") and string.lower(hd["transfer-encoding"]) == "chunked" {
+                st.set(ST_CHUNKED, 1)
+            } else if collections.contains(hd, "content-length") {
+                let cl = hd["content-length"]
+                if not all_digits(cl) or len(cl) > 15 {
+                    fetch_done(srv, j, false, "http: bad Content-Length in the response")
+                    return null
+                }
+                if int(cl) > j["max_body"] {
+                    fetch_done(srv, j, false, "http: response body larger than the limit")
+                    return null
+                }
+                st.set(ST_LEN, int(cl))
+            }
+            st.set(ST_STATE, JS_BODY)
+            again = true
+        } else {
+            let rh = j["pend"].get(0)
+            if st.get(ST_CHUNKED) == 1 {
+                let r = chunk_step(srv, j)
+                if r >= 400 {
+                    fetch_done(srv, j, false, "http: bad chunked response")
+                    return null
+                }
+                if r == 1 { fetch_done(srv, j, true, fetch_result(j, rh, j["cout"].to_list())) }
+            } else if st.get(ST_LEN) >= 0 {
+                if b.len() >= st.get(ST_LEN) { fetch_done(srv, j, true, fetch_result(j, rh, take_prefix(b, st.get(ST_LEN)))) }
+            } else if b.len() > j["max_body"] {
+                fetch_done(srv, j, false, "http: response body larger than the limit")
+            }
+        }
+    }
+    return null
+}
+
+fn fetch_eof(srv, j) {
+    let s = j["st"].get(ST_STATE)
+    if s == JS_BODY and j["st"].get(ST_CHUNKED) == 0 and j["st"].get(ST_LEN) < 0 {
+        fetch_done(srv, j, true, fetch_result(j, j["pend"].get(0), j["buf"].to_list()))
+    } else if s == JS_BODY {
+        fetch_done(srv, j, false, "http: connection closed inside the body")
+    } else if s == JS_HELLO {
+        fetch_done(srv, j, false, "http: tls helper ended before its greeting")
+    } else {
+        fetch_done(srv, j, false, "http: connection closed before a response")
+    }
+}
+
+// Starts an HTTP request on the loop; returns the job id.  Errors that are known at once (bad URL) are thrown; connect failures arrive as a failed "fetch" event.
+
+// the TLS helper for an https:// URL or a host name: opts["tls_helper"] (an explicit path always wins), else yhp-tls found like every helper
+// (ecosystem/helpers/helpers.yus: $YUMI_HELPER_DIR, next to the executable and its helpers/, ./helpers), else the error that names the option
+fn tls_helper_path(opts, u) {
+    if collections.contains(opts, "tls_helper") { return opts["tls_helper"] }
+    let found = helpers.find_or_null("yhp-tls")
+    if found != null { return found }
+    throw "http: " + u["scheme"] + " to " + u["host"] + " needs opts[\"tls_helper\"] or an yhp-tls helper next to the program (the native runtime has no TLS and no name resolution)"
+}
+
+fn fetch(srv, method, url, headers, body, opts) {
+    let u = parse_url(url)
+    let timeout = opt(opts, "timeout_ms", 10000)
+    let max_body = opt(opts, "max_body", 8388608)
+    let tag = opt(opts, "tag", null)
+    var host_header = u["host"]
+    if (u["scheme"] == "http" and u["port"] != 80) or (u["scheme"] == "https" and u["port"] != 443) { host_header = u["host"] + ":" + str(u["port"]) }
+    let direct = u["scheme"] == "http"
+    let id = job_id_next(srv)
+    let req = build_request(method, host_header, u["path"], headers, body)
+    if direct {
+        var h = 0
+        try {
+            var target = u["host"]
+            if target != "localhost" and not is_ipv4(target) { target = helpers.resolve_ipv4(target, timeout) }
+            h = net.connect(target, u["port"], timeout)
+        } catch e {
+            srv["events"].push({"type": "fetch", "id": id, "tag": tag, "ok": false, "error": "http: " + str(e)})
+            return id
+        }
+        let j = job_new(srv, id, 0, 0, h, tag, timeout, max_body)
+        j["meta"].push(method)
+        j["st"].set(ST_STATE, JS_HEAD)
+        srv["jobs"].push(j)
+        if not queue_out(srv, j, req) or not flush_out(srv, j) {
+            fetch_done(srv, j, false, "http: send failed")
+        }
+        return id
+    }
+    let tls_path = tls_helper_path(opts, u)
+    var argv = [tls_path, "--timeout", str(int(timeout / 1000) + 1)]
+    if u["scheme"] == "http" { argv = argv + ["--plain"] }
+    if collections.contains(opts, "ca") { argv = argv + ["--ca", opts["ca"]] }
+    argv = argv + [u["host"], str(u["port"])]
+    var p = 0
+    try {
+        p = process.spawn(argv, {"stderr": "inherit"})
+    } catch e {
+        srv["events"].push({"type": "fetch", "id": id, "tag": tag, "ok": false, "error": "http: cannot start the tls helper: " + str(e)})
+        return id
+    }
+    let j = job_new(srv, id, 0, 1, p, tag, timeout, max_body)
+    j["meta"].push(method)
+    j["pend"].push(req)
+    j["st"].set(ST_STATE, JS_HELLO)
+    srv["jobs"].push(j)
+    return id
+}
+
+// ---- pipes: helper processes that answer YHP1-TSV request lines ("ID<TAB>verb<TAB>args..." -> "ID<TAB>cols|row...", then "ID<TAB>ok|err...")
+// pipe_open(srv, argv, opts) -> pipe id (opts: "timeout_ms" for the greeting, default 10000, "tag").  Events:
+//   {"type": "pipe_ready", "pipe": id, "tag", "hello": [fields of the helper's first line]}
+//   {"type": "pipe_reply", "pipe": id, "id": request id, "verb", "tag", "ok": bool, "lines": [field lists of the reply, the last is the ok / err line]}  or "ok": false, "error": text
+//   {"type": "pipe_closed", "pipe": id, "tag", "error": text or ""}
+// The timeout_ms of a request counts from the last answer of the helper: it is the time in which the helper gives no sign, not the length of the queue.
+fn pipe_open(srv, argv, opts) {
+    let timeout = opt(opts, "timeout_ms", 10000)
+    let id = job_id_next(srv)
+    let p = process.spawn(argv, {"stderr": opt(opts, "stderr", "inherit")})
+    let j = job_new(srv, id, 1, 1, p, opt(opts, "tag", null), timeout, 0)
+    j["st"].set(ST_STATE, PS_HELLO)
+    srv["jobs"].push(j)
+    return id
+}
+
+// queues one request line; the reply comes as a pipe_reply event with this request id.  false when the pipe is unknown or closing
+fn pipe_send(srv, pipe, rid, verb, line, tag, timeout_ms) {
+    let j = find_job_id(srv, pipe)
+    if j == null or j["kind"] != 1 or j["st"].get(ST_STATE) == PS_CLOSING { return false }
+    try {
+        process.write(j["h"], line + "\n")
+    } catch e {
+        pipe_finish(srv, j, "write failed: " + str(e))
+        return false
+    }
+    j["pend"].push({"id": rid, "verb": verb, "tag": tag, "deadline": now_ms() + timeout_ms, "timeout": timeout_ms})
+    return true
+}
+
+// is the pipe known and not closing (false after "pipe_closed")
+fn pipe_alive(srv, pipe) {
+    let j = find_job_id(srv, pipe)
+    return j != null and j["kind"] == 1 and j["st"].get(ST_STATE) != PS_CLOSING
+}
+
+fn pipe_pending(srv, pipe) {
+    let j = find_job_id(srv, pipe)
+    if j == null { return 0 }
+    return j["pend"].len()
+}
+
+// ends the helper's input; it exits by itself, "pipe_closed" follows (forced after 2 s)
+fn pipe_close(srv, pipe) {
+    let j = find_job_id(srv, pipe)
+    if j == null { return null }
+    try { process.close_stdin(j["h"]) } catch e { }
+    j["st"].set(ST_STATE, PS_CLOSING)
+    j["st"].set(ST_DEADLINE, now_ms() + 2000)
+    return null
+}
+
+// the helper is gone (or must go): every pending request fails, then "pipe_closed"
+fn pipe_finish(srv, j, error) {
+    let pend = j["pend"].to_list()
+    for r in pend {
+        srv["events"].push({"type": "pipe_reply", "pipe": j["id"], "id": r["id"], "verb": r["verb"], "tag": r["tag"], "ok": false, "error": error, "lines": []})
+    }
+    srv["events"].push({"type": "pipe_closed", "pipe": j["id"], "tag": j["tag"], "error": error})
+    job_release(srv, j)
+}
+
+fn pipe_advance(srv, j) {
+    let st = j["st"]
+    let b = j["buf"]
+    var pos = 0
+    var i = 0
+    while i < b.len() {
+        if b.get(i) == 10 {
+            let line = codec.text_lossy(sub_list(b, pos, i))
+            pos = i + 1
+            let f = string.split(line, "\t")
+            if st.get(ST_STATE) == PS_HELLO {
+                st.set(ST_STATE, PS_READY)
+                srv["events"].push({"type": "pipe_ready", "pipe": j["id"], "tag": j["tag"], "hello": f})
+            } else if len(f) >= 2 {
+                if f[1] == "ok" or f[1] == "err" {
+                    j["acc"].push(f)
+                    var found = -1
+                    var k = 0
+                    while k < j["pend"].len() {
+                        if j["pend"].get(k)["id"] == f[0] {
+                            found = k
+                            break
+                        }
+                        k = k + 1
+                    }
+                    if found >= 0 {
+                        let r = j["pend"].get(found)
+                        let rest = collections.list_builder()
+                        k = 0
+                        while k < j["pend"].len() {
+                            if k != found { rest.push(j["pend"].get(k)) }
+                            k = k + 1
+                        }
+                        j["pend"].clear()
+                        j["pend"].extend(rest.to_list())
+                        st.set(ST_REPLY, now_ms())
+                        srv["events"].push({"type": "pipe_reply", "pipe": j["id"], "id": r["id"], "verb": r["verb"], "tag": r["tag"], "ok": f[1] == "ok", "error": "", "lines": j["acc"].to_list()})
+                    }
+                    j["acc"].clear()
+                } else {
+                    j["acc"].push(f)
+                }
+            }
+        }
+        i = i + 1
+    }
+    if pos > 0 { consume(j, pos) }
+    if b.len() > 16777216 { pipe_finish(srv, j, "helper line too long") }
+    return null
+}
+
+// a readable job handle: read what is there, advance, handle the end of the stream
+fn job_read(srv, j) {
+    var data = []
+    try {
+        if j["tr"] == 0 {
+            data = net.read_some(j["h"], 65536)
+        } else {
+            data = process.read_some(j["h"], 65536)
+        }
+    } catch e {
+        job_fail(srv, j, str(e))
+        return null
+    }
+    if data == null {
+        if j["kind"] == 0 {
+            fetch_eof(srv, j)
+        } else if j["kind"] == 2 {
+            stream_finish(srv, j, "")
+        } else if j["st"].get(ST_STATE) == PS_CLOSING {
+            pipe_finish(srv, j, "")
+        } else {
+            pipe_finish(srv, j, "the helper process ended")
+        }
+        return null
+    }
+    if len(data) == 0 { return null }
+    if j["kind"] == 2 {
+        srv["events"].push({"type": "stream_data", "id": j["id"], "tag": j["tag"], "data": data})
+        return null
+    }
+    j["buf"].extend(data)
+    if j["kind"] == 0 { fetch_advance(srv, j) } else { pipe_advance(srv, j) }
+    return null
+}
+
+// the job is lost (read / write error, timeout): the answer depends on its kind
+fn job_fail(srv, j, why) {
+    if j["kind"] == 0 {
+        fetch_done(srv, j, false, "http: " + why)
+    } else if j["kind"] == 1 {
+        pipe_finish(srv, j, why)
+    } else {
+        stream_finish(srv, j, why)
+    }
+    return null
+}
+
+// ---- streams (kind 2): a plain TCP connection driven by the loop, for protocols implemented by the application (ecosystem/postgres/postgres_async.yus).
+// stream_open(srv, host, port, opts) -> stream id (opts: "timeout_ms" connect + first deadline, default 10000; "tag").  Events:
+//   {"type": "stream_data", "id", "tag", "data": bytes read}      {"type": "stream_closed", "id", "tag", "error": text or "" for an orderly end by the peer}
+// stream_send(srv, id, bytes) queues and sends without blocking (false: unknown stream, or the stream failed: "stream_closed" follows); stream_deadline(srv, id, ms) restarts the
+// stream's deadline (default: none after the first one; the application sets it per request); on expiry the stream closes with error "timed out".  stream_close ends it silently.
+fn stream_open(srv, host, port, opts) {
+    let timeout = opt(opts, "timeout_ms", 10000)
+    let tag = opt(opts, "tag", null)
+    let id = job_id_next(srv)
+    var h = 0
+    try {
+        h = net.connect(host, port, timeout)
+    } catch e {
+        srv["events"].push({"type": "stream_closed", "id": id, "tag": tag, "error": "connect failed: " + str(e)})
+        return id
+    }
+    let j = job_new(srv, id, 2, 0, h, tag, timeout, 0)
+    srv["jobs"].push(j)
+    return id
+}
+
+fn stream_send(srv, id, data) {
+    let j = find_job_id(srv, id)
+    if j == null or j["kind"] != 2 { return false }
+    if not queue_out(srv, j, data) or not flush_out(srv, j) {
+        stream_finish(srv, j, "send failed")
+        return false
+    }
+    return true
+}
+
+fn stream_deadline(srv, id, ms) {
+    let j = find_job_id(srv, id)
+    if j == null or j["kind"] != 2 { return false }
+    if ms <= 0 {
+        j["st"].set(ST_DEADLINE, 9223372036854775807)
+    } else {
+        j["st"].set(ST_DEADLINE, now_ms() + ms)
+    }
+    return true
+}
+
+fn stream_alive(srv, id) {
+    let j = find_job_id(srv, id)
+    return j != null and j["kind"] == 2
+}
+
+fn stream_close(srv, id) {
+    let j = find_job_id(srv, id)
+    if j != null and j["kind"] == 2 { job_release(srv, j) }
+    return null
+}
+
+fn stream_finish(srv, j, error) {
+    srv["events"].push({"type": "stream_closed", "id": j["id"], "tag": j["tag"], "error": error})
+    job_release(srv, j)
+    return null
+}
+
+fn job_deadline(j) {
+    var d = j["st"].get(ST_DEADLINE)
+    if j["kind"] == 1 and j["st"].get(ST_STATE) == PS_READY {
+        d = 9223372036854775807
+    }
+    if j["kind"] == 1 {
+        var k = 0
+        while k < j["pend"].len() {
+            // a helper answers one request after the other: while answers come, those behind wait in the queue and nothing is wrong
+            let r = j["pend"].get(k)
+            var pd = r["deadline"]
+            if j["st"].get(ST_REPLY) + r["timeout"] > pd { pd = j["st"].get(ST_REPLY) + r["timeout"] }
+            if pd < d { d = pd }
+            k = k + 1
+        }
+    }
+    return d
+}
+
+fn expire_jobs(srv, now) {
+    for j in srv["jobs"].to_list() {
+        if now > job_deadline(j) {
+            job_fail(srv, j, "timed out")
+        } else if pending_out(j) and now > j["st"].get(ST_WDL) {
+            job_fail(srv, j, "send timed out")
+        }
+    }
+}
+
+// JSON request body: {"ok": true, "value": v} or {"ok": false}
+fn parse_json_body(req) {
+    try {
+        return {"ok": true, "value": json.parse(body_text(req))}
+    } catch e {
+        return {"ok": false, "value": null}
+    }
+}
+
+// ---------------------------------------------------------------- client
+// "http://host:port/path?query" -> {"scheme", "host", "port", "path"}; throws
+fn parse_url(url) {
+    var scheme = ""
+    var rest = ""
+    if string.starts_with(url, "http://") {
+        scheme = "http"
+        rest = string.slice(url, 7, len(url))
+    } else if string.starts_with(url, "https://") {
+        scheme = "https"
+        rest = string.slice(url, 8, len(url))
+    } else {
+        throw "http: unsupported URL (only http:// and https://): " + url
+    }
+    var hostport = rest
+    var path = "/"
+    let at = string.split(rest, "/", 1)
+    hostport = at[0]
+    if len(at) == 2 { path = "/" + at[1] }
+    // "http://h?x" has no slash: the query belongs to the path
+    let qa = string.split(hostport, "?", 1)
+    if len(qa) == 2 {
+        hostport = qa[0]
+        path = "/?" + qa[1]
+    }
+    if hostport == "" or has_char(hostport, "@") { throw "http: bad URL host: " + url }
+    var host = hostport
+    var port = 80
+    if scheme == "https" { port = 443 }
+    let hp = string.split(hostport, ":", 1)
+    if len(hp) == 2 {
+        host = hp[0]
+        if not all_digits(hp[1]) or len(hp[1]) > 5 { throw "http: bad URL port: " + url }
+        port = int(hp[1])
+    }
+    return {"scheme": scheme, "host": host, "port": port, "path": path}
+}
+
+fn is_ipv4(s) {
+    let parts = string.split(s, ".")
+    if len(parts) != 4 { return false }
+    for p in parts {
+        if not all_digits(p) or len(p) > 3 { return false }
+    }
+    return true
+}
+
+// the status line and the headers of a response: {"status", "reason", "headers", "rest"} or throws
+fn read_response_head(t, pre) {
+    let hd = read_head(t, 65536, 16384, pre)
+    if not hd["ok"] {
+        if hd["status"] == 0 { throw "http: connection closed before a response (" + hd["message"] + ")" }
+        throw "http: bad response: " + hd["message"]
+    }
+    let lines = string.split(codec.text_lossy(hd["head"]), "\n")
+    let first = strip_cr(lines[0])
+    let parts = string.split(first, " ", 2)
+    if len(parts) < 2 or not string.starts_with(parts[0], "HTTP/1.") or not all_digits(parts[1]) or len(parts[1]) != 3 { throw "http: bad status line" }
+    let hp = parse_headers(lines, 1, 1000)
+    if not hp["ok"] { throw "http: bad response: " + hp["message"] }
+    var reason = ""
+    if len(parts) == 3 { reason = parts[2] }
+    return {"status": int(parts[1]), "reason": reason, "headers": hp["headers"], "rest": hd["rest"]}
+}
+
+// one exchange over an open transport t; returns {"status", "reason", "headers", "body", "body_bytes"}
+fn exchange(t, method, host_header, path, headers, body, max_body) {
+    var req = method + " " + path + " HTTP/1.1\r\nHost: " + host_header + "\r\nUser-Agent: yumiscript-http/0.1\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
+    for pair in collections.items(headers) {
+        let name = string.lower(str(pair[0]))
+        if name == "host" or name == "connection" or name == "content-length" or name == "transfer-encoding" { continue }
+        req = req + clean_header(pair[0]) + ": " + clean_header(pair[1]) + "\r\n"
+    }
+    let n = body_length(body)
+    if n > 0 or method == "POST" or method == "PUT" or method == "PATCH" { req = req + "Content-Length: " + str(n) + "\r\n" }
+    req = req + "\r\n"
+    if n == 0 {
+        push_out(t, req)
+    } else if body_is_text(body) {
+        push_out(t, req + body)
+    } else {
+        push_out(t, encoding.utf8(req) + body)
+    }
+    if collections.contains(t, "w") {
+        // opts["interrupt"]: a std.signal handle; while the answer has not begun, a signal on it ends the request ("http: interrupted by a signal", the signal stays
+        // pending for the caller to read); the request's own timeout still applies to the read that follows
+        let deadline = now_ms() + t["wt"]
+        var waiting = true
+        while waiting {
+            let ready = net.poll([t["h"], t["w"]], 1000)
+            for r in ready {
+                if r == t["w"] { throw "http: interrupted by a signal" }
+                if r == t["h"] { waiting = false }
+            }
+            if waiting and now_ms() > deadline { throw "http: no data within the time-out" }
+        }
+    }
+    var rh = read_response_head(t, [])
+    while rh["status"] >= 100 and rh["status"] < 200 and rh["status"] != 101 {
+        // interim response (100 Continue): the real one follows; bytes already read belong to it
+        rh = read_response_head(t, rh["rest"])
+    }
+    let headers_in = rh["headers"]
+    var bytes = []
+    let st = rh["status"]
+    if method == "HEAD" or st == 204 or st == 304 or (st >= 100 and st < 200) {
+        bytes = []
+    } else if collections.contains(headers_in, "transfer-encoding") and string.lower(headers_in["transfer-encoding"]) == "chunked" {
+        let ch = read_chunked(t, rh["rest"], max_body)
+        if not ch["ok"] { throw "http: bad chunked response: " + ch["message"] }
+        bytes = ch["body"]
+    } else if collections.contains(headers_in, "content-length") {
+        let cl = headers_in["content-length"]
+        if not all_digits(cl) or len(cl) > 15 { throw "http: bad Content-Length in the response" }
+        let want = int(cl)
+        if want > max_body { throw "http: response body larger than the limit" }
+        bytes = read_fixed(t, rh["rest"], want)
+    } else {
+        let all = read_to_end(t, rh["rest"], max_body)
+        if all == null { throw "http: response body larger than the limit" }
+        bytes = all
+    }
+    return {"status": st, "reason": rh["reason"], "headers": headers_in, "body": codec.text_lossy(bytes), "body_bytes": bytes}
+}
+
+// opts: "timeout_ms" (default 10000), "max_body" (default 8 MiB), "interrupt" (a std.signal handle: a signal before the answer begins ends the request), "tls_helper" (path of yhp-tls, needed for https and for host names; default: the helper found next to the program, see ../helpers/helpers.yus), "ca" (PEM file for the helper)
+fn request(method, url, headers, body, opts) {
+    let u = parse_url(url)
+    let timeout = opt(opts, "timeout_ms", 10000)
+    let max_body = opt(opts, "max_body", 8388608)
+    var host_header = u["host"]
+    if (u["scheme"] == "http" and u["port"] != 80) or (u["scheme"] == "https" and u["port"] != 443) { host_header = u["host"] + ":" + str(u["port"]) }
+    let direct = u["scheme"] == "http"
+    if direct {
+        var target = u["host"]
+        if target != "localhost" and not is_ipv4(target) { target = helpers.resolve_ipv4(target, timeout) }
+        let c = net.connect(target, u["port"], timeout)
+        var result = null
+        try {
+            net.set_timeout(c, timeout)
+            var tr = {"k": 0, "h": c}
+            if collections.contains(opts, "interrupt") and opts["interrupt"] != null {
+                tr["w"] = opts["interrupt"]
+                tr["wt"] = timeout
+            }
+            result = exchange(tr, method, host_header, u["path"], headers, body, max_body)
+        } catch e {
+            close_quiet(c)
+            throw e
+        }
+        close_quiet(c)
+        return result
+    }
+    let tls_path = tls_helper_path(opts, u)
+    var argv = [tls_path, "--timeout", str(int(timeout / 1000) + 1)]
+    if u["scheme"] == "http" { argv = argv + ["--plain"] }
+    if collections.contains(opts, "ca") { argv = argv + ["--ca", opts["ca"]] }
+    argv = argv + [u["host"], str(u["port"])]
+    let p = process.spawn(argv, {"stderr": "inherit"})
+    let hello = process.read_line(p)
+    if hello == null or not string.starts_with(hello, "OK") {
+        process.close(p)
+        process.wait(p)
+        throw "http: tls helper: " + str(hello)
+    }
+    var result = null
+    try {
+        var tr = {"k": 1, "h": p, "ms": timeout}
+        if collections.contains(opts, "interrupt") and opts["interrupt"] != null {
+            tr["w"] = opts["interrupt"]
+            tr["wt"] = timeout
+        }
+        result = exchange(tr, method, host_header, u["path"], headers, body, max_body)
+    } catch e {
+        process.kill(p, 9)
+        process.close(p)
+        process.wait(p)
+        throw e
+    }
+    process.close_stdin(p)
+    process.close(p)
+    process.wait(p)
+    result["tls"] = hello
+    return result
+}
+
+fn get(url, opts) {
+    return request("GET", url, {}, "", opts)
+}
+
+fn post(url, content_type, body, opts) {
+    return request("POST", url, {"Content-Type": content_type}, body, opts)
+}

@@ -1,0 +1,155 @@
+// ecosystem/session/kdf: password hashing OFF the poll loop.  PBKDF2-HMAC-SHA256 at the OWASP count (600000) takes about 0.9 s of one core, a handler that computes it inline stalls every
+// other client for that long.  Here the work goes to WORKER PROCESSES (short YHP1-TSV pipe helpers, ecosystem/http pipes), the loop only writes a line and later reads the answer.
+//
+// The worker is the application's own ELF started again: argv ["/proc/self/exe", "--kdf-worker"] (Linux: the child's image is the parent's executable), so there is nothing else to deploy.
+// The program must start with   if kdf.is_worker() { kdf.worker_main() }   BEFORE any other work (it never returns in the worker).  A tiny stand-alone worker ELF works as well:
+// pass its argv as `argv` to pool_new.
+//
+//   worker side:  kdf.is_worker() -> bool (the first command-line argument is "--kdf-worker")      kdf.worker_main()
+//                 protocol (tab separated lines): hello "yhp-kdf<TAB>1"; request "ID<TAB>kdf<TAB>ITERATIONS<TAB>SALT_HEX<TAB>PASSWORD_UTF8_HEX"; answer "ID<TAB>ok<TAB>HASH_HEX" or "ID<TAB>err<TAB>reason".
+//                 The password goes through the pipe, never through argv (argv is visible in ps).
+//   loop side:    let pool = kdf.pool_new(srv, kdf.worker_argv(), 2)          // workers are (re)started lazily; 2 = parallel derivations (the machine has 2 cores)
+//                 let id = kdf.derive(srv, pool, password, salt_hex, iterations, tag)    // the answer arrives as a pipe_reply event with ev["verb"] == "kdf" and ev["tag"] == tag
+//                 let id = kdf.check(srv, pool, password, record, tag)       // same for an existing record; null when the record is malformed (the caller answers "invalid" itself)
+//                 kdf.is_kdf_event(ev) -> true for the kdf pipe_reply / pipe_ready / pipe_closed events (the application loop routes them here and not to its other pipes)
+//                 kdf.result(ev) -> {"ok": bool, "hash_hex", "error"}        kdf.matches(ev, hash_hex) -> true when the derivation succeeded and equals hash_hex (constant-time)
+// A worker that dies fails the requests queued on it (pipe_reply ok=false); the next derive starts a new one.
+import std.cli as cli
+import std.collections as collections
+import std.crypto as nc
+import std.encoding as encoding
+import std.io as io
+import std.string as string
+import "../codec.yus" as codec
+import "../http/http.yus" as http
+import "session.yus" as session
+
+let WORKER_FLAG = "--kdf-worker"
+let MAX_ITERATIONS = 100000000
+
+fn is_worker() {
+    let a = cli.args()
+    return len(a) >= 1 and a[0] == WORKER_FLAG
+}
+
+fn worker_argv() {
+    return ["/proc/self/exe", WORKER_FLAG]
+}
+
+fn is_dec(s) {
+    if len(s) < 1 or len(s) > 9 { return false }
+    return http.all_digits(s)
+}
+
+fn worker_answer(line) {
+    let f = string.split(line, "\t")
+    if len(f) < 2 { return null }
+    let id = f[0]
+    if f[1] != "kdf" or len(f) != 5 { return id + "\terr\tbad request" }
+    if not is_dec(f[2]) { return id + "\terr\tbad iterations" }
+    let n = int(f[2])
+    if n < 1 or n > MAX_ITERATIONS { return id + "\terr\titerations out of range" }
+    let salt = codec.from_hex(f[3])
+    let pw = codec.from_hex(f[4])
+    if salt == null or pw == null or len(salt) < 8 or len(salt) > 1024 { return id + "\terr\tbad salt or password" }
+    return id + "\tok\t" + nc.pbkdf2_hmac_sha256(pw, salt, n)
+}
+
+fn worker_main() {
+    io.write("yhp-kdf\t1\n")
+    var line = io.read_line()
+    while line != null {
+        var out = null
+        try {
+            out = worker_answer(line)
+        } catch e {
+            out = null
+        }
+        if out != null { io.write(out + "\n") }
+        line = io.read_line()
+    }
+    return null
+}
+
+// ---------------------------------------------------------------- loop side
+fn pool_new(srv, argv, size) {
+    if size < 1 or size > 16 { throw "kdf: pool size must be 1..16" }
+    let counter = collections.list_builder()
+    counter.push(0)
+    return {"argv": argv, "size": size, "ids": collections.list_builder(), "counter": counter}
+}
+
+fn live_ids(srv, pool) {
+    let keep = collections.list_builder()
+    for id in pool["ids"].to_list() {
+        if http.pipe_alive(srv, id) { keep.push(id) }
+    }
+    while keep.len() < pool["size"] {
+        keep.push(http.pipe_open(srv, pool["argv"], {"tag": "kdf", "timeout_ms": 20000}))
+    }
+    pool["ids"].clear()
+    pool["ids"].extend(keep.to_list())
+    return keep.to_list()
+}
+
+// the live worker with the fewest queued requests
+fn pick(srv, pool) {
+    var best = -1
+    var best_n = 1000000000
+    for id in live_ids(srv, pool) {
+        let n = http.pipe_pending(srv, id)
+        if n < best_n {
+            best = id
+            best_n = n
+        }
+    }
+    return best
+}
+
+fn derive(srv, pool, password, salt_hex, iterations, tag) {
+    if iterations < 1 or iterations > MAX_ITERATIONS { throw "kdf: iterations must be in 1..100000000" }
+    let n = pool["counter"].get(0) + 1
+    pool["counter"].set(0, n)
+    let rid = "d" + str(n)
+    let line = rid + "\tkdf\t" + str(iterations) + "\t" + salt_hex + "\t" + codec.hex(encoding.utf8(password))
+    let sent = http.pipe_send(srv, pick(srv, pool), rid, "kdf", line, tag, 120000)
+    if not sent {
+        // the chosen worker died between pick and send: one retry on a fresh one
+        if not http.pipe_send(srv, pick(srv, pool), rid, "kdf", line, tag, 120000) { throw "kdf: cannot reach a worker" }
+    }
+    return rid
+}
+
+fn check(srv, pool, password, record, tag) {
+    let r = session.record_params(record)
+    if r == null { return null }
+    return derive(srv, pool, password, r["salt_hex"], r["iterations"], tag)
+}
+
+fn is_kdf_event(ev) {
+    let t = ev["type"]
+    if t == "pipe_reply" { return ev["verb"] == "kdf" }
+    if t == "pipe_ready" or t == "pipe_closed" { return ev["tag"] == "kdf" }
+    return false
+}
+
+fn result(ev) {
+    if not ev["ok"] {
+        var why = "kdf worker failed"
+        if collections.contains(ev, "error") and ev["error"] != "" { why = ev["error"] }
+        if len(ev["lines"]) > 0 {
+            let last = ev["lines"][len(ev["lines"]) - 1]
+            if len(last) >= 3 { why = last[2] }
+        }
+        return {"ok": false, "hash_hex": "", "error": why}
+    }
+    let last = ev["lines"][len(ev["lines"]) - 1]
+    if len(last) < 3 or len(last[2]) != 64 { return {"ok": false, "hash_hex": "", "error": "bad worker answer"} }
+    return {"ok": true, "hash_hex": last[2], "error": ""}
+}
+
+fn matches(ev, hash_hex) {
+    let r = result(ev)
+    if not r["ok"] { return false }
+    return nc.equal(r["hash_hex"], hash_hex)
+}

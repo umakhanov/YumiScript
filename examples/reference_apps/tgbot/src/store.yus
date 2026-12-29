@@ -1,0 +1,112 @@
+// store: the bot's own tables (users, notes, seen webhook updates) in SQLite through std.database.
+import std.database as database
+import std.time as time
+
+var handle = null
+
+fn open(path) {
+    handle = database.open(path)
+    // the bot's own data; id is the Telegram user id.  (The Telegram library keeps its state, dialogue steps, offset and the list of handled updates in its telegram_* tables of the same file.)
+    database.model(handle, "users", {"first_name": "text =", "name": "text =", "lang": "text = en", "created": "int"})
+    database.model(handle, "notes", {"user_id": "int -> users", "text": "text", "created": "int"}, index = [["user_id", "id"]])
+    // updates that already arrived through the webhook (Telegram sends an update again when it did not get a 200 in time)
+    database.model(handle, "seen_updates", {"update_id": "int", "at": "int"}, key = "update_id")
+    return null
+}
+
+fn close() {
+    if handle != null {
+        database.close(handle)
+        handle = null
+    }
+    return null
+}
+
+fn now() {
+    return int(time.unix())
+}
+
+// registers a user on first sight (language from Telegram's language_code), refreshes the first name; returns the user row
+fn touch_user(id, first_name, language_code) {
+    var lang = "en"
+    if language_code == "ru" { lang = "ru" }
+    let name = clip(first_name, 64)
+    database.execute(handle, "INSERT INTO users (id, first_name, lang, created) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET first_name = excluded.first_name", [id, name, lang, now()])
+    return user(id)
+}
+
+fn clip(value, limit) {
+    var t = ""
+    if value != null { t = str(value) }
+    if len(t) > limit { return t[:limit] }
+    return t
+}
+
+fn user(id) {
+    let rows = database.query(handle, "SELECT id, first_name, name, lang FROM users WHERE id = ?", [id])
+    if len(rows) == 0 { return null }
+    return rows[0]
+}
+
+fn lang_of(id) {
+    let u = user(id)
+    if u == null { return "en" }
+    return u["lang"]
+}
+
+fn set_lang(id, lang) {
+    database.execute(handle, "UPDATE users SET lang = ? WHERE id = ?", [lang, id])
+    return null
+}
+
+fn set_name(id, name) {
+    database.execute(handle, "UPDATE users SET name = ? WHERE id = ?", [name, id])
+    return null
+}
+
+fn note_count(id) {
+    return database.query(handle, "SELECT COUNT(*) AS n FROM notes WHERE user_id = ?", [id])[0]["n"]
+}
+
+// the new note's id, or 0 when the user already has `limit` notes
+fn add_note(id, text, limit) {
+    if note_count(id) >= limit { return 0 }
+    return database.insert(handle, "notes", {"user_id": id, "text": text, "created": now()})
+}
+
+// one page of the user's notes, newest first; {"rows": [...], "total": n, "pages": p, "page": the page really shown}
+fn notes_page(id, page, size) {
+    let total = note_count(id)
+    var pages = int((total + size - 1) / size)
+    if pages < 1 { pages = 1 }
+    var shown = page
+    if shown > pages { shown = pages }
+    if shown < 1 { shown = 1 }
+    let rows = database.query(handle, "SELECT id, text FROM notes WHERE user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?", [id, size, (shown - 1) * size])
+    return {"rows": rows, "total": total, "pages": pages, "page": shown}
+}
+
+// deletes a note of this user; false when there is no such note (or it belongs to somebody else)
+fn delete_note(user_id, note_id) {
+    let gone = database.execute(handle, "DELETE FROM notes WHERE id = ? AND user_id = ?", [note_id, user_id])
+    return gone > 0
+}
+
+fn totals() {
+    let u = database.query(handle, "SELECT COUNT(*) AS n FROM users", [])[0]["n"]
+    let n = database.query(handle, "SELECT COUNT(*) AS n FROM notes", [])[0]["n"]
+    return {"users": u, "notes": n}
+}
+
+// true the first time an update id is seen, false for a repeat (the webhook of a Telegram that did not get its answer in time); old ids are dropped
+var last_prune = 0
+
+fn first_time(update_id) {
+    let t = now()
+    if t - last_prune > 3600 {
+        last_prune = t
+        database.execute(handle, "DELETE FROM seen_updates WHERE at < ?", [t - 86400])
+    }
+    let added = database.execute(handle, "INSERT OR IGNORE INTO seen_updates (update_id, at) VALUES (?, ?)", [update_id, t])
+    return added > 0
+}

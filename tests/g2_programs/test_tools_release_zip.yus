@@ -1,0 +1,117 @@
+// Direct YumiScript port of ReleaseTests.test_zip_of_awkward_files_is_valid of tests/test_build_tools_yumiscript.py (G.3): `release zip --store` (selfhost/build/release.yus built by
+// the seed) on a tree of awkward files (empty, every byte value, a non-ASCII name, an ELF-looking seed, a file over 8 MiB, 64 KiB of one byte).  Python reads the ZIP back
+// with zipfile (testzip, namelist, read, CRC, the UTF-8 flag); here: `release zipcheck --names` (every member inflated, CRC-32 and size checked, the names compared with
+// the inventory), the central directory parsed by this test itself (names in order, CRC-32 of every member, general purpose flag 0x800 of the non-ASCII name), and the
+// bytes of every member extracted by `release unzip` compared with the files.  The inventory of that tree and the CRC-32 of every file were computed ONCE by Python
+// (python_inventory() of the test, zlib.crc32): INVENTORY and CRC below.
+// Run: testrun --yus tests/g2_programs/test_tools_release_zip.yus
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.string as string
+import std.system as system
+
+let SYS = {"PATH": "/usr/bin:/bin"}
+let INVENTORY = ["LICENSE", "README.md", "bootstrap/yumic-seed", "docs/a.md", "docs/äö-日.md", "scripts/big.py"]
+let CRC = {"LICENSE": 750016666, "README.md": 0, "bootstrap/yumic-seed": 1863866983, "docs/a.md": 3147626774, "docs/äö-日.md": 2302995666, "scripts/big.py": 1191786861}
+
+fn repeated(unit, n) {
+    var s = unit
+    while len(s) < n { s = s + s }
+    return string.slice(s, 0, n)
+}
+
+fn range_bytes(times) {
+    let b = collections.list_builder()
+    for t in range(times) {
+        for i in range(256) { b.push(i) }
+    }
+    return b.to_list()
+}
+
+fn u16(b, o) { return b[o] + b[o + 1] * 256 }
+fn u32(b, o) { return u16(b, o) + u16(b, o + 2) * 65536 }
+
+// [name, crc32, flags] of every central directory entry, in order (end of central directory record read from the last 64 KiB)
+fn central_directory(path) {
+    let size = files.size(path)
+    var start = size - 65536
+    if start < 0 { start = 0 }
+    let tail = files.read_chunk(path, start, size - start)
+    var e = len(tail) - 22
+    while e >= 0 and not (tail[e] == 80 and tail[e + 1] == 75 and tail[e + 2] == 5 and tail[e + 3] == 6) { e = e - 1 }
+    mt.assert_true(e >= 0, "no end of central directory record")
+    let count = u16(tail, e + 10)
+    let cd_size = u32(tail, e + 12)
+    let cd_offset = u32(tail, e + 16)
+    let cd = files.read_chunk(path, cd_offset, cd_size)
+    var out = []
+    var o = 0
+    for i in range(count) {
+        mt.assert_equal(u32(cd, o), 33639248, "central directory signature")
+        let flags = u16(cd, o + 8)
+        let crc = u32(cd, o + 16)
+        let n = u16(cd, o + 28)
+        let extra = u16(cd, o + 30)
+        let comment = u16(cd, o + 32)
+        var name = []
+        for k in range(n) { name = name + [cd[o + 46 + k]] }
+        out = out + [[encoding.text(name), crc, flags]]
+        o = o + 46 + n + extra + comment
+    }
+    return out
+}
+
+fn test_zip_of_awkward_files_is_valid() {
+    let base = tl.fresh("zip-")
+    let tree = base + "/tree"
+    files.mkdir_p(tree + "/docs")
+    files.mkdir_p(tree + "/bootstrap")
+    files.mkdir_p(tree + "/scripts")
+    files.write_bytes(tree + "/README.md", [])
+    files.write_bytes(tree + "/docs/a.md", range_bytes(300))
+    files.write_text(tree + "/docs/äö-日.md", "café\n")
+    files.write_bytes(tree + "/bootstrap/yumic-seed", [127, 69, 76, 70] + range_bytes(1))
+    files.write_text(tree + "/scripts/big.py", repeated("0123456789abcdef", 9 * 1024 * 1024 + 7))
+    files.write_text(tree + "/LICENSE", repeated("x", 65536))
+    mt.assert_equal(files.size(tree + "/scripts/big.py"), 9437191)
+    let out = base + "/awkward.zip"
+    let release = tl.tool("release")
+    let done = procs.run([release, "zip", "--store", "-o", out, "--root", tree], {"env": SYS, "timeout_ms": 600000})
+    mt.assert_equal(done["code"], 0, done["out"] + done["err"])
+    // the reader of the product: every member inflated and checked, the names against the inventory
+    var members = []
+    for n in INVENTORY { members = members + ["yumiscript/" + n] }
+    files.write_text(base + "/names", string.join("\n", members) + "\n")
+    let check = procs.run([release, "zipcheck", out, "--names", base + "/names"], {"env": SYS, "timeout_ms": 600000})
+    mt.assert_equal(check["code"], 0, check["out"] + check["err"])
+    mt.assert_in(" 0 problems", check["out"])
+    // the central directory read here
+    let entries = central_directory(out)
+    var names = []
+    for e in entries { names = names + [e[0]] }
+    mt.assert_equal(names, members)
+    for e in entries {
+        let n = string.slice(e[0], len("yumiscript/"), len(e[0]))
+        mt.assert_equal(e[1], CRC[n], n)
+        if n == "docs/äö-日.md" { mt.assert_true(int(e[2] / 2048) % 2 == 1, "the UTF-8 flag of " + n) }
+    }
+    // the bytes of every member
+    let x = base + "/x"
+    let un = procs.run([release, "unzip", out, x], {"env": SYS, "timeout_ms": 600000})
+    mt.assert_equal(un["code"], 0, un["out"] + un["err"])
+    for n in INVENTORY {
+        mt.assert_equal(files.size(x + "/yumiscript/" + n), files.size(tree + "/" + n), n)
+        mt.assert_equal(crypto.sha256_file(x + "/yumiscript/" + n), crypto.sha256_file(tree + "/" + n), n)
+    }
+    // the fake seed of this tree starts with the ELF magic and is not a program: it must not stay in the file system for the scan of the independence run
+    procs.rmtree(base)
+}
+
+mt.test("test_zip_of_awkward_files_is_valid", test_zip_of_awkward_files_is_valid)
+system.exit(mt.run())

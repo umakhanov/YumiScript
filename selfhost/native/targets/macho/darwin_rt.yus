@@ -1,0 +1,1361 @@
+// The operating-system layer of the macOS arm64 target (stage I, `--target=aarch64-macos`), emitted by ../aarch64/codegen_a64.yus.
+//
+// The YumiScript runtime (rt/*.yus) talks to the system in ONE way: `sys(N, ...)` with Linux x86-64 numbers, flags and structures, result or -errno in x0.
+// This file emits, for every number a program really uses, a subroutine that does the same work on macOS.  Two ways to reach the system:
+//   "libsystem" (default)  the functions of /usr/lib/libSystem.B.dylib, bound by dyld through the __got section: the interface Apple supports;
+//   "raw"                  BSD system calls (`svc #0x80`, number in x16, carry flag = error): no imports.  Not an interface Apple promises; kept as the
+//                          diagnostic variant of the Mac kit.  A few calls have no raw form here and answer -ENOSYS (getcwd, signalfd4, sigaction with a handler).
+// What is translated: errno values, open / mmap / fcntl / message flags, `struct stat`, directory entries, sockaddr (length byte), socket options, signal
+// numbers and masks, wait status, resource numbers, clock ids.  What does not exist on macOS is built from what does: pipe2, accept4, getrandom, signalfd4
+// (handlers that write into a pipe), send without SIGPIPE.
+// Apple's arm64 ABI details that matter here: variadic arguments (open's mode, fcntl's argument) are passed ON THE STACK; x18 is never touched; a
+// function that returns `int` leaves the upper half of x0 undefined (sign-extended here); sp is 16-byte aligned at every call.
+//
+// Convention of the emitted subroutines: entered with `bl`, arguments x0..x5, result x0, everything a C function may clobber is clobbered.
+import "../aarch64/a64.yus" as a
+import "darwin_tables.yus" as t
+import std.collections as collections
+
+let IP0 = 16
+let FP = 29
+let LR = 30
+let SVC_DARWIN = 128
+// C function -> BSD system call number (mode "raw")
+let RAW = {"_read": 3, "_write": 4, "_open": 5, "_close": 6, "_wait4": 7, "_unlink": 10, "_chdir": 12, "_chmod": 15, "_getpid": 20, "_recvfrom": 29, "_accept": 30, "_getpeername": 31, "_getsockname": 32, "_kill": 37, "_getppid": 39, "_sigaction": 46, "_sigprocmask": 48, "_readlink": 58, "_execve": 59, "_munmap": 73, "_mprotect": 74, "_setitimer": 83, "_dup2": 90, "_fcntl": 92, "_socket": 97, "_connect": 98, "_bind": 104, "_setsockopt": 105, "_listen": 106, "_getsockopt": 118, "_rename": 128, "_sendto": 133, "_shutdown": 134, "_mkdir": 136, "_rmdir": 137, "_setsid": 147, "_getpgid": 151, "_pread": 153, "_getrlimit": 194, "_setrlimit": 195, "_mmap": 197, "_poll": 230, "_stat": 338, "_lstat": 340, "_getentropy": 500, "__exit": 1}
+// calls that only change their name: Linux x86-64 number -> [C function, "int" | "long" result]
+let DIRECT = {3: ["_close", "int"], 7: ["_poll", "int"], 10: ["_mprotect", "int"], 17: ["_pread", "long"], 33: ["_dup2", "int"], 38: ["_setitimer", "int"], 39: ["_getpid", "int"], 48: ["_shutdown", "int"], 50: ["_listen", "int"], 59: ["_execve", "int"], 80: ["_chdir", "int"], 82: ["_rename", "int"], 83: ["_mkdir", "int"], 84: ["_rmdir", "int"], 87: ["_unlink", "int"], 89: ["_readlink", "long"], 90: ["_chmod", "int"], 110: ["_getppid", "int"], 112: ["_setsid", "int"], 121: ["_getpgid", "int"]}
+// calls with a subroutine of their own below
+let SHIMS = {0: "read", 1: "write", 2: "open", 4: "stat", 6: "lstat", 9: "mmap", 11: "munmap", 13: "sigaction", 14: "sigmask", 35: "nanosleep", 41: "socket", 42: "connect", 44: "sendto", 45: "recvfrom", 49: "bind", 51: "getsockname", 52: "getpeername", 54: "setsockopt", 55: "getsockopt", 57: "fork", 60: "exit", 61: "wait4", 62: "kill", 72: "fcntl", 79: "getcwd", 97: "getrlimit", 157: "prctl", 160: "setrlimit", 204: "cores", 217: "getdents", 228: "clock", 231: "exit", 288: "accept4", 289: "signalfd", 293: "pipe2", 318: "getrandom", 319: "missing"}
+// open(2): [Linux x86-64 bit, Darwin bit] (access modes 0..2 are equal; other Linux bits have no meaning here and are dropped).  O_DIRECTORY and O_NOFOLLOW are
+// the x86-64 values the runtime uses (AArch64 Linux has other ones)
+let OPEN_FLAGS = [[64, 512], [128, 2048], [512, 1024], [1024, 8], [2048, 4], [524288, 16777216], [65536, 1048576], [131072, 256], [256, 131072]]
+// signal numbers: SIG_TO[linux] = darwin, SIG_FROM[darwin] = linux (numbers without a counterpart keep their value)
+let SIG_TO = [0, 1, 2, 3, 4, 5, 6, 10, 8, 9, 30, 11, 31, 13, 14, 15, 16, 20, 19, 17, 18, 21, 22, 16, 24, 25, 26, 27, 28, 23, 30, 12]
+let SIG_FROM = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 7, 11, 31, 13, 14, 15, 23, 19, 20, 18, 17, 21, 22, 29, 24, 25, 26, 27, 28, 29, 10, 12]
+// SOL_SOCKET options: [Linux, Darwin]
+let SO_OPTIONS = [[2, 4], [3, 4104], [4, 4103], [6, 32], [7, 4097], [8, 4098], [9, 8], [13, 4224], [15, 512], [20, 4102], [21, 4101]]
+let ENOSYS = 38
+let EINVAL = 22
+// words of the bss segment that this layer owns (from bss_at): 0 open directory descriptor + 1, 1 its DIR *, 2..33 write end + 1 of the pipe of each Linux signal
+let BSS_BYTES = 288
+
+var mode = "libsystem"
+var imports = []                    // C functions used, in __got order: entry i is at bss start - 8 * (i + 1)
+var import_at = {}
+var labels = {}                     // subroutine name -> label (created on first use)
+var order = []                      // the subroutines in the order of their first use
+var ro_at = 0                       // offset of constants() in the read-only segment
+var bss_at = 0
+var frame_size = 0
+
+fn begin(access, constants_at) {
+    if access != "libsystem" and access != "raw" { throw "native: internal error: darwin layer: unknown access " + access }
+    mode = access
+    imports = []
+    import_at = {}
+    labels = {}
+    order = []
+    ro_at = constants_at
+    bss_at = 0
+}
+
+fn set_bss_at(offset) { bss_at = offset }
+
+// the constants of this layer: errno table, signal tables, "." for the directory shims
+fn constants() { return t.ERRNO_TABLE + SIG_TO + SIG_FROM }
+fn sig_to_at() { return ro_at + len(t.ERRNO_TABLE) }
+fn sig_from_at() { return ro_at + len(t.ERRNO_TABLE) + 32 }
+
+fn sub(name) {
+    if not collections.contains(labels, name) {
+        labels[name] = a.new_label()
+        order = order + [name]
+    }
+    return labels[name]
+}
+
+// is there a translation for the Linux x86-64 call number n
+fn knows(n) { return collections.contains(DIRECT, n) or collections.contains(SHIMS, n) }
+
+fn emit_call(n) {
+    if collections.contains(DIRECT, n) {
+        a.bl(sub("direct" + str(n)))
+    } else if collections.contains(SHIMS, n) {
+        a.bl(sub(SHIMS[n]))
+    } else {
+        throw "native: unsupported: macos target: system call number " + str(n) + " (Linux x86-64 numbering) has no translation"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- building blocks
+
+fn enter(n) {
+    // [sp, sp + 16) is the variadic argument area of the calls made in the frame
+    frame_size = n
+    a.stp_pre(FP, LR, a.SP, -16)
+    a.add_imm(FP, a.SP, 0)
+    a.sub_imm(a.SP, a.SP, n)
+}
+
+fn leave() {
+    a.add_imm(a.SP, a.SP, frame_size)
+    a.ldp_post(FP, LR, a.SP, 16)
+    a.ret()
+}
+
+// where the address of the C function `name` stands: in front of the zeroed data
+fn import_place(name) {
+    if not collections.contains(import_at, name) {
+        import_at[name] = len(imports)
+        imports = imports + [name]
+    }
+    return 0 - 8 * (import_at[name] + 1)
+}
+
+// call the C function `name` and nothing else
+fn c_call(name) {
+    if mode == "raw" {
+        if not collections.contains(RAW, name) { throw "native: internal error: darwin layer: no raw call for " + name }
+        a.mov_imm(IP0, RAW[name])
+        a.svc(SVC_DARWIN)
+        return null
+    }
+    a.lea_data(IP0, 1, import_place(name))
+    a.ldr(IP0, IP0, 0)
+    a.blr(IP0)
+}
+
+// the call inside an entered frame; afterwards x0 = result or -(Linux errno).  kind: "int" | "long" (-1 = error) | "pointer" (0 = error)
+fn call(name, kind) {
+    let ok = a.new_label()
+    c_call(name)
+    if mode == "raw" {
+        a.b_cond(a.CC_LO, ok)
+    } else {
+        if kind == "int" { a.sxtw(0, 0) }
+        if kind == "pointer" {
+            a.cbnz(0, ok)
+        } else {
+            a.cmn_imm(0, 1)
+            a.b_cond(a.CC_NE, ok)
+        }
+        c_call("___error")
+        a.ldr_w(0, 0, 0)
+    }
+    a.bl(sub("errno"))
+    a.bind(ok)
+}
+
+fn if_negative(label) { a.tbnz(0, 63, label) }
+
+fn fail(code) {
+    a.movn(0, code - 1, 0)
+}
+
+// fcntl(descriptor at [sp + slot] (32 bits), cmd, arg); the result is in x0
+fn fcntl_const(slot, cmd, arg) {
+    a.ldr_w(0, a.SP, slot)
+    a.mov_imm(1, cmd)
+    a.mov_imm(2, arg)
+    a.strx(2, a.SP, 0)
+    call("_fcntl", "int")
+}
+
+// no SIGPIPE from the socket whose descriptor is at [sp + slot]; [sp + scratch] is a free word
+fn no_sigpipe(slot, scratch) {
+    a.mov_imm(3, 1)
+    a.str_w(3, a.SP, scratch)
+    a.ldr_w(0, a.SP, slot)
+    a.mov_imm(1, 65535)
+    a.mov_imm(2, 4130)
+    a.add_imm(3, a.SP, scratch)
+    a.mov_imm(4, 4)
+    call("_setsockopt", "int")
+}
+
+// ---------------------------------------------------------------------------------------------- the subroutines
+
+fn emit_errno() {
+    // x0 = Darwin errno -> x0 = -(Linux errno)
+    let same = a.new_label()
+    a.cmp_imm(0, len(t.ERRNO_TABLE))
+    a.b_cond(a.CC_HS, same)
+    a.lea_data(1, 0, ro_at)
+    a.add(1, 1, 0)
+    a.ldrb(2, 1, 0)
+    a.cbz(2, same)
+    a.neg(0, 2)
+    a.ret()
+    a.bind(same)
+    a.neg(0, 0)
+    a.ret()
+}
+
+fn emit_table_lookup(at) {
+    // x0 = signal number -> x0 = the number in the other system
+    let same = a.new_label()
+    a.cmp_imm(0, 32)
+    a.b_cond(a.CC_HS, same)
+    a.lea_data(1, 0, at)
+    a.add(1, 1, 0)
+    a.ldrb(0, 1, 0)
+    a.bind(same)
+    a.ret()
+}
+
+// x0 = Linux signal mask (bit n - 1) -> x0 = Darwin signal mask
+fn emit_maskto() {
+    let loop = a.new_label()
+    let next = a.new_label()
+    a.lea_data(1, 0, sig_to_at())
+    a.mov_imm(2, 1)
+    a.mov_imm(3, 0)
+    a.mov_imm(6, 1)
+    a.bind(loop)
+    a.tbz(0, 0, next)
+    a.add(4, 1, 2)
+    a.ldrb(4, 4, 0)
+    a.sub_imm(4, 4, 1)
+    a.lsl(5, 6, 4)
+    a.orr(3, 3, 5)
+    a.bind(next)
+    a.lsr_imm(0, 0, 1)
+    a.add_imm(2, 2, 1)
+    a.cmp_imm(2, 32)
+    a.b_cond(a.CC_NE, loop)
+    a.mov(0, 3)
+    a.ret()
+}
+
+fn emit_direct(n) {
+    enter(16)
+    call(DIRECT[n][0], DIRECT[n][1])
+    leave()
+}
+
+// macOS refuses more than INT_MAX bytes in one read or write: at most 1 GiB is asked for (the callers loop)
+fn emit_readwrite(name) {
+    enter(16)
+    a.mov_imm64(3, 1073741824)
+    a.cmp(2, 3)
+    a.csel(2, 2, 3, a.CC_LO)
+    call(name, "long")
+    leave()
+}
+
+fn emit_exit() {
+    c_call("__exit")
+    a.b(sub("exit"))
+}
+
+// from (register) -> to: the open flags of the table; `to` starts with the access mode; uses x11
+fn translate_flags(to, from, backwards) {
+    a.and_imm(to, from, 3)
+    for pair in OPEN_FLAGS {
+        let skip = a.new_label()
+        var have = pair[0]
+        var give = pair[1]
+        if backwards {
+            have = pair[1]
+            give = pair[0]
+        }
+        a.and_imm(11, from, have)
+        a.cbz(11, skip)
+        a.orr_imm(to, to, give)
+        a.bind(skip)
+    }
+}
+
+fn emit_open() {
+    enter(16)
+    translate_flags(9, 1, false)
+    a.mov(1, 9)
+    a.strx(2, a.SP, 0)
+    call("_open", "int")
+    leave()
+}
+
+fn emit_fcntl() {
+    let getfl = a.new_label()
+    let setfl = a.new_label()
+    let dupcl = a.new_label()
+    let go = a.new_label()
+    let out = a.new_label()
+    enter(16)
+    a.cmp_imm(1, 3)
+    a.b_cond(a.CC_LO, go)
+    a.b_cond(a.CC_EQ, getfl)
+    a.cmp_imm(1, 4)
+    a.b_cond(a.CC_EQ, setfl)
+    a.cmp_imm(1, 1030)
+    a.b_cond(a.CC_EQ, dupcl)
+    fail(EINVAL)
+    a.b(out)
+    a.bind(dupcl)
+    a.mov_imm(1, 67)
+    a.b(go)
+    a.bind(setfl)
+    translate_flags(9, 2, false)
+    a.mov(2, 9)
+    a.bind(go)
+    a.strx(2, a.SP, 0)
+    call("_fcntl", "int")
+    a.b(out)
+    a.bind(getfl)
+    a.strx(a.XZR, a.SP, 0)
+    call("_fcntl", "int")
+    if_negative(out)
+    a.mov(10, 0)
+    translate_flags(0, 10, true)
+    a.bind(out)
+    leave()
+}
+
+// struct stat: 144 bytes in both systems, every field somewhere else
+fn emit_stat(name) {
+    let out = a.new_label()
+    let b = 32
+    enter(192)
+    a.strx(1, a.SP, 16)
+    a.add_imm(1, a.SP, b)
+    call(name, "int")
+    if_negative(out)
+    a.ldr(9, a.SP, 16)
+    // [offset in Darwin's structure, bytes, offset in Linux x86-64's structure, bytes written]
+    for f in [[0, 4, 0, 8], [8, 8, 8, 8], [16, 4, 28, 4], [20, 4, 32, 4], [24, 4, 40, 8], [96, 8, 48, 8], [112, 4, 56, 8], [104, 8, 64, 8], [32, 8, 72, 8], [40, 8, 80, 8], [48, 8, 88, 8], [56, 8, 96, 8], [64, 8, 104, 8], [72, 8, 112, 8]] {
+        if f[1] == 4 { a.ldr_w(10, a.SP, b + f[0]) } else { a.ldr(10, a.SP, b + f[0]) }
+        if f[3] == 4 { a.str_w(10, 9, f[2]) } else { a.strx(10, 9, f[2]) }
+    }
+    a.ldr_w(10, a.SP, b + 4)              // st_mode (16 bits), st_nlink (16 bits)
+    a.and_imm(11, 10, 65535)
+    a.lsr_imm(10, 10, 16)
+    a.strx(10, 9, 16)
+    a.str_w(11, 9, 24)
+    a.str_w(a.XZR, 9, 36)
+    a.strx(a.XZR, 9, 120)
+    a.strx(a.XZR, 9, 128)
+    a.strx(a.XZR, 9, 136)
+    a.mov_imm(0, 0)
+    a.bind(out)
+    leave()
+}
+
+fn emit_mmap() {
+    let plain = a.new_label()
+    enter(16)
+    a.mov_imm(11, 19)                     // SHARED | PRIVATE | FIXED are equal; MAP_ANONYMOUS moves; the rest (MAP_NORESERVE) is dropped
+    a.and_(9, 3, 11)
+    a.and_imm(10, 3, 32)
+    a.cbz(10, plain)
+    a.orr_imm(9, 9, 4096)
+    a.bind(plain)
+    a.mov(3, 9)
+    call("_mmap", "long")
+    leave()
+}
+
+// pages are 16 KiB: a start in the middle of a page is moved up to the next one (the runtime trims its 64 KiB aligned regions in 4 KiB units)
+fn emit_munmap() {
+    let go = a.new_label()
+    enter(16)
+    a.mov_imm(9, 16383)
+    a.add(10, 0, 9)
+    a.lsr_imm(10, 10, 14)
+    a.lsl_imm(10, 10, 14)
+    a.sub(11, 10, 0)
+    a.mov(0, 10)
+    a.subs(1, 1, 11)
+    a.b_cond(a.CC_GT, go)
+    a.mov_imm(0, 0)
+    leave()
+    a.bind(go)
+    call("_munmap", "int")
+    leave()
+}
+
+// sigaction(signal, act, old = 0): the runtime installs SIG_IGN, SIG_DFL or its tick handler with SA_RESTART
+fn emit_sigaction() {
+    let out = a.new_label()
+    enter(64)
+    a.strx(1, a.SP, 16)
+    a.bl(sub("sigto"))
+    a.strx(0, a.SP, 24)
+    a.ldr(9, a.SP, 16)
+    a.ldr(10, 9, 0)
+    a.strx(10, a.SP, 32)
+    if mode == "raw" {
+        let plain = a.new_label()
+        a.cmp_imm(10, 1)
+        a.b_cond(a.CC_LS, plain)
+        fail(ENOSYS)
+        a.b(out)
+        a.bind(plain)
+    }
+    a.ldr(0, 9, 24)
+    a.bl(sub("maskto"))
+    a.ldr(9, a.SP, 16)
+    a.ldr(10, 9, 8)
+    a.lsr_imm(10, 10, 28)
+    a.and_imm(10, 10, 1)
+    a.lsl_imm(10, 10, 1)
+    var at = 40
+    if mode == "raw" {
+        a.strx(a.XZR, a.SP, 40)
+        at = 48
+    }
+    a.str_w(0, a.SP, at)
+    a.str_w(10, a.SP, at + 4)
+    a.ldr(0, a.SP, 24)
+    a.add_imm(1, a.SP, 32)
+    a.mov_imm(2, 0)
+    call("_sigaction", "int")
+    a.bind(out)
+    leave()
+}
+
+// sigprocmask(how, set, old = 0).  Unblocking a signal that signalfd() below watches ends the watch: default action again, and its pipe is closed with the last one.
+fn emit_sigmask() {
+    let plain = a.new_label()
+    enter(96)
+    a.stp(19, 20, a.SP, 16)
+    a.stp(21, 22, a.SP, 32)
+    a.mov(19, 0)
+    a.ldr(20, 1, 0)
+    if mode != "raw" {
+        let loop = a.new_label()
+        let next = a.new_label()
+        let scan = a.new_label()
+        let shared = a.new_label()
+        a.cmp_imm(19, 1)
+        a.b_cond(a.CC_NE, plain)
+        a.mov_imm(21, 1)
+        a.bind(loop)
+        a.sub_imm(9, 21, 1)
+        a.lsr(9, 20, 9)
+        a.tbz(9, 0, next)
+        a.lea_data(9, 1, bss_at + 16)
+        a.lsl_imm(10, 21, 3)
+        a.add(9, 9, 10)
+        a.ldr(22, 9, 0)
+        a.cbz(22, next)
+        a.strx(a.XZR, 9, 0)
+        a.mov(0, 21)
+        a.bl(sub("sigto"))
+        a.strx(a.XZR, a.SP, 48)
+        a.strx(a.XZR, a.SP, 56)
+        a.add_imm(1, a.SP, 48)
+        a.mov_imm(2, 0)
+        call("_sigaction", "int")
+        a.lea_data(9, 1, bss_at + 16)
+        a.mov_imm(10, 32)
+        a.bind(scan)
+        a.ldr_post(11, 9, 8)
+        a.cmp(11, 22)
+        a.b_cond(a.CC_EQ, shared)
+        a.sub_imm(10, 10, 1)
+        a.cbnz(10, scan)
+        a.sub_imm(0, 22, 1)
+        call("_close", "int")
+        a.bind(shared)
+        a.bind(next)
+        a.add_imm(21, 21, 1)
+        a.cmp_imm(21, 32)
+        a.b_cond(a.CC_NE, loop)
+    }
+    a.bind(plain)
+    a.mov(0, 20)
+    a.bl(sub("maskto"))
+    a.str_w(0, a.SP, 48)
+    a.add_imm(0, 19, 1)                   // SIG_BLOCK 0, SIG_UNBLOCK 1, SIG_SETMASK 2 are 1, 2, 3
+    a.add_imm(1, a.SP, 48)
+    a.mov_imm(2, 0)
+    call("_sigprocmask", "int")
+    a.ldp(19, 20, a.SP, 16)
+    a.ldp(21, 22, a.SP, 32)
+    leave()
+}
+
+// signalfd4(-1, set, 8, flags): a pipe; a handler for every signal of the set writes a 128-byte record (the signal number first, like signalfd_siginfo) into it
+fn emit_signalfd() {
+    enter(96)
+    if mode == "raw" {
+        fail(ENOSYS)
+        leave()
+        return null
+    }
+    let loop = a.new_label()
+    let next = a.new_label()
+    let out = a.new_label()
+    a.stp(19, 20, a.SP, 16)
+    a.ldr(20, 1, 0)
+    a.add_imm(0, a.SP, 32)
+    a.mov(1, 3)
+    a.bl(sub("pipe2"))
+    if_negative(out)
+    fcntl_const(36, 73, 1)                // F_SETNOSIGPIPE on the write end
+    a.mov_imm(19, 1)
+    a.bind(loop)
+    a.sub_imm(9, 19, 1)
+    a.lsr(9, 20, 9)
+    a.tbz(9, 0, next)
+    a.ldr_w(10, a.SP, 36)
+    a.add_imm(10, 10, 1)
+    a.lea_data(9, 1, bss_at + 16)
+    a.lsl_imm(11, 19, 3)
+    a.add(9, 9, 11)
+    a.strx(10, 9, 0)
+    a.lea_label(9, sub("onsignal"))
+    a.strx(9, a.SP, 48)
+    a.movn(9, 0, 0)
+    a.str_w(9, a.SP, 56)                  // sa_mask: every signal, so handlers do not nest
+    a.mov_imm(9, 2)
+    a.str_w(9, a.SP, 60)                  // sa_flags: SA_RESTART
+    a.mov(0, 19)
+    a.bl(sub("sigto"))
+    a.add_imm(1, a.SP, 48)
+    a.mov_imm(2, 0)
+    call("_sigaction", "int")
+    a.bind(next)
+    a.add_imm(19, 19, 1)
+    a.cmp_imm(19, 32)
+    a.b_cond(a.CC_NE, loop)
+    a.mov(0, 20)
+    a.bl(sub("maskto"))
+    a.str_w(0, a.SP, 48)
+    a.mov_imm(0, 2)
+    a.add_imm(1, a.SP, 48)
+    a.mov_imm(2, 0)
+    call("_sigprocmask", "int")
+    a.ldr_w(0, a.SP, 32)
+    a.bind(out)
+    a.ldp(19, 20, a.SP, 16)
+    leave()
+}
+
+// the handler (a C function called by the system's trampoline): x0 = Darwin signal number.  errno of the interrupted code is kept.
+fn emit_onsignal() {
+    let none = a.new_label()
+    enter(192)
+    a.strx(0, a.SP, 16)
+    c_call("___error")
+    a.strx(0, a.SP, 24)
+    a.ldr_w(1, 0, 0)
+    a.strx(1, a.SP, 32)
+    var k = 0
+    while k < 128 {
+        a.strx(a.XZR, a.SP, 48 + k)
+        k = k + 8
+    }
+    a.ldr(0, a.SP, 16)
+    a.bl(sub("sigfrom"))
+    a.str_w(0, a.SP, 48)
+    a.lea_data(9, 1, bss_at + 16)
+    a.lsl_imm(10, 0, 3)
+    a.add(9, 9, 10)
+    a.ldr(0, 9, 0)
+    a.cbz(0, none)
+    a.sub_imm(0, 0, 1)
+    a.add_imm(1, a.SP, 48)
+    a.mov_imm(2, 128)
+    c_call("_write")
+    a.bind(none)
+    a.ldr(0, a.SP, 24)
+    a.ldr(1, a.SP, 32)
+    a.str_w(1, 0, 0)
+    leave()
+}
+
+fn emit_nanosleep() {
+    if mode != "raw" {
+        enter(16)
+        call("_nanosleep", "int")
+        leave()
+        return null
+    }
+    // select(0, 0, 0, 0, &{seconds, microseconds})
+    enter(32)
+    a.ldr(1, 0, 0)
+    a.ldr(2, 0, 8)
+    a.mov_imm(3, 1000)
+    a.udiv(2, 2, 3)
+    a.stp(1, 2, a.SP, 16)
+    for k in [0, 1, 2, 3] { a.mov_imm(k, 0) }
+    a.add_imm(4, a.SP, 16)
+    raw_only(93)
+    leave()
+}
+
+// a raw call without a C name in RAW, with the error translation
+fn raw_only(nr) {
+    let ok = a.new_label()
+    a.mov_imm(IP0, nr)
+    a.svc(SVC_DARWIN)
+    a.b_cond(a.CC_LO, ok)
+    a.bl(sub("errno"))
+    a.bind(ok)
+}
+
+// clock ids: REALTIME 0 -> 0, MONOTONIC 1 -> UPTIME_RAW 8 (does not count sleep, like Linux), PROCESS_CPUTIME 2 -> 12, THREAD_CPUTIME 3 -> 16
+fn emit_clock() {
+    let out = a.new_label()
+    if mode != "raw" {
+        enter(16)
+        a.lsl_imm(0, 0, 3)
+        a.mov_imm64(9, 16 * 16777216 + 12 * 65536 + 8 * 256)      // the four ids as bytes: 0, 8, 12, 16
+        a.lsr(0, 9, 0)
+        a.and_imm(0, 0, 255)
+        call("_clock_gettime", "int")
+        leave()
+        return null
+    }
+    // gettimeofday: every clock is the wall clock
+    enter(32)
+    a.strx(1, a.SP, 16)
+    a.mov(0, 1)
+    a.mov_imm(1, 0)
+    a.mov_imm(2, 0)
+    raw_only(116)
+    if_negative(out)
+    a.ldr(1, a.SP, 16)
+    a.ldr_w(2, 1, 8)
+    a.mov_imm(3, 1000)
+    a.mul(2, 2, 3)
+    a.strx(2, 1, 8)
+    a.mov_imm(0, 0)
+    a.bind(out)
+    leave()
+}
+
+fn emit_getrandom() {
+    // getentropy gives at most 256 bytes at a time
+    let loop = a.new_label()
+    let done = a.new_label()
+    let out = a.new_label()
+    enter(48)
+    a.stp(19, 20, a.SP, 16)
+    a.strx(1, a.SP, 32)
+    a.mov(19, 0)
+    a.mov(20, 1)
+    a.bind(loop)
+    a.cbz(20, done)
+    a.mov_imm(1, 256)
+    a.cmp(20, 1)
+    a.csel(1, 20, 1, a.CC_LO)
+    a.strx(1, a.SP, 40)
+    a.mov(0, 19)
+    call("_getentropy", "int")
+    if_negative(out)
+    a.ldr(1, a.SP, 40)
+    a.add(19, 19, 1)
+    a.sub(20, 20, 1)
+    a.b(loop)
+    a.bind(done)
+    a.ldr(0, a.SP, 32)
+    a.bind(out)
+    a.ldp(19, 20, a.SP, 16)
+    leave()
+}
+
+// sched_getaffinity(0, size, set) for rt/par.yus, which counts the bits that are set: one byte with the value 1 for every processor that is online, the answer is
+// their number, sysconf(_SC_NPROCESSORS_ONLN = 58), at most `size` (x1)
+fn emit_cores() {
+    let loop = a.new_label()
+    let out = a.new_label()
+    if mode == "raw" {
+        fail(ENOSYS)
+        a.ret()
+        return null
+    }
+    enter(32)
+    a.strx(1, a.SP, 16)
+    a.strx(2, a.SP, 24)
+    a.mov_imm(0, 58)
+    c_call("_sysconf")
+    if_negative(out)
+    a.ldr(1, a.SP, 16)
+    a.ldr(2, a.SP, 24)
+    a.cmp(0, 1)
+    a.csel(0, 0, 1, a.CC_LO)
+    a.mov(3, 0)
+    a.mov_imm(4, 1)
+    a.bind(loop)
+    a.cbz(3, out)
+    a.sub_imm(3, 3, 1)
+    a.strb_post(4, 2, 1)
+    a.b(loop)
+    a.bind(out)
+    leave()
+}
+
+fn emit_getcwd() {
+    let loop = a.new_label()
+    let out = a.new_label()
+    enter(32)
+    if mode == "raw" {
+        fail(ENOSYS)
+        leave()
+        return null
+    }
+    a.strx(0, a.SP, 16)
+    call("_getcwd", "pointer")
+    a.ldr(1, a.SP, 16)
+    a.cmp(0, 1)
+    a.b_cond(a.CC_NE, out)
+    a.mov_imm(0, 0)
+    a.bind(loop)                          // the Linux call answers the length with the final NUL
+    a.ldrb_post(2, 1, 1)
+    a.add_imm(0, 0, 1)
+    a.cbnz(2, loop)
+    a.bind(out)
+    leave()
+}
+
+// getdents64(fd, buffer, size) over fdopendir / readdir (one directory at a time, on a duplicate of the descriptor): the runtime reads a directory to its end in one loop
+fn emit_getdents() {
+    let fresh = a.new_label()
+    let opened = a.new_label()
+    let loop = a.new_label()
+    let full = a.new_label()
+    let ended = a.new_label()
+    let copy = a.new_label()
+    let failed = a.new_label()
+    let out = a.new_label()
+    enter(80)
+    a.stp(19, 20, a.SP, 16)
+    a.stp(21, 22, a.SP, 32)
+    a.strx(23, a.SP, 48)
+    a.mov(23, 0)
+    a.mov(19, 1)                          // x19 cursor, x20 end, x22 start, x21 DIR *
+    a.mov(22, 1)
+    a.add(20, 1, 2)
+    if mode == "raw" {
+        // getdirentries64(fd, buffer, size, &position): the same records with the name two bytes further
+        a.add_imm(3, a.SP, 56)
+        raw_only(344)
+        a.cmp_imm(0, 0)
+        a.b_cond(a.CC_LE, out)
+        a.add(20, 22, 0)
+        a.bind(loop)
+        a.cmp(19, 20)
+        a.b_cond(a.CC_HS, out)
+        a.ldrb(1, 19, 16)
+        a.ldrb(2, 19, 17)
+        a.lsl_imm(2, 2, 8)
+        a.orr(1, 1, 2)
+        a.ldrb(2, 19, 20)
+        a.strb(2, 19, 18)
+        a.add_imm(3, 19, 21)
+        a.add_imm(4, 19, 19)
+        a.bind(copy)
+        a.ldrb_post(2, 3, 1)
+        a.strb_post(2, 4, 1)
+        a.cbnz(2, copy)
+        a.add(19, 19, 1)
+        a.b(loop)
+        a.bind(out)
+        a.ldp(19, 20, a.SP, 16)
+        a.ldp(21, 22, a.SP, 32)
+        a.ldr(23, a.SP, 48)
+        leave()
+        return null
+    }
+    a.lea_data(9, 1, bss_at)
+    a.ldr(10, 9, 0)
+    a.ldr(21, 9, 8)
+    a.cbz(10, fresh)
+    a.sub_imm(10, 10, 1)
+    a.cmp(10, 23)
+    a.b_cond(a.CC_EQ, opened)
+    a.mov(0, 21)                          // a directory that was not read to its end
+    c_call("_closedir")
+    a.bind(fresh)
+    a.lea_data(9, 1, bss_at)
+    a.strx(a.XZR, 9, 0)
+    a.mov(0, 23)
+    call("_dup", "int")
+    if_negative(out)
+    call("_fdopendir", "pointer")
+    a.tbnz(0, 63, out)
+    a.mov(21, 0)
+    a.lea_data(9, 1, bss_at)
+    a.add_imm(10, 23, 1)
+    a.strx(10, 9, 0)
+    a.strx(21, 9, 8)
+    a.bind(opened)
+    a.bind(loop)
+    a.sub(9, 20, 19)
+    a.cmp_imm(9, 1056)                    // the longest record: 19 + 1023 + 1 bytes, rounded up
+    a.b_cond(a.CC_LO, full)
+    c_call("___error")
+    a.str_w(a.XZR, 0, 0)
+    a.mov(0, 21)
+    c_call("_readdir")
+    a.cbz(0, ended)
+    a.ldr(9, 0, 0)                        // d_ino, d_seekoff, d_reclen:16, d_namlen:16, d_type:8, d_name
+    a.strx(9, 19, 0)
+    a.strx(a.XZR, 19, 8)
+    a.ldrb(10, 0, 18)
+    a.ldrb(11, 0, 19)
+    a.lsl_imm(11, 11, 8)
+    a.orr(10, 10, 11)
+    a.ldrb(11, 0, 20)
+    a.strb(11, 19, 18)
+    a.add_imm(11, 10, 27)                 // 19 + name + NUL, rounded up to a multiple of 8
+    a.lsr_imm(11, 11, 3)
+    a.lsl_imm(11, 11, 3)
+    a.strb(11, 19, 16)
+    a.lsr_imm(12, 11, 8)
+    a.strb(12, 19, 17)
+    a.add_imm(13, 0, 21)
+    a.add_imm(14, 19, 19)
+    a.bind(copy)
+    a.cmp_imm(10, 0)
+    let named = a.new_label()
+    a.b_cond(a.CC_EQ, named)
+    a.ldrb_post(12, 13, 1)
+    a.strb_post(12, 14, 1)
+    a.sub_imm(10, 10, 1)
+    a.b(copy)
+    a.bind(named)
+    a.strb(a.XZR, 14, 0)
+    a.add(19, 19, 11)
+    a.b(loop)
+    a.bind(ended)
+    c_call("___error")
+    a.ldr_w(0, 0, 0)
+    a.cbnz(0, failed)
+    a.bind(full)
+    a.subs(0, 19, 22)
+    a.b_cond(a.CC_NE, out)
+    a.mov(0, 21)                          // nothing left: the end (0)
+    c_call("_closedir")
+    a.lea_data(9, 1, bss_at)
+    a.strx(a.XZR, 9, 0)
+    a.mov_imm(0, 0)
+    a.b(out)
+    a.bind(failed)
+    a.bl(sub("errno"))
+    a.strx(0, a.SP, 56)
+    a.mov(0, 21)
+    c_call("_closedir")
+    a.lea_data(9, 1, bss_at)
+    a.strx(a.XZR, 9, 0)
+    a.ldr(0, a.SP, 56)
+    a.bind(out)
+    a.ldp(19, 20, a.SP, 16)
+    a.ldp(21, 22, a.SP, 32)
+    a.ldr(23, a.SP, 48)
+    leave()
+}
+
+// ---- processes
+
+fn emit_fork() {
+    enter(16)
+    if mode == "raw" {
+        // the child sees x1 = 1 and the parent's pid in x0
+        let parent = a.new_label()
+        raw_only(2)
+        if_negative(parent)
+        a.cbz(1, parent)
+        a.mov_imm(0, 0)
+        a.bind(parent)
+    } else {
+        call("_fork", "int")
+    }
+    leave()
+}
+
+fn emit_wait4() {
+    // the terminating signal in the low 7 bits of the status gets its Linux number
+    let out = a.new_label()
+    enter(32)
+    a.strx(1, a.SP, 16)
+    call("_wait4", "int")
+    a.cmp_imm(0, 0)
+    a.b_cond(a.CC_LE, out)
+    a.strx(0, a.SP, 24)
+    a.ldr(9, a.SP, 16)
+    a.cbz(9, out)
+    a.ldr_w(0, 9, 0)
+    a.and_imm(0, 0, 127)
+    a.bl(sub("sigfrom"))
+    a.ldr(9, a.SP, 16)
+    a.ldr_w(10, 9, 0)
+    a.lsr_imm(10, 10, 7)
+    a.lsl_imm(10, 10, 7)
+    a.orr(10, 10, 0)
+    a.str_w(10, 9, 0)
+    a.ldr(0, a.SP, 24)
+    a.bind(out)
+    leave()
+}
+
+fn emit_kill() {
+    enter(32)
+    a.strx(0, a.SP, 16)
+    a.mov(0, 1)
+    a.bl(sub("sigto"))
+    a.mov(1, 0)
+    a.ldr(0, a.SP, 16)
+    a.mov_imm(2, 1)                       // the third argument of the raw call: POSIX behaviour
+    call("_kill", "int")
+    leave()
+}
+
+fn emit_pipe2() {
+    let out = a.new_label()
+    enter(48)
+    a.strx(0, a.SP, 16)
+    a.strx(1, a.SP, 24)
+    if mode == "raw" {
+        raw_only(42)
+        if_negative(out)
+        a.str_w(0, a.SP, 32)
+        a.str_w(1, a.SP, 36)
+    } else {
+        a.add_imm(0, a.SP, 32)
+        call("_pipe", "int")
+        if_negative(out)
+    }
+    for f in [[19, 2, 1], [11, 4, 4]] {
+        let skip = a.new_label()
+        a.ldr(9, a.SP, 24)
+        a.tbz(9, f[0], skip)
+        fcntl_const(32, f[1], f[2])
+        fcntl_const(36, f[1], f[2])
+        a.bind(skip)
+    }
+    a.ldr(9, a.SP, 16)
+    a.ldr(10, a.SP, 32)
+    a.strx(10, 9, 0)
+    a.mov_imm(0, 0)
+    a.bind(out)
+    leave()
+}
+
+// resource numbers: NPROC 6 -> 7, NOFILE 7 -> 8, MEMLOCK 8 -> 6, AS 9 -> 5 (0..4 are equal); "no limit" is 2^63 - 1 here and 2^64 - 1 there
+fn resource() {
+    for pair in [[6, 7], [7, 8], [8, 6], [9, 5]] {
+        a.mov_imm(9, pair[1])
+        a.cmp_imm(0, pair[0])
+        a.csel(10, 9, 10, a.CC_EQ)
+    }
+    let same = a.new_label()
+    a.cmp_imm(0, 6)
+    a.b_cond(a.CC_LO, same)
+    a.mov(0, 10)
+    a.bind(same)
+}
+
+fn emit_getrlimit() {
+    let out = a.new_label()
+    enter(32)
+    a.strx(1, a.SP, 16)
+    resource()
+    call("_getrlimit", "int")
+    if_negative(out)
+    a.ldr(9, a.SP, 16)
+    a.movn(12, 32768, 3)                  // 0x7fffffffffffffff
+    a.movn(13, 0, 0)
+    for k in [0, 8] {
+        a.ldr(10, 9, k)
+        a.cmp(10, 12)
+        a.csel(10, 13, 10, a.CC_EQ)
+        a.strx(10, 9, k)
+    }
+    a.bind(out)
+    leave()
+}
+
+fn emit_setrlimit() {
+    let out = a.new_label()
+    enter(48)
+    resource()
+    a.strx(0, a.SP, 16)
+    a.movn(12, 32768, 3)
+    a.movn(13, 0, 0)
+    for k in [0, 8] {
+        a.ldr(10, 1, k)
+        a.cmp(10, 13)
+        a.csel(10, 12, 10, a.CC_EQ)
+        a.strx(10, a.SP, 32 + k)
+    }
+    a.add_imm(1, a.SP, 32)
+    call("_setrlimit", "int")
+    a.cbz(0, out)
+    a.ldr(9, a.SP, 16)
+    a.cmp_imm(9, 8)
+    a.b_cond(a.CC_NE, out)
+    // descriptors: macOS refuses a soft limit above OPEN_MAX (10240) or kern.maxfilesperproc even when the hard limit is "none"
+    a.mov_imm(10, 10240)
+    a.ldr(11, a.SP, 32)
+    a.cmp(11, 10)
+    a.b_cond(a.CC_LS, out)
+    a.strx(10, a.SP, 32)
+    a.mov(0, 9)
+    a.add_imm(1, a.SP, 32)
+    call("_setrlimit", "int")
+    a.bind(out)
+    leave()
+}
+
+// ---- sockets (IPv4 TCP: what rt/net.yus uses)
+
+// bind / connect(fd, sockaddr, 16): {length byte, family byte} instead of a 16-bit family
+fn emit_with_address(name) {
+    enter(32)
+    a.ldr(9, 1, 0)
+    a.ldr(10, 1, 8)
+    a.and_imm(11, 9, 255)
+    a.lsr_imm(9, 9, 16)
+    a.lsl_imm(9, 9, 16)
+    a.lsl_imm(11, 11, 8)
+    a.orr(9, 9, 11)
+    a.orr_imm(9, 9, 16)
+    a.stp(9, 10, a.SP, 16)
+    a.add_imm(1, a.SP, 16)
+    call(name, "int")
+    leave()
+}
+
+fn emit_address_of(name) {
+    let out = a.new_label()
+    enter(32)
+    a.strx(1, a.SP, 16)
+    call(name, "int")
+    if_negative(out)
+    a.ldr(9, a.SP, 16)
+    a.ldrb(10, 9, 1)
+    a.strb(10, 9, 0)
+    a.strb(a.XZR, 9, 1)
+    a.bind(out)
+    leave()
+}
+
+// socket(domain, type | SOCK_CLOEXEC | SOCK_NONBLOCK, protocol)
+fn emit_socket() {
+    let out = a.new_label()
+    let plain = a.new_label()
+    enter(48)
+    a.strx(1, a.SP, 24)
+    a.and_imm(1, 1, 15)
+    call("_socket", "int")
+    if_negative(out)
+    a.str_w(0, a.SP, 16)
+    a.ldr(9, a.SP, 24)
+    a.tbz(9, 19, plain)
+    fcntl_const(16, 2, 1)
+    a.bind(plain)
+    let blocking = a.new_label()
+    a.ldr(9, a.SP, 24)
+    a.tbz(9, 11, blocking)
+    fcntl_const(16, 4, 4)
+    a.bind(blocking)
+    no_sigpipe(16, 32)
+    a.ldr_w(0, a.SP, 16)
+    a.bind(out)
+    leave()
+}
+
+// accept4(fd, 0, 0, flags).  A BSD system gives the new socket the O_NONBLOCK flag of the listening one, Linux does not: it is set as asked
+fn emit_accept4() {
+    let out = a.new_label()
+    let not_cloexec = a.new_label()
+    let nonblock = a.new_label()
+    let done = a.new_label()
+    enter(48)
+    a.strx(3, a.SP, 24)
+    call("_accept", "int")
+    if_negative(out)
+    a.str_w(0, a.SP, 16)
+    a.ldr(9, a.SP, 24)
+    a.tbz(9, 19, not_cloexec)
+    fcntl_const(16, 2, 1)
+    a.bind(not_cloexec)
+    a.ldr(9, a.SP, 24)
+    a.tbnz(9, 11, nonblock)
+    fcntl_const(16, 4, 0)
+    a.b(done)
+    a.bind(nonblock)
+    fcntl_const(16, 4, 4)
+    a.bind(done)
+    no_sigpipe(16, 32)
+    a.ldr_w(0, a.SP, 16)
+    a.bind(out)
+    leave()
+}
+
+// sendto(fd, data, n, flags, 0, 0): MSG_NOSIGNAL is SO_NOSIGPIPE (set at creation); MSG_DONTWAIT is done with O_NONBLOCK around the call, because the
+// flag is only documented for receiving
+fn emit_sendto() {
+    let plain = a.new_label()
+    let already = a.new_label()
+    let out = a.new_label()
+    enter(80)
+    a.str_w(0, a.SP, 16)
+    a.stp(1, 2, a.SP, 24)
+    a.tbz(3, 6, plain)
+    fcntl_const(16, 3, 0)
+    if_negative(out)
+    a.strx(0, a.SP, 40)
+    a.tbnz(0, 2, already)
+    a.orr_imm(2, 0, 4)
+    a.strx(2, a.SP, 0)
+    a.mov_imm(1, 4)
+    a.ldr_w(0, a.SP, 16)
+    call("_fcntl", "int")
+    send_saved()
+    a.strx(0, a.SP, 48)
+    a.ldr(2, a.SP, 40)
+    a.strx(2, a.SP, 0)
+    a.mov_imm(1, 4)
+    a.ldr_w(0, a.SP, 16)
+    call("_fcntl", "int")
+    a.ldr(0, a.SP, 48)
+    a.b(out)
+    a.bind(plain)
+    a.bind(already)
+    send_saved()
+    a.bind(out)
+    leave()
+}
+
+fn send_saved() {
+    a.ldr_w(0, a.SP, 16)
+    a.ldp(1, 2, a.SP, 24)
+    a.mov_imm(3, 0)
+    a.mov_imm(4, 0)
+    a.mov_imm(5, 0)
+    call("_sendto", "long")
+}
+
+fn emit_recvfrom() {
+    // MSG_OOB 1 and MSG_PEEK 2 are equal, MSG_DONTWAIT 0x40 -> 0x80, MSG_WAITALL 0x100 -> 0x40
+    enter(16)
+    a.and_imm(9, 3, 3)
+    a.and_imm(10, 3, 64)
+    a.lsl_imm(10, 10, 1)
+    a.orr(9, 9, 10)
+    a.and_imm(10, 3, 256)
+    a.lsr_imm(10, 10, 2)
+    a.orr(3, 9, 10)
+    call("_recvfrom", "long")
+    leave()
+}
+
+// x1 level, x2 option (Linux) -> Darwin's; other levels (IPPROTO_TCP 6 with TCP_NODELAY 1) are equal; an unknown option becomes -1 (refused by the system)
+fn socket_option() {
+    let same = a.new_label()
+    a.cmp_imm(1, 1)
+    a.b_cond(a.CC_NE, same)
+    a.mov_imm(1, 65535)
+    a.movn(10, 0, 0)
+    for pair in SO_OPTIONS {
+        a.mov_imm(9, pair[1])
+        a.cmp_imm(2, pair[0])
+        a.csel(10, 9, 10, a.CC_EQ)
+    }
+    a.mov(2, 10)
+    a.bind(same)
+}
+
+fn emit_setsockopt() {
+    enter(16)
+    socket_option()
+    call("_setsockopt", "int")
+    leave()
+}
+
+fn emit_getsockopt() {
+    let out = a.new_label()
+    let not_error = a.new_label()
+    enter(48)
+    a.stp(1, 2, a.SP, 16)
+    a.strx(3, a.SP, 32)
+    socket_option()
+    call("_getsockopt", "int")
+    if_negative(out)
+    a.ldp(1, 2, a.SP, 16)
+    a.ldr(3, a.SP, 32)
+    a.cmp_imm(1, 1)
+    a.b_cond(a.CC_NE, out)
+    a.cmp_imm(2, 4)
+    a.b_cond(a.CC_NE, not_error)
+    a.ldr_w(0, 3, 0)                      // SO_ERROR: an errno value
+    a.bl(sub("errno"))
+    a.neg(1, 0)
+    a.ldr(3, a.SP, 32)
+    a.str_w(1, 3, 0)
+    a.mov_imm(0, 0)
+    a.b(out)
+    a.bind(not_error)
+    a.cmp_imm(2, 20)
+    a.b_cond(a.CC_LO, out)
+    a.cmp_imm(2, 21)
+    a.b_cond(a.CC_HI, out)
+    a.ldr_w(1, 3, 8)                      // struct timeval: the microseconds are 32 bits wide here
+    a.strx(1, 3, 8)
+    a.bind(out)
+    leave()
+}
+
+fn emit_prctl() {
+    // PR_SET_PDEATHSIG (std.process.spawn, die_with_parent) has no counterpart.  The child, before it becomes its program, leaves a watcher behind: a process that sleeps in
+    // kevent until the parent or the child has ended, and ends the child when it was the parent.  It is forked twice, so that the program has no child it does not know;
+    // it has a session of its own (Ctrl+C and the closed window are not for it) and no open file (the pipes of the parent must see their end).
+    if mode == "raw" {
+        fail(ENOSYS)
+        a.ret()
+        return null
+    }
+    let out = a.new_label()
+    let middle = a.new_label()
+    let watcher = a.new_label()
+    let closing = a.new_label()
+    let closed = a.new_label()
+    let wait = a.new_label()
+    let end = a.new_label()
+    let known = a.new_label()
+    // 16 the child, 24 its parent, 32 a descriptor, 40..103 two changes, 104..167 two events (struct kevent: ident 8, filter 2, flags 2, fflags 4, data 8, udata 8)
+    enter(176)
+    call("_getpid", "int")
+    a.strx(0, a.SP, 16)
+    call("_getppid", "int")
+    a.strx(0, a.SP, 24)
+    call("_fork", "int")
+    if_negative(out)
+    a.cbz(0, middle)
+    a.mov_imm(1, 0)
+    a.mov_imm(2, 0)
+    a.mov_imm(3, 0)
+    call("_wait4", "int")
+    a.mov_imm(0, 0)
+    a.b(out)
+    a.bind(middle)
+    call("_fork", "int")
+    a.cbz(0, watcher)
+    a.b(end)
+    a.bind(watcher)
+    call("_setsid", "int")
+    call("_getdtablesize", "int")
+    a.mov_imm(1, 65535)
+    a.cmp(0, 1)
+    a.csel(0, 0, 1, a.CC_LO)
+    a.strx(0, a.SP, 32)
+    a.bind(closing)
+    a.ldr(0, a.SP, 32)
+    a.cbz(0, closed)
+    a.sub_imm(0, 0, 1)
+    a.strx(0, a.SP, 32)
+    call("_close", "int")
+    a.b(closing)
+    a.bind(closed)
+    for one in [[40, 24], [72, 16]] {
+        a.ldr(9, a.SP, one[1])
+        a.strx(9, a.SP, one[0])
+        a.mov_imm64(9, 65531 + 65536 * 21)              // EVFILT_PROC (-5); EV_ADD | EV_ENABLE | EV_ONESHOT
+        a.str_w(9, a.SP, one[0] + 8)
+        a.mov_imm64(9, 2147483648)                      // NOTE_EXIT
+        a.str_w(9, a.SP, one[0] + 12)
+        a.strx(a.XZR, a.SP, one[0] + 16)
+        a.strx(a.XZR, a.SP, one[0] + 24)
+    }
+    call("_kqueue", "int")
+    if_negative(end)
+    a.strx(0, a.SP, 32)
+    a.bind(wait)
+    a.ldr(0, a.SP, 32)
+    a.add_imm(1, a.SP, 40)
+    a.mov_imm(2, 2)
+    a.add_imm(3, a.SP, 104)
+    a.mov_imm(4, 2)
+    a.mov_imm(5, 0)
+    call("_kevent", "int")
+    a.cmn_imm(0, 4)
+    a.b_cond(a.CC_EQ, wait)
+    a.cmp_imm(0, 1)
+    a.b_cond(a.CC_LT, end)
+    a.ldr(9, a.SP, 104)
+    a.ldr(10, a.SP, 16)
+    a.cmp(9, 10)
+    a.b_cond(a.CC_EQ, end)
+    // a refused change comes as an event with EV_ERROR; ESRCH (3): the parent was gone already
+    a.ldr_w(9, a.SP, 112)
+    a.tbz(9, 30, known)
+    a.ldr(9, a.SP, 120)
+    a.cmp_imm(9, 3)
+    a.b_cond(a.CC_NE, end)
+    a.bind(known)
+    a.ldr(0, a.SP, 16)
+    a.mov_imm(1, 9)
+    call("_kill", "int")
+    a.bind(end)
+    a.mov_imm(0, 0)
+    c_call("__exit")
+    a.bind(out)
+    leave()
+}
+
+fn emit_sub(name) {
+    if name == "errno" { return emit_errno() }
+    if name == "sigto" { return emit_table_lookup(sig_to_at()) }
+    if name == "sigfrom" { return emit_table_lookup(sig_from_at()) }
+    if name == "maskto" { return emit_maskto() }
+    if name == "read" { return emit_readwrite("_read") }
+    if name == "write" { return emit_readwrite("_write") }
+    if name == "exit" { return emit_exit() }
+    if name == "open" { return emit_open() }
+    if name == "stat" { return emit_stat("_stat") }
+    if name == "lstat" { return emit_stat("_lstat") }
+    if name == "fcntl" { return emit_fcntl() }
+    if name == "mmap" { return emit_mmap() }
+    if name == "munmap" { return emit_munmap() }
+    if name == "sigaction" { return emit_sigaction() }
+    if name == "sigmask" { return emit_sigmask() }
+    if name == "signalfd" { return emit_signalfd() }
+    if name == "onsignal" { return emit_onsignal() }
+    if name == "nanosleep" { return emit_nanosleep() }
+    if name == "clock" { return emit_clock() }
+    if name == "getrandom" { return emit_getrandom() }
+    if name == "missing" {
+        // a file in memory alone (std._run memory)
+        fail(ENOSYS)
+        a.ret()
+        return null
+    }
+    if name == "getcwd" { return emit_getcwd() }
+    if name == "cores" { return emit_cores() }
+    if name == "getdents" { return emit_getdents() }
+    if name == "fork" { return emit_fork() }
+    if name == "wait4" { return emit_wait4() }
+    if name == "kill" { return emit_kill() }
+    if name == "pipe2" { return emit_pipe2() }
+    if name == "getrlimit" { return emit_getrlimit() }
+    if name == "setrlimit" { return emit_setrlimit() }
+    if name == "bind" { return emit_with_address("_bind") }
+    if name == "connect" { return emit_with_address("_connect") }
+    if name == "getsockname" { return emit_address_of("_getsockname") }
+    if name == "getpeername" { return emit_address_of("_getpeername") }
+    if name == "socket" { return emit_socket() }
+    if name == "accept4" { return emit_accept4() }
+    if name == "sendto" { return emit_sendto() }
+    if name == "recvfrom" { return emit_recvfrom() }
+    if name == "setsockopt" { return emit_setsockopt() }
+    if name == "getsockopt" { return emit_getsockopt() }
+    if name == "prctl" { return emit_prctl() }
+    for n in DIRECT {
+        if name == "direct" + str(n) { return emit_direct(n) }
+    }
+    throw "native: internal error: darwin layer: unknown subroutine " + name
+}
+
+// every subroutine used so far, and the ones those use
+fn emit_used() {
+    var i = 0
+    while i < len(order) {
+        a.bind(labels[order[i]])
+        emit_sub(order[i])
+        i = i + 1
+    }
+}

@@ -1,0 +1,564 @@
+// Direct YumiScript ports of the methods of tests/test_telegram.py (FrameworkTests, YumiScriptBotTests) with the NATIVE std.telegram.  The Python tests run the framework in process against
+// an in-process simulator; here the bot of the NATIVE std.telegram runs in this program against the native simulator `yumiscript-sim telegram-sim` (the tool of this tree, started on a
+// free loopback port, its queue and call history are read through /_sim/*), and the bot programs of YumiScriptBotTests are run by the native `yumiscript run`.  Every assertion of the Python
+// method is made with the values of the Python test.   NOT MEASURED (never a pass): no sqlite3 program (the dialogue and offset tables need the helper), no compiler / tools.
+// Differences of the native side that the ports make explicit: a handler cannot be stopped mid-way by a KeyboardInterrupt, so the "process stopped in the middle" of
+// test_redelivery is a bot PROGRAM that ends (exit status 3) inside its handler; the Python test's fake getUpdates history is not listed by the native /_sim/history (getUpdates calls
+// are left out), so "returns at once instead of polling" is checked as: run() returns without a poll limit and the queued update is not handled.
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "tools_lib.yus" as tl
+import "probe_lib.yus" as pl
+import "apiruns_lib.yus" as lib
+import std.collections as collections
+import std.database as D
+import std.files as files
+import std.http as http
+import std.json as json
+import std.net as net
+import std.process as process
+import std.string as string
+import std.system as system
+import std.telegram as tg
+import std.time as time
+
+let TOKEN = "123456:TEST_TOKEN_NOT_REAL"
+
+fn free_port() {
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    net.close(l)
+    return port
+}
+
+fn call(url, path, body) {
+    var verb = "POST"
+    var text = null
+    if body == null { verb = "GET" } else { text = json.encode(body) }
+    try {
+        let r = http.request(verb, url + path, text, {"Content-Type": "application/json"}, 10)
+        var parsed = r["body"]
+        try { parsed = json.parse(r["body"]) } catch e { parsed = r["body"] }
+        return [r["status"], parsed]
+    } catch e {
+        return ["drop", str(e)]
+    }
+}
+
+fn start_sim(updates, failures) {
+    let sim = tl.tool("yumiscript-sim")
+    let dir = tl.fresh("tgsim")
+    let port = free_port()
+    var scenario = {"updates": updates}
+    if failures != null { scenario["failures"] = failures }
+    files.write_text(dir + "/scenario.json", json.encode(scenario))
+    let h = tl.start([sim, "telegram-sim", dir + "/scenario.json", "--port", str(port)], {"PATH": "/usr/bin:/bin"}, dir, true)
+    let url = "http://127.0.0.1:" + str(port)
+    var up = false
+    var tries = 0
+    while not up and tries < 200 {
+        if call(url, "/_sim/history", null)[0] == 200 { up = true } else { time.sleep(0.05) }
+        tries = tries + 1
+    }
+    if not up {
+        process.kill(h, 9)
+        mt.fail("yumiscript-sim did not answer on " + url)
+    }
+    return {"h": h, "url": url, "dir": dir}
+}
+
+fn stop_sim(s) {
+    try { process.kill(s["h"], 15) } catch e { }
+    try { process.wait(s["h"]) } catch e { }
+}
+
+// the texts / data of the calls of one method that the bot made (the history of the simulator)
+fn sent(s, method) {
+    var out = []
+    for c in call(s["url"], "/_sim/history", null)[1]["calls"] {
+        if c["method"] == method { out = out + [c["data"]] }
+    }
+    return out
+}
+
+fn texts(s) {
+    var out = []
+    for d in sent(s, "sendMessage") { out = out + [d["text"]] }
+    return out
+}
+
+fn msg(update_id, chat, text, user = null, chat_type = "private", photo = null) {
+    var who = chat
+    if user != null { who = user }
+    var message = {"message_id": update_id, "chat": {"id": chat, "type": chat_type}, "from": {"id": who}, "text": text}
+    if photo != null { message["photo"] = photo }
+    return {"update_id": update_id, "message": message}
+}
+
+var DBN = 0
+
+fn db_path() {
+    DBN = DBN + 1
+    return tl.fresh("tgdb") + "/bot" + str(DBN) + ".sqlite"
+}
+
+// a bot like FrameworkTests.bot(): the sender limiter off
+fn make_bot(url, database, admins = null) {
+    var path = null
+    if database { path = db_path() }
+    let b = tg.bot(TOKEN, url, path, admins)
+    tg.limits(b, 0, 3, 0)
+    return b
+}
+
+fn make_bot_at(url, path) {
+    let b = tg.bot(TOKEN, url, path)
+    tg.limits(b, 0, 3, 0)
+    return b
+}
+
+fn need() {
+    if not files.exists("/proc/self/fd") { mt.skip("needs /proc: NOT MEASURED") }
+    tl.tools(["yumiscript", "yumic", "yumiscript-vm", "yumiscript-ypm", "yumiscript-sim", "yhp-sqlite"])
+}
+
+fn test_groups_run_one_handler_each_in_order() {
+    need()
+    let s = start_sim([msg(1, 5, "/start")], null)
+    var R = {"seen": []}
+    fn note(x) { R["seen"] = R["seen"] + [x] }
+    fn h_start(c) { note("start") }
+    fn h_start2(c) { note("start-2") }
+    fn h_log(c) { note("log") }
+    fn h_first(c) { note("first") }
+    try {
+        let b = make_bot(s["url"], true)
+        tg.command(b, "start", h_start)
+        tg.command(b, "start", h_start2)
+        tg.message(b, h_log, null, 1)
+        tg.message(b, h_first, null, -1)
+        tg.run(b, 0, 1)
+        mt.assert_equal(R["seen"], ["first", "start", "log"])
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+}
+
+fn test_filters() {
+    need()
+    let updates = [msg(1, 10, "hello world"), msg(2, -20, "hello group", 3, "supergroup"), msg(3, 10, "", null, "private", [{}]), msg(4, 10, "ORDER 42")]
+    let s = start_sim(updates, null)
+    var hits = {}
+    fn reg(b, name, pred, index) {
+        fn handler(c) {
+            if not collections.contains(hits, name) { hits[name] = [] }
+            hits[name] = hits[name] + [c["update"]["update_id"]]
+        }
+        tg.message(b, handler, pred, index)
+    }
+    try {
+        let b = make_bot(s["url"], true, [10])
+        reg(b, "private", tg.is_private, 0)
+        reg(b, "group", tg.is_group, 1)
+        reg(b, "photo", tg.has("photo"), 2)
+        reg(b, "order", tg.match("order \\d+", "i"), 3)
+        reg(b, "user3", tg.from_users([3]), 4)
+        reg(b, "private_not_order", tg.all_of([tg.is_private, tg.negate(tg.match("(?i)order"))]), 5)
+        reg(b, "either", tg.any_of([tg.is_group, tg.has("photo")]), 6)
+        tg.run(b, 0, 1)
+        // 1, 3 and 4 are of one chat and stay in order; 2 is of another one, and the bot answers several chats at once: its place is not promised, that it comes once is
+        fn of_chat(ids, group) { return ids.keep(fn(id) => (id == 2) == group) }
+        mt.assert_equal(collections.sorted(hits.keys()), ["either", "group", "order", "photo", "private", "private_not_order", "user3"])
+        for name, ids in {"private": [1, 3, 4], "group": [2], "photo": [3], "order": [4], "user3": [2], "private_not_order": [1, 3], "either": [2, 3]} {
+            mt.assert_equal(len(hits[name]), len(ids), name)
+            mt.assert_equal(of_chat(hits[name], false), of_chat(ids, false), name)
+            mt.assert_equal(of_chat(hits[name], true), of_chat(ids, true), name)
+        }
+        mt.assert_raises(fn() => tg.match("("))
+        var long = ""
+        var k = 0
+        while k < 501 {
+            long = long + "x"
+            k = k + 1
+        }
+        mt.assert_raises(fn() => tg.match(long))
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+}
+
+fn test_failing_handler_is_reported_and_never_redelivered_forever() {
+    need()
+    let s = start_sim([msg(1, 1, "boom"), msg(2, 1, "fine")], null)
+    var R = {"calls": [], "errors": []}
+    fn handler(ctx) {
+        R["calls"] = R["calls"] + [ctx["text"]]
+        if ctx["text"] == "boom" { throw "handler exploded" }
+    }
+    fn on_err(ctx, text) { R["errors"] = R["errors"] + [text] }
+    try {
+        let b = make_bot(s["url"], true)
+        tg.on_error(b, on_err)
+        tg.text(b, handler)
+        tg.run(b, 0, 3)
+        mt.assert_equal(R["calls"], ["boom", "fine"])
+        mt.assert_equal(R["errors"], ["handler exploded"])
+        mt.assert_equal(b.offset, 3)
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+}
+
+// a bot program for the crash part: its handler ends the process (exit 3) in the first attempt, before the update is marked done
+let CRASH_BOT = "import std.telegram as tg\nimport std.system as system\nimport std.files as files\nimport std.string as string\nlet bot = tg.bot(null, null, system.getenv(\"BOT_DB\"))\ntg.limits(bot, 0, 3, 0)\nfn flaky(ctx) {\n    let path = system.getenv(\"ATTEMPTS\")\n    var seen = \"\"\n    if files.exists(path) { seen = files.read_text(path) }\n    files.write_text(path, seen + ctx[\"text\"] + \"\\n\")\n    if seen == \"\" { system.exit(3) }\n}\ntg.text(bot, flaky)\ntg.run(bot, 0, 1)\n"
+
+fn test_redelivery_is_skipped_but_unfinished_updates_are_retried() {
+    need()
+    let s = start_sim([msg(1, 1, "a"), msg(2, 1, "b")], null)
+    var R = {"counts": []}
+    fn first(c) { R["counts"] = R["counts"] + [c["text"]] }
+    fn dup(c) { R["counts"] = R["counts"] + ["DUP " + c["text"]] }
+    try {
+        let path = db_path()
+        let b = make_bot_at(s["url"], path)
+        tg.text(b, first)
+        tg.run(b, 0, 1)
+        // simulate a crash after processing but before the offset was saved
+        let db = D.open(path)
+        D.execute(db, "UPDATE telegram_offset SET next = 0")
+        mt.assert_equal(call(s["url"], "/_sim/redeliver", {"update_ids": [1, 2]})[1]["queued"], 2)
+        let again = make_bot_at(s["url"], path)
+        tg.text(again, dup)
+        tg.run(again, 0, 1)
+        mt.assert_equal(R["counts"], ["a", "b"])
+        // a handler that was interrupted mid-way is NOT marked done, so it is processed again
+        call(s["url"], "/_sim/updates", [msg(3, 1, "crash")])
+        let exe = pl.build_text(s["dir"], "crash_bot", CRASH_BOT)
+        var env = {"TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_API_URL": s["url"], "BOT_DB": path, "ATTEMPTS": s["dir"] + "/attempts.txt", "PATH": "/usr/bin:/bin"}
+        for name in ["YUMI_HELPER_DIR", "YUMI_SQLITE", "TMPDIR", "HOME"] {
+            let v = system.getenv(name, "")
+            if v != "" { env[name] = v }
+        }
+        let one = procs.run([exe], {"env": env, "timeout_ms": 60000, "merge": true})
+        mt.assert_equal(one["code"], 3, one["out"])
+        let two = procs.run([exe], {"env": env, "timeout_ms": 60000, "merge": true})
+        mt.assert_equal(two["code"], 0, two["out"])
+        mt.assert_equal(files.read_text(s["dir"] + "/attempts.txt"), "crash\ncrash\n")
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+}
+
+fn test_webhook_redelivery_is_idempotent_in_memory_mode() {
+    need()
+    // the same update delivered three times (the Python test calls bot.handle three times; here the offset is reset and the simulator redelivers it) is handled once
+    let s = start_sim([msg(7, 1, "hi")], null)
+    var R = {"count": 0}
+    fn h(c) { R["count"] = R["count"] + 1 }
+    try {
+        let b = make_bot(s["url"], false)
+        tg.text(b, h)
+        tg.run(b, 0, 1)
+        for i in [1, 2] {
+            b.set_offset(0)
+            mt.assert_equal(call(s["url"], "/_sim/redeliver", {"update_ids": [7]})[1]["queued"], 1)
+            tg.run(b, 0, 1)
+        }
+        mt.assert_equal(R["count"], 1)
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+}
+
+fn test_once_guards_external_side_effects() {
+    need()
+    let s = start_sim([], null)
+    try {
+        var last = null
+        for database in [true, false] {
+            let b = make_bot(s["url"], database)
+            let ctx = {"bot": b}
+            mt.assert_equal([tg.once(ctx, "pay:42"), tg.once(ctx, "pay:42"), tg.once(ctx, "pay:43")], [true, false, true])
+            last = ctx
+        }
+        let path = db_path()
+        let first = make_bot_at(s["url"], path)
+        tg.once({"bot": first}, "pay:42")
+        let second = make_bot_at(s["url"], path)
+        mt.assert_equal(tg.once({"bot": second}, "pay:42"), false)
+        mt.assert_raises(fn() => tg.once(last, ""))
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+}
+
+fn test_different_chats_run_in_parallel_and_one_chat_stays_ordered() {
+    need()
+    var updates = []
+    var i = 1
+    while i < 25 {
+        updates = updates + [msg(i, 100 + i % 8, "m" + str(i))]
+        i = i + 1
+    }
+    let s = start_sim(updates, null)
+    var order = {}
+    fn handler(ctx) {
+        time.sleep(0.15)
+        let key = str(ctx["chat"])
+        if not collections.contains(order, key) { order[key] = [] }
+        order[key] = order[key] + [int(string.slice(ctx["text"], 1, len(ctx["text"])))]
+    }
+    var took = 0.0
+    try {
+        let b = make_bot(s["url"], true)
+        tg.limits(b, 0, 3, 0, 8)
+        tg.text(b, handler)
+        let started = time.monotonic()
+        tg.run(b, 0, 1)
+        took = time.monotonic() - started
+        var total = 0
+        for key in order {
+            total = total + len(order[key])
+            var sorted_ok = true
+            var prev = 0
+            for v in order[key] {
+                if v < prev { sorted_ok = false }
+                prev = v
+            }
+            mt.assert_true(sorted_ok, "per-chat order kept in chat " + key)
+        }
+        mt.assert_equal(total, 24)
+        mt.assert_true(took < 1.4, "24 handlers x 0.15s over 8 chats should take ~0.45s, not 3.6s: took " + str(took))
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+}
+
+fn test_send_rate_limiter_waits_instead_of_hitting_429() {
+    need()
+    let s = start_sim([], null)
+    try {
+        let b = tg.bot(TOKEN, s["url"], null)
+        tg.limits(b, 5, 1, 0)
+        var started = time.monotonic()
+        for i in [1, 2, 3, 4] { tg.send(b, 1, "x") }
+        let same_chat = time.monotonic() - started
+        started = time.monotonic()
+        for chat in [2, 3, 4, 5] { tg.send(b, chat, "x") }
+        let other_chats = time.monotonic() - started
+        mt.assert_true(same_chat > 0.5, "3 refills at 5/s: " + str(same_chat))
+        mt.assert_true(other_chats < 0.4, "different chats do not wait for each other: " + str(other_chats))
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+}
+
+fn test_retry_policy() {
+    need()
+    let s = start_sim([], {"sendMessage": [500, 500], "answerCallbackQuery": [500, "drop"], "getChat": [429]})
+    try {
+        let b = tg.bot(TOKEN, s["url"], null)
+        tg.limits(b, 0, 3, 0)
+        // a message is never re-sent after a server error: no duplicates
+        mt.assert_raises(fn() => tg.send(b, 1, "once"))
+        mt.assert_equal(len(sent(s, "sendMessage")), 1)
+        mt.assert_true(tg.call(b, "answerCallbackQuery", {"callback_query_id": "1"}) != null)
+        mt.assert_equal(len(sent(s, "answerCallbackQuery")), 3)
+        let started = time.monotonic()
+        tg.call(b, "getChat", {"chat_id": 1})
+        mt.assert_true(time.monotonic() - started > 0.9, "429 honours retry_after")
+        mt.assert_equal(len(sent(s, "getChat")), 2)
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+}
+
+fn test_dialogue_steps_memory_and_database() {
+    need()
+    for database in [false, true] {
+        let s = start_sim([msg(1, 5, "/order"), msg(2, 5, "Tea"), msg(3, 5, "2"), msg(4, 6, "stray text")], null)
+        var R = {"replies": []}
+        fn start(ctx) {
+            tg.goto(ctx, "name")
+            R["replies"] = R["replies"] + ["what?"]
+        }
+        fn got_name(ctx) { tg.goto(ctx, "amount", {"item": ctx["text"]}) }
+        fn got_amount(ctx) {
+            var data = tg.form(ctx)
+            data["amount"] = int(ctx["text"])
+            tg.finish(ctx)
+            R["replies"] = R["replies"] + [data]
+        }
+        fn fallback(ctx) { R["replies"] = R["replies"] + ["fallback"] }
+        try {
+            let b = make_bot(s["url"], database)
+            tg.command(b, "order", start)
+            tg.step_handler(b, "name", got_name)
+            tg.step_handler(b, "amount", got_amount)
+            tg.text(b, fallback)
+            tg.run(b, 0, 1)
+            // the talk of chat 5 in its order; the stray text is of chat 6 and may be answered before, between or after, once
+            mt.assert_equal(len(R["replies"]), 3)
+            mt.assert_equal(R["replies"].keep(fn(said) => said != "fallback"), ["what?", {"item": "Tea", "amount": 2}])
+            mt.assert_equal(tg.step({"bot": b, "chat": 5, "user": 5}), null)
+            mt.assert_raises(fn() => tg.goto({"bot": b, "chat": 1, "user": 1}, "bad name!"))
+        } catch e {
+            stop_sim(s)
+            throw e
+        }
+        stop_sim(s)
+    }
+}
+
+fn test_stop_before_polling_and_invalid_arguments() {
+    need()
+    let s = start_sim([msg(1, 5, "hi"), msg(2, 5, "second")], null)
+    var R = {"handled": []}
+    var holder = {}
+    fn h(c) {
+        R["handled"] = R["handled"] + [c["text"]]
+        tg.stop(holder["bot"])
+    }
+    try {
+        let b = make_bot(s["url"], true)
+        holder["bot"] = b
+        tg.text(b, h)
+        // the Python test sets bot.stopping and the process-wide SHUTDOWN flag before run(): run returns at once.  Natively run() begins a new run (stop() of an earlier run is
+        // cleared, like the reference's self.stopping.clear()) and the process-wide flag is a signal: the stop requested INSIDE the first handler ends run() without a limit of
+        // polls and before the second update of the batch is handled.
+        tg.run(b, 0)
+        mt.assert_equal(R["handled"], ["hi"])
+        mt.assert_raises(fn() => tg.limits(b, 1.0, 3, 30.0, 0))
+        mt.assert_raises(fn() => tg.text(b, h, null, 1000))
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+}
+
+fn test_token_never_appears_in_errors() {
+    need()
+    let s = start_sim([], {"sendMessage": [403]})
+    try {
+        let b = tg.bot(TOKEN, s["url"], null)
+        tg.limits(b, 0, 3, 0)
+        let text = mt.assert_raises(fn() => tg.send(b, 1, "x"))
+        mt.assert_true(not collections.contains(text, TOKEN), "the token is in the error: " + text)
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+}
+
+let SHORT_BOT = "import std.telegram as tg\ntg.serve({\n    \"start\": \"Привет! Я эхо-бот.\",\n    \"help\": fn(ctx) => tg.reply(ctx, \"Напиши что угодно\"),\n    \"*\": fn(ctx) => tg.reply(ctx, \"Вы сказали: \" + ctx[\"text\"])\n})\n"
+
+let FORM_BOT = "import std.telegram as tg\nimport std.time as time\nlet bot = tg.bot()\ntg.limits(bot, 0, 3, 0, 4, 5)\nfn begin(ctx) { tg.goto(ctx, \"name\"); tg.reply(ctx, \"Как зовут?\") }\nfn name(ctx) { tg.goto(ctx, \"age\", {\"name\": ctx[\"text\"]}); tg.reply(ctx, \"Сколько лет?\") }\nfn age(ctx) {\n    let data = tg.form(ctx)\n    tg.finish(ctx)\n    tg.reply(ctx, data[\"name\"] + \" \" + ctx[\"text\"])\n}\nfn slow(ctx) { time.sleep(1.2); tg.reply(ctx, \"slow done\") }\ntg.command(bot, \"form\", begin, tg.is_private)\ntg.command(bot, \"slow\", slow)\ntg.step_handler(bot, \"name\", name)\ntg.step_handler(bot, \"age\", age)\ntg.run(bot)\n"
+
+// the bot program run by the native `yumiscript run` (flags: [] or ["--vm"]) against the simulator, SIGTERM when `expect` messages were sent; [texts, code, stderr]
+fn run_bot(source, updates, expect, flags) {
+    need()
+    let s = start_sim(updates, null)
+    var result = null
+    try {
+        let d = s["dir"]
+        files.write_text(d + "/bot.yus", source)
+        var env = tl.environment(d)
+        env["TELEGRAM_BOT_TOKEN"] = TOKEN
+        env["TELEGRAM_API_URL"] = s["url"]
+        env["YUMI_DB"] = d + "/b.sqlite"
+        env["YUMI_HELPER_DIR"] = tl.tools_dir()
+        let h = tl.start([tl.tools_dir() + "/yumiscript", "run"] + flags + [d + "/bot.yus"], env, d, false)
+        let t0 = time.monotonic()
+        while time.monotonic() - t0 < 30.0 and len(texts(s)) < expect { time.sleep(0.05) }
+        try { process.kill(h, 15) } catch e { }
+        let out = tl.finish(h, false)
+        result = [texts(s), out]
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+    return result
+}
+
+fn test_five_line_bot_in_ast_and_vm() {
+    let updates = [{"text": "/start", "chat": 5}, {"text": "/help", "chat": 5}, {"text": "привет", "chat": 5}]
+    for flags in [[], ["--vm"]] {
+        let r = run_bot(SHORT_BOT, updates, 3, flags)
+        mt.assert_equal(r[0], ["Привет! Я эхо-бот.", "Напиши что угодно", "Вы сказали: привет"], str(r[1]))
+    }
+}
+
+fn test_dialogue_in_yumiscript() {
+    let r = run_bot(FORM_BOT, [{"text": "/form", "chat": 9}, {"text": "Аня", "chat": 9}, {"text": "30", "chat": 9}], 3, [])
+    mt.assert_equal(r[0], ["Как зовут?", "Сколько лет?", "Аня 30"], str(r[1]))
+}
+
+fn test_sigterm_lets_the_running_handler_finish() {
+    need()
+    let s = start_sim([{"text": "/slow", "chat": 9}], null)
+    try {
+        let d = s["dir"]
+        files.write_text(d + "/bot.yus", FORM_BOT)
+        var env = tl.environment(d)
+        env["TELEGRAM_BOT_TOKEN"] = TOKEN
+        env["TELEGRAM_API_URL"] = s["url"]
+        env["YUMI_DB"] = d + "/b.sqlite"
+        env["YUMI_HELPER_DIR"] = tl.tools_dir()
+        let h = tl.start([tl.tools_dir() + "/yumiscript", "run", d + "/bot.yus"], env, d, false)
+        let t0 = time.monotonic()
+        // the first poll delivered /slow when the update was taken: its handler sleeps 1.2 s; SIGTERM 0.6 s after the call began
+        var seen = false
+        while not seen and time.monotonic() - t0 < 30.0 {
+            if len(call(s["url"], "/_sim/history", null)[1]["calls"]) > 0 { seen = true } else { time.sleep(0.05) }
+        }
+        time.sleep(0.6)
+        try { process.kill(h, 15) } catch e { }
+        let code = process.wait(h, 30000)
+        mt.assert_equal(code, 0)
+        mt.assert_equal(texts(s), ["slow done"])
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+}
+
+let child = lib.helpers()
+if child >= 0 { system.exit(child) }
+mt.test("test_groups_run_one_handler_each_in_order", test_groups_run_one_handler_each_in_order)
+mt.test("test_filters", test_filters)
+mt.test("test_failing_handler_is_reported_and_never_redelivered_forever", test_failing_handler_is_reported_and_never_redelivered_forever)
+mt.test("test_redelivery_is_skipped_but_unfinished_updates_are_retried", test_redelivery_is_skipped_but_unfinished_updates_are_retried)
+mt.test("test_webhook_redelivery_is_idempotent_in_memory_mode", test_webhook_redelivery_is_idempotent_in_memory_mode)
+mt.test("test_once_guards_external_side_effects", test_once_guards_external_side_effects)
+mt.test("test_different_chats_run_in_parallel_and_one_chat_stays_ordered", test_different_chats_run_in_parallel_and_one_chat_stays_ordered)
+mt.test("test_send_rate_limiter_waits_instead_of_hitting_429", test_send_rate_limiter_waits_instead_of_hitting_429)
+mt.test("test_retry_policy", test_retry_policy)
+mt.test("test_dialogue_steps_memory_and_database", test_dialogue_steps_memory_and_database)
+mt.test("test_stop_before_polling_and_invalid_arguments", test_stop_before_polling_and_invalid_arguments)
+mt.test("test_token_never_appears_in_errors", test_token_never_appears_in_errors)
+mt.test("test_five_line_bot_in_ast_and_vm", test_five_line_bot_in_ast_and_vm)
+mt.test("test_dialogue_in_yumiscript", test_dialogue_in_yumiscript)
+mt.test("test_sigterm_lets_the_running_handler_finish", test_sigterm_lets_the_running_handler_finish)
+system.exit(mt.run())

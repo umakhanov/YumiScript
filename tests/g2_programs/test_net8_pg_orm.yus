@@ -1,0 +1,154 @@
+// tests/test_native_database_pg.py::NativePostgresTests.test_orm_and_migrations_match_the_reference without Python (G.3): the program of the Python method (std.database model / save / load / all / remove,
+// migrate / rollback / migration_status / schema_version, a changed applied migration, a failing migration) is built by the YumiScript compiler and run natively against a REAL throw-away PostgreSQL
+// server started by this test (initdb + pg_ctl on loopback, as in test_net3_pg_ports.yus); its standard output must equal what the REFERENCE printed, recorded ONCE by devtools/record_pg_orm.py
+// (tests/manifests/pg_orm.json, the port written PORT and the migrations directory DIR).  The Python method's three assert_in are kept.  NOT MEASURED (a SKIP, never a pass): no server binaries, or root without the OS user.
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.crypto as crypto
+import std.database as D
+import std.files as files
+import std.json as json
+import std.net as net
+import std.regex as regex
+import std.string as string
+import std.system as system
+
+fn openssl_program() { return "/usr/bin/openssl" }
+
+
+fn uid_is_root() {
+    if not pl.have_proc() { return false }
+    for l in string.split(files.read_text("/proc/self/status"), "\n") {
+        if string.starts_with(l, "Uid:") { return string.split(l, "\t")[1] == "0" }
+    }
+    return false
+}
+
+fn pg_bindir() {
+    let given = system.getenv("YUMI_PG_BINDIR")
+    if given != null and given != "" and files.exists(given + "/initdb") { return given }
+    var versions = []
+    try { versions = files.list_dir("/usr/lib/postgresql") } catch e { }
+    var best = null
+    for v in versions {
+        if files.exists("/usr/lib/postgresql/" + v + "/bin/initdb") { best = "/usr/lib/postgresql/" + v + "/bin" }
+    }
+    return best
+}
+
+fn pg_user() {
+    let u = system.getenv("YUMI_PG_USER")
+    if u != null and u != "" { return u }
+    return "postgres"
+}
+
+fn user_exists(name) {
+    try {
+        for l in string.split(files.read_text("/etc/passwd"), "\n") {
+            if string.starts_with(l, name + ":") { return true }
+        }
+    } catch e { }
+    return false
+}
+
+fn need_pg() {
+    if pg_bindir() == null { mt.skip("PostgreSQL server binaries (initdb, pg_ctl) are not installed: YUMI_PG_BINDIR or /usr/lib/postgresql/*/bin (NOT MEASURED)") }
+    if uid_is_root() and not user_exists(pg_user()) { mt.skip("running as root and no OS user " + pg_user() + " exists: PostgreSQL refuses root (NOT MEASURED)") }
+}
+
+fn pg_env() {
+    var env = {"PATH": pg_bindir() + ":/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C.UTF-8"}
+    let lib = system.getenv("LD_LIBRARY_PATH")
+    if lib != null and lib != "" { env["LD_LIBRARY_PATH"] = lib }
+    return env
+}
+
+// a command as the PostgreSQL OS user (when this test runs as root)
+fn pg_run(argv, ms) {
+    var full = argv
+    if uid_is_root() { full = ["runuser", "-u", pg_user(), "--"] + argv }
+    return procs.run(full, {"env": pg_env(), "merge": true, "timeout_ms": ms})
+}
+
+fn free_port() {
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    net.close(l)
+    return port
+}
+
+var SERVERS = []
+
+// a throw-away cluster; hba = the text of pg_hba.conf or null (trust); tls = {"cert", "key"} names of files to make in the cluster directory, or null
+fn pg_start(hba, tls) {
+    var base = pl.scratch_base()
+    if uid_is_root() { base = "/tmp" }
+    let d = base + "/yumi-pg-" + crypto.token_hex(5)
+    let made = pg_run(["mkdir", "-m", "700", d], 60000)
+    mt.assert_equal(made["code"], 0, made["out"])
+    let init = pg_run([pg_bindir() + "/initdb", "-D", d + "/data", "-A", "trust", "-U", "postgres", "--no-sync", "-E", "UTF8"], 300000)
+    mt.assert_equal(init["code"], 0, init["out"])
+    if hba != null {
+        // the file has to belong to the server's OS user: it is copied by that user from a world-readable file
+        let staged = base + "/yumiscript-hba-" + crypto.token_hex(5)
+        files.write_text(staged, hba)
+        files.chmod(staged, 420)
+        let copied = pg_run(["cp", staged, d + "/data/pg_hba.conf"], 60000)
+        mt.assert_equal(copied["code"], 0, copied["out"])
+        files.remove(staged)
+    }
+    let port = free_port()
+    var options = "-p " + str(port) + " -c listen_addresses=127.0.0.1 -c unix_socket_directories=" + d + " -c fsync=off -c max_connections=60"
+    if tls != null {
+        let made_cert = pg_run([openssl_program(), "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", d + "/server.key", "-out", d + "/server.crt", "-days", "2", "-subj", "/CN=127.0.0.1",
+                                "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost"], 120000)
+        mt.assert_equal(made_cert["code"], 0, made_cert["out"])
+        options = options + " -c ssl=on -c ssl_cert_file=" + d + "/server.crt -c ssl_key_file=" + d + "/server.key"
+    }
+    let started = pg_run([pg_bindir() + "/pg_ctl", "-D", d + "/data", "-o", options, "-w", "-l", d + "/log", "start"], 300000)
+    if started["code"] != 0 {
+        var log = ""
+        if files.exists(d + "/log") { log = files.read_text(d + "/log") }
+        mt.fail("pg_ctl start failed: " + started["out"] + "\n" + log)
+    }
+    let s = {"dir": d, "port": port, "url": "postgresql://postgres@127.0.0.1:" + str(port) + "/postgres"}
+    SERVERS = SERVERS + [s]
+    return s
+}
+
+fn pg_stop(s) {
+    pg_run([pg_bindir() + "/pg_ctl", "-D", s["dir"] + "/data", "-m", "immediate", "-w", "stop"], 120000)
+    procs.rmtree(s["dir"])
+}
+
+var SERVER = null
+
+fn test_orm_and_migrations_match_the_reference() {
+    if pg_bindir() == null { mt.skip("PostgreSQL server binaries (initdb, pg_ctl) are not installed (NOT MEASURED)") }
+    if uid_is_root() and not user_exists(pg_user()) { mt.skip("running as root and no OS user " + pg_user() + " exists (NOT MEASURED)") }
+    let rec = json.parse(files.read_text(pl.root() + "/tests/manifests/pg_orm.json"))
+    mt.assert_equal(rec["schema"], 1)
+    let s = pg_start(null, null)
+    let admin = D.open(s["url"], 2)
+    D.execute(admin, "CREATE DATABASE pg_orm")
+    D.close(admin)
+    let d = pl.scratch("net8orm")
+    let migrations = d + "/dir"
+    files.mkdir_p(migrations)
+    let program = string.replace(string.replace(rec["program"], "@URL@", "postgresql://postgres@127.0.0.1:" + str(s["port"]) + "/pg_orm"), "@DIR@", migrations)
+    let bin = pl.build_text(d, "pg_orm", program)
+    let done = procs.run([bin], {"env": {"PATH": pg_bindir() + ":/usr/bin:/bin"}, "cwd": "/", "timeout_ms": 600000})
+    mt.assert_equal(done["code"], 0, done["err"])
+    let out = string.replace(string.replace(regex.replace("[^\\s:]+\\.yus:[0-9]+:[0-9]+: ", "", done["out"]), str(s["port"]), "PORT"), migrations, "DIR")
+    mt.assert_equal(out, rec["stdout"])
+    mt.assert_in("migrate rest [2, 3]", out)
+    mt.assert_in("was changed after it was applied", out)
+    mt.assert_in("failing migration ERR std.database.migrate: database error 42601: syntax error at end of input", out)
+}
+
+mt.test("test_orm_and_migrations_match_the_reference", test_orm_and_migrations_match_the_reference)
+let code = mt.run()
+for s in SERVERS { pg_stop(s) }
+system.exit(code)

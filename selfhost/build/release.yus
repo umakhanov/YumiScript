@@ -1,0 +1,895 @@
+// release: the checksum and package steps of scripts/release.py and platform/verify_sums.py, written in YumiScript (native profile v3).
+//
+//   release inventory [--root DIR] [-o FILE]       the files the release archive of scripts/release.py contains, one name per line (relative to the root), in the
+//                                                  order of the Python script (sorted as pathlib sorts: component by component)
+//   release package -o OUT.tar [--root DIR] [--build PATH]   a deterministic ustar archive (prefix `yumiscript/`, mtime 0, real permission bits) of that inventory, written by
+//                                                  `build tar` (selfhost/build/build.yus; found next to this program, or --build PATH, or in PATH) started with the root as its working directory
+//   release zip -o OUT.zip [--root DIR] [--wheel W.whl]   the ZIP of scripts/release.py without Python (zipwriter.yus): the same members, order (yumiscript/NAME), bytes, modes and
+//                                                  time stamp (2026-01-01); members are DEFLATED (deflate.yus, a member that does not shrink stays stored), --store writes them STORED as before; --wheel adds the wheel as
+//                                                  yumiscript/dist/NAME, always as the LAST member
+//   release wheel -o yumiscript_language-X.Y.Z-py3-none-any.whl [--root DIR]   the wheel of `pip wheel .` without Python (wheelwriter.yus): the same members and source bytes,
+//                                                  deterministic (time stamp 2026-01-01, mode 0644, fixed order), DEFLATED (--store: STORED); the file name has to be the expected one
+//   release gzip IN OUT | release gunzip IN OUT   a gzip file of a file (deterministic header: MTIME 0, no name; deflate.yus) and back (every member, CRC and length checked)
+//   release sums DIR VERSION                       writes DIR/SHA256SUMS ("HASH  NAME", the format of `sha256sum`) for the six artifacts of scripts/github_release.sh (the ZIP, the wheel,
+//                                                  yumiscript-linux-x86_64, yumiscript-rt-linux-x86_64, yumic-linux-x86_64, elf-examples.tar.gz); refuses when one of them is missing
+//   release check DIR VERSION                      the artifact directory is complete for scripts/github_release.sh: the six artifacts, SHA256SUMS and RELEASE_NOTES.md are present,
+//                                                  SHA256SUMS lists exactly the six and every hash matches, RELEASE_NOTES.md is not empty and names the version; exit 0 only then
+//   release zipcheck FILE [--root DIR] [--wheel W.whl] [--names LIST] [--list]   reads a ZIP or wheel back (zipreader.yus, no Python): every member is inflated and its CRC-32 and size
+//                                                  checked, the names (no `..`, absolute, backslash, duplicate), the unix modes; a .whl also gets its RECORD (sha256 and size of every member) checked.  With --root DIR the
+//                                                  members are compared with what `release zip` / `release wheel` would write for that tree (names, order, modes, bytes: MISSING / EXTRA / ORDER / MODE / DIFFERENT);
+//                                                  --wheel adds the wheel member yumiscript/dist/NAME to the expected list; --names LIST (one name per line, as `release inventory`) compares names only.  --list prints every
+//                                                  member.  Exit 0 only when no problem was found, 1 problems, 2 usage, 3 the file cannot be read
+//   release unzip FILE DIR                         extracts a ZIP or wheel with the unix modes (members verified first; an unsafe name, a symbolic link or a damaged member stops it with status 1 and nothing is written)
+//   release check DIR VERSION --read               also reads the ZIP and the wheel of the folder back (zipcheck), the wheel inside the ZIP must be the same file
+//   release verify SUMS [DIR]                      platform/verify_sums.py: one line per listed file (OK / MISMATCH / MISSING, then UNLISTED), exit 0 only when every listed
+//                                                  file is present and matches; a file listed in SUMS has to ship in DIR
+//   `build sums -o SHA256SUMS FILE...` (build.yus) writes the sums file; `release verify` reads it back.
+//
+// The deflate of the ZIP / wheel and the gzip of elf-examples.tar.gz are YumiScript (deflate.yus, gzip.yus): valid and deterministic, not byte-equal to zlib's. The tar replaces the ZIP for a Python-free package: the same files with the same contents (the
+// tests compare them member by member with the reference archive), but the container, the member order (sorted as text by `build tar`), the time stamps (0, not 2026-01-01) and
+// the modes (0755 when the owner's execute bit is set, as git records it, and 0644 otherwise: `build tar --normalize-modes`, so a tree checked out under another umask gives the same
+// archive; the Python script's ZIP has 0755 for the seed only) differ. The Python script's `--wheel` option takes a wheel built by setuptools; here `release wheel` writes it.
+// Where the Python script puts such a wheel depends on the path given (a relative path sorts after every absolute one, an absolute path among the files): here it is always last.
+// Differences of `verify`: a sums file that cannot be read exits 2 with this tool's own text (Python prints the OSError); Python's `splitlines` also splits on form feed and
+// other separators, this tool on \n, \r\n and \r.
+// Exit codes: 0 ok, 1 verify/check found a problem or a build step failed, 2 usage / bad sums file, 3 a file could not be read or written.
+// Build: ./bootstrap/yumic-seed build selfhost/build/release.yus -o release --profile=v3
+import "procs.yus" as procs
+import std.files as files
+import std.json as json
+import std.cli as cli
+import std.system as system
+import std.string as string
+import std.collections as collections
+import std.crypto as crypto
+import std.io as io
+import std.path as path
+
+import "inventory.yus" as inv
+import "zipwriter.yus" as zipw
+import "gzip.yus" as gz
+import "wheelwriter.yus" as whl
+import "zipreader.yus" as zr
+import "../errtext.yus" as et
+
+fn die(code, text) {
+    io.write_err("release: " + text + "\n")
+    system.exit(code)
+}
+
+// the systems with a ready archive -> the option of `yumiscript dist`
+let ARCHIVE_SYSTEMS = {"linux-x86_64": "--target=x86_64-linux", "macos-arm64": "--target=aarch64-macos", "windows-x86_64": "--target=x86_64-windows"}
+
+fn usage() {
+    io.write_err("usage: release zipcheck FILE [--root DIR] [--wheel W.whl] [--names LIST] [--list] | unzip FILE DIR | inventory [--root DIR] [-o FILE] | package -o OUT.tar [--root DIR] [--build PATH] | zip -o OUT.zip [--root DIR] [--wheel W.whl] [--store] | wheel -o NAME.whl [--root DIR] [--store] | archive VERSION --dist DIR [--system=linux-x86_64|macos-arm64|windows-x86_64] -o OUT.tar.gz|OUT.zip [--root DIR] [--build PATH] | archives VERSION --yumiscript TOOL -o DIR [--root DIR] [--build PATH] | vsix -o OUT.vsix [--root DIR] | gzip IN OUT | gunzip IN OUT | sums DIR VERSION | check DIR VERSION | verify SUMS [DIR]\n")
+    system.exit(2)
+}
+
+// ---- verify (platform/verify_sums.py) --------------------------------------------------------------------------------------------
+
+fn is_hex(c) { return (c >= "0" and c <= "9") or (c >= "a" and c <= "f") or (c >= "A" and c <= "F") }
+
+fn py_repr(text) {
+    var quote = "'"
+    if collections.contains(text, "'") and not collections.contains(text, "\"") { quote = "\"" }
+    var body = string.replace(text, "\\", "\\\\")
+    body = string.replace(body, "\n", "\\n")
+    body = string.replace(body, "\t", "\\t")
+    body = string.replace(body, "\r", "\\r")
+    if quote == "'" { body = string.replace(body, "'", "\\'") }
+    return quote + body + quote
+}
+
+fn bad_sums(text) {
+    io.write_err("verify_sums: " + text + "\n")
+    system.exit(2)
+}
+
+fn parse_sums(raw) {
+    var lines = []
+    var start = 0
+    var i = 0
+    var len_raw = len(raw)
+    while i < len_raw {
+        let c = raw[i]
+        let code = ord(c)
+        if code == 10 or code == 11 or code == 12 or code == 13 or code == 28 or code == 29 or code == 30 or code == 133 or code == 8232 or code == 8233 {
+            lines = lines + [string.slice(raw, start, i)]
+            if code == 13 and i + 1 < len_raw and ord(raw[i + 1]) == 10 {
+                i = i + 1
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start < len_raw {
+        lines = lines + [string.slice(raw, start, len_raw)]
+    }
+    var entries = []
+    var number = 0
+    for line in lines {
+        number = number + 1
+        if string.trim(line, " \t\n\r") == "" or string.starts_with(line, "#") { continue }
+        var ok = len(line) > 66 and line[64] == " " and (line[65] == " " or line[65] == "*")
+        if ok {
+            var k = 0
+            while k < 64 {
+                if not is_hex(line[k]) { ok = false }
+                k = k + 1
+            }
+        }
+        if not ok { bad_sums("line " + str(number) + ": not a SHA-256 sum line") }
+        let name = string.slice(line, 66, len(line))
+        if collections.contains(name, "/") or collections.contains(name, "\\") or name == "." or name == ".." {
+            bad_sums("line " + str(number) + ": refused file name " + py_repr(name))
+        }
+        entries = entries + [[string.lower(string.slice(line, 0, 64)), name]]
+    }
+    return entries
+}
+
+fn pad9(text) {
+    var out = text
+    while len(out) < 9 { out = out + " " }
+    return out
+}
+
+fn cmd_verify(args) {
+    if len(args) < 1 or len(args) > 2 { usage() }
+    let sums = args[0]
+    var dir = path.parent(sums)
+    if len(args) == 2 { dir = args[1] }
+    if dir == "" { dir = "." }
+    var raw = ""
+    try {
+        raw = files.read_text(sums)
+    } catch problem {
+        bad_sums(sums + ": " + et.plain(problem))
+    }
+    let entries = parse_sums(raw)
+    if len(entries) == 0 { bad_sums("the sums file lists no files") }
+    var ok = true
+    var listed = []
+    for entry in entries {
+        listed = listed + [entry[1]]
+        let full = dir + "/" + entry[1]
+        var status = "OK"
+        if inv.kind_of(full) != "file" {
+            status = "MISSING"
+            ok = false
+        } else if crypto.sha256_file(full) != entry[0] {
+            status = "MISMATCH"
+            ok = false
+        }
+        io.write(pad9(status) + " " + entry[1] + "\n")
+    }
+    var all = []
+    try {
+        all = collections.sorted(files.list_dir(dir))
+    } catch problem {
+        all = []
+    }
+    for name in all {
+        if inv.kind_of(dir + "/" + name) == "file" and not collections.contains(listed, name) and name != path.name(sums) { io.write(pad9("UNLISTED") + " " + name + "\n") }
+    }
+    if ok { return 0 }
+    return 1
+}
+
+// ---- main ---------------------------------------------------------------------------------------------------------------------------
+
+fn find_build(given) {
+    if given != "" { return given }
+    let here = path.parent(system.executable())
+    if files.exists(here + "/build") { return here + "/build" }
+    let found = procs.exists_program("build")
+    if found != null { return found }
+    die(3, "the `build` tool (selfhost/build/build.yus) is needed: put it next to this program or pass --build PATH")
+}
+
+// the source ZIP of scripts/release.py, written without Python: the same members in the same order under yumiscript/, the same modes; stored, not deflated (zipwriter.yus)
+fn cmd_zip(root, names, output, wheel, store) {
+    var entries = []
+    for name in names {
+        // regular file bits as release.py: 0o100644, and 0o100755 for the seed
+        var mode = 33188
+        if name == "bootstrap/yumic-seed" { mode = 33261 }
+        entries = entries + [["yumiscript/" + name, root + name, mode]]
+    }
+    if wheel != "" {
+        var expected = ""
+        try {
+            expected = whl.plan(root)["file"]
+        } catch problem {
+            die(1, et.plain(problem))
+        }
+        if path.name(wheel) != expected {
+            io.write_err("release: expected wheel " + expected + "\n")
+            system.exit(2)
+        }
+        if inv.kind_of(wheel) != "file" { die(3, wheel + ": not a file") }
+        entries = entries + [["yumiscript/dist/" + expected, wheel, 33188]]
+    }
+    try {
+        var size = 0
+        var how = "deflated"
+        if store {
+            size = zipw.write(output, entries)
+            how = "stored"
+        } else {
+            size = zipw.write_deflated(output, entries)
+        }
+        io.write("wrote " + output + " (" + str(size) + " bytes, " + str(len(entries)) + " files, " + how + ")\n")
+    } catch problem {
+        die(3, "zip: " + et.plain(problem))
+    }
+    return 0
+}
+
+// ---- wheel ---------------------------------------------------------------------------------------------------------------------------
+
+fn cmd_wheel(root, output, store) {
+    var plan = null
+    try {
+        plan = whl.plan(root)
+    } catch problem {
+        die(1, et.plain(problem))
+    }
+    if path.name(output) != plan["file"] {
+        io.write_err("release: expected wheel " + plan["file"] + "\n")
+        system.exit(2)
+    }
+    try {
+        var size = 0
+        var how = "deflated"
+        if store {
+            size = zipw.write(output, plan["members"])
+            how = "stored"
+        } else {
+            size = zipw.write_deflated(output, plan["members"])
+        }
+        io.write("wrote " + output + " (" + str(size) + " bytes, " + str(len(plan["members"])) + " files, " + how + ")\n")
+    } catch problem {
+        die(3, "wheel: " + et.plain(problem))
+    }
+    return 0
+}
+
+// ---- the artifacts of scripts/github_release.sh ---------------------------------------------------------------------------------------
+
+fn good_version(version) {
+    if version == "" { return false }
+    for c in version {
+        if not ((c >= "0" and c <= "9") or (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "." or c == "-" or c == "+" or c == "_") { return false }
+    }
+    return true
+}
+
+// the six files that SHA256SUMS lists, in the order of scripts/github_release.sh
+fn artifact_names(version) {
+    return ["YumiScript-" + version + ".zip", "yumiscript_language-" + whl.pep440(version) + "-py3-none-any.whl", "yumiscript-linux-x86_64", "yumiscript-rt-linux-x86_64", "yumic-linux-x86_64", "elf-examples.tar.gz"]
+}
+
+fn cmd_sums(args) {
+    if len(args) != 2 or not good_version(args[1]) { usage() }
+    let dir = args[0]
+    let names = artifact_names(args[1])
+    var missing = []
+    for name in names {
+        if inv.kind_of(dir + "/" + name) != "file" { missing = missing + [name] }
+    }
+    if len(missing) > 0 {
+        for name in missing { io.write(pad9("MISSING") + " " + name + "\n") }
+        io.write_err("release: sums: " + str(len(missing)) + " of the " + str(len(names)) + " artifacts are missing in " + dir + "\n")
+        return 1
+    }
+    let lines = collections.list_builder()
+    for name in names {
+        var hash = ""
+        try {
+            hash = crypto.sha256_file(dir + "/" + name)
+        } catch problem {
+            die(3, dir + "/" + name + ": " + et.plain(problem))
+        }
+        lines.push(hash + "  " + name)
+    }
+    let target = dir + "/SHA256SUMS"
+    try {
+        files.write_text(target, string.join("\n", lines.to_list()) + "\n")
+    } catch problem {
+        die(3, target + ": " + et.plain(problem))
+    }
+    io.write("wrote " + target + " (" + str(len(names)) + " files)\n")
+    return 0
+}
+
+fn cmd_check(args) {
+    var read_back = false
+    var rest = args
+    if len(args) == 3 and args[2] == "--read" {
+        read_back = true
+        rest = [args[0], args[1]]
+    }
+    if len(rest) != 2 or not good_version(rest[1]) { usage() }
+    let dir = args[0]
+    let version = args[1]
+    let names = artifact_names(version)
+    var ok = true
+    for name in names + ["SHA256SUMS", "RELEASE_NOTES.md"] {
+        if inv.kind_of(dir + "/" + name) != "file" {
+            io.write(pad9("MISSING") + " " + name + "\n")
+            ok = false
+        }
+    }
+    if inv.kind_of(dir + "/SHA256SUMS") == "file" {
+        var raw = ""
+        try {
+            raw = files.read_text(dir + "/SHA256SUMS")
+        } catch problem {
+            bad_sums(dir + "/SHA256SUMS: " + et.plain(problem))
+        }
+        let entries = parse_sums(raw)
+        if len(entries) == 0 { bad_sums("the sums file lists no files") }
+        var listed = []
+        for entry in entries {
+            let name = entry[1]
+            if collections.contains(listed, name) {
+                io.write(pad9("DUPLICATE") + " " + name + "\n")
+                ok = false
+                continue
+            }
+            listed = listed + [name]
+            if not collections.contains(names, name) {
+                io.write(pad9("UNEXPECTED") + " " + name + "\n")
+                ok = false
+            } else if inv.kind_of(dir + "/" + name) == "file" {
+                if crypto.sha256_file(dir + "/" + name) == entry[0] {
+                    io.write(pad9("OK") + " " + name + "\n")
+                } else {
+                    io.write(pad9("MISMATCH") + " " + name + "\n")
+                    ok = false
+                }
+            }
+        }
+        for name in names {
+            if not collections.contains(listed, name) {
+                io.write(pad9("NOTLISTED") + " " + name + "\n")
+                ok = false
+            }
+        }
+    }
+    if inv.kind_of(dir + "/RELEASE_NOTES.md") == "file" {
+        let notes = files.read_text(dir + "/RELEASE_NOTES.md")
+        if string.trim(notes, " \t\r\n") == "" {
+            io.write(pad9("EMPTY") + " RELEASE_NOTES.md\n")
+            ok = false
+        } else if not collections.contains(notes, version) {
+            io.write(pad9("NOVERSION") + " RELEASE_NOTES.md\n")
+            ok = false
+        } else {
+            io.write(pad9("OK") + " RELEASE_NOTES.md\n")
+        }
+    }
+    if read_back and ok and not read_artifacts(dir, version) { ok = false }
+    if ok { return 0 }
+    return 1
+}
+
+// `release check --read`: the ZIP and the wheel of the folder are opened again by zipreader.yus (nothing from Python): every member inflated, CRC-32 and size checked, the wheel RECORD
+// checked, every ZIP member under yumiscript/, and the wheel inside the ZIP (yumiscript/dist/NAME) byte for byte the wheel file
+fn read_artifacts(dir, version) {
+    var ok = true
+    let zip_name = "YumiScript-" + version + ".zip"
+    let wheel_name = "yumiscript_language-" + whl.pep440(version) + "-py3-none-any.whl"
+    var wheel_bytes = []
+    for name in [wheel_name, zip_name] {
+        var data = []
+        try {
+            data = zipw.read_whole(dir + "/" + name)
+        } catch problem {
+            io.write(pad9("UNREADABLE") + " " + name + ": " + et.plain(problem) + "\n")
+            ok = false
+            continue
+        }
+        if name == wheel_name { wheel_bytes = data }
+        let report = zr.check(data, null, {"wheel": name == wheel_name})
+        for line in report["lines"] { io.write(line + "\n") }
+        if report["problems"] > 0 {
+            ok = false
+            io.write(pad9("BAD") + " " + name + ": " + str(report["problems"]) + " problems\n")
+            continue
+        }
+        var inner_ok = true
+        if name == zip_name {
+            var found = false
+            for m in zr.parse(data) {
+                if not string.starts_with(m["name"], "yumiscript/") {
+                    io.write(pad9("OUTSIDE") + " " + m["name"] + ": not under yumiscript/\n")
+                    inner_ok = false
+                }
+                if m["name"] == "yumiscript/dist/" + wheel_name {
+                    found = true
+                    if zr.extract(data, m) != wheel_bytes {
+                        io.write(pad9("DIFFERENT") + " yumiscript/dist/" + wheel_name + " is not the wheel file of the folder\n")
+                        inner_ok = false
+                    }
+                }
+            }
+            if not found {
+                io.write(pad9("MISSING") + " yumiscript/dist/" + wheel_name + " in the ZIP\n")
+                inner_ok = false
+            }
+        }
+        if inner_ok {
+            io.write(pad9("OK") + " read back " + name + ": " + str(report["members"]) + " members (" + str(report["deflated"]) + " deflated, " + str(report["stored"]) + " stored), " + str(report["bytes"]) + " bytes, CRC-32 and sizes verified\n")
+        } else {
+            ok = false
+        }
+    }
+    return ok
+}
+
+// ---- zipcheck / unzip (zipreader.yus) ------------------------------------------------------------------------------------------
+
+fn cmd_zipcheck(args) {
+    if len(args) < 1 { usage() }
+    let file = args[0]
+    var root = ""
+    var wheel = ""
+    var names_file = ""
+    var show = false
+    var i = 1
+    while i < len(args) {
+        if args[i] == "--root" and i + 1 < len(args) {
+            root = args[i + 1]
+            i = i + 2
+        } else if args[i] == "--wheel" and i + 1 < len(args) {
+            wheel = args[i + 1]
+            i = i + 2
+        } else if args[i] == "--names" and i + 1 < len(args) {
+            names_file = args[i + 1]
+            i = i + 2
+        } else if args[i] == "--list" {
+            show = true
+            i = i + 1
+        } else {
+            usage()
+        }
+    }
+    var data = []
+    try {
+        // read in windows from the file: the stored ZIP of the whole tree is larger than the heap as one byte list
+        data = zr.open_file(file)
+    } catch problem {
+        die(3, file + ": " + et.plain(problem))
+    }
+    let is_wheel = string.ends_with(file, ".whl")
+    var expected = null
+    var options = {"list": show, "wheel": is_wheel}
+    if root != "" {
+        root = files.realpath(root) + "/"
+        if is_wheel {
+            try {
+                expected = whl.plan(root)["members"]
+            } catch problem {
+                die(1, et.plain(problem))
+            }
+        } else {
+            expected = []
+            for name in inv.inventory(root) {
+                var mode = 33188
+                if name == "bootstrap/yumic-seed" { mode = 33261 }
+                expected = expected + [["yumiscript/" + name, root + name, mode]]
+            }
+            if wheel != "" {
+                var plan_file = ""
+                try {
+                    plan_file = whl.plan(root)["file"]
+                } catch problem {
+                    die(1, et.plain(problem))
+                }
+                expected = expected + [["yumiscript/dist/" + plan_file, wheel, 33188]]
+            }
+        }
+    } else if names_file != "" {
+        expected = []
+        var raw = ""
+        try {
+            raw = files.read_text(names_file)
+        } catch problem {
+            die(3, names_file + ": " + et.plain(problem))
+        }
+        for line in string.split(raw, "\n") {
+            if line != "" { expected = expected + [[line, "", 0]] }
+        }
+        options = {"list": show, "wheel": is_wheel, "content": false, "modes": false}
+    }
+    let report = zr.check(data, expected, options)
+    for line in report["lines"] { io.write(line + "\n") }
+    io.write("zipcheck " + file + ": " + str(report["members"]) + " members (" + str(report["deflated"]) + " deflated, " + str(report["stored"]) + " stored), " + str(report["bytes"]) + " bytes read back, " + str(report["problems"]) + " problems\n")
+    if report["problems"] > 0 { return 1 }
+    return 0
+}
+
+fn cmd_unzip(args) {
+    if len(args) != 2 { usage() }
+    var data = []
+    try {
+        data = zr.open_file(args[0])
+    } catch problem {
+        die(3, args[0] + ": " + et.plain(problem))
+    }
+    let target = args[1]
+    let report = zr.check(data, null, {})
+    for line in report["lines"] { io.write(line + "\n") }
+    var refused = report["problems"]
+    var members = []
+    if refused == 0 {
+        members = zr.parse(data)
+        for m in members {
+            let kind = int(m["mode"] / 4096)
+            if m["mode"] >= 0 and kind == 10 {
+                io.write("SYMLINK   " + m["name"] + ": symbolic links are not extracted\n")
+                refused = refused + 1
+            }
+        }
+    }
+    if refused > 0 {
+        io.write("unzip: " + str(refused) + " problems, nothing written\n")
+        return 1
+    }
+    try {
+        files.mkdir_p(target)
+        for m in members {
+            if m["dir"] {
+                files.mkdir_p(target + "/" + m["name"])
+                continue
+            }
+            let out = target + "/" + m["name"]
+            files.mkdir_p(path.parent(out))
+            zr.extract_to(data, m, out)
+            if m["mode"] >= 0 { files.chmod(out, m["mode"] % 4096) }
+        }
+    } catch problem {
+        die(3, "unzip: " + et.plain(problem))
+    }
+    io.write("unzip: " + str(len(members)) + " members into " + target + "\n")
+    return 0
+}
+
+fn main() {
+    let args = cli.args()
+    if len(args) == 0 { usage() }
+    let command = args[0]
+    if command == "verify" { return cmd_verify(slice_args(args, 1)) }
+    if command == "sums" { return cmd_sums(slice_args(args, 1)) }
+    if command == "check" { return cmd_check(slice_args(args, 1)) }
+    if command == "zipcheck" { return cmd_zipcheck(slice_args(args, 1)) }
+    if command == "unzip" { return cmd_unzip(slice_args(args, 1)) }
+    if command == "gzip" or command == "gunzip" { return cmd_gzip(command, slice_args(args, 1)) }
+    if command != "inventory" and command != "package" and command != "zip" and command != "wheel" and command != "archive" and command != "archives" and command != "vsix" { usage() }
+    var root = "."
+    var output = ""
+    var build_tool = ""
+    var wheel = ""
+    var store = false
+    var dist = ""
+    var version = ""
+    var kind = "linux-x86_64"
+    var yumiscript = ""
+    var i = 1
+    if command == "archive" or command == "archives" {
+        if len(args) < 2 or not good_version(args[1]) { usage() }
+        version = args[1]
+        i = 2
+    }
+    while i < len(args) {
+        if args[i] == "--root" and i + 1 < len(args) {
+            root = args[i + 1]
+            i = i + 2
+        } else if args[i] == "-o" and i + 1 < len(args) {
+            output = args[i + 1]
+            i = i + 2
+        } else if args[i] == "--wheel" and i + 1 < len(args) and command == "zip" {
+            wheel = args[i + 1]
+            i = i + 2
+        } else if args[i] == "--store" and (command == "zip" or command == "wheel") {
+            store = true
+            i = i + 1
+        } else if args[i] == "--dist" and i + 1 < len(args) and command == "archive" {
+            dist = args[i + 1]
+            i = i + 2
+        } else if string.starts_with(args[i], "--system=") and command == "archive" {
+            kind = string.slice(args[i], 9, len(args[i]))
+            if not collections.contains(ARCHIVE_SYSTEMS, kind) { usage() }
+            i = i + 1
+        } else if args[i] == "--yumiscript" and i + 1 < len(args) and command == "archives" {
+            yumiscript = args[i + 1]
+            i = i + 2
+        } else if args[i] == "--openssl" and i + 1 < len(args) and (command == "archive" or command == "archives") {
+            openssl_folder = args[i + 1]
+            i = i + 2
+        } else if args[i] == "--without-openssl" and (command == "archive" or command == "archives") {
+            openssl_wanted = false
+            i = i + 1
+        } else if args[i] == "--build" and i + 1 < len(args) {
+            build_tool = args[i + 1]
+            i = i + 2
+        } else {
+            usage()
+        }
+    }
+    root = files.realpath(root) + "/"
+    if command == "wheel" {
+        if output == "" { usage() }
+        return cmd_wheel(root, output, store)
+    }
+    if command == "archive" {
+        if output == "" or dist == "" { usage() }
+        return cmd_archive(root, version, dist, output, find_build(build_tool), kind)
+    }
+    if command == "archives" {
+        if output == "" or yumiscript == "" { usage() }
+        return cmd_archives(root, version, yumiscript, output, find_build(build_tool))
+    }
+    if command == "vsix" {
+        if output == "" { usage() }
+        return cmd_vsix(root, output)
+    }
+    let names = inv.inventory(root)
+    if command == "inventory" {
+        let text = string.join("\n", names) + "\n"
+        if output == "" {
+            io.write(text)
+        } else {
+            try {
+                files.write_text(output, text)
+            } catch problem {
+                die(3, output + ": " + et.plain(problem))
+            }
+        }
+        return 0
+    }
+    if output == "" { usage() }
+    if command == "zip" { return cmd_zip(root, names, output, wheel, store) }
+    let tool = find_build(build_tool)
+    if not string.starts_with(output, "/") { output = files.realpath(".") + "/" + output }
+    let list = output + ".list"
+    try {
+        files.write_text(list, string.join("\n", names) + "\n")
+    } catch problem {
+        die(3, list + ": " + et.plain(problem))
+    }
+    let r = procs.run([tool, "tar", "-o", output, "--prefix=yumiscript/", "--normalize-modes", "--list=" + list], {"cwd": root, "merge": true, "env_extra": {}, "timeout_ms": 3600000})
+    files.remove(list)
+    io.write(r["out"])
+    if r["code"] != 0 { return 1 }
+    return 0
+}
+
+// release archive VERSION --dist DIR [--system=NAME] -o OUT: the tools of `yumiscript dist` ready to use, for somebody who only wants to unpack and start.  yumiscript-VERSION/ holds the
+// tools, the helpers and the templates of DIR, the programs of the first day, the pages for beginners and the licences.  NAME: linux-x86_64 (the default), macos-arm64: a .tar.gz;
+// windows-x86_64: a ZIP with start.cmd.  The same files give the same archive, byte for byte.
+// release archives VERSION --yumiscript TOOL -o DIR: all of them from the sources in one command, DIR/yumiscript-VERSION-SYSTEM.tar.gz|zip and DIR/ARCHIVES.sha256
+let ARCHIVE_FILES = ["LICENSE", "LICENSE-APACHE-2.0", "NOTICE", "AUTHORS", "THIRD_PARTY_NOTICES.md", "docs/PUBLIC_NAMES.txt"]
+// the pages for people who write programs; a link to anything else leads to the address of the release
+let ARCHIVE_PAGES = ["QUICKSTART.md", "TUTORIAL_RU.md", "STANDARD_LIBRARY.md", "LANGUAGE_SPEC.md", "KNOWN_LIMITATIONS.md", "COMPILER.md", "CONCURRENCY.md", "DEPLOYMENT.md", "PACKAGE_MANAGER.md", "WORKERS.md",
+    "docs/README_DOCS.md", "docs/GETTING_STARTED.md", "docs/FIRST_DAY_RU.md", "docs/FIRST_DAY_EN.md", "docs/TEXT_LISTS_MAPS_RU.md", "docs/TEXT_LISTS_MAPS_EN.md", "docs/TUTORIAL_EN.md",
+    "docs/TUTORIAL_WEBAPP_RU.md", "docs/TUTORIAL_WEBAPP_EN.md", "docs/TUTORIAL_UI_RU.md", "docs/TUTORIAL_UI_EN.md", "docs/TUTORIAL_BOT_RU.md", "docs/SYNTAX_REFERENCE.md", "docs/EXERCISES.md",
+    "docs/GUIDE_STD_RU.md", "docs/GUIDE_API_RU.md", "docs/GUIDE_API_EN.md", "docs/GUIDE_AI_RU.md", "docs/GUIDE_AI_EN.md", "docs/LEARN_VS_PYTHON_RU.md", "docs/FROM_JAVASCRIPT.md",
+    "docs/FROM_CSHARP.md", "docs/FROM_CPP.md", "docs/COMPATIBILITY_1_0.md"]
+let ARCHIVE_EXAMPLES = ["examples/first_day", "examples/kinds", "examples/exercises"]
+let HOME_PAGE = "https://github.com/umakhanov/YumiScript/blob/v"
+
+// a page as it stands in the archive: a link to a file that the archive has stays, any other one becomes the address of that file in the release
+fn page_in_archive(text, name, inside, version) {
+    var out = ""
+    var code = false
+    for line in text.split("\n") {
+        if line.starts("```") { code = not code }
+        if code { out += line + "\n" } else {
+            let parts = line.split("](")
+            var made = parts[0]
+            for part in parts[1:] {
+                let end = part.find(")")
+                let target = if end == null { "" } else { part[:end] }
+                let file = target.split("#")[0]
+                if file == "" or target.has("://") or target.has(" ") { made += "](" + part } else {
+                    let full = path.normalize(path.join(path.parent("/" + name), file))[1:]
+                    made += if full in inside { "](" + part } else { "](" + HOME_PAGE + version + "/" + full + part[len(file):] }
+                }
+            }
+            out += made + "\n"
+        }
+    }
+    return out[:-1]
+}
+let ARCHIVE_TOOLS = ["yumiscript", "yumic", "yumiscript-vm", "yumiscript-ypm", "yumiscript-edit", "yumiscript-sim", "helpers/yhp-sqlite", "helpers/yhp-sqlite-lib", "helpers/yhp-tls", "helpers/yhp-tlsd"]
+
+// `archive` and `archives` take --openssl DIR or --without-openssl.  macOS and Windows get an openssl of their own (kits/openssl/README.md): the programs were built elsewhere, so each file must be the one whose sum stands in kits/openssl/SHA256SUMS.
+// --without-openssl leaves it out, for tests; such an archive is not for people
+var openssl_folder = ""
+var openssl_wanted = true
+let OPENSSL_LIST = "kits/openssl/SHA256SUMS"
+fn openssl_files(root, kind) {
+    if kind == "linux-x86_64" or not openssl_wanted { return [] }
+    if openssl_folder == "" { die(1, "the archive for " + kind + " needs the folder with the programs of " + OPENSSL_LIST + ": --openssl DIR") }
+    var ends = [["-aarch64-macos", "helpers/openssl", 493], ["-LICENSE.txt", "helpers/openssl-LICENSE.txt", 420], [".pem", "helpers/cacert.pem", 420]]
+    if kind == "windows-x86_64" { ends = [["-x86_64-windows.exe", "helpers/openssl.exe", 493]] + ends[1:] }
+    var out = []
+    let lines = files.read_text(root + OPENSSL_LIST).split("\n").keep(fn(line) => len(line) > 66 and line[0] != "#")
+    for end in ends {
+        let fits = lines.keep(fn(line) => line.ends(end[0]))
+        if len(fits) != 1 { die(1, OPENSSL_LIST + " must name one file that ends with " + end[0]) }
+        let name = fits[0][66:]
+        let file = openssl_folder + "/" + name
+        if inv.kind_of(file) != "file" { die(1, file + " is missing") }
+        if crypto.sha256_file(file) != fits[0][:64] { die(1, file + " is another file than the one in " + OPENSSL_LIST) }
+        out = out + [[file, end[1], end[2]]]
+    }
+    return out
+}
+
+fn archive_name(version, kind) {
+    if kind == "windows-x86_64" { return "yumiscript-" + version + "-" + kind + ".zip" }
+    return "yumiscript-" + version + "-" + kind + ".tar.gz"
+}
+
+fn cmd_archives(root, version, yumiscript, directory, tool) {
+    files.mkdir_p(directory)
+    let out = files.realpath(directory)
+    var sums = ""
+    for kind in ARCHIVE_SYSTEMS {
+        let dist = out + "/.dist-" + kind
+        if files.exists(dist) { procs.rmtree(dist) }
+        let r = procs.run([yumiscript, "dist", root, "-o", dist, ARCHIVE_SYSTEMS[kind]], {"merge": true, "timeout_ms": 3600000})
+        if r["code"] != 0 { die(1, "the tools for " + kind + " were not built: " + string.trim(r["out"], "\n")) }
+        let code = cmd_archive(root, version, dist, out + "/" + archive_name(version, kind), tool, kind)
+        procs.rmtree(dist)
+        if code != 0 { return code }
+        sums = sums + crypto.sha256_file(out + "/" + archive_name(version, kind)) + "  " + archive_name(version, kind) + "\n"
+    }
+    files.write_text(out + "/ARCHIVES.sha256", sums)
+    io.write("wrote " + out + "/ARCHIVES.sha256\n")
+    return 0
+}
+
+fn cmd_archive(root, version, given, target, tool, kind) {
+    let windows = kind == "windows-x86_64"
+    var output = target
+    if not string.starts_with(output, "/") { output = files.realpath(".") + "/" + output }
+    let dist = files.realpath(given)
+    let top = "yumiscript-" + version
+    let stage = output + ".stage"
+    if files.exists(stage) { procs.rmtree(stage) }
+    var wanted = []
+    for plain_name in ARCHIVE_TOOLS {
+        var name = plain_name
+        if windows { name = name + ".exe" }
+        if inv.kind_of(dist + "/" + name) != "file" { die(1, dist + "/" + name + " is missing: make the folder with `yumiscript dist TREE -o DIR`") }
+        wanted = wanted + [[dist + "/" + name, name, 493]]
+    }
+    let brought = openssl_files(root, kind)
+    wanted = wanted + brought
+    for name in files.walk(dist + "/templates") { wanted = wanted + [[name, string.slice(name, len(dist) + 1, len(name)), 420]] }
+    for folder in ARCHIVE_EXAMPLES { for name in files.walk(root + folder) { wanted = wanted + [[name, string.slice(name, len(root), len(name)), 420]] } }
+    for name in ARCHIVE_PAGES { wanted = wanted + [[root + name, name, 420]] }
+    for name in ARCHIVE_FILES { wanted = wanted + [[whl.published(root, name), name, 420]] }
+    if kind != "linux-x86_64" { wanted = wanted + [[root + "kits/archive/first.yus", "first.yus", 420]] }
+    if windows { wanted = wanted + [[root + "kits/archive/start.cmd", "start.cmd", 420], [root + "kits/archive/start.txt", "start.txt", 420]] }
+    var names = []
+    for one in wanted {
+        let to = stage + "/" + one[1]
+        files.mkdir_p(path.parent(to))
+        zipw.copy_file(one[0], to)
+        files.chmod(to, one[2])
+        names = names + [one[1]]
+    }
+    var inside = {}
+    for name in names { inside[name] = true ; inside[path.parent(name)] = true }
+    for name in names {
+        if name.ends(".md") and not name.starts("templates/") { files.write_text(stage + "/" + name, page_in_archive(files.read_text(stage + "/" + name), name, inside, version)) }
+    }
+    // the sums of the folder helpers, for YUMI_HELPER_VERIFY=1
+    if len(brought) > 0 {
+        var sums = files.read_text(dist + "/helpers/SHA256SUMS")
+        for one in brought { sums = sums + crypto.sha256_file(one[0]) + "  " + string.slice(one[1], 8, len(one[1])) + "\n" }
+        files.write_text(stage + "/helpers/SHA256SUMS", sums)
+        names = names + ["helpers/SHA256SUMS"]
+    }
+    var page = files.read_text(root + "kits/archive/README-" + kind + ".txt")
+    if windows { page = string.replace(page, "\n", "\r\n") }
+    files.write_text(stage + "/README.txt", string.replace(page, "VERSION", version))
+    names = names + ["README.txt", "yumiscript.vsix"]
+    cmd_vsix(root, stage + "/yumiscript.vsix")
+    if windows {
+        var entries = []
+        for name in collections.sorted(names) {
+            var mode = 33188
+            if string.ends_with(name, ".exe") { mode = 33261 }
+            entries = entries + [[top + "/" + name, stage + "/" + name, mode]]
+        }
+        zipw.write_deflated(output, entries)
+        files.chmod(output, 420)
+        procs.rmtree(stage)
+        io.write("wrote " + output + " (" + str(files.size(output)) + " bytes, " + str(len(names)) + " files, sha256 " + crypto.sha256_file(output) + ")\n")
+        return 0
+    }
+    let list = output + ".list"
+    let plain = output + ".tar"
+    files.write_text(list, string.join("\n", collections.sorted(names)) + "\n")
+    let r = procs.run([tool, "tar", "-o", plain, "--prefix=" + top + "/", "--normalize-modes", "--list=" + list], {"cwd": stage, "merge": true, "env_extra": {}, "timeout_ms": 3600000})
+    files.remove(list)
+    procs.rmtree(stage)
+    if r["code"] != 0 {
+        io.write(r["out"])
+        return 1
+    }
+    gz.gzip_file(plain, output)
+    files.chmod(output, 420)
+    files.remove(plain)
+    io.write("wrote " + output + " (" + str(files.size(output)) + " bytes, " + str(len(names)) + " files, sha256 " + crypto.sha256_file(output) + ")\n")
+    return 0
+}
+
+// release vsix -o OUT.vsix: the extension of VS Code (editors/vscode) in one file, without npm: a ZIP with two descriptions beside the files
+let VSIX_KINDS = {"js": "application/javascript", "json": "application/json", "md": "text/markdown", "vsixmanifest": "text/xml", "png": "image/png", "svg": "image/svg+xml"}
+
+fn cmd_vsix(root, output) {
+    let from = root + "editors/vscode/"
+    let about = json.parse(files.read_text(from + "package.json"))
+    let words = json.parse(files.read_text(from + "package.nls.json"))
+    var types = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+    for kind in VSIX_KINDS { types = types + "<Default Extension=\"." + kind + "\" ContentType=\"" + VSIX_KINDS[kind] + "\"/>" }
+    types = types + "<Override PartName=\"/extension/LICENSE\" ContentType=\"text/plain\"/></Types>\n"
+    let manifest = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<PackageManifest Version=\"2.0.0\" xmlns=\"http://schemas.microsoft.com/developer/vsx-schema/2011\">\n  <Metadata>\n    <Identity Language=\"en-US\" Id=\"" + about["name"] + "\" Version=\"" + about["version"] + "\" Publisher=\"" + about["publisher"] + "\"/>\n    <DisplayName>" + about["displayName"] + "</DisplayName>\n    <Description xml:space=\"preserve\">" + words["description"] + "</Description>\n    <Categories>" + string.join(",", about["categories"]) + "</Categories>\n    <Properties>\n      <Property Id=\"Microsoft.VisualStudio.Code.Engine\" Value=\"" + about["engines"]["vscode"] + "\"/>\n      <Property Id=\"Microsoft.VisualStudio.Code.ExtensionKind\" Value=\"" + string.join(",", about["extensionKind"]) + "\"/>\n    </Properties>\n    <License>extension/LICENSE</License>\n  </Metadata>\n  <Installation><InstallationTarget Id=\"Microsoft.VisualStudio.Code\"/></Installation>\n  <Dependencies/>\n  <Assets>\n    <Asset Type=\"Microsoft.VisualStudio.Code.Manifest\" Path=\"extension/package.json\" Addressable=\"true\"/>\n    <Asset Type=\"Microsoft.VisualStudio.Services.Content.Details\" Path=\"extension/README.md\" Addressable=\"true\"/>\n    <Asset Type=\"Microsoft.VisualStudio.Services.Content.License\" Path=\"extension/LICENSE\" Addressable=\"true\"/>\n  </Assets>\n</PackageManifest>\n"
+    let first = output + ".types"
+    let second = output + ".manifest"
+    files.write_text(first, types)
+    files.write_text(second, manifest)
+    var entries = [["extension.vsixmanifest", second, 33188], ["[Content_Types].xml", first, 33188], ["extension/LICENSE", root + "LICENSE", 33188]]
+    for name in files.walk(string.slice(from, 0, len(from) - 1)) { entries = entries + [["extension/" + string.slice(name, len(from), len(name)), name, 33188]] }
+    let size = zipw.write_deflated(output, entries)
+    files.chmod(output, 420)
+    files.remove(first)
+    files.remove(second)
+    io.write("wrote " + output + " (" + str(size) + " bytes, " + str(len(entries)) + " files, sha256 " + crypto.sha256_file(output) + ")\n")
+    return 0
+}
+
+// release gzip IN OUT / release gunzip IN OUT: the gzip file of a file (deterministic header, deflate.yus) and back; what scripts/github_release.sh and run_artifacts.sh
+// do with `gzip -n -9` for elf-examples.tar.gz
+fn cmd_gzip(command, rest) {
+    if len(rest) != 2 { usage() }
+    var data = []
+    try {
+        data = zipw.read_whole(rest[0])
+    } catch problem {
+        die(3, rest[0] + ": " + et.plain(problem))
+    }
+    var out = []
+    try {
+        if command == "gzip" { out = gz.gzip(data) } else { out = gz.gunzip(data) }
+    } catch problem {
+        die(1, rest[0] + ": " + et.plain(problem))
+    }
+    try {
+        files.write_bytes(rest[1], out)
+    } catch problem {
+        die(3, rest[1] + ": " + et.plain(problem))
+    }
+    io.write("wrote " + rest[1] + " (" + str(len(out)) + " bytes)\n")
+    return 0
+}
+
+fn slice_args(args, from) {
+    var out = []
+    var i = from
+    while i < len(args) {
+        out = out + [args[i]]
+        i = i + 1
+    }
+    return out
+}
+
+system.exit(main())

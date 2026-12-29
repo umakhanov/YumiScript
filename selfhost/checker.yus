@@ -1,0 +1,1803 @@
+// What is certain to fail, and what breaks a promise of the program, before it runs (docs/yep/YEP-0020-checked-before-the-start.md).
+//
+// check_file(path, source) -> [[code, message, line, col], ...] in the order of the lines: E201 E203 E220-E224 and the warnings W401-W409, W501, W502.
+// It is the second half of `yumiscript check`; the first half, selfhost/analyzer.yus, is compared with the reference and knows names, scopes and literal types.
+//
+// The kind of a value is a map {"k": kind, ...}, or null when it is not known; a value that is not known is never reported.
+//   int float str bool null list map tuple set range     list, set, tuple: "of" the kind of the items or null; map: "key", "of", "keys" (the names of a constant map)
+//   obj     an object: "home" the file of its class, "name"; "exact": it was made here, so it is not an object of a class that extends this one
+//   class  enumtype  enum                                "home", "name"
+//   fn      a function or a method: "node" [params, defaults, result, body], "home", "name", "owner" the class of a method
+//   method  a method of a built-in value: "of", "name"   std: a member of a library module, "name" as in "json.encode"   module, library: what an import gives
+//   union   "of": two or more kinds
+//
+// A walk goes through the statements in the order in which they run and carries `env`, a map name -> {"t": kind, "var": bool}.  What an inner function or a loop assigns is not followed.
+import std.collections as collections
+import std.string as string
+import std.path as paths
+import "values.yus" as values
+import "analyzer_modules.yus" as sources
+import "checker_library.yus" as library
+import "renames.yus" as renames
+
+let INT = {"k": "int"}
+let FLOAT = {"k": "float"}
+let STR = {"k": "str"}
+let BOOL = {"k": "bool"}
+let NULL = {"k": "null"}
+let RANGE = {"k": "range"}
+// what xs.find(x) gives: a place, or null when there is nothing.  `soft`: whoever asked xs.has(x) before knows that it is a place, so only a comparison is told
+let PLACE = {"k": "union", "of": [INT, NULL], "soft": true}
+let NUMBERS = {"int": 1, "float": 1, "bool": 1}
+// kinds that a program cannot give operators, a length or items
+let PLAIN = {"int": 1, "float": 1, "bool": 1, "null": 1, "obj": 1, "class": 1, "enum": 1, "enumtype": 1, "fn": 1, "method": 1}
+let MAX_FILES = 2000
+
+// a file: its tree, the names of its top level, its classes and enums by name, its imports by alias
+class File(path: str, tree, records = {}, enums = {}, functions = {}, imports = {}, env = {}, assigned = {}, declared = {}, state: str = "new") {
+    fn begin(value) { self.state = value }
+    fn learn(name, entry) { self.env[name] = entry }
+}
+
+var _files = {}              // path -> File, or null when it cannot be read
+var _results = {}            // "path:line:col" of a function -> the kind of its result as its body shows it
+var _answers_of = {}
+var _never = {}              // functions that always throw
+var _returned = []           // the kinds of the returns of the function that is walked
+var _wanted = null           // the promised result of the function that is walked: {"t": kind}
+var _breaks = 0              // `break`s of the innermost loop
+var _found = []
+var _asked = ""              // the file that is checked
+// comparisons of the answer of find with -1 or 0, and find as a condition: {"node", "op", "value", "now"}; `op` is null for a condition
+var _finds = []
+var _olds = {}               // the older ways of renames.yus that this file uses: "line:col" -> {"name", "node", "sure", ...}
+var _alone = {}              // the calls whose answer nobody uses, by place
+var _places = {}
+var _quiet = 0               // > 0: kinds are asked for, nothing is reported
+var _caught = 0              // > 0: inside of a `try` with a `catch`: what fails there does not end the program
+var _here = null             // the file that is walked
+var _owner = null            // the class whose method is walked
+var _loose = {}              // names that somebody assigns in this file: inside a function they are not followed
+
+// forgets what was learned about files: a file may have changed since
+fn reset() {
+    _files = {}
+    _results = {}
+    _answers_of = {}
+    _never = {}
+}
+
+fn _report(code: str, text: str, node) {
+    if _quiet > 0 { return }
+    let place = str(node["line"]) + ":" + str(node["col"]) + code[:1]
+    if place in _places { return }
+    _places[place] = true
+    if _caught > 0 and code[0] == "E" { _found.add(["W405", text + " (the catch hides it)", node["line"], node["col"]]) } else { _found.add([code, text, node["line"], node["col"]]) }
+}
+
+// a map of the tree that is a node; the parameters of a function are a map too, and one may be called `node`
+fn _node(x) -> bool { return "node" in x and "args" in x and "line" in x }
+
+// ---------------------------------------------------------------- kinds
+fn _is(t, kind: str) -> bool { return t != null and t["k"] == kind }
+
+fn show(t) -> str {
+    if t == null { return "any" }
+    let k = t["k"]
+    if k == "union" { return t["of"].map(show).join(" | ") }
+    if k in ["list", "set", "tuple"] { return if t.get("of") == null { k } else { k + "[" + show(t["of"]) + "]" } }
+    if k == "map" { return if t.get("of") == null { k } else { "map[" + show(t.get("key")) + ", " + show(t["of"]) + "]" } }
+    if k in ["obj", "enum"] { return t["name"] }
+    if k == "class" { return "the class " + t["name"] }
+    if k == "enumtype" { return "the enum " + t["name"] }
+    if k in ["fn", "method", "std"] { return "a function" }
+    if k in ["module", "library"] { return "a module" }
+    return k
+}
+
+fn _join(a, b) {
+    if a == null or b == null { return null }
+    if a == b { return a }
+    var members = []
+    for t in [a, b] {
+        for one in (if t["k"] == "union" { t["of"] } else { [t] }) {
+            var known = false
+            for i, m in members {
+                if m == one { known = true } else if m["k"] == one["k"] and m["k"] in ["list", "map", "set", "tuple"] {
+                    members[i] = {"k": m["k"]}
+                    known = true
+                }
+            }
+            if not known { members.add(one) }
+        }
+    }
+    return if len(members) == 1 { members[0] } else { {"k": "union", "of": members} }
+}
+
+fn _members(t) { return if t["k"] == "union" { t["of"] } else { [t] } }
+fn _may_be_null(t) -> bool { return t != null and "soft" not in t and _members(t).keep(fn(m) => m["k"] == "null") != [] }
+
+fn _without_null(t) {
+    if t == null or t["k"] != "union" { return if _is(t, "null") { null } else { t } }
+    let rest = t["of"].keep(fn(m) => m["k"] != "null")
+    if len(rest) == 0 { return null }
+    return if len(rest) == 1 { rest[0] } else { {"k": "union", "of": rest} }
+}
+
+// the kind that an annotation of `file` promises
+fn _promised(spec, file) {
+    if spec == null { return null }
+    let k = spec["type"]
+    let args = spec["args"]
+    if k == "any" { return null }
+    if k == "union" {
+        var all = null
+        for i, member in args {
+            let t = _promised(member, file)
+            if t == null { return null }
+            all = if i == 0 { t } else { _join(all, t) }
+        }
+        return all
+    }
+    if k == "list" or k == "set" or k == "tuple" { return {"k": k, "of": _promised(args[0], file)} }
+    if k == "map" { return {"k": k, "key": _promised(args[0], file), "of": _promised(args[1], file)} }
+    if k == "nominal" {
+        let at = _named(args[0], file)
+        if at == null { return null }
+        if at["k"] == "enumtype" { return {"k": "enum", "home": at["home"], "name": at["name"]} }
+        return {"k": "obj", "home": at["home"], "name": at["name"], "exact": false}
+    }
+    return {"k": k}
+}
+
+// the class or the enum that `Name` or `alias.Name` stands for in a file
+fn _named(name: str, file) {
+    var home = file
+    var plain = name
+    let dot = name.find(".")
+    if dot != null {
+        home = _import_of(file, name[:dot])
+        plain = name[dot + 1:]
+        if home == null { return null }
+    }
+    if plain in home.records { return {"k": "class", "home": home.path, "name": plain} }
+    if plain in home.enums { return {"k": "enumtype", "home": home.path, "name": plain} }
+    return null
+}
+
+// ---------------------------------------------------------------- files
+fn _import_of(file, alias: str) {
+    if alias not in file.imports { return null }
+    let node = file.imports[alias]
+    if node["node"] == "std_import" { return null }
+    let path = sources.path_of(file.path, node["node"], node["args"][0])
+    return if path == null { null } else { open_file(path) }
+}
+
+fn open_file(path: str) {
+    if path in _files { return _files[path] }
+    _files[path] = null
+    if len(_files) > MAX_FILES { return null }
+    var tree = null
+    try { tree = sources.tree_of(path) } catch problem { return null }
+    return _add(path, tree)
+}
+
+fn _add(path: str, tree) {
+    var records = {}
+    var enums = {}
+    var functions = {}
+    var imports = {}
+    let work = collections.list_builder()
+    for n in tree {
+        let k = n["node"]
+        if k == "fn" or k == "fn_defaults" { functions[n["args"][0]] = n }
+        else if k == "import" or k == "pkg_import" or k == "std_import" { imports[n["args"][1]] = n }
+    }
+    // a class may stand anywhere, also inside a function
+    var assigned = {}
+    var declared = {"self": true}
+    work.push(tree)
+    while work.len() > 0 {
+        let x = work.pop()
+        if values.is_map(x) {
+            if _node(x) {
+                let k = x["node"]
+                if k == "record" { records[x["args"][1]] = x }
+                else if k == "enum" { enums[x["args"][0]] = x }
+                else if k == "assign" { assigned[x["args"][0]] = true }
+                else if k == "declare" or k == "fn" or k == "fn_defaults" { declared[x["args"][0]] = true }
+                else if k == "for" { declared[x["args"][0]] = true ; if len(x["args"]) > 3 { declared[x["args"][3]] = true } }
+                else if k == "try" { if x["args"][1] != null { declared[x["args"][1]] = true } }
+                for name in _parameters(x) { declared[name] = true }
+                if k == "change" { work.push(x["args"][1]) } else { work.push(x["args"]) }
+            } else { for key, item in x { work.push(item) } }
+        } else if values.is_list(x) { for item in x { work.push(item) } }
+    }
+    let file = File(path, tree, records, enums, functions, imports, {}, assigned, declared)
+    _files[path] = file
+    return file
+}
+
+// the names of the parameters of a function or of the methods of a class
+fn _parameters(n) -> list[str] {
+    let k = n["node"]
+    if k == "fn" or k == "fn_defaults" { return n["args"][1].keys() }
+    if k == "lambda" { return n["args"][0].keys() }
+    var names = []
+    if k == "record" { for m in n["args"][6] { names += m[1].keys() } }
+    return names
+}
+
+// the names of the top level of a file as other files and its own functions see them
+fn _top(file) {
+    if file.state != "new" { return file.env }
+    file.begin("open")
+    let before = [_here, _owner, _loose]
+    _here = file
+    _owner = null
+    _loose = file.assigned
+    _quiet += 1
+    for name, n in file.imports { file.learn(name, {"t": _imported(file, n), "var": false}) }
+    // `import std.json` beside `fn json(...)`: which of the two a line means depends on where it stands
+    for name, n in file.functions { file.learn(name, {"t": if name in file.imports { null } else { _function(n, file) }, "var": false}) }
+    for name in file.records { file.learn(name, {"t": {"k": "class", "home": file.path, "name": name}, "var": false}) }
+    for name in file.enums { file.learn(name, {"t": {"k": "enumtype", "home": file.path, "name": name}, "var": false}) }
+    for n in file.tree {
+        if n["node"] != "declare" { continue }
+        let name, value, changes, spec = n["args"]
+        var t = _promised(spec, file)
+        if spec == null and not (changes and name in file.assigned) {
+            t = _loosened(_expr(value, file.env), changes)
+            if _is(t, "null") { t = null }
+        }
+        file.learn(name, {"t": t, "var": changes})
+    }
+    _quiet -= 1
+    _here, _owner, _loose = before
+    file.begin("ready")
+    return file.env
+}
+
+fn _imported(file, n) {
+    if n["node"] == "std_import" { return {"k": "library", "name": n["args"][0]} }
+    let path = sources.path_of(file.path, n["node"], n["args"][0])
+    return if path == null { null } else { {"k": "module", "home": path} }
+}
+
+// [params, defaults, result, body] of a function statement
+fn _function(n, file) {
+    let a = n["args"]
+    return {"k": "fn", "node": [a[1], if n["node"] == "fn_defaults" { a[4] } else { {} }, a[3], a[2]], "home": file.path, "name": a[0], "owner": "", "place": str(n["line"]) + ":" + str(n["col"])}
+}
+
+// a `var` may get other items and keys later: only its own kind is certain
+fn _loosened(t, changes: bool) {
+    if changes and t != null and t["k"] in ["list", "map", "set", "tuple"] { return {"k": t["k"]} }
+    return t
+}
+
+// ---------------------------------------------------------------- classes
+// the class and the classes that it extends, the nearest first; null when one of them is not known
+fn _line_of(home: str, name: str) {
+    var line = []
+    var at = {"home": home, "name": name}
+    while at != null {
+        let file = open_file(at["home"])
+        if file == null or at["name"] not in file.records or len(line) > 50 { return null }
+        let node = file.records[at["name"]]
+        line.add({"home": at["home"], "name": at["name"], "node": node})
+        if node["args"][4] == null { return line }
+        at = _named(node["args"][4], file)
+        if at == null or at["k"] != "class" { return null }
+    }
+    return null
+}
+
+// all fields in the order in which `Name(...)` takes them: name -> {"spec", "home", "optional", "owner"}; null when a class above is not known
+fn _fields(home: str, name: str) {
+    let line = _line_of(home, name)
+    if line == null { return null }
+    var fields = {}
+    for one in line.reverse() {
+        let a = one["node"]["args"]
+        for field, spec in a[2] { fields[field] = {"spec": spec, "home": one["home"], "optional": field in a[3], "owner": one["name"], "given": true, "changes": true} }
+    }
+    // `let` and `var` in the body of a class: no caller gives them (docs/yep/YEP-0026-classes.md)
+    for one in line.reverse() { for own in one["node"]["args"][7] { fields[own[0]] = {"spec": own[2], "home": one["home"], "optional": true, "owner": one["name"], "given": false, "changes": own[1]} } }
+    return fields
+}
+
+// the method of an object: {"method": [name, params, defaults, result, body], "home", "owner"}, or null
+fn _method(line, name: str) {
+    for one in line {
+        for m in one["node"]["args"][6] { if m[0] == name { return {"method": m, "home": one["home"], "owner": one["name"]} } }
+    }
+    // an object known only by its interface, or an abstract class that leaves a method to others
+    for one in line {
+        for i in one["node"]["args"][5] {
+            let file = open_file(one["home"])
+            let at = _named(i, file)
+            if at == null or at["k"] != "class" { return {"method": null} }
+            for m in open_file(at["home"]).records[at["name"]]["args"][6] { if m[0] == name { return {"method": m, "home": at["home"], "owner": at["name"]} } }
+        }
+    }
+    return null
+}
+
+// does a class of a known file that extends this one have the member?
+fn _below(home: str, name: str, member: str) -> bool {
+    for path, file in _files {
+        if file == null { continue }
+        for other, node in file.records {
+            if node["args"][4] == null and len(node["args"][5]) == 0 { continue }
+            let line = _line_of(path, other)
+            var under = line == null and (node["args"][4] == name or node["args"][4] != null and node["args"][4].ends("." + name))
+            if line != null {
+                for one in line {
+                    if one["home"] == home and one["name"] == name { under = true }
+                    for i in one["node"]["args"][5] { if i == name or i.ends("." + name) { under = true } }
+                }
+            }
+            if not under { continue }
+            if line == null or member in _fields(path, other) or _method(line, member) != null { return true }
+        }
+    }
+    return false
+}
+
+// is an object of the class `a` also a `b`?  null: not known
+fn _is_a(a, b) {
+    if a["home"] == b["home"] and a["name"] == b["name"] { return true }
+    let line = _line_of(a["home"], a["name"])
+    if line == null { return null }
+    for one in line {
+        if one["home"] == b["home"] and one["name"] == b["name"] { return true }
+        for i in one["node"]["args"][5] {
+            let at = _named(i, open_file(one["home"]))
+            if at == null { return null }
+            if at["home"] == b["home"] and at["name"] == b["name"] { return true }
+        }
+    }
+    return false
+}
+
+// ---------------------------------------------------------------- does a value fit a promise?
+// "yes" (also when it is not known), "no", or "null": only the null in it does not fit
+fn _fits(wanted, t) -> str {
+    if wanted == null or t == null { return "yes" }
+    if t["k"] == "union" {
+        let answers = t["of"].map(fn(m) => _fits(wanted, m))
+        if answers.keep(fn(x) => x != "no") == [] { return "no" }
+        if _may_be_null(t) and _fits(wanted, NULL) == "no" { return "null" }
+        return "yes"
+    }
+    if wanted["k"] == "union" { return if wanted["of"].keep(fn(m) => _fits(m, t) != "no") == [] { "no" } else { "yes" } }
+    if wanted["k"] != t["k"] { return "no" }
+    if wanted["k"] == "obj" {
+        let known = _is_a(t, wanted)
+        if known == null or known { return "yes" }
+        // a value promised as `Base` may be an object of the class that is asked for
+        return if t["exact"] or _is_a(wanted, t) == false and not _below(t["home"], t["name"], "") { "no" } else { "yes" }
+    }
+    if wanted["k"] == "enum" { return if wanted == t { "yes" } else { "no" } }
+    if wanted["k"] in ["list", "set", "tuple"] { return if _fits(wanted["of"], t.get("of")) == "no" { "no" } else { "yes" } }
+    if wanted["k"] == "map" { return if _fits(wanted["key"], t.get("key")) == "no" or _fits(wanted["of"], t.get("of")) == "no" { "no" } else { "yes" } }
+    return "yes"
+}
+
+// WHOLE NUMBERS FOR FLOAT (docs/yep/YEP-0027-whole-number-for-a-float.md): a place that says `float` makes one of a whole number, and one that says list[float] or map[str, float] does
+// it with the items of a list or a map that is written there, also with those that are written in it
+fn _wants_float(wanted) -> bool {
+    if wanted == null { return false }
+    if wanted["k"] == "union" { return wanted["of"].keep(fn(m) => _is(m, "int")) == [] and wanted["of"].keep(fn(m) => _is(m, "float")) != [] }
+    return wanted["k"] == "float"
+}
+
+fn _takes_floats(wanted) -> bool {
+    if wanted == null { return false }
+    if wanted["k"] == "union" { return wanted["of"].keep(_takes_floats) != [] }
+    return (wanted["k"] == "list" or wanted["k"] == "map") and (_wants_float(wanted.get("of")) or _takes_floats(wanted.get("of")))
+}
+
+fn _is_literal_of_items(node) -> bool { return node["node"] == "list" or node["node"] == "map" }
+
+fn _written_items(node) { return if node["node"] == "list" { node["args"][0] } else { node["args"][0].map(fn(pair) => pair[1]) } }
+
+// the kind of a list or a map that is written at the place when it has come there; what cannot be told is null
+fn _written_taken(wanted, t, node) {
+    if t == null or wanted == null { return t }
+    if not _is_literal_of_items(node) or not (_is(t, "list") or _is(t, "map")) { return _taken(wanted, t) }
+    var place = wanted
+    if wanted["k"] == "union" {
+        let members = wanted["of"].keep(fn(m) => _is(m, t["k"]) and _takes_floats(m))
+        if len(members) != 1 { return t }
+        place = members[0]
+    }
+    if not _is(place, t["k"]) or not _takes_floats(place) { return t }
+    var made = t
+    let items = _written_items(node)
+    let inside = items.keep(_is_literal_of_items)
+    if inside == [] { made["of"] = _taken(place.get("of"), t.get("of")) } else if len(inside) < len(items) { made["of"] = null } else {
+        let kinds = inside.map(fn(item) => _written_taken(place.get("of"), t.get("of"), item))
+        made["of"] = if kinds.keep(fn(k) => k != kinds[0]) == [] { kinds[0] } else { null }
+    }
+    return made
+}
+
+fn _written_inexact(node, what: str) -> bool {
+    if not _is_literal_of_items(node) { return _inexact(node, what) }
+    for item in _written_items(node) { if _written_inexact(item, what) { return true } }
+    return false
+}
+
+// the kind of the value when it has come to the place
+fn _taken(wanted, t) {
+    if t == null { return t }
+    if t["k"] == "int" and _wants_float(wanted) { return FLOAT }
+    if t["k"] == "union" and _wants_float(wanted) { return {"k": "union", "of": t["of"].map(fn(m) => _taken(wanted, m))} }
+    return t
+}
+
+// a number that is written there and that no float has; true when that was said
+fn _inexact(node, what: str) -> bool {
+    if node["node"] != "literal" { return false }
+    let n = node["args"][0]
+    if not n is int { return false }
+    try { if int(float(n)) == n { return false } } catch problem { let _none = problem }
+    _report("E201", what + str(n) + " does not fit exactly into a float; float(...) rounds it", node)
+    return true
+}
+
+// `place`: false for an item that is changed in a list or a map, where nothing is made of a value
+fn _ask(wanted, given, node, what: str = "", place: bool = true) {
+    var t = given
+    if place and t != null {
+        t = _taken(wanted, t)
+        if _is(given, "int") and _is(t, "float") { if _inexact(node, what) { return } }
+        if _is_literal_of_items(node) and _takes_floats(wanted) and _fits(wanted, t) == "no" {
+            if _written_inexact(node, what) { return }
+            t = _written_taken(wanted, t, node)
+        }
+    }
+    let answer = _fits(wanted, t)
+    if answer == "no" {
+        let hint = if place and _is(t, "list") and _is(t.get("of"), "int") and _takes_floats(wanted) { "; xs.map(float) makes a list of floats" } else { "" }
+        _report("E201", what + "expected " + show(wanted) + ", found " + show(t) + hint, node)
+    }
+    if answer == "null" { _report("E220", what + "expected " + show(wanted) + ", but this may be null", node) }
+}
+
+// a value is used in a way that null does not have; true when that was said
+fn _null_used(t, node, text: str) -> bool {
+    if not _may_be_null(t) { return false }
+    let name = _words(node)
+    _report("E220", (if name == "" { "this value" } else { name }) + (if _is(t, "null") { " is null here: " } else { " may be null here: " }) + text, node)
+    return true
+}
+
+fn _words(node) -> str {
+    if node["node"] == "name" and node["args"][0][0] != "\x01" { return node["args"][0] }
+    if node["node"] == "member" {
+        let left = _words(node["args"][0])
+        return if left == "" { "" } else { left + "." + node["args"][1] }
+    }
+    if node["node"] in ["call", "named_call"] {
+        let left = _words(node["args"][0])
+        return if left == "" { "" } else { left + "(...)" }
+    }
+    return ""
+}
+
+// ---------------------------------------------------------------- calls
+// `params`: [[name, promised kind or null, optional], ...]
+fn _arguments(name: str, params, args, named, given, given_named, at_call) {
+    if len(args) > len(params) {
+        _report("E203", name + " takes " + _count(len(params), "argument") + ", not " + str(len(args)), at_call)
+        return
+    }
+    for i, t in given { if i < len(params) { _ask(params[i][1], t, args[i], params[i][0] + ": ") } }
+    let known = params.map(fn(p) => p[0])
+    for key, value in named {
+        let at = known.find(key)
+        if at == null {
+            _report("E203", name + " has no argument " + key + (if len(known) == 0 { "" } else { ", it has " + known.join(", ") }), at_call)
+            return
+        }
+        if at < len(args) { _report("E203", name + ": the argument " + key + " is given twice", at_call) }
+        _ask(params[at][1], given_named[key], value, key + ": ")
+    }
+    let missing = params[len(args):].keep(fn(p) => not p[2] and p[0] not in named).map(fn(p) => p[0])
+    if len(missing) > 0 { _report("E203", name + " needs " + (if len(missing) == 1 { "the argument " } else { "the arguments " }) + missing.join(", "), at_call) }
+}
+
+fn _count(n: int, word: str) -> str { return if n == 0 { "no " + word + "s" } else if n == 1 { "1 " + word } else { str(n) + " " + word + "s" } }
+
+fn _params_of(f) {
+    let file = open_file(f["home"])
+    let params, defaults = f["node"][:2]
+    var out = []
+    for name, spec in params { out.add([name, _promised(spec, file), name in defaults]) }
+    return out
+}
+
+fn _call(node, env) {
+    let target = node["args"][0]
+    let args = node["args"][1]
+    let named = if node["node"] == "named_call" { node["args"][2] } else { {} }
+    if target["node"] == "name" and target["args"][0][0] == "\x01" { return _hidden_call(target["args"][0][1:], args, env) }
+    let t = _expr(target, env)
+    let given = args.map(fn(a) => _expr(a, env))
+    var given_named = {}
+    for key, value in named { given_named[key] = _expr(value, env) }
+    if t == null { return if target["node"] == "name" and target["args"][0] not in env { _builtin(target["args"][0], args, given, node) } else { null } }
+    let k = t["k"]
+    if k == "fn" {
+        _arguments(t["name"], _params_of(t), args, named, given, given_named, node)
+        return _result(t)
+    }
+    if k == "class" {
+        let line = _line_of(t["home"], t["name"])
+        let fields = _fields(t["home"], t["name"])
+        if fields == null { return null }
+        if line[0]["node"]["args"][0] in ["abstract", "interface"] {
+            _report("E222", t["name"] + (if line[0]["node"]["args"][0] == "interface" { " is an interface" } else { " is abstract" }) + ", no object can be made of it", node)
+            return null
+        }
+        var params = []
+        for name, field in fields {
+            if not field["given"] { continue }
+            // a private field of a class above that has a default value is no argument here
+            let closed = name[0] == "_" and field["optional"] and field["owner"] != t["name"]
+            if closed and len(args) > len(params) { _report("E203", t["name"] + ": argument " + str(len(params) + 1) + " would go into " + name + ", which is private in " + field["owner"] + ": give the others by name", node) ; return {"k": "obj", "home": t["home"], "name": t["name"], "exact": true} }
+            if closed and name in named { _report("E203", t["name"] + " has no argument " + name + ": it is private in " + field["owner"], node) ; return {"k": "obj", "home": t["home"], "name": t["name"], "exact": true} }
+            params.add([name, _promised(field["spec"], open_file(field["home"])), field["optional"]]) }
+        _arguments(t["name"], params, args, named, given, given_named, node)
+        return {"k": "obj", "home": t["home"], "name": t["name"], "exact": true}
+    }
+    if k == "method" { return _value_method(t, args, named, given, given_named, node) }
+    if k == "std" {
+        _older(t["name"], node, args, given, len(named))
+        if t["name"] in renames.WITH_CONDITIONS { _older_conditions(args + named.values()) }
+        let known = library.of(t["name"])
+        if known == null {
+            let params = library.asked(t["name"])
+            if params != null { _arguments(t["name"], params, args, named, given, given_named, node) }
+            return null
+        }
+        if len(args) > known[1] or len(args) + len(named) < known[0] {
+            _report("E203", t["name"] + " takes " + (if known[0] == known[1] { _count(known[0], "argument") } else { str(known[0]) + " to " + _count(known[1], "argument") }) + ", not " + str(len(args) + len(named)), node)
+        }
+        if t["name"] in ["json.parse", "json.load"] and len(given) > 1 {
+            if given[1] != null and given[1]["k"] == "enumtype" { _report("E201", "the second argument is a class or a list with one class: User or [User], " + given[1]["name"] + " is an enum", args[1]) }
+        }
+        if t["name"] in ["json.parse", "json.load"] { return _from_json(if len(given) > 1 { given[1] } else { given_named.get("shape") }) }
+        return library.kind(known[2])
+    }
+    if k in ["int", "float", "str", "bool", "list", "map", "tuple", "set", "range", "enum", "obj"] { _report("E224", "this is " + _a(t) + ", it cannot be called", node) }
+    if k == "null" or k == "union" { _null_used(t, target, "it cannot be called") }
+    return null
+}
+
+// an older way of doing something (selfhost/renames.yus)
+fn _older(name: str, node, args, kinds, named: int) {
+    if _here.path != _asked { return }              // a function of another file is walked too, to learn what it gives
+    let place = str(node["line"]) + ":" + str(node["col"])
+    let known = renames.judged(name, args, kinds, named, place in _alone, fn(f) {
+        let given = f["node"]
+        return [given[0].keys(), given[1].keys()]
+    })
+    if known == null { return }
+    var one = known
+    one["name"] = name
+    one["node"] = node
+    // a body is walked more than once, with more or less known about its values
+    if place in _olds and (_olds[place]["sure"] or not one["sure"]) { return }
+    _olds[place] = one
+}
+
+// {"price": [">", 100]} in a call of std.database
+fn _older_conditions(nodes) {
+    if _here.path != _asked { return }
+    for given in nodes {
+        if given["node"] != "map" { continue }
+        for pair in given["args"][0] {
+            let list = pair[1]
+            if list["node"] != "list" or len(list["args"][0]) != 2 { continue }
+            let first = list["args"][0][0]
+            if first["node"] != "literal" or not (first["args"][0] is str) or first["args"][0].lower() not in renames.CONDITIONS { continue }
+            _olds[str(list["line"]) + ":" + str(list["col"])] = {"name": "database.[sign, value]", "node": list, "sure": true, "sign": first["args"][0].lower()}
+        }
+    }
+}
+
+fn _told_olds() {
+    var names = {}
+    for place, one in _olds {
+        let at = one["node"]
+        if one["name"] not in names { names[one["name"]] = {"n": 0, "sure": 0, "line": at["line"], "col": at["col"]} }
+        var entry = names[one["name"]]
+        entry["n"] += 1
+        if one["sure"] { entry["sure"] += 1 }
+        if (at["line"], at["col"]) < (entry["line"], entry["col"]) {
+            entry["line"] = at["line"]
+            entry["col"] = at["col"]
+        }
+        names[one["name"]] = entry
+    }
+    for name, entry in names {
+        let n = entry["n"]
+        let places = if n == 1 { "" } else { f" (${n} places)" }
+        let who = if entry["sure"] == n { "`yumiscript fix` writes it" } else if entry["sure"] > 0 { f"`yumiscript fix` writes ${entry["sure"]} of them" } else { "by hand" }
+        _found.add([if entry["sure"] > 0 { "W501" } else { "W502" }, name + " is an older way, now: " + renames.OLD[name]["now"] + places + "; " + who, entry["line"], entry["col"]])
+    }
+}
+
+// what `yumiscript fix` works with: the older ways of the file that was checked last, and that file
+fn olds() { return [_olds.values(), _here, _finds] }
+
+// json.parse(text, User) gives a User, with [User] a list of them (docs/yep/YEP-0026-classes.md)
+fn _from_json(shape) {
+    if shape == null { return null }
+    if shape["k"] == "class" { return {"k": "obj", "home": shape["home"], "name": shape["name"], "exact": true} }
+    if shape["k"] == "list" {
+        let one = _from_json(shape["of"])
+        if one != null { return {"k": "list", "of": one} }
+    }
+    return null
+}
+
+fn _a(t) -> str {
+    let names = {"int": "a number", "float": "a number", "str": "a text", "bool": "true or false", "list": "a list", "map": "a map", "tuple": "a tuple", "set": "a set", "range": "a range", "null": "null"}
+    if t["k"] == "obj" { return "an object of " + t["name"] }
+    return names.get(t["k"], show(t))
+}
+
+// the calls that the parser writes for `a div b`, `x[1:3]`, `let a, b = E` and `${x:.2f}`
+// A?[KEY]: places of the program where a map may miss the key
+var _may_miss = {}
+fn _is_gap(node) -> bool { return node["node"] == "call" and node["args"][0]["node"] == "name" and node["args"][0]["args"][0] == "\x01gap" }
+
+fn _hidden_call(name: str, args, env) {
+    let given = args.map(fn(a) => _expr(a, env))
+    if name == "div" {
+        let t = given[0]
+        let u = given[1]
+        if t == null or u == null { return null }
+        for i, side in [t, u] { if _null_used(side, args[i], "it cannot be divided") { return null } }
+        if t["k"] in NUMBERS and u["k"] in NUMBERS { return if t["k"] == "float" or u["k"] == "float" { FLOAT } else { INT } }
+        if (t["k"] in PLAIN or t["k"] in ["str", "list", "map"]) and (u["k"] in PLAIN or u["k"] in ["str", "list", "map"]) { _report("E224", _a(t) + " div " + _a(u) + " does not exist", args[0]) }
+        return null
+    }
+    if name == "form" { return STR }
+    if name == "gap" { return BOOL }
+    if name == "cut" {
+        if given[0] == null or _null_used(given[0], args[0], "it has no parts") { return null }
+        if given[0]["k"] in ["str", "list", "tuple"] { return given[0] }
+        if given[0]["k"] in PLAIN or given[0]["k"] in ["map", "set"] { _report("E224", _a(given[0]) + " has no parts [from:to]", args[0]) }
+        return null
+    }
+    return null
+}
+
+fn _builtin(name: str, args, given, at_call) {
+    if name == "len" {
+        if len(args) != 1 { _report("E203", "len takes 1 argument, not " + str(len(args)), at_call) ; return INT }
+        if given[0] != null and not _null_used(given[0], args[0], "it has no length") and given[0]["k"] in PLAIN { _report("E224", _a(given[0]) + " has no length", args[0]) }
+        return INT
+    }
+    if name in ["int", "ord"] { return INT }
+    if name == "float" { return FLOAT }
+    if name in ["str", "chr", "input"] { return STR }
+    if name == "range" { return RANGE }
+    if name == "append" and len(args) == 2 {
+        _older("append", at_call, args, given, 0)
+        return if _is(given[0], "list") { given[0] } else { null }
+    }
+    if name == "print" { return NULL }
+    if name == "abs" and len(given) == 1 { return if given[0] != null and given[0]["k"] in ["int", "float"] { given[0] } else { null } }
+    if name in ["min", "max"] and len(given) > 1 {
+        for t in given { if t == null or t["k"] != given[0]["k"] or t["k"] not in ["int", "float", "str"] { return null } }
+        return given[0]
+    }
+    if name == "sum" and len(given) == 1 and given[0] != null and _is(given[0].get("of"), "int") { return INT }
+    return null
+}
+
+// a method of a text, a list or a map
+fn _value_method(t, args, named, given, given_named, at_call) {
+    let kind = t["of"]["k"]
+    let known = library.METHODS[kind][t["name"]]
+    var params = []
+    for word in known["params"] { params.add([if word[0] == "?" { word[1:] } else { word }, if word.ends("text") or word in ["old", "new", "separator"] { STR } else if word in ["?separator", "?characters"] { {"k": "union", "of": [STR, NULL]} } else if word in ["?limit", "?count"] { {"k": "union", "of": [INT, NULL]} } else { null }, word[0] == "?"]) }
+    if kind == "list" and t["name"] == "find" { params = [["item", null, false]] }
+    _arguments(t["name"], params, args, named, given, given_named, at_call)
+    let gives = known["gives"]
+    if gives == "place" { return PLACE }
+    if gives == "same" { return t["of"] }
+    if gives == "item" { return t["of"].get("of") }
+    if gives == "key list" { return {"k": "list", "of": t["of"].get("key")} }
+    if gives == "value list" { return {"k": "list", "of": t["of"].get("of")} }
+    if gives == "text list" { return {"k": "list", "of": STR} }
+    return library.kind(gives)
+}
+
+// the kind of the answer of a function: its promise, or what every `return` of it gives
+fn _result(f) {
+    let params, defaults, spec, body = f["node"]
+    let file = open_file(f["home"])
+    if spec != null { return _promised(spec, file) }
+    if body == null { return null }
+    let key = f["home"] + ":" + f["place"]
+    if key in _results { return _results[key] }
+    _results[key] = null
+    let t = _without_null(_answers(f)[0])
+    let known = if _may_be_null(_answers_of[key]) { null } else { t }
+    _results[key] = known
+    return known
+}
+
+
+fn _answers(f) {
+    let key = f["home"] + ":" + f["place"]
+    let before = [_here, _owner, _loose, _returned]
+    let file = open_file(f["home"])
+    _quiet += 1
+    _here = file
+    _loose = file.assigned
+    _owner = if f["owner"] == "" { null } else { f["owner"] }
+    _returned = []
+    let ends = _body(f, _inside(_top(file)))
+    var all = NULL
+    if len(_returned) > 0 {
+        all = _returned[0]
+        for t in _returned { all = _join(all, t) }
+        if not ends { all = _join(all, NULL) }
+    }
+    _never[key] = ends and len(_returned) == 0
+    _answers_of[key] = all
+    _quiet -= 1
+    _here, _owner, _loose, _returned = before
+    return [all, ends]
+}
+
+// a function that always ends with an error: `problems.refused("...")`
+fn _always_throws(t) -> bool {
+    if _is(t, "std") { return t["name"] in library.NEVER }
+    if not _is(t, "fn") or t["node"][3] == null { return false }
+    let key = t["home"] + ":" + t["place"]
+    if key not in _never {
+        _never[key] = false
+        _answers(t)
+    }
+    return _never[key]
+}
+
+// ---------------------------------------------------------------- expressions
+fn _expr(node, env) {
+    if node == null { return NULL }
+    let k = node["node"]
+    let a = node["args"]
+    if k == "literal" {
+        let v = a[0]
+        if v == null { return NULL }
+        if values.is_bool(v) { return BOOL }
+        if values.is_int(v) { return INT }
+        if values.is_float(v) { return FLOAT }
+        return if values.is_str(v) { STR } else { null }
+    }
+    if k == "name" { return if a[0] in env { env[a[0]]["t"] } else { null } }
+    if k == "call" or k == "named_call" { return _call(node, env) }
+    if k == "member" {
+        let key = _words(node)
+        if key != "" and key in env { _member(node, env) ; return env[key]["t"] }
+        return _member(node, env)
+    }
+    if k == "index" { return _index(node, env) }
+    if k == "binary" { return _binary(node, env) }
+    if k == "super" {
+        // the method that the class of this method would have without its own
+        let line = if _owner == null { null } else { _line_of(_here.path, _owner) }
+        if line == null or len(line) < 2 { return null }
+        let found = _method(line[1:], a[0])
+        if found == null { _report("E223", "no class above " + _owner + " has a method " + a[0], node) ; return null }
+        if found["method"] == null { return null }
+        let m = found["method"]
+        if m[4] == null { _report("E222", a[0] + " is abstract in " + found["owner"] + ": there is nothing to call", node) ; return null }
+        if a[0][0] == "_" and _owner != found["owner"] { _report("E223", a[0] + " is private in " + found["owner"], node) }
+        return {"k": "fn", "node": [m[1], m[2], m[3], m[4]], "home": found["home"], "name": a[0], "owner": found["owner"], "place": found["owner"] + "." + a[0]}
+    }
+    if k == "is" {
+        _expr(a[0], env)
+        return BOOL
+    }
+    if k == "unary" {
+        let t = _expr(a[1], env)
+        if a[0] == "!" or a[0] == "not" { _condition(t, a[1]) ; return BOOL }
+        if t == null or _null_used(t, a[1], "it has no sign") { return null }
+        if t["k"] in NUMBERS { return if t["k"] == "bool" { INT } else { t } }
+        if t["k"] != "union" { _report("E224", _a(t) + " has no sign", node) }
+        return null
+    }
+    if k == "list" or k == "tuple" or k == "set" { return {"k": k, "of": _items(a[0], env)} }
+    if k == "map" {
+        var keys = {}
+        let names = _items(a[0].map(fn(pair) => pair[0]), env)
+        let kinds = _items(a[0].map(fn(pair) => pair[1]), env)
+        for pair in a[0] {
+            if pair[0]["node"] != "literal" { return {"k": "map", "key": names, "of": kinds} }
+            keys[pair[0]["args"][0]] = true
+        }
+        return {"k": "map", "key": names, "of": kinds, "keys": keys}
+    }
+    if k == "template" {
+        for part in a[0] {
+            if values.is_str(part) { continue }
+            _expr(part, env)
+            // the analyzer does not look into a text with $name
+            if part["node"] == "name" { _known(part["args"][0], env, part) }
+        }
+        return STR
+    }
+    if k == "choose" {
+        if _is_gap(a[0]) { _may_miss[(node["line"], node["col"])] = true }
+        _condition(_expr(a[0], env), a[0])
+        return _join(_expr(a[1], _with(env, _facts(a[0], true, env))), _expr(a[2], _with(env, _facts(a[0], false, env))))
+    }
+    if k == "once" {
+        var inner = env
+        inner[a[0]] = {"t": _expr(a[1], env), "var": false}
+        return _expr(a[2], inner)
+    }
+    if k == "change" {
+        var inner = env
+        for held in a[0] { inner[held["args"][0]] = {"t": _expr(held["args"][1], inner), "var": false} }
+        _expr(a[1], inner)
+        // xs.remove(i) gives what was there
+        return if a[1]["args"][0]["args"][1] == "remove" { null } else { NULL }
+    }
+    if k == "lambda" {
+        // the result of a function literal is asked for only when it is called by name
+        let f = {"k": "fn", "node": [a[0], a[3], a[2], a[1]], "home": _here.path, "name": "this function", "owner": "", "place": str(node["line"]) + ":" + str(node["col"])}
+        let before = _returned
+        _returned = []
+        _body(f, _inside(env))
+        _returned = before
+        let key = f["home"] + ":" + f["place"]
+        if a[2] == null { _results[key] = null }
+        if key not in _never { _never[key] = false }
+        return f
+    }
+    return null
+}
+
+fn _known(name: str, env, at) {
+    if name in env or name in _here.declared or name in _here.imports or name in _here.records or name in _here.enums or name[0] == "\x01" or name in library.BUILTINS { return }
+    let near = _here.declared.keys().keep(fn(other) => _close(name, other))
+    _report("E103", "unknown name: " + name + (if len(near) == 0 { "" } else { ", did you mean " + near[0] + "?" }), at)
+}
+
+fn _items(nodes, env) {
+    var all = null
+    var first = true
+    for n in nodes {
+        let t = _expr(n, env)
+        all = if first { t } else { _join(all, t) }
+        first = false
+    }
+    return if _may_be_null(all) { null } else { all }
+}
+
+fn _condition(t, node) {
+    if t != null and "soft" in t {
+        let place = _words(node)
+        if _here.path == _asked { _finds.add({"node": node, "op": null, "value": null, "now": "x.find(...) != null"}) }
+        _report("W408", "find gives a place, and the first place 0 counts as false: write " + (if place == "" { "x.find(...)" } else { place }) + " != null", node)
+    }
+    if t == null or t["k"] not in ["fn", "method", "std"] or node["node"] not in ["name", "member"] { return }
+    let name = _words(node)
+    if name != "" { _report("W404", name + " is a function, so this is always true; its answer is " + name + "()", node) }
+}
+
+fn _member(node, env) {
+    let left = node["args"][0]
+    let name = node["args"][1]
+    let t = _expr(left, env)
+    if t == null { return null }
+    let k = t["k"]
+    if k == "library" { return {"k": "std", "name": t["name"] + "." + name} }
+    if k == "module" {
+        let file = open_file(t["home"])
+        if file == null { return null }
+        let there = _top(file)
+        return if name in there { there[name]["t"] } else { null }
+    }
+    if k == "obj" {
+        let line = _line_of(t["home"], t["name"])
+        if line == null { return null }
+        let fields = _fields(t["home"], t["name"])
+        if name in fields {
+            if name[0] == "_" and _owner != fields[name]["owner"] { _report("E223", name + " is private in " + fields[name]["owner"], node) }
+            return _promised(fields[name]["spec"], open_file(fields[name]["home"]))
+        }
+        let found = _method(line, name)
+        if found != null {
+            if found["method"] == null { return null }
+            if name[0] == "_" and _owner != found["owner"] { _report("E223", name + " is private in " + found["owner"], node) }
+            let m = found["method"]
+            return {"k": "fn", "node": [m[1], m[2], m[3], m[4]], "home": found["home"], "name": name, "owner": found["owner"], "place": found["owner"] + "." + name}
+        }
+        let open = line[0]["node"]["args"][0] in ["abstract", "interface"]
+        if t["exact"] or not (open and _is_self(left)) and not _below(t["home"], t["name"], name) {
+            _report("E223", t["name"] + " has no " + name + _nearest(name, fields.keys() + _method_names(line)), node)
+        }
+        return null
+    }
+    if k == "enumtype" {
+        let names = open_file(t["home"]).enums[t["name"]]["args"][1]
+        if name not in names { _report("E223", t["name"] + " has no " + name + ", it has " + names.join(", ") + (if name in ["values", "keys", "items", "names", "members", "map", "keep", "all", "list"] { "; all of them: for x in " + t["name"] + " { ... }" } else { "" }), node) ; return null }
+        return {"k": "enum", "home": t["home"], "name": t["name"]}
+    }
+    if k == "enum" and name == "name" { return STR }
+    if k == "str" and name in ["kind", "message", "place"] { return STR }          // what a caught error says about itself (YEP-0018)
+    if k in library.METHODS {
+        if name in library.METHODS[k] { return {"k": "method", "of": t, "name": name} }
+        _report("E223", _a(t) + " has no method " + name + (if k == "map" and name in ["update", "merge", "assign"] { "; two maps are joined with +: a + b" } else if k == "map" { "; a value is read with [\"" + name + "\"]" } else { ", it has " + library.METHODS[k].keys().join(", ") }), node)
+        return null
+    }
+    if k in ["int", "float", "bool", "tuple", "set", "fn", "method", "class", "enum"] { _report("E224", _a(t) + " has no ." + name + (if k == "enum" { ", only .name, its name as a text" } else { "" }), node) }
+    if k == "null" or k == "union" and _may_be_null(t) { _null_used(t, left, "it has no ." + name) }
+    return null
+}
+
+fn _is_self(node) -> bool { return node["node"] == "name" and node["args"][0] == "self" }
+fn _method_names(line) {
+    var names = []
+    for one in line { for m in one["node"]["args"][6] { names.add(m[0]) } }
+    return names
+}
+
+fn _nearest(name: str, all) -> str {
+    let near = all.keep(fn(other) => _close(name, other))
+    if len(near) > 0 { return ", did you mean " + near[0] + "?" }
+    return if len(all) == 0 { "" } else { ", it has " + all.join(", ") }
+}
+
+// one letter more, less, other, or two that changed places
+fn _close(a: str, b: str) -> bool {
+    if abs(len(a) - len(b)) > 1 or len(a) < 3 or len(b) < 3 { return false }
+    var i = 0
+    while i < len(a) and i < len(b) and a[i] == b[i] { i += 1 }
+    return a[i + 1:] == b[i + 1:] or a[i:] == b[i + 1:] or a[i + 1:] == b[i:] or a[i:i + 2] == b[i + 1:i + 2] + b[i:i + 1] and a[i + 2:] == b[i + 2:]
+}
+
+fn _index(node, env) {
+    let left, at = node["args"]
+    let t = _expr(left, env)
+    let i = _expr(at, env)
+    if t == null or _null_used(t, left, "it has no [ ]") { return null }
+    let k = t["k"]
+    if k == "map" {
+        if "keys" in t and at["node"] == "literal" and at["args"][0] not in t["keys"] and values.is_str(at["args"][0]) and (node["line"], node["col"]) not in _may_miss {
+            _report("E224", "this map has no " + at["args"][0] + _nearest(at["args"][0], t["keys"].keys().keep(fn(x) => values.is_str(x))), node)
+        }
+        return t.get("of")
+    }
+    if k == "list" or k == "str" or k == "tuple" {
+        if i != null and i["k"] in ["str", "float", "list", "map", "null"] { _report("E224", _a(t) + " is read with the number of a place, not with " + _a(i), at) }
+        return if k == "str" { STR } else { t.get("of") }
+    }
+    if k in PLAIN or k == "set" { _report("E224", _a(t) + " has no [ ]", node) }
+    return null
+}
+
+// xs.find(x) == -1: find gave -1 before 0.9
+fn _not_minus_one(op, l, r, left, right, node) {
+    let soft = if l != null and "soft" in l { left } else if r != null and "soft" in r { right } else { null }
+    if soft == null { return }
+    let other = if soft == left { right } else { left }
+    if op in ["==", "!="] and not (other["node"] == "unary" and other["args"][0] == "-" and other["args"][1]["node"] == "literal") { return }
+    let name = _words(soft)
+    let value = if other["node"] == "unary" and other["args"][0] == "-" and other["args"][1]["node"] == "literal" { [-1, other["args"][1]["args"][0]] } else if other["node"] == "literal" { [1, other["args"][0]] } else { null }
+    if _here.path == _asked { _finds.add({"node": node, "op": if soft == left { op } else { "" }, "value": value, "now": "null"}) }
+    _report("W408", "find gives null when there is nothing, not -1: write " + (if name == "" { "x.find(...)" } else { name }) + (if op in ["!=", ">", ">="] { " != null" } else { " == null" }), node)
+}
+
+fn _binary(node, env) {
+    let op, left, right = node["args"]
+    let l = _expr(left, env)
+    if op == "and" or op == "or" {
+        _condition(l, left)
+        _condition(_expr(right, _with(env, _facts(left, op == "and", env))), right)
+        return BOOL
+    }
+    let r = _expr(right, _learned(env, left))
+    if op in ["==", "!=", "<", ">", "<=", ">="] { _not_minus_one(op, l, r, left, right, node) }
+    if op == "==" or op == "!=" {
+        if _is(l, "bool") and r != null and r["k"] in ["int", "float"] or _is(r, "bool") and l != null and l["k"] in ["int", "float"] {
+            _report("W409", "a number is compared with true or false: 1 == true and 0 == false are true, every other number is neither", node)
+        }
+        return BOOL
+    }
+    let answer = if op in ["<", ">", "<=", ">=", "in", "not in"] { BOOL } else { null }
+    if op == "in" or op == "not in" {
+        if r == null or _null_used(r, right, "nothing can be in it") { return BOOL }
+        if r["k"] in ["int", "float", "bool", "obj", "fn", "method", "class", "enum", "enumtype"] { _report("E224", "nothing can be in " + _a(r), right) }
+        if r["k"] == "str" and l != null and l["k"] in ["int", "float", "bool", "list", "map"] { _report("E224", "only a text can be in a text, not " + _a(l), left) }
+        return BOOL
+    }
+    if l == null or r == null { return answer }
+    if _null_used(l, left, op + " needs a value") or _null_used(r, right, op + " needs a value") { return answer }
+    let a = l["k"]
+    let b = r["k"]
+    if a == "union" or b == "union" { return answer }
+    if a in NUMBERS and b in NUMBERS {
+        if answer != null { return answer }
+        return if op == "/" or a == "float" or b == "float" { FLOAT } else if op == "**" { null } else { INT }
+    }
+    if a in ["module", "library", "std"] or b in ["module", "library", "std"] { return answer }
+    if op == "+" and a == b and a in ["str", "list", "tuple", "map"] { return if a == "str" { STR } else if l == r { l } else { {"k": a} } }
+    if op == "*" and (a in ["str", "list", "tuple"] and b in ["int", "bool"]) { return l }
+    if op == "*" and (b in ["str", "list", "tuple"] and a in ["int", "bool"]) { return r }
+    if answer != null and a == b and a in ["str", "list", "tuple", "set"] { return answer }
+    if op == "-" and a == "set" and b == "set" { return null }
+    var advice = ""
+    if op == "+" and a == "str" and b in NUMBERS { advice = ": write + str(...), or put it into a text with f\"${...}\"" }
+    if op == "+" and b == "str" and a in NUMBERS { advice = ": write str(...) +, or put it into a text with f\"${...}\"" }
+    if a in ["fn", "method"] { advice = ": is ( ) missing after " + _words(left) + "?" }
+    if b in ["fn", "method"] { advice = ": is ( ) missing after " + _words(right) + "?" }
+    _report("E224", _a(l) + " " + op + " " + _a(r) + " does not exist" + advice, node)
+    return answer
+}
+
+// ---------------------------------------------------------------- what a condition says about null
+// name -> true (it is not null) or false (it is null), when `node` turned out to be `yes`
+// what is there when the answer of `A?.B` is not null: A, and A.B
+fn _there(node, env) {
+    if node["node"] == "once" { return _there(node["args"][2], env) }
+    if node["node"] != "choose" {
+        let name = if node["node"] in ["name", "member"] { _words(node) } else { "" }
+        return if name == "" { {} } else { {name: true} }
+    }
+    let condition, yes, no = node["args"]
+    if not _is_null(yes) { return {} }
+    return _facts(condition, false, env) + _there(no, env)
+}
+
+fn _facts(node, yes: bool, env) {
+    let k = node["node"]
+    let a = node["args"]
+    if k == "unary" and (a[0] == "not" or a[0] == "!") { return _facts(a[1], not yes, env) }
+    if k == "name" or k == "member" {
+        let name = _words(node)
+        return if yes and name != "" { {name: true} } else { {} }
+    }
+    if k == "once" { return _facts(a[2], yes, env) }
+    if _is_gap(node) {
+        let name = _words(a[1][0])
+        return if yes or name == "" { {} } else { {name: true} }
+    }
+    if k == "choose" { return if yes and _is_null(a[1]) { _there(node, env) } else { {} } }
+    if k == "is" {
+        let name = if a[0]["node"] in ["name", "member"] { _words(a[0]) } else { "" }
+        let asked = _promised(a[1], _here)
+        return if yes and name != "" and asked != null { {name: asked} } else { {} }
+    }
+    if k != "binary" { return {} }
+    if a[0] == "and" and yes or a[0] == "or" and not yes {
+        var both = _facts(a[1], yes, env)
+        for name, fact in _facts(a[2], yes, env) { both[name] = fact }
+        return both
+    }
+    if a[0] == "==" or a[0] == "!=" {
+        var side = a[1]
+        var other = a[2]
+        if _is_null(side) { side = a[2] ; other = a[1] }
+        if side["node"] in ["choose", "once"] {
+            // `user?.name == "x"`, `user?.name != null`: then there is a user too
+            let same = (a[0] == "==") == yes
+            let t = if _is_null(other) { NULL } else { _expr_quiet(other, env) }
+            return if _is_null(other) and not same or not _is_null(other) and same and t != null and not _may_be_null(t) { _there(side, env) } else { {} }
+        }
+        let name = if side["node"] == "name" { side["args"][0] } else { _words(side) }
+        if name == "" or side["node"] not in ["name", "member"] { return {} }
+        if _is_null(other) { return {name: (a[0] == "!=") == yes} }
+        // equal to something that is not null
+        let t = _expr_quiet(other, env)
+        return if (a[0] == "==") == yes and t != null and not _may_be_null(t) { {name: true} } else { {} }
+    }
+    return {}
+}
+
+fn _is_null(node) -> bool { return node["node"] == "literal" and node["args"][0] == null }
+
+fn _expr_quiet(node, env) {
+    _quiet += 1
+    let t = _expr(node, env)
+    _quiet -= 1
+    return t
+}
+
+// what a value of the type t is behind `v is TYPE`
+fn _as_asked(t, asked) { return if _is(asked, "obj") { _narrow(t, {"k": "class", "home": asked["home"], "name": asked["name"]}) } else { asked } }
+
+fn _with(env, facts) {
+    var out = env
+    for name, there in facts {
+        if name in env {
+            var entry = env[name]
+            entry["t"] = if there is map { _as_asked(entry["t"], there) } else if there { _without_null(entry["t"]) } else { entry["t"] }
+            out[name] = entry
+        } else if there is map and "." in name {
+            out[name] = {"t": _as_asked(_expr_quiet(_chain(name), env), there), "var": true}
+        } else if there and "." in name {
+            // `a.user != null`: remembered for this branch
+            let t = _expr_quiet(_chain(name), out)
+            if t != null { out[name] = {"t": _without_null(t), "var": true} }
+        }
+    }
+    return out
+}
+
+fn _chain(name: str) {
+    var node = null
+    for part in name.split(".") { node = if node == null { {"node": "name", "args": [part], "line": 0, "col": 0} } else { {"node": "member", "args": [node, part], "line": 0, "col": 0} } }
+    return node
+}
+
+// ---------------------------------------------------------------- statements
+// the names as an inner function sees them: what somebody assigns may have changed when it runs
+fn _inside(env) {
+    var out = {}
+    for name, entry in env {
+        if "." in name { continue }
+        out[name] = if entry["var"] and name in _loose and "promise" not in entry { {"t": null, "var": true} } else { entry }
+    }
+    return out
+}
+
+// walks a function; true when it cannot reach its end
+fn _body(f, env) -> bool {
+    let params, defaults, spec, body = f["node"]
+    let file = open_file(f["home"])
+    var inner = env
+    if f["owner"] != "" { inner["self"] = {"t": {"k": "obj", "home": f["home"], "name": f["owner"], "exact": false}, "var": false} }
+    for name, of in params {
+        let wanted = _promised(of, file)
+        if name in defaults {
+            let t = _expr(defaults[name], inner)
+            if of != null { _ask(wanted, t, defaults[name], name + ": ") }
+        }
+        inner[name] = {"t": wanted, "var": false}
+    }
+    let before = _wanted
+    _wanted = if spec == null { null } else { {"t": _promised(spec, file)} }
+    let ends = _block(body, inner)[1]
+    _wanted = before
+    return ends
+}
+
+
+fn _assigned_in(tree) {
+    var names = {}
+    let work = collections.list_builder()
+    work.push(tree)
+    while work.len() > 0 {
+        let x = work.pop()
+        if values.is_map(x) {
+            if _node(x) {
+                if x["node"] == "assign" or x["node"] == "index_assign" { names[x["args"][0]] = true }
+                // `xs.add(1)` leaves a list a list
+                if x["node"] == "change" { work.push(x["args"][1]) } else { work.push(x["args"]) }
+            } else { for key, item in x { work.push(item) } }
+        } else if values.is_list(x) { for item in x { work.push(item) } }
+    }
+    return names
+}
+
+fn _forget(env, names) {
+    var out = env
+    for name in names { if name in env and "promise" not in env[name] { out[name] = {"t": null, "var": true} } }
+    return out
+}
+
+// the names after two ways that meet again
+fn _meet(before, one, other) {
+    var out = before
+    for name, entry in before {
+        let a = one.get(name, entry)["t"]
+        let b = other.get(name, entry)["t"]
+        var both = entry
+        both["t"] = if a == b { a } else { _join(a, b) }
+        out[name] = both
+    }
+    return out
+}
+
+// [the names after the statements, true when the end is never reached]
+fn _block(statements, start) {
+    var env = start
+    var ends = false
+    var before = null
+    for n in statements {
+        if ends {
+            // after `fail("...")` people write `return null` for the reader; after `return` a line is a mistake
+            if n["node"] not in ["fn", "fn_defaults", "record", "enum"] and _leaves(before) { _report("W402", "this line is never reached", n) }
+            break
+        }
+        before = n
+        let after = _statement(n, env)
+        env = after[0]
+        ends = after[1]
+    }
+    return [env, ends]
+}
+
+fn _leaves(n) -> bool {
+    if n["node"] in ["return", "throw", "break", "continue"] { return true }
+    return n["node"] == "if" and len(n["args"][1]) > 0 and len(n["args"][2]) > 0 and _leaves(n["args"][1][-1]) and _leaves(n["args"][2][-1])
+}
+
+fn _statement(n, env) {
+    let k = n["node"]
+    let a = n["args"]
+    var out = env
+    if k == "declare" {
+        let name, value, changes, spec = a
+        let t = _expr(value, env)
+        if spec == null { out[name] = {"t": _loosened(t, changes), "var": changes} } else {
+            let wanted = _promised(spec, _here)
+            _ask(wanted, t, value)
+            // a promise with null in it is known better by what was just given
+            out[name] = {"t": if _may_be_null(wanted) and t != null and not _may_be_null(t) and name not in _loose { _without_null(wanted) } else { wanted }, "var": changes, "promise": wanted}
+        }
+        if changes and name in _loose and _is(t, "null") and spec == null { out[name] = {"t": null, "var": true} }
+        return [out, false]
+    }
+    if k == "assign" {
+        let t = _expr(a[1], env)
+        if a[0] not in env { return [env, false] }
+        var entry = env[a[0]]
+        if "promise" in entry {
+            _ask(entry["promise"], t, a[1])
+            entry["t"] = if _may_be_null(entry["promise"]) and t != null and not _may_be_null(t) { _without_null(entry["promise"]) } else { entry["promise"] }
+        } else { entry["t"] = if _is(t, "null") { null } else { _loosened(t, true) } }
+        out[a[0]] = entry
+        for name in env { if name.starts(a[0] + ".") { out.remove(name) } }
+        return [out, false]
+    }
+    if k == "member_assign" {
+        let t = _expr(a[0], env)
+        let given = _expr(a[2], env)
+        _assign_member(t, a[1], given, a[2], n)
+        for name in env { if name.ends("." + a[1]) { out.remove(name) } }
+        return [out, false]
+    }
+    if k == "field_index_assign" {
+        _expr({"node": "member", "args": [a[0], a[1]], "line": a[0]["line"], "col": a[0]["col"]}, env)
+        for key in a[2] { _expr(key, env) }
+        _expr(a[3], env)
+        return [env, false]
+    }
+    if k == "index_assign" {
+        for key in a[1] { _expr(key, env) }
+        let given = _expr(a[2], env)
+        let t = if a[0] in env { env[a[0]]["t"] } else { null }
+        if len(a[1]) == 1 and t != null and t["k"] in ["list", "map"] and "promise" in env[a[0]] { _ask(t.get("of"), given, a[2], "", false) }
+        if t != null and t["k"] in PLAIN and t["k"] != "null" { _report("E224", _a(t) + " has no [ ]", n) }
+        return [env, false]
+    }
+    if k == "expr" {
+        _alone[str(a[0]["line"]) + ":" + str(a[0]["col"])] = true
+        let t = _expr(a[0], env)
+        if a[0]["node"] == "call" or a[0]["node"] == "named_call" { return [_learned(env, a[0]), _always_throws(_expr_quiet(a[0]["args"][0], env))] }
+        return [env, false]
+    }
+    if k == "return" {
+        let t = _expr(a[0], env)
+        _returned.add(t)
+        if _wanted != null { _ask(_wanted["t"], t, if a[0] == null { n } else { a[0] }) }
+        return [env, true]
+    }
+    if k == "throw" { _expr(a[0], env) ; return [env, true] }
+    if k == "break" { _breaks += 1 ; return [env, true] }
+    if k == "continue" { return [env, true] }
+    if k == "if" {
+        if a[0]["node"] == "literal" and a[0]["args"][0] == true and len(a[2]) == 0 { return _block(a[1], env) }     // a group that the parser made
+        _condition(_expr(a[0], env), a[0])
+        let known = _learned(env, a[0])
+        let yes = _block(a[1], _with(known, _facts(a[0], true, known)))
+        let no = _block(a[2], _with(known, _facts(a[0], false, known)))
+        if yes[1] and no[1] { return [env, true] }
+        if yes[1] { return [_only(known, no[0]), false] }
+        if no[1] { return [_only(known, yes[0]), false] }
+        return [_meet(known, yes[0], no[0]), false]
+    }
+    if k == "while" {
+        let changed = _assigned_in(a[1])
+        let loose = _forget(env, changed)
+        _condition(_expr(a[0], loose), a[0])
+        let before = _breaks
+        _breaks = 0
+        _block(a[1], _with(loose, _facts(a[0], true, loose)))
+        let endless = a[0]["node"] == "literal" and a[0]["args"][0] == true and _breaks == 0
+        let left = _breaks
+        _breaks = before
+        return [if left == 0 { _with(loose, _facts(a[0], false, loose)) } else { loose }, endless]
+    }
+    if k == "for" { return [_loop(n, env), false] }
+    if k == "try" {
+        let changed = _assigned_in(a[0])
+        // one line alone is tried because it may fail: nothing to say.  In a longer body a mistake is hidden by its `catch`: a warning, the program runs
+        let probe = a[2] != null and len(a[0]) == 1
+        if probe { _quiet += 1 }
+        if a[2] != null { _caught += 1 }
+        let body = _block(a[0], env)
+        if a[2] != null { _caught = _caught - 1 }
+        if probe { _quiet = _quiet - 1 }
+        var after = body[0]
+        var ends = body[1]
+        if a[2] != null {
+            var inner = _forget(env, changed)
+            if a[1] != null { inner[a[1]] = {"t": null, "var": false} }
+            let caught = _block(a[2], inner)
+            after = if body[1] { caught[0] } else if caught[1] { body[0] } else { _meet(env, body[0], caught[0]) }
+            ends = body[1] and caught[1]
+        }
+        if a[3] != null {
+            let last = _block(a[3], _forget(after, changed))
+            if last[1] { ends = true }
+        }
+        return [_only(env, _forget(after, changed)), ends]
+    }
+    if k == "match" { return _match(n, env) }
+    if k == "fn" or k == "fn_defaults" {
+        let f = _function(n, _here)
+        if a[0] not in env and a[0] not in _here.imports { out[a[0]] = {"t": f, "var": false} }
+        _check_function(f, n, _inside(out))
+        return [out, false]
+    }
+    if k == "record" { _check_record(n, env) }
+    return [env, false]
+}
+
+// the names of `before` as a branch left them
+fn _only(before, after) {
+    var out = before
+    for name in before { if name in after { out[name] = after[name] } }
+    return out
+}
+
+// `row["total"]` ran, so `row` is a map: only for a name that stands still
+fn _learned(env, node) {
+    var out = env
+    let work = collections.list_builder()
+    work.push(node)
+    while work.len() > 0 {
+        let x = work.pop()
+        if values.is_map(x) and _node(x) {
+            let k = x["node"]
+            if k == "lambda" or k == "choose" { continue }
+            if k == "binary" and x["args"][0] in ["and", "or"] { work.push(x["args"][1]) ; continue }
+            if k == "index" and x["args"][0]["node"] == "name" and x["args"][1]["node"] == "literal" and values.is_str(x["args"][1]["args"][0]) {
+                let name = x["args"][0]["args"][0]
+                if name in out and out[name]["t"] == null and not out[name]["var"] { out[name] = {"t": {"k": "map"}, "var": false} }
+            }
+            work.push(x["args"])
+        } else if values.is_list(x) { for item in x { work.push(item) } }
+    }
+    return out
+}
+
+fn _assign_member(t, name: str, given, value, n) {
+    if t == null { return }
+    if _null_used(t, n["args"][0], "it has no ." + name) { return }
+    if t["k"] != "obj" {
+        if t["k"] in ["int", "float", "bool", "str", "list", "tuple", "set", "fn", "class", "enum"] { _report("E224", _a(t) + " has no ." + name, n) }
+        return
+    }
+    let line = _line_of(t["home"], t["name"])
+    if line == null { return }
+    let fields = _fields(t["home"], t["name"])
+    if name not in fields {
+        if t["exact"] or not _below(t["home"], t["name"], name) { _report("E223", t["name"] + " has no field " + name + _nearest(name, fields.keys()), n) }
+        return
+    }
+    if line[0]["node"]["args"][0] == "struct" { _report("E223", "a field of the struct " + t["name"] + " cannot be changed", n) }
+    if name[0] == "_" and _owner != fields[name]["owner"] { _report("E223", name + " is private in " + fields[name]["owner"], n) }
+    if not fields[name]["changes"] and line[0]["node"]["args"][0] != "struct" { _report("E223", name + " of " + t["name"] + " cannot be changed: it is made with let", n) }
+    _ask(_promised(fields[name]["spec"], open_file(fields[name]["home"])), given, value, name + ": ")
+}
+
+fn _loop(n, env) {
+    let a = n["args"]
+    let t = _expr(a[1], env)
+    let changed = _assigned_in(a[2])
+    let loose = _forget(env, changed)
+    var inner = loose
+    var where = null
+    var what = null
+    if t != null and not _null_used(t, a[1], "nothing can be taken from it") {
+        let k = t["k"]
+        if k in ["list", "str", "range", "tuple", "set", "obj"] { where = INT }
+        if k == "str" { what = STR } else if k == "range" { what = INT } else if k in ["list", "tuple", "set"] { what = t.get("of") } else if k == "map" {
+            what = if len(a) > 3 { t.get("of") } else { t.get("key") }
+            where = t.get("key")
+        } else if k == "obj" {
+            let line = _line_of(t["home"], t["name"])
+            if line != null and _method(line, "next") == null and not _below(t["home"], t["name"], "next") { _report("E224", "`for` cannot go over " + _a(t) + ": it has no method next", a[1]) }
+        } else if k == "enumtype" {
+            what = {"k": "enum", "home": t["home"], "name": t["name"]}
+            where = INT
+        } else if k in PLAIN { _report("E224", "`for` cannot go over " + _a(t) + (if k == "int" { ": write range(...)" } else { "" }), a[1]) }
+    }
+    inner[a[0]] = {"t": what, "var": false}
+    if len(a) > 3 { inner[a[3]] = {"t": where, "var": false} }
+    let before = _breaks
+    _breaks = 0
+    _block(a[2], inner)
+    _breaks = before
+    return loose
+}
+
+// ---- a branch with a class (docs/yep/YEP-0023-match-by-class.md)
+fn _is_interface(t) -> bool { return open_file(t["home"]).records[t["name"]]["args"][0] == "interface" }
+
+// can no value of this kind be an object of the class?  Somebody may extend a class in a file that is not known here, so only what is certain counts.
+fn _never_one(t, p) -> bool {
+    if t == null { return false }
+    if t["k"] == "union" { return t["of"].keep(fn(m) => not _never_one(m, p)) == [] }
+    if t["k"] in ["class", "module", "library"] { return false }
+    if t["k"] != "obj" { return true }
+    if t["exact"] { return _is_a(t, p) == false }
+    return _is_a(t, p) == false and _is_a(p, t) == false and not _is_interface(t) and not _is_interface(p)
+}
+
+// what a value of the kind t is when it is an object of the class
+fn _narrow(t, p) {
+    if t != null and t["k"] == "union" {
+        var all = null
+        for i, m in t["of"].keep(fn(m) => not _never_one(m, p)) { all = if i == 0 { _narrow(m, p) } else { _join(all, _narrow(m, p)) } }
+        return all
+    }
+    if _is(t, "obj") {
+        if _is_a(t, p) == true { return t }
+        // an object of an heir that has both: its members are not known here
+        if _is_a(p, t) != true { return null }
+    } else if t != null { return null }
+    return {"k": "obj", "home": p["home"], "name": p["name"], "exact": false}
+}
+
+fn _branch(t, p, above, name: str, node) {
+    for one in above {
+        if one[0] == p {
+            _report("W406", "case " + name + " stands here twice: the first one wins", node)
+            return
+        }
+        if not _is(t, "class") and _is_a(p, one[0]) == true {
+            _report("W406", "an object of " + p["name"] + " never comes to case " + name + ": case " + one[1] + " above fits it too; put case " + name + " before it", node)
+            return
+        }
+    }
+    if _never_one(t, p) { _report("W406", "case " + name + " never fits: the value is " + show(t), node) }
+}
+
+// `case Color` fits every member of the enum, `case Color.red` one of them
+fn _enum_branch(t, p, whole, name: str, node) {
+    for one in whole {
+        if one["home"] == p["home"] and one["name"] == p["name"] {
+            _report("W406", if _is(p, "enum") { "case " + name + " is never reached: case " + p["name"] + " above fits every member" } else { "case " + name + " stands here twice: the first one wins" }, node)
+            return
+        }
+    }
+    if t == null { return }
+    let other = _members(t).keep(fn(m) => m == null or m["k"] == "enumtype" or m["k"] == "enum" and m["home"] == p["home"] and m["name"] == p["name"])
+    if other == [] { _report("W406", "case " + name + " never fits: the value is " + show(t), node) }
+}
+
+let _ANY = {"type": "any", "args": []}
+let KINDS = {"int": [], "float": [], "str": [], "bool": [], "list": [_ANY], "map": [_ANY, _ANY], "set": [_ANY], "tuple": [_ANY]}
+
+fn _match(n, env) {
+    let subject, arms, fallback = n["args"]
+    let t = _expr(subject, env)
+    var all_end = true
+    var after = null
+    var seen = {}
+    var above = []
+    var whole = []           // the enums that a branch above has taken as a whole
+    let subject_name = if subject["node"] in ["name", "member"] { _words(subject) } else { "" }
+    for arm in arms {
+        var patterns = [arm[0]]
+        var condition = null
+        if arm[0]["node"] == "cases" { patterns, condition = arm[0]["args"] }
+        var inside = env
+        var kept = null
+        for pattern in patterns {
+            let kind = if pattern["node"] == "name" and pattern["args"][0] in KINDS and pattern["args"][0] not in env { pattern["args"][0] } else { "" }
+            let p = if kind == "" { _expr(pattern, env) } else { null }
+            if pattern["node"] == "member" and condition == null { seen[pattern["args"][1]] = true }
+            if pattern["node"] == "binary" and pattern["args"][0] == "or" { _report("W406", "case A or B fits only what `A or B` gives, one value; for several values write a comma: case A, B", pattern) }
+            if _is(p, "class") {
+                _branch(t, p, above, _words(pattern), pattern)
+                if condition == null { above.add([p, _words(pattern)]) }
+                // `case Circle { s.r }`: what s is inside of this branch
+                if len(patterns) == 1 and subject_name != "" and (subject_name in env or "." in subject_name) {
+                    kept = {"t": _narrow(t, p), "var": true}
+                    if subject_name in env {
+                        kept = env[subject_name]
+                        kept["t"] = _narrow(t, p)
+                    }
+                    inside[subject_name] = kept
+                }
+            } else if kind != "" and subject_name in env and len(patterns) == 1 {
+                // `case str { s.upper() }`
+                kept = env[subject_name]
+                kept["t"] = _promised({"type": kind, "args": KINDS[kind]}, _here)
+                inside[subject_name] = kept
+            } else if _is(p, "enumtype") or _is(p, "enum") {
+                _enum_branch(t, p, whole, _words(pattern), pattern)
+                if _is(p, "enumtype") and condition == null { whole.add(p) }
+            }
+        }
+        if condition != null { _expr(condition, inside) }
+        var one = _block(arm[1], inside)
+        if kept != null and one[0].get(subject_name) == kept {
+            // behind the match it is what it was
+            var out = one[0]
+            if subject_name in env { out[subject_name] = env[subject_name] } else { out.remove(subject_name) }
+            one = [out, one[1]]
+        }
+        if not one[1] {
+            all_end = false
+            after = if after == null { _only(env, one[0]) } else { _meet(env, after, one[0]) }
+        }
+    }
+    let rest = _block(fallback, env)
+    var complete = rest[1]
+    if _is(t, "enum") {
+        let names = open_file(t["home"]).enums[t["name"]]["args"][1]
+        if names.keep(fn(name) => name not in seen) == [] { complete = true }
+    }
+    if all_end and complete { return [env, true] }
+    if not rest[1] { after = if after == null { _only(env, rest[0]) } else { _meet(env, after, rest[0]) } }
+    return [if after == null { env } else { after }, false]
+}
+
+// ---------------------------------------------------------------- functions and classes
+fn _check_function(f, n, env) {
+    let before = _returned
+    _returned = []
+    let ends = _body(f, env)
+    let gives = _returned.keep(fn(t) => not _is(t, "null"))
+    _returned = before
+    let spec = f["node"][2]
+    let body = f["node"][3]
+    if spec == null or ends { return }
+    let wanted = _promised(spec, open_file(f["home"]))
+    if wanted == null { return }
+    if _fits(wanted, NULL) == "no" { _report("E221", f["name"] + " promises " + show(wanted) + ", but it can end without a return", n) }
+    else if len(gives) > 0 and not _is(wanted, "null") { _report("W403", f["name"] + " can end without a return, then it gives null; if that is meant, write return null", n) }
+}
+
+var _changed = {}
+var _changed_in = ""
+
+// `let total = price * count` is worked out once: when the file changes the price, the total stays (W407)
+fn _stale(field: str, value, name: str, known) {
+    if _changed_in != _here.path {
+        _changed_in = _here.path
+        _changed = {}
+        var work = [_here.tree]
+        while len(work) > 0 {
+            let x = work.remove(-1)
+            if values.is_list(x) { for item in x { work.add(item) } } else if values.is_map(x) {
+                if _node(x) and x["node"] == "member_assign" { _changed[x["args"][1]] = true }
+                for key, item in x { work.add(item) }
+            }
+        }
+    }
+    var work = [value]
+    while len(work) > 0 {
+        let x = work.remove(-1)
+        if values.is_list(x) { for item in x { work.add(item) } } else if values.is_map(x) {
+            if _node(x) and x["node"] == "name" and x["args"][0] in known and x["args"][0] in _changed and x["args"][0] != field {
+                _report("W407", field + " of " + name + " is worked out once, from " + x["args"][0] + ", and " + x["args"][0] + " is changed later: write a method if " + field + " has to follow", value)
+                return
+            }
+            for key, item in x { work.add(item) }
+        }
+    }
+}
+fn _check_record(n, env) {
+    let kind, name, params, defaults, base, interfaces, methods, own = n["args"]
+    let home = _here.path
+    var seen = {}
+    for m in methods {
+        if m[0] in seen or m[0] in params { _report("E222", name + " has " + m[0] + " twice", n) }
+        seen[m[0]] = true
+    }
+    for one in own {
+        if one[0] in seen or one[0] in params { _report("E222", name + " has " + one[0] + " twice", one[3]) }
+        seen[one[0]] = true
+    }
+    let line = _line_of(home, name)
+    if line != null {
+        for field in params {
+            for one in line[1:] {
+                if field in one["node"]["args"][2] or _method([one], field) != null { _report("E222", name + " has the field " + field + ", and " + one["name"] + " above it has it too: only the new fields are written here", n) }
+            }
+        }
+        if kind == "class" { _check_promises(n, line) }
+    }
+    let before = _owner
+    _owner = name
+    if len(own) > 0 {
+        // what a caller gives and the fields above are known by their bare names
+        var known = _inside(_top(_here))
+        let all = _fields(home, name)
+        if all != null { for field, one in all { if one["given"] or one["owner"] != name { known[field] = {"t": _promised(one["spec"], open_file(one["home"])), "var": false} } } }
+        for one in own {
+            let t = _expr(one[3], known)
+            let wanted = _promised(one[2], _here)
+            if wanted != null { _ask(wanted, t, one[3], one[0] + ": ") }
+            known[one[0]] = {"t": if wanted == null { t } else { wanted }, "var": false}
+            if not one[1] { _stale(one[0], one[3], name, known) }
+        }
+    }
+    for m in methods {
+        if m[4] == null { continue }
+        let f = {"k": "fn", "node": [m[1], m[2], m[3], m[4]], "home": home, "name": m[0], "owner": name, "place": name + "." + m[0]}
+        _check_function(f, n, _inside(_top(_here)))
+    }
+    _owner = before
+}
+
+// the methods that interfaces and abstract classes ask for
+fn _check_promises(n, line) {
+    var missing = []
+    for one in line {
+        let file = open_file(one["home"])
+        var asked = one["node"]["args"][6].keep(fn(m) => m[4] == null)
+        for i in one["node"]["args"][5] {
+            let at = _named(i, file)
+            if at == null or at["k"] != "class" { return }
+            asked += open_file(at["home"]).records[at["name"]]["args"][6]
+        }
+        for m in asked {
+            var made = false
+            for other in line { for own in other["node"]["args"][6] { if own[0] == m[0] and own[4] != null { made = true } } }
+            if not made and m[0] not in missing { missing.add(m[0]) }
+        }
+    }
+    if len(missing) > 0 { _report("E222", n["args"][1] + " does not have the promised " + (if len(missing) == 1 { "method " } else { "methods " }) + missing.join(", "), n) }
+}
+
+// ---------------------------------------------------------------- what nobody uses
+fn _reads(tree) {
+    var names = {}
+    let work = collections.list_builder()
+    work.push(tree)
+    while work.len() > 0 {
+        let x = work.pop()
+        if values.is_map(x) {
+            if _node(x) {
+                if x["node"] == "name" { names[x["args"][0]] = true }
+                else if x["node"] == "index_assign" { names[x["args"][0]] = true }
+                else if x["node"] == "record" { for i in [x["args"][4]] + x["args"][5] { if i != null { names[i.split(".")[0]] = true } } }
+                work.push(x["args"])
+            } else if "type" in x and x["type"] == "nominal" { names[x["args"][0].split(".")[0]] = true } else { for key, item in x { work.push(item) } }
+        } else if values.is_list(x) { for item in x { work.push(item) } }
+    }
+    return names
+}
+
+// every `let` and `var` inside the functions of a tree
+fn _unused(tree) {
+    let work = collections.list_builder()
+    work.push(tree)
+    while work.len() > 0 {
+        let x = work.pop()
+        if values.is_map(x) {
+            if not _node(x) { for key, item in x { work.push(item) } ; continue }
+            let k = x["node"]
+            let body = if k == "fn" or k == "fn_defaults" { x["args"][2] } else if k == "lambda" { x["args"][1] } else { null }
+            if body != null { _unused_in(body) }
+            if k == "record" { for m in x["args"][6] { if m[4] != null { _unused_in(m[4]) } } }
+            work.push(x["args"])
+        } else if values.is_list(x) { for item in x { work.push(item) } }
+    }
+}
+
+fn _unused_in(body) {
+    let reads = _reads(body)
+    let work = collections.list_builder()
+    work.push(body)
+    while work.len() > 0 {
+        let x = work.pop()
+        if values.is_list(x) { for item in x { work.push(item) } ; continue }
+        if not values.is_map(x) or not _node(x) { continue }
+        let k = x["node"]
+        if k in ["fn", "fn_defaults", "lambda", "record"] { continue }        // they are looked at on their own
+        if k == "try" {
+            for line in x["args"][0] { if line["node"] != "declare" { work.push(line) } }
+            work.push(x["args"][2:])
+            continue
+        }
+        if k == "declare" {
+            let name = x["args"][0]
+            var value = x["args"][1]
+            if value["node"] == "index" { value = value["args"][0] }
+            let taken_apart = value["node"] == "name" and value["args"][0][0] == "\x01"
+            // `let x: int = v` asks whether v is a whole number; so does a line that stands in a `try` to see whether it fails
+            if name[0] not in ["_", "\x01"] and name not in reads and not taken_apart and x["args"][3] == null { _report("W401", "nobody uses " + name, x) }
+        }
+        work.push(x["args"])
+    }
+}
+
+// ---------------------------------------------------------------- the entry
+// `tree`: when somebody has parsed the source already
+fn check_file(path: str, tree) {
+    if path not in _files or _files[path] == null or _files[path].tree != tree { _add(path, tree) }
+    let file = _files[path]
+    _found = []
+    _places = {}
+    _olds = {}
+    _finds = []
+    _asked = file.path
+    _alone = {}
+    _quiet = 0
+    _caught = 0
+    _here = file
+    _owner = null
+    _loose = file.assigned
+    let env = _top(file)
+    _block(file.tree, _start(env))
+    let used = _reads(tree)
+    for alias, n in file.imports {
+        if alias not in used and alias[0] != "_" and not _needed(file, alias) { _report("W401", "nobody uses the import " + alias, n) }
+    }
+    _unused(tree)
+    _told_olds()
+    return _found.sort(fn(x) => (x[2], x[3]))
+}
+
+// an import that no line names can still be needed: a file runs when it is imported (it adds routes, starts a task), and a file of imports alone hands them on (`all.shapes.area()`)
+fn _needed(file, alias: str) -> bool {
+    if file.imports[alias]["node"] == "std_import" { return false }
+    if file.tree.keep(fn(n) => n["node"] not in ["import", "pkg_import", "std_import"]) == [] { return true }
+    return _acts(_import_of(file, alias), {})
+}
+
+// does a file do something when it is imported, itself or through its own imports?  Unknown counts as yes
+fn _acts(file, seen) -> bool {
+    if file == null { return true }
+    if file.path in seen { return false }
+    var known = seen
+    known[file.path] = true
+    for n in file.tree {
+        if n["node"] in ["import", "pkg_import", "std_import", "fn", "fn_defaults", "record", "enum"] { continue }
+        if n["node"] != "declare" or _calls(n["args"][1]) { return true }
+    }
+    for alias, n in file.imports { if n["node"] != "std_import" and _acts(_import_of(file, alias), known) { return true } }
+    return false
+}
+
+fn _calls(x) -> bool {
+    if values.is_list(x) { for item in x { if _calls(item) { return true } } ; return false }
+    if not values.is_map(x) { return false }
+    if _node(x) {
+        if x["node"] in ["call", "named_call"] { return true }
+        return x["node"] != "lambda" and _calls(x["args"])
+    }
+    for key, item in x { if _calls(item) { return true } }
+    return false
+}
+
+// a program begins with its functions, classes and imports; its variables come one by one
+fn _start(env) {
+    var out = {}
+    for name, entry in env { if entry["t"] != null and entry["t"]["k"] in ["fn", "class", "enumtype", "module", "library"] and not entry["var"] { out[name] = entry } }
+    return out
+}

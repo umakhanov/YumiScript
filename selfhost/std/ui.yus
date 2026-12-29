@@ -1,0 +1,2522 @@
+// std.ui in YumiScript: applications (run, text, button, field ... : the second half of this file) and element, render, page (yumiscript_core/apps_ui.py): a small declarative HTML renderer with escaped values and a bounded tag set.
+// A node is a map {"ui_node": true, "tag", "attrs": [[name, text]...], "children": [...]}; render escapes everything that is not a node with html.escape(str(x), quote=True).
+import std.string as string
+import std.system as system
+import "_py.yus" as py
+import "_reload.yus" as reload
+import std.json as json
+import std.collections as collections
+import std.encoding as encoding
+import std.math as math
+import std.time as time
+import "_ui_host.yus" as host
+import "_ui_page.yus" as pages
+import "_markdown.yus" as marks
+import "_colours.yus" as colours
+import "qr.yus" as codes
+import "_ui_extras.yus" as extras
+
+let _TAGS = ["main", "section", "article", "nav", "header", "footer", "h1", "h2", "h3", "p", "span", "div", "ul", "ol", "li", "table", "thead", "tbody", "tr", "th", "td", "form", "dialog", "label", "input", "button", "a", "img", "strong", "em"]
+let _VOID = ["img", "input"]
+let _ATTR = ["class", "id", "name", "value", "type", "method", "action", "href", "src", "alt", "placeholder", "required", "for", "title", "aria-label", "disabled", "open", "role", "aria-live"]
+let _URL_ATTR = ["href", "action", "src"]
+let _THEME = "\n:root{color-scheme:light dark;font:17px/1.5 system-ui,sans-serif}\nbody{max-width:65rem;margin:auto;padding:clamp(1rem,4vw,4rem)}\nmain,section,form{display:grid;gap:.8rem}h1,h2,p{margin:0}\ninput,button{box-sizing:border-box;font:inherit;padding:.45em .7em;max-width:100%}\nbutton{cursor:pointer}img{max-width:100%;height:auto}table{border-collapse:collapse}\nth,td{text-align:start;padding:.4em;border-bottom:1px solid #888}\n.grid{display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr))}\n"
+
+fn _fail(name, detail) {
+    throw native_failure(detail)
+}
+
+// what a page can hold: a text, a number, true, false, null, and lists and maps of these.  The first value inside of `v` that it cannot, as [value], else null
+fn _stranger(v) {
+    if v == null or py.is_str(v) or py.is_bool(v) or py.is_int(v) { return null }
+    if py.is_list(v) or py.is_tuple(v) {
+        for x in v {
+            let found = _stranger(x)
+            if found != null { return found }
+        }
+        return null
+    }
+    if py.is_map(v) {
+        for key, x in v {
+            let found = _stranger(x)
+            if found != null { return found }
+        }
+        return null
+    }
+    try {
+        json.encode(v)
+        return null
+    } catch problem { return [v] }
+}
+fn _kind_of(v) {
+    let kind = py.type_name(v)
+    if kind == "float" { return "the number " + str(v) }
+    return {"NoneType": "null", "str": "a text", "int": "a number", "bool": "true or false", "list": "a list", "dict": "a map", "tuple": "a tuple", "frozenset": "a set"}.get(kind, if "function" in str(v) { "a function" } else { "an object" })
+}
+// JSON for the page; what does not fit is named by the words of ui
+fn _packed(name, what, v) {
+    try { return json.encode(v) } catch problem {
+        let found = _stranger(v)
+        if found == null { throw problem }
+        _fail(name, what + " cannot hold " + _kind_of(found[0]) + ": it takes texts, numbers, true, false, null, lists and maps")
+    }
+}
+
+fn _has(items, x) {
+    for item in items { if item == x { return true } }
+    return false
+}
+
+fn _is_node(v) {
+    return py.is_map(v) and py.has(v, "ui_node")
+}
+
+// /(?!/)[A-Za-z0-9/_.?&=%+#~:@!$,;()*-]* and letters of other alphabets|#[A-Za-z0-9_-]+   (no space, quote, bracket <> or backslash)
+fn _local_url(value) {
+    if not py.is_str(value) or len(value) == 0 { return false }
+    if value[0] == "#" {
+        if len(value) < 2 { return false }
+        var i = 1
+        while i < len(value) {
+            let c = value[i]
+            let o = ord(c)
+            if not ((o >= 97 and o <= 122) or (o >= 65 and o <= 90) or (o >= 48 and o <= 57) or c == "_" or c == "-") { return false }
+            i = i + 1
+        }
+        return true
+    }
+    if value[0] != "/" { return false }
+    if len(value) > 1 and value[1] == "/" { return false }
+    if len(value) > 2 and value[1] == "%" and (value[2] in "01" or string.lower(value[1:4]) in ["%2f", "%5c"]) { return false }  // "/%2Fhost", "/%09/host": somebody on the way may read them as "//host"
+    for c in value {
+        let o = ord(c)
+        if not ((o >= 97 and o <= 122) or (o >= 65 and o <= 90) or (o >= 48 and o <= 57) or o > 191 and string.is_letter(c) or c in "/_.?&=%+#~-:@!$,;()*") { return false }
+    }
+    return true
+}
+
+fn element(tag, attrs, children) {
+    if not py.is_str(tag) or not _has(_TAGS, tag) or not py.is_map(attrs) or not py.is_list(children) { _fail("element", "invalid UI element") }
+    if _has(_VOID, tag) and len(children) > 0 { _fail("element", "empty element cannot have children") }
+    var fields = []
+    for key in attrs {
+        let value = attrs[key]
+        if not py.is_str(key) or not _has(_ATTR, key) { _fail("element", "unsupported HTML attribute") }
+        if _has(_URL_ATTR, key) and not _local_url(value) { _fail("element", "expected a local URL") }
+        if value != null and value != false {
+            if value == true { fields = fields + [[key, key]] } else { fields = fields + [[key, _pystr(value)]] }
+        }
+    }
+    return {"ui_node": true, "tag": tag, "attrs": fields, "children": children}
+}
+
+// Python's str(): a text is itself, anything else its repr (None, True, [1, 'a'])
+fn _pystr(v) {
+    if py.is_str(v) { return v }
+    return py.repr(v)
+}
+
+fn _escape(s) {
+    var t = string.replace(_pystr(s), "&", "&amp;")
+    t = string.replace(t, "<", "&lt;")
+    t = string.replace(t, ">", "&gt;")
+    t = string.replace(t, "\"", "&quot;")
+    return string.replace(t, "'", "&#x27;")
+}
+
+fn render(node) {
+    if not _is_node(node) { return _escape(node) }
+    var attrs = ""
+    for pair in node["attrs"] { attrs = attrs + " " + pair[0] + "=\"" + _escape(pair[1]) + "\"" }
+    let opening = "<" + node["tag"] + attrs + ">"
+    if _has(_VOID, node["tag"]) { return opening }
+    var inner = ""
+    for child in node["children"] { inner = inner + render(child) }
+    return opening + inner + "</" + node["tag"] + ">"
+}
+
+fn _has_text_ci(s, sub) {
+    return len(string.split(string.lower(s), sub)) > 1
+}
+
+fn page(title, root, css = "", js = "") {
+    if not py.is_str(css) or not py.is_str(js) { _fail("page", "expected trusted CSS and JS strings") }
+    if _has_text_ci(css, "</style") or _has_text_ci(js, "</script") { _fail("page", "use inline CSS/JS without closing HTML tags") }
+    var script_text = js
+    if system.getenv("YUMI_DEV_RELOAD") == "1" {
+        script_text = script_text + ";\nsetInterval(async () => {\n    try {\n        const r = await fetch('/__yumiscript_reload', {cache:'no-store'});\n        if (r.ok && (await r.text()) !== '" + reload.RELOAD_ID + "') location.reload();\n    } catch (_) {}\n}, 1200);\n"
+    }
+    var script = ""
+    if script_text != "" { script = "<script>" + script_text + "</script>" }
+    return "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>" + _escape(title) + "</title><style>" + _THEME + css + "</style></head><body>" + render(root) + script + "</body></html>"
+}
+
+// ================================================================ applications (docs/yep/YEP-0001-ui.md)
+// ONE description of an interface for a browser, a desktop window and a phone.  The program keeps its state in ordinary variables, `view` returns a tree of parts, handlers
+// are ordinary functions.  After every event the view is called again and only the difference between the two trees is sent to the host page (selfhost/ui/ui_host.js, supplied
+// by the toolchain).  The exchange is always "one event in, one list of operations out": over a call into a WebAssembly module (browser, phone) or over a loopback
+// connection to a native program (desktop window); `_ui_host.yus` is the native side, `_ui_host_web.yus` takes its place when the target is wasm32.
+//
+//   part        {"k": kind, "p": {name: value}, "c": [part...], "on": {event: function}} and, in a list whose items move, "key"
+//   operations  ["title", t] ["language", l] ["theme", {..}, {..} for the dark or null] ["css", rule] ["mount", part] ["set", path, {name: value}] ["new", path, part] ["add", path, part]
+//               ["cut", path, n] ["order", path, [old index or -1...], [new part...]] ["loop", bool] ["texture", name, width, height, colours] ["image", name, address] ["sound", hertz, seconds, volume] ["play", address, volume]
+//               ["timer", id, seconds, again] ["stop", id] ["wake"] ["fetch", id, {..}] ["go", place] ["back"] ["keep", name, json] ["copy", text] ["notice", text]
+//               ["notify", title, text] ["save", name, base64] ["socket", id, address] ["socket_send", id, text] ["socket_end", id] ["haptic", kind] ["session", name, json or null]
+//               ["address", path] ["focus", id]
+//   events      {"on": "press" | "input" | "enter" | "change" | "close" | "file" | "send", "id": path, "v": value}   {"on": "timer", "id": n}   {"on": "wake"}
+//               {"on": "socket", "id": n, "v": {"what": "open" | "text" | "close" | "online", "text", "code"}}
+//               {"on": "answer", "id": n, "v": {..}}   {"on": "go", "v": place}   {"on": "frame", "dt": seconds, "keys": [..], "fresh": [..], "x": n, "y": n, "down": bool, "tapped": bool}
+
+let _LOOK = {"background": "#f4f5f8", "surface": "#ffffff", "text": "#171a21", "muted": "#667085", "accent": "#3156d9", "on_accent": "#ffffff", "line": "#dde1ea", "radius": 12, "space": 12, "font": "system-ui, sans-serif"}
+// style name -> [CSS property, unit of a bare number]
+let _STYLES = {"padding": ["padding", "px"], "margin": ["margin", "px"], "gap": ["gap", "px"], "width": ["width", "px"], "height": ["height", "px"], "max_width": ["max-width", "px"], "min_width": ["min-width", "px"], "min_height": ["min-height", "px"], "background": ["background", ""], "color": ["color", ""], "size": ["font-size", "px"], "weight": ["font-weight", ""], "font": ["font-family", ""], "line_height": ["line-height", ""], "spacing": ["letter-spacing", "px"], "radius": ["border-radius", "px"], "border": ["border", ""], "shadow": ["box-shadow", ""], "opacity": ["opacity", ""], "align": ["align-items", ""], "justify": ["justify-content", ""], "text_align": ["text-align", ""], "grow": ["flex-grow", ""], "wrap": ["flex-wrap", ""], "overflow": ["overflow", ""], "position": ["position", ""], "top": ["top", "px"], "left": ["left", "px"], "right": ["right", "px"], "bottom": ["bottom", "px"], "transform": ["transform", ""], "transition": ["transition", ""], "cursor": ["cursor", ""], "flex": ["flex", ""], "aspect": ["aspect-ratio", ""], "direction": ["flex-direction", ""], "text_overflow": ["text-overflow", ""], "layer": ["z-index", ""], "case": ["text-transform", ""], "decoration": ["text-decoration", ""], "white_space": ["white-space", ""], "filter": ["filter", ""], "columns": ["grid-template-columns", ""],
+    // a grid with named places, pictures in a frame, masks and mixing, movement of its own
+    "rows": ["grid-template-rows", ""], "areas": ["grid-template-areas", ""], "area": ["grid-area", ""], "span": ["grid-column", ""], "place": ["place-items", ""], "self": ["place-self", ""], "order": ["order", ""],
+    "max_height": ["max-height", "px"], "inset": ["inset", "px"], "display": ["display", ""], "visibility": ["visibility", ""], "fit": ["object-fit", ""], "fit_at": ["object-position", ""],
+    "background_size": ["background-size", ""], "background_at": ["background-position", ""], "background_repeat": ["background-repeat", ""], "border_top": ["border-top", ""], "border_bottom": ["border-bottom", ""], "outline": ["outline", ""],
+    "mask": ["mask-image", ""], "blend": ["mix-blend-mode", ""], "backdrop": ["backdrop-filter", ""], "clip": ["clip-path", ""], "move": ["translate", ""], "scale": ["scale", ""], "rotate": ["rotate", "deg"], "origin": ["transform-origin", ""],
+    "italic": ["font-style", ""], "variant": ["font-variant-numeric", ""], "text_wrap": ["text-wrap", ""], "text_shadow": ["text-shadow", ""], "outline_text": ["-webkit-text-stroke", ""], "touch": ["pointer-events", ""], "select": ["user-select", ""]}
+
+// parts of a style that count only sometimes
+let _WHEN = {"hover": 1, "focus": 1, "active": 1, "inside": 1, "phone": 1, "tablet": 1, "wide": 1, "desktop": 1, "dark": 1, "still": 1, "fill": 1}
+
+var _app = null                // what `run` was given
+var _shown = null              // the tree the host shows
+var _queue = []                // operations outside the tree
+var _classes = {}              // the style as JSON -> [class name, its rules]
+var _timers = {}               // number of a timer -> [function, again]
+var _answers = {}              // number of a request -> function
+var _lines = {}                // number of a connection -> Connection
+var _numbers = 0
+var _place = ""
+var _saved = null              // the values of keep(), read from the host at the first use
+
+fn _send(op) { _queue = _queue + [op] }
+fn _next() {
+    _numbers = _numbers + 1
+    return _numbers
+}
+
+// ---------------------------------------------------------------- styles
+fn _plain_value(name, value) {
+    let text = str(value)
+    for bad in [";", "{", "}", "<", "\\"] {
+        if len(string.split(text, bad)) > 1 { _fail("style", "the style \"" + name + "\" has a character that is not allowed: " + bad) }
+    }
+    // an open bracket, quote or comment would swallow the rules that follow
+    var depth = 0
+    var quote = ""
+    var before = ""
+    for c in text {
+        if quote != "" { if c == quote { quote = "" } } else if c == "\"" or c == "'" { quote = c } else if c == "(" { depth = depth + 1 } else if c == ")" {
+            depth = depth - 1
+            if depth < 0 { break }
+        } else if c == "*" and before == "/" { _fail("style", "the style \"" + name + "\" has a character that is not allowed: /*") }
+        before = c
+    }
+    if depth != 0 or quote != "" { _fail("style", "the style \"" + name + "\" has a bracket or a quote that is not closed") }
+    return text
+}
+
+// the values that are a list: columns and rows are shares ([2, 1] or [240, "1fr"] with units), a span is [columns, rows], areas is a text for every row, move is [right, down]
+fn _several(name, values) {
+    var parts = []
+    for v in values {
+        let number = py.is_int(v) or py.is_float(v)
+        var one = _plain_value(name, v)
+        if name == "columns" or name == "rows" { if number { one = "minmax(0," + one + "fr)" } } else if name == "areas" { one = "\"" + _plain_value(name, string.replace(one, "\"", "")) + "\"" } else if name == "span" { one = "span " + one } else if number and name != "scale" { one = one + "px" }
+        parts = parts + [one]
+    }
+    if name == "span" and len(parts) == 2 { return parts[0] + ";grid-row:" + parts[1] }
+    return string.join(" ", parts)
+}
+
+fn _declarations(style) {
+    var css = ""
+    for name in style {
+        let value = style[name]
+        if not collections.contains(_WHEN, name) {
+            if not collections.contains(_STYLES, name) { _fail("style", "unknown style \"" + str(name) + "\", the styles are: " + string.join(", ", collections.sorted(_STYLES.keys() + _WHEN.keys()))) }
+            let rule = _STYLES[name]
+            var text = if py.is_list(value) and len(value) > 0 { _several(name, value) } else { _plain_value(name, value) }
+            let number = py.is_int(value) or py.is_float(value)
+            if name == "span" and number { text = "span " + text }
+            if name == "italic" and value == true { text = "italic" }
+            if number { text = text + rule[1] }
+            if name == "columns" and number { text = "repeat(auto-fit,minmax(min(100%," + str(value) + "px),1fr))" }
+            css = css + rule[0] + ":" + text + ";"
+            if name == "columns" or name == "areas" { css = "display:grid;" + css }
+            if name == "mask" or name == "backdrop" or name == "select" { css = css + "-webkit-" + rule[0] + ":" + text + ";" }
+        }
+    }
+    return css
+}
+
+// [class name, rules] of a style.  The name is made from the style itself, so it is the same in every process that serves the same page
+fn _class(style) {
+    if not py.is_map(style) { _fail("style", "a style is a map such as {\"color\": \"red\", \"padding\": 12}, not " + _kind_of(style)) }
+    let key = _packed("style", "a style", style)
+    if collections.contains(_classes, key) { return _classes[key] }
+    let name = _name_of(key)
+    var rule = "." + name + "{" + _declarations(style) + "}"
+    if collections.contains(style, "fill") { rule = rule + "." + name + "{background:" + _plain_value("fill", style["fill"]) + ";-webkit-background-clip:text;background-clip:text;color:transparent}" }
+    for pair in [["inside", "focus-within"], ["hover", "hover"], ["focus", "focus"], ["active", "active"]] { if collections.contains(style, pair[0]) { rule = rule + "." + name + ":" + pair[1] + "{" + _declarations(style[pair[0]]) + "}" } }
+    for pair in [["tablet", "(max-width:1023px)"], ["phone", "(max-width:600px)"], ["wide", "(min-width:800px)"], ["desktop", "(min-width:1024px)"], ["dark", "(prefers-color-scheme:dark)"], ["still", "(prefers-reduced-motion:reduce)"]] {
+        if collections.contains(style, pair[0]) { rule = rule + "@media" + pair[1] + "{." + name + "{" + _declarations(style[pair[0]]) + "}}" }
+    }
+    let made = [name, rule]
+    _classes[key] = made
+    if _app != null { _send(["css", rule]) }
+    return made
+}
+
+fn _name_of(key) {
+    var h = 1469598103
+    for c in key { h = (h * 257 + ord(c)) % 2305843009213693951 }
+    var name = "s"
+    for i in range(9) {
+        name = name + string.slice("abcdefghijklmnopqrstuvwxyz012345", h % 32, h % 32 + 1)
+        h = int((h - h % 32) / 32)
+    }
+    return name
+}
+
+// ---------------------------------------------------------------- parts
+// the general form, for libraries of parts
+// the mark of a part that this module made: a map out of JSON has none, so what a visitor sent is never a part of the page (SEC-55)
+class _Made() {}
+let _MADE = _Made()
+fn _is_part(v) { return py.is_map(v) and collections.contains(v, "own") and v["own"] is _Made }
+
+fn part(kind, props, children, events, style = null) {
+    var p = props
+    for name, value in props {
+        if not (py.is_str(value) or py.is_int(value) or py.is_bool(value) or value == null or py.is_list(value) or py.is_map(value)) { _packed(kind, "`" + str(name) + "` of ui." + kind, value) }
+    }
+    if style == null { return {"k": kind, "p": p, "c": children, "on": events, "own": _MADE} }
+    let made = _class(style)
+    p["class"] = made[0]
+    return {"k": kind, "p": p, "c": children, "on": events, "css": made[1], "own": _MADE}
+}
+
+// an item of a list whose items are added, removed or moved: the same key means the same item, so its field keeps the cursor
+fn keyed(key, item) {
+    var out = item
+    out["key"] = str(key)
+    return out
+}
+
+fn text(value, style = null) { return part("text", {"text": str(value)}, [], {}, style) }
+fn title(value, style = null) { return part("title", {"text": str(value)}, [], {}, style) }
+// value: a text, or pieces as in ui.words
+fn heading(value, level = 2, style = null) {
+    if not py.is_int(level) or level < 2 or level > 4 { _fail("heading", "expected a level of 2, 3 or 4 (ui.title is the first)") }
+    if py.is_list(value) { return part("heading", {"level": level}, _pieces(value), {}, style) }
+    return part("heading", {"level": level, "text": str(value)}, [], {}, style)
+}
+fn _pieces(pieces) {
+    var kids = []
+    for piece in pieces { if py.is_map(piece) { kids = kids + [piece] } else { kids = kids + [part("plain", {"text": str(piece)}, [], {})] } }
+    return kids
+}
+// one paragraph of several pieces: texts, ui.span, ui.link, ui.icon
+fn words(pieces, style = null) { return part("words", {}, _pieces(pieces), {}, style) }
+// a message in the page that a screen reader says at once: something went wrong, or with calm = true something went well.  Pieces as in ui.words
+fn alert(pieces, style = null, calm = false) {
+    if calm { return part("flash", {}, _pieces(pieces), {}, style) }
+    return part("alert", {}, _pieces(pieces), {}, style)
+}
+
+// A text with the signs of Markdown (# heading, **strong**, - list, [text](address), ``` code) as parts of a page or a window.  It may come from a stranger: HTML in it is
+// shown as letters, and an address that is no web address, mail or place of this site is left out.  pictures = false: ![...](...) is a link, so that nobody's page loads from elsewhere.
+// `#` becomes a heading of level 2, because a page has one title
+// A program text (``` and the name of its language) has colours.  copy = "Copy": every such text has a line with its language and a button that copies it
+fn markdown(text, style = null, pictures = true, copy = "") {
+    return part("column", {}, _md_blocks(marks.parse(str(text)), pictures, str(copy)), {}, style)
+}
+// mixed with the colour of the text, so that they can be read on a light and on a dark page
+let _MD_COLOURS = {"word": {"color": "color-mix(in srgb,#b765ea 72%,var(--text))"}, "text": {"color": "color-mix(in srgb,#35a865 74%,var(--text))"}, "number": {"color": "color-mix(in srgb,#e08530 74%,var(--text))"}, "note": {"color": "var(--muted)", "italic": true}, "call": {"color": "color-mix(in srgb,#3f8cf0 74%,var(--text))"}}
+fn _md_code(text, language, copy) {
+    var inside = []
+    for one in colours.pieces(text, language) { inside.add(if one[0] == "" { part("plain", {"text": one[1]}, [], {}) } else { span(one[1], _MD_COLOURS[one[0]]) }) }
+    if copy == "" { return _tag("pre", [_tag("code", inside)], _MD_CODE) }
+    let head = row([span(language, {"size": 12, "color": "var(--muted)"}), copy_button(copy, text, {"background": "transparent", "color": "var(--muted)", "size": 12, "min_height": 32, "padding": "4px 8px"})], {"justify": "space-between", "padding": "2px 6px 2px 12px", "border_bottom": "1px solid var(--line)"})
+    return part("column", {}, [head, _tag("pre", [_tag("code", inside)], _MD_CODE + {"border": 0, "background": "transparent", "radius": 0})], {}, {"background": "var(--surface)", "border": "1px solid var(--line)", "radius": 12, "gap": 0, "overflow": "hidden", "min_width": 0})
+}
+let _MD_CODE = {"font": "ui-monospace, Menlo, Consolas, monospace", "size": 14, "background": "var(--surface)", "border": "1px solid var(--line)", "radius": 8, "padding": 12, "margin": 0, "overflow": "auto"}
+let _MD_WORD = {"font": "ui-monospace, Menlo, Consolas, monospace", "size": "0.9em"}
+let _MD_QUOTE = {"margin": 0, "padding": "0 0 0 14px", "border": "0 solid var(--line)", "color": "var(--muted)"}
+let _MD_LIST = {"margin": 0, "padding": "0 0 0 24px"}
+
+fn _tag(name, children, style = null) { return part("tag", {"tag": name}, children, {}, style) }
+
+fn _md_blocks(blocks, pictures, copy = "") {
+    var out = []
+    for one in blocks {
+        let kind = one[0]
+        if kind == "h" { out.add(_tag("h" + str(min(6, one[1] + 1)), _md_inline(one[2], pictures))) } else if kind == "p" { out.add(part("words", {}, _md_inline(one[1], pictures), {})) } else if kind == "code" { out.add(_md_code(one[1], one[2], copy)) } else if kind == "quote" { out.add(_tag("blockquote", _md_blocks(one[1], pictures, copy), _MD_QUOTE)) } else if kind == "line" { out.add(_tag("hr", [])) } else if kind == "table" {
+            var lines = []
+            let heads = one[1].map(marks.plain)
+            for row in one[2] {
+                var cells = []
+                for i, cell in row { cells.add(part("cell", {"label": heads[i]}, _md_inline(cell, pictures), {})) }
+                lines.add(part("line", {}, cells, {}))
+            }
+            out.add(part("table", {"heads": heads}, lines, {}))
+        } else {
+            var items = []
+            for item in one[3] {
+                var inside = _md_blocks(item, pictures, copy)
+                var first = []
+                // the words of an item stand in it, not in a paragraph of their own; [ ] and [x] are boxes
+                if len(item) > 0 and item[0][0] == "p" {
+                    var words = item[0][1]
+                    if len(words) > 0 and py.is_str(words[0]) {
+                        for pair in [["[ ] ", "☐ "], ["[x] ", "☑ "], ["[X] ", "☑ "]] { if string.starts_with(words[0], pair[0]) { words[0] = pair[1] + words[0][4:] } }
+                    }
+                    first = _md_inline(words, pictures)
+                    inside = inside[1:]
+                }
+                items.add(_tag("li", first + inside))
+            }
+            var made = _tag(if one[1] { "ol" } else { "ul" }, items, _MD_LIST)
+            if one[1] and one[2] != 1 { made["p"]["start"] = one[2] }
+            out.add(made)
+        }
+    }
+    return out
+}
+
+fn _md_inline(nodes, pictures) {
+    var out = []
+    for one in nodes {
+        if py.is_str(one) { out.add(part("plain", {"text": one}, [], {})) } else if one[0] == "code" { out.add(_tag("code", _pieces([one[1]]), _MD_WORD)) } else if one[0] == "break" { out.add(_tag("br", [])) } else if one[0] == "link" or one[0] == "picture" {
+            let shown = one[0] == "picture" and pictures
+            var address = null
+            try { address = _address(one[2], shown, not shown) } catch problem { address = null }
+            if shown {
+                if address != null { out.add(part("picture", {"address": address, "label": one[1]}, [], {})) } else if one[1] != "" { out.add(part("plain", {"text": one[1]}, [], {})) }
+            } else {
+                let words = if one[0] == "picture" { [one[1]] } else { one[1] }
+                if address != null { out.add(part("link_to", {"address": address}, _md_inline(if len(words) == 0 or words == [""] { [one[2]] } else { words }, pictures), {})) } else { out = out + _md_inline(words, pictures) }
+            }
+        } else { out.add(_tag(one[0], _md_inline(one[1], pictures))) }
+    }
+    return out
+}
+
+fn span(value, style = null) { return part("span", {"text": str(value)}, [], {}, style) }
+// the first link of a page, seen only when the Tab key reaches it: skip("Skip to content", "#main")
+fn skip(label, address) { return part("skip", {"text": str(label), "address": _address(address, false, true)}, [], {}) }
+// what only a screen reader says
+fn unseen(value) { return part("unseen", {"text": str(value)}, [], {}) }
+// `address`: https, mail, telephone; in a page of a server also "/work" and "#top".  current: this is the page that is open
+fn link(label, address, style = null, current = false, spoken = "") {
+    var p = {"text": str(label), "address": _address(address, false, true)}
+    if current { p["current"] = true }
+    if spoken != "" { p["label"] = spoken }
+    return part("link", p, [], {}, style)
+}
+// several parts that are one link, for example a card
+fn link_to(address, children, style = null, spoken = "") {
+    var p = {"address": _address(address, false, true)}
+    if spoken != "" { p["label"] = spoken }
+    return part("link_to", p, children, {}, style)
+}
+// spoken: what a screen reader says when the label is only a sign ("✕"); current: this is the page that is open
+fn button(label, press, style = null, enabled = true, spoken = "", current = false) {
+    var p = {"text": str(label), "enabled": enabled}
+    if spoken != "" { p["label"] = spoken }
+    if current { p["current"] = true }
+    return part("button", p, [], {"press": press}, style)
+}
+fn column(children, style = null) { return part("column", {}, children, {}, style) }
+// a whole page given as a list: below each other, with air around and lines that are not too long
+fn _page_of(parts) { return part("column", {}, parts, {}, {"padding": 20, "max_width": 720, "margin": "0 auto"}) }
+fn row(children, style = null) { return part("row", {}, children, {}, style) }
+fn grid(children, style = null) { return part("grid", {}, children, {}, style) }
+fn card(children, style = null) { return part("card", {}, children, {}, style) }
+fn progress(share, style = null) { return part("progress", {"value": share}, [], {}, style) }
+fn toggle(label, on, change = null, style = null, name = "", id = "") {
+    var rules = {}
+    if id != "" { rules["id"] = id }
+    return part("toggle", _asked({"text": str(label), "value": on}, name, rules, ""), [], _on("change", change), style)
+}
+
+// Fields.  In a program `change(value)` is called when the user changes it.  In a form (ui.form) a field has a `name`; `rules` say what the browser checks and helps with:
+// "required": true, "max": 80 and "min": 8 (letters), "kind": "email" ("search", "number", "tel", "url", "password", "color", "time", "month", "week", "datetime-local"), "hint": an example inside the empty field,
+// "note": a line under it, "groups": 4 (digits stand in groups while they are typed), "complete": "username" (what the browser may fill in), "id": another id than the name, "options": ["Moscow", "Minsk"]: offered while the user types (anything else can be typed too), "send": "enter" (ui.area: Enter sends the form, Shift+Enter begins a new line; on a phone Enter is a new line); `problem` is shown under the field.  A server checks everything again.
+let _RULES = {"required": 1, "max": 1, "min": 1, "kind": 1, "hint": 1, "complete": 1, "id": 1, "low": 1, "high": 1, "quiet": 1, "note": 1, "groups": 1, "options": 1, "send": 1}
+fn _asked(props, name, rules, problem) {
+    var p = props
+    if name == "" and problem == "" and len(rules) == 0 { return p }
+    p["name"] = _mark_name(name)
+    p["id"] = name
+    for rule in rules {
+        if not collections.contains(_RULES, rule) { _fail("field", "unknown rule \"" + str(rule) + "\", the rules are: " + string.join(", ", collections.sorted(_RULES.keys()))) }
+        p[rule] = rules[rule]
+    }
+    if problem != "" { p["problem"] = str(problem) }
+    return p
+}
+fn _filled(props, value) {
+    var p = props
+    if value != null { p["value"] = str(value) }
+    return p
+}
+fn _on(event, action) {
+    if action == null { return {} }
+    var events = {}
+    events[event] = action
+    return events
+}
+
+// a one-line text field; `change(text)` is called at every key, `enter()` at the Enter key; hidden = true for a password
+// value left out: the field begins empty, and what the user types is the business of the field; with a value it always shows that value
+fn field(label, value = null, change = null, enter = null, style = null, hidden = false, name = "", rules = {}, problem = "") {
+    var events = _on("input", change)
+    if enter != null { events["enter"] = enter }
+    return part("field", _asked(_filled({"text": str(label), "hidden": hidden}, value), name, rules, problem), [], events, style)
+}
+
+// a text of several lines
+fn area(label, value = null, change = null, lines = 4, style = null, name = "", rules = {}, problem = "") { return part("area", _asked(_filled({"text": str(label), "lines": lines}, value), name, rules, problem), [], _on("input", change), style) }
+
+// one of several texts; `change(text)`.  An option may be a pair [value, what the user reads]
+fn choice(label, options, value, change = null, style = null, name = "", rules = {}, problem = "") {
+    var texts = []
+    for o in options { if py.is_list(o) { texts = texts + [[str(o[0]), str(o[1])]] } else { texts = texts + [str(o)] } }
+    return part("choice", _asked({"text": str(label), "options": texts, "value": str(value)}, name, rules, problem), [], _on("change", change), style)
+}
+
+// a day as text, "2026-12-31", or "" for none; `change(text)`
+fn date(label, value = null, change = null, style = null, name = "", rules = {}, problem = "") { return part("date", _asked(_filled({"text": str(label)}, value), name, rules, problem), [], _on("change", change), style) }
+
+fn _value_of(p) { return if collections.contains(p, "value") { p["value"] } else { "" } }
+
+// ---------------------------------------------------------------- forms, regions of a page (docs/yep/YEP-0005-server-pages.md)
+// The fields inside are sent together.  In a page of a server they go to `address`; in a program `send(values)` gets them as a map name -> text.  ask: a question before it is sent
+// into: the name of a slot; with the script the answer of the server (ui.piece) goes there and the page stays, without it the form is sent as always.
+// live = true: such a form is sent by itself while the user types, for a search
+fn form(address, children, style = null, send = null, method = "post", ask = "", into = "", live = false) {
+    if method != "post" and method != "get" { _fail("form", "expected the method post or get") }
+    var p = {"address": _address(address, false, true), "method": method}
+    if ask != "" { p["ask"] = str(ask) }
+    if into != "" { p["into"] = _mark_name(into) }
+    if live { p["live"] = true }
+    return part("form", p, children, _on("send", send), style)
+}
+// the button of a form; with a name the form also carries name = value
+fn submit(label, style = null, name = "", value = "", spoken = "") {
+    var p = {"text": str(label)}
+    if name != "" {
+        p["name"] = _mark_name(name)
+        p["value"] = str(value)
+    }
+    if spoken != "" { p["label"] = spoken }
+    return part("submit", p, [], {}, style)
+}
+// once = true: a mark that tells a server that it hears the same press again (a double press, a second try after a lost connection).  Give it a random text; in a form with `into` the page
+// makes a new one after every success
+fn hidden(name, value, once = false) { return part("hidden", {"name": _mark_name(name), "value": str(value)} + (if once { {"once": true} } else { {} }), [], {}) }
+// a field that people do not see and robots fill in
+fn trap(name) { return part("trap", {"name": _mark_name(name)}, [], {}) }
+
+// A place in the page of a server that the server fills later; `children` stand there before (and without JavaScript).
+//   slot("who", [...], "/me")                          fetched once the page is there; again = 5: every five seconds.  The answer is ui.piece(...)
+//   slot("more", [], "/list?page=2", how = "seen")     fetched when the reader gets there; the answer ends with the next such slot: a list that goes on by itself
+//   slot("log", [], "/events", how = "feed")           server-sent events: a plain text is added as a line, a piece goes where its mode says; event: the name to listen to
+//                                                      (how = "stream": the same, but it is over when the server ends it; a feed connects again)
+//   slot("chat", [], "/chat", how = "socket")          a WebSocket; a form with into = "chat" sends the text of its first field over it; hello: a text to begin with
+// ticket = "telegram": the request carries the signed data of the Telegram Mini App (Authorization: tma ...).  lost: what stands there when the server cannot be reached
+let _WAYS = {"load": 1, "seen": 1, "feed": 1, "stream": 1, "socket": 1}
+fn slot(name, children = [], source = "", how = "load", again = 0, event = "message", hello = "", ticket = "", lost = "No connection", style = null) {
+    if not collections.contains(_WAYS, how) { _fail("slot", "expected \"load\", \"seen\", \"feed\", \"stream\" or \"socket\"") }
+    if ticket != "" and ticket != "telegram" { _fail("slot", "unknown ticket \"" + str(ticket) + "\"") }
+    var p = {"id": _mark_name(name), "how": how, "again": again, "event": event, "hello": hello, "ticket": ticket, "lost": lost, "source": ""}
+    if source != "" {
+        if not _local_url(source) or source[0] != "/" { _fail("slot", "expected an address of this server, \"/...\"") }
+        p["source"] = source
+    }
+    return part("slot", p, children, {}, style)
+}
+
+// the button that switches a page of ui.html between light and dark (its options need "dark"); the browser remembers the choice.  Seen only when the script runs
+fn theme_button(label, style = null) { return part("theme_button", {"text": str(label)}, [], {}, style) }
+// a line in a form with `into` where the page says how the sending went: `say` of ui.piece, or what was wrong; lost: when the server cannot be reached
+fn said(lost = "No connection", style = null) { return part("said", {"lost": str(lost)}, [], {}, style) }
+
+// what a server answers to a slot or to a form with `into`: parts for that place.  mode: "replace" (what stands there goes), "start" or "end" (they are added); clear: empty the
+// fields of the form (what was chosen in a list or a toggle stays); say: a sentence for the line ui.said of the form.  web.piece(ui.piece([...])) in std.web; wants_piece(req) tells whether the page's script asks, otherwise answer with a whole page or a redirect
+// last = true: a slot that asks again and again (again = 5) may stop now
+fn piece(parts, mode = "replace", clear = true, say = "", last = false) {
+    if mode != "replace" and mode != "start" and mode != "end" { _fail("piece", "expected \"replace\", \"start\" or \"end\"") }
+    var all = parts
+    if py.is_map(parts) { all = [parts] }
+    let out = collections.string_builder()
+    let sheet = _Sheet(collections.string_builder(), {})
+    for one in all { _write(one, out, sheet, false) }
+    return json.encode({"piece": out.to_string(), "css": sheet.rules.to_string(), "mode": mode, "clear": clear, "say": say} + (if last { {"last": true} } else { {} }))
+}
+fn wants_piece(req) { return collections.contains(req["headers"], "yumiscript-piece") }
+
+// a part of the page with a meaning: "header", "main", "nav", "footer", "section", "article"; `label` tells several of a kind apart
+fn region(kind, children, style = null, label = "") {
+    if not _has(["header", "main", "nav", "footer", "section", "article"], kind) { _fail("region", "unknown region \"" + str(kind) + "\"") }
+    var p = {"kind": kind}
+    if label != "" { p["label"] = str(label) }
+    return part("region", p, children, {}, style)
+}
+// the links of a site: a row on a wide screen, behind a button on a phone (and always there without JavaScript)
+fn menu(label, children, style = null) { return part("menu", {"label": str(label), "id": "nav"}, children, {}, style) }
+// one entry of a list, when it needs a style or several parts (texts and parts, as in ui.words)
+fn item(children, style = null) { return part("item", {}, _pieces(children), {}, style) }
+// a drawing of lines on a field of 24 x 24 in the colour of the text: "M5 12l4 4L19 7" (M go to, L or l line to, a arc, c curve, z close)
+fn icon(lines, style = null, label = "") {
+    for c in lines { if not _has_letter("MmLlHhVvCcSsQqTtAaZz0123456789 .,-", c) { _fail("icon", "the drawing has a character that is not allowed: " + c) } }
+    return part("icon", {"lines": lines, "label": label}, [], {}, style)
+}
+fn _has_letter(letters, c) { return len(string.split(letters, c)) > 1 }
+
+// a name for the address (#main), for labels of tests and tools; `names`: more words, separated by spaces; `data`: {"state": "open"} becomes data-state="open".  They do not change the look
+fn mark(item, id = "", names = "", data = null) {
+    var out = item
+    var p = item["p"]
+    if data != null {
+        var given = {}
+        for name in data { given[_mark_name(name)] = str(data[name]) }
+        p["data"] = given
+    }
+    if id != "" { p["id"] = _mark_name(id) }
+    if names != "" {
+        for word in string.split(names, " ") { _mark_name(word) }
+        if collections.contains(p, "names") { p["names"] = p["names"] + " " + names } else { p["names"] = names }
+    }
+    out["p"] = p
+    return out
+}
+fn _mark_name(text) {
+    if not py.is_str(text) or len(text) > 100 { _fail("mark", "expected a name of letters, digits, - and _") }
+    for c in text {
+        let o = ord(c)
+        if not ((o >= 97 and o <= 122) or (o >= 65 and o <= 90) or (o >= 48 and o <= 57) or c == "-" or c == "_") { _fail("mark", "a name has only letters, digits, - and _: " + text) }
+    }
+    return text
+}
+// The part comes into sight when the reader gets to it; without JavaScript it is simply there.  kind: "up", "down", "left", "right", "zoom", "blur", "fade", "flip".
+// delay: seconds before it begins; stagger: the parts inside come one after another, so many seconds apart; again: every time it comes into sight
+fn appear(item, kind = "up", delay = 0, stagger = 0, seconds = 0, again = false) {
+    if kind != "up" or delay != 0 or stagger != 0 or seconds != 0 or again { return _appear(item, kind, delay, stagger, if seconds == 0 { 0.8 } else { seconds }, again) }
+    var out = item
+    var p = item["p"]
+    p["appear"] = true
+    out["p"] = p
+    return out
+}
+
+// ---------------------------------------------------------------- movement
+// Every effect takes a part and gives it back, so that effects can stand in each other: ui.hover(ui.appear(card), "lift").  They are CSS rules that travel with the part
+// (a rule stands in a page once), and two small scripts of the toolchain (selfhost/ui/more_motion.js, more_living.js) that only a page with an effect gets.  Without a script
+// everything is visible; a person who asked the system for less movement sees no movement; all values are checked here, before the page exists.
+var _fonts = {}                // name -> [its rule, its file, its weight]
+let _EASES = {"smooth": "cubic-bezier(.22,1,.36,1)", "linear": "linear", "in": "ease-in", "out": "ease-out", "in_out": "cubic-bezier(.65,0,.35,1)", "spring": "cubic-bezier(.34,1.56,.64,1)", "steps": "step-end"}
+let _BASE = ".mv{--in:none;--own:none;--roll:none;--d:0s;--i:0;--g:0s;--t:.8s;--st:running;animation:var(--in),var(--own),var(--roll)}.moves .mv[data-wait]{--st:paused}html,body{overflow-x:clip}@media print{.mv,.wd{animation:none!important}}"
+let _FROM = {"up": "opacity:0;translate:0 32px", "down": "opacity:0;translate:0 -32px", "left": "opacity:0;translate:-48px 0", "right": "opacity:0;translate:48px 0", "zoom": "opacity:0;scale:.88", "blur": "opacity:0;filter:blur(16px);translate:0 12px", "fade": "opacity:0", "flip": "opacity:0;transform:perspective(900px) rotateX(-55deg);transform-origin:50% 100%"}
+let _HOVERS = {
+    "lift": ".hv-lift{transition:translate .4s cubic-bezier(.22,1,.36,1),box-shadow .4s}@media(hover:hover){.hv-lift:hover{translate:0 -6px;box-shadow:0 24px 60px -12px rgba(0,0,0,.45)}}.hv-lift:active{translate:0 -1px}",
+    "grow": ".hv-grow{transition:scale .4s cubic-bezier(.34,1.56,.64,1)}@media(hover:hover){.hv-grow:hover{scale:1.04}}.hv-grow:active{scale:.98}",
+    "press": ".hv-press{transition:scale .2s,filter .2s}@media(hover:hover){.hv-press:hover{filter:brightness(1.12)}}.hv-press:active{scale:.95}",
+    "shine": ":where(.hv-shine){position:relative}.hv-shine{overflow:hidden}.hv-shine::after{content:\"\";position:absolute;inset:0;background:linear-gradient(105deg,transparent 35%,rgba(255,255,255,.45) 50%,transparent 65%);translate:-110% 0}@media(hover:hover){.hv-shine:hover::after{translate:110% 0;transition:translate .8s cubic-bezier(.22,1,.36,1)}}.hv-shine:active{scale:.97}"
+}
+let _LIVING = ["silk", "orb", "stars", "particles", "grid", "grain"]
+let _PAINTS = ["fog", "waves", "rays", "rings", "lights", "dots"]
+
+// a rule that travels with a part: [name, text]
+fn _rule(name, css) {
+    let key = "@" + name
+    if not collections.contains(_classes, key) {
+        _classes[key] = [name, css]
+        if _app != null { _send(["css", css]) }
+    }
+    return [name, css]
+}
+// a class for one declaration
+fn _tiny(declaration) {
+    let name = _name_of(declaration)
+    return _rule(name, "." + name + "{" + declaration + "}")
+}
+// the part with more classes, rules and data- attributes
+fn _effect(who, item, names, rules, data = null, moves = true) {
+    if not _is_part(item) { _fail(who, "expected a part, for example ui." + who + "(ui.text(\"Hello\")), not " + _kind_of(item)) }
+    var out = item
+    var p = item["p"]
+    var words = names
+    for rule in rules { if (string.starts_with(rule[1], "." + rule[0] + "{") or string.starts_with(rule[1], ":where(." + rule[0] + "){")) and not _has(string.split(words, " "), rule[0]) { words = words + " " + rule[0] } }
+    p["names"] = if collections.contains(p, "names") { p["names"] + " " + words } else { words }
+    if data != null {
+        var given = {}
+        if collections.contains(p, "data") { given = p["data"] }
+        for name in data { given[name] = data[name] }
+        p["data"] = given
+    }
+    if moves { p["moves"] = "\u0001yumiscript-more motion." }
+    out["p"] = p
+    out["more"] = if collections.contains(item, "more") { item["more"] + rules } else { rules }
+    return out
+}
+fn _number(who, name, value, low, high) {
+    if not (py.is_int(value) or py.is_float(value)) or py.is_bool(value) or value < low or value > high { _fail(who, "`" + name + "` is a number from " + str(low) + " to " + str(high) + ", not " + (if py.is_str(value) or py.is_int(value) or py.is_float(value) { str(value) } else { _kind_of(value) })) }
+    return value
+}
+fn _one_of(who, name, value, known) {
+    if not _has(known, value) { _fail(who, "unknown " + name + " \"" + str(value) + "\", there are: " + string.join(", ", known)) }
+    return value
+}
+fn _ease(who, name) { return _EASES[_one_of(who, "ease", name, _EASES.keys())] }
+fn _color(who, value) {
+    let ok = py.is_str(value) and string.starts_with(value, "#") and (len(value) == 4 or len(value) == 7)
+    if ok { for c in string.lower(value[1:]) { if not _has_letter("0123456789abcdef", c) { _fail(who, "expected a colour like \"#7aa2ff\", not " + value) } } }
+    if not ok { _fail(who, "expected a colour like \"#7aa2ff\", not " + (if py.is_str(value) { value } else { _kind_of(value) })) }
+    return value
+}
+
+fn _appear(item, kind, delay, stagger, seconds, again) {
+    _one_of("appear", "kind", kind, _FROM.keys())
+    _number("appear", "delay", delay, 0, 60)
+    _number("appear", "seconds", seconds, 0.05, 60)
+    if stagger != 0 {
+        _number("appear", "stagger", stagger, 0, 10)
+        var out = item
+        var kids = []
+        for kid in item["c"] { kids = kids + [_appear(kid, kind, delay + len(kids) * stagger, 0, seconds, again)] }
+        out["c"] = kids
+        return out
+    }
+    let name = "in-" + kind
+    var rules = [_rule("mv", _BASE), _rule("m-" + kind, "@keyframes m-" + kind + "{from{" + _FROM[kind] + "}}"), _rule(name, "." + name + "{--in:m-" + kind + " var(--t) cubic-bezier(.22,1,.36,1) calc(var(--d) + var(--i)*var(--g)) backwards var(--st)}")]
+    if delay != 0 { rules = rules + [_tiny("--d:" + str(delay) + "s")] }
+    if seconds != 0.8 { rules = rules + [_tiny("--t:" + str(seconds) + "s")] }
+    return _effect("appear", item, "", rules, if again { {"again": "start"} } else { null })
+}
+
+// what a part does under the mouse and the finger: "lift", "grow", "press", "shine"
+fn hover(item, kind = "lift") {
+    let name = "hv-" + _one_of("hover", "kind", kind, _HOVERS.keys())
+    return _effect("hover", item, name, [_rule(name, _HOVERS[kind])], null, false)
+}
+// the part leans towards the mouse
+fn tilt(item, degrees = 8) {
+    return _effect("tilt", item, "", [_rule("tl", ".tl{transform:perspective(900px) rotateX(var(--tx,0deg)) rotateY(var(--ty,0deg));transition:transform .3s ease-out}")], {"tilt": str(2 * _number("tilt", "degrees", degrees, 0, 60))})
+}
+// a light under the mouse, inside of the part
+fn glow(item, color = "#7aa2ff", size = 420) {
+    let css = "background:radial-gradient(" + str(_number("glow", "size", size, 10, 4000)) + "px circle at var(--mx,-999px) var(--my,-999px)," + _color("glow", color) + "40,transparent 70%)"
+    let name = _name_of(css)
+    return _effect("glow", item, name, [_rule("gl", ":where(.gl){position:relative;isolation:isolate}"), _rule(name, "." + name + "::before{content:\"\";position:absolute;inset:0;border-radius:inherit;z-index:-1;pointer-events:none;" + css + "}")], {"glow": "1"})
+}
+
+// the pictures of a movement: a list of styles, evenly apart, or {0: style, 30: style, 100: style} with the percents.  [name, rule]
+fn _keyframes(who, steps) {
+    var css = ""
+    if py.is_list(steps) {
+        if len(steps) < 2 { _fail(who, "expected at least two styles, for example [{\"opacity\": 0}, {\"opacity\": 1}]") }
+        var i = 0
+        for style in steps {
+            css = css + str(int(i * 10000 / (len(steps) - 1)) / 100) + "%{" + _step(who, style) + "}"
+            i = i + 1
+        }
+    } else if py.is_map(steps) and len(steps) > 0 {
+        for at, style in steps {
+            var percent = at
+            if py.is_str(at) { try { percent = float(string.replace(at, "%", "")) } catch problem { _fail(who, "the places of the styles are percents from 0 to 100, not \"" + at + "\"") } }
+            css = css + str(_number(who, "percent", percent, 0, 100)) + "%{" + _step(who, style) + "}"
+        }
+    } else { _fail(who, "expected a list of styles, for example [{\"opacity\": 0}, {\"opacity\": 1}], or a map with percents: {0: {\"scale\": 1}, 50: {\"scale\": 1.2}, 100: {\"scale\": 1}}") }
+    let name = "k" + _name_of(css)
+    return _rule(name, "@keyframes " + name + "{" + css + "}")
+}
+fn _step(who, style) {
+    if not py.is_map(style) { _fail(who, "a step is a style such as {\"opacity\": 0}, not " + _kind_of(style)) }
+    for name in style { if collections.contains(_WHEN, name) { _fail(who, "a step has no \"" + name + "\"") } }
+    return _declarations(style)
+}
+
+// A movement of your own: animate(item, [{"scale": 1}, {"scale": 1.1}], seconds = 2, repeat = true).  It begins when the part comes into sight.
+// ease: "smooth", "linear", "in", "out", "in_out", "spring", "steps"; repeat: how many times, true for ever; back: every second time backwards
+fn animate(item, steps, seconds = 1, ease = "smooth", repeat = 1, delay = 0, back = false) {
+    let frames = _keyframes("animate", steps)
+    let forever = repeat == true
+    let times = if forever { "infinite" } else { str(_number("animate", "repeat", repeat, 0, 100000)) }
+    let own = _tiny("--own:" + frames[0] + " " + str(_number("animate", "seconds", seconds, 0.02, 3600)) + "s " + _ease("animate", ease) + " " + str(_number("animate", "delay", delay, 0, 3600)) + "s " + times + (if back { " alternate" } else { "" }) + " both var(--st)")
+    return _effect("animate", item, "", [_rule("mv", _BASE), frames, own], if forever { {"again": "1"} } else { null })
+}
+
+// The movement follows the scroll position: the first style when the part comes up from below, the last one when it leaves above.  Inside of ui.pinned it follows the whole
+// time that the page stands still
+fn on_scroll(item, steps) {
+    let frames = _keyframes("on_scroll", steps)
+    return _effect("on_scroll", item, "", [_rule("mv", _BASE), frames, _tiny("will-change:transform,opacity;--roll:" + frames[0] + " 1s linear calc(var(--p,.5)*-1s) both paused")], {"roll": "view"})
+}
+// slower than the page (0.3) or faster (-0.2)
+fn parallax(item, speed = 0.3) {
+    return _effect("parallax", item, "", [_rule("px", ".px{transform:translate3d(0,var(--y,0px),0);will-change:transform}")], {"roll": "slow", "speed": str(_number("parallax", "speed", speed, -2, 2))})
+}
+// a line at the upper edge that says how far one has read
+fn reading_bar(style = null) {
+    return _effect("reading_bar", part("column", {}, [], {}, style), "", [_rule("rb", ".rb{position:fixed;inset:0 0 auto 0;height:3px;z-index:20;transform-origin:0 50%;transform:scaleX(var(--p,0));background:var(--accent)}")], {"roll": "bar"})
+}
+
+let _PIN = ":where(.pin){position:relative}.moves .pin{height:calc(var(--n)*100vh)}.moves .pin>.hold{position:sticky;top:0;height:100vh;overflow:clip;justify-content:center}"
+// the page stands still for so many screens while the reader scrolls on; parts inside with on_scroll move in that time
+fn pinned(children, screens = 3, style = null) { return _pinned(children, screens, style, "", {"pin": "1"}) }
+// one part after another while the page stands still.  Without movement they stand below each other
+fn scenes(children, screens = 0, style = null) {
+    if len(children) < 2 { _fail("scenes", "expected at least two parts") }
+    let made = _pinned(children, if screens == 0 { len(children) + 1 } else { screens }, style, " sc", {"pin": "1", "scenes": "1"})
+    return _effect("scenes", made, "", [_rule("sc", ".moves .sc{display:grid;align-items:center}.moves .sc>*{grid-area:1/1;min-width:0;transition:opacity .6s,translate .8s cubic-bezier(.22,1,.36,1),filter .6s}.moves .sc>[data-scene=next]{opacity:0;translate:0 80px;filter:blur(8px)}.moves .sc>[data-scene=past]{opacity:0;translate:0 -80px;filter:blur(8px)}")])
+}
+fn _pinned(children, screens, style, more, data) {
+    let hold = _effect("pinned", part("column", {}, children, {}, style), "hold" + more, [])
+    return _effect("pinned", part("column", {}, [hold], {}), "pin", [_rule("pin", _PIN), _tiny("--n:" + str(_number("pinned", "screens", screens, 1, 50)))], data)
+}
+
+// ---- text
+// The text of a title, heading, text or span comes piece by piece: "words", "letters" or "typing" (like on a keyboard).  gap: seconds between two pieces
+fn write(item, how = "words", delay = 0, gap = 0) {
+    _one_of("write", "way", how, ["words", "letters", "typing"])
+    if not py.is_map(item) or not collections.contains(item["p"], "text") or len(item["c"]) > 0 { _fail("write", "expected a part with a text: ui.write(ui.title(\"Hello\"))") }
+    let whole = item["p"]["text"]
+    let pause = if gap != 0 { _number("write", "gap", gap, 0.005, 10) } else { {"words": 0.07, "letters": 0.03, "typing": 0.06}[how] }
+    // no blur in the letters: together with other moving parts it ended the page in one build of WebKit, and it is dear on a telephone
+    let shared = _rule("wd", ".wg{display:inline-block;white-space:nowrap}.wd{display:inline-block;white-space:pre;animation:m-word .9s cubic-bezier(.22,1,.36,1) calc(var(--d) + var(--i)*var(--g)) backwards var(--st)}")
+    var rules = [_rule("mv", _BASE), _rule("m-word", "@keyframes m-word{from{opacity:0;translate:0 .7em}}"), shared, _tiny("--g:" + str(pause) + "s")]
+    if delay != 0 { rules = rules + [_tiny("--d:" + str(_number("write", "delay", delay, 0, 60)) + "s")] }
+    var kids = []
+    var i = 0
+    let words = string.split(whole, " ")
+    if how == "words" {
+        for word in words {
+            if i > 0 { kids = kids + [part("plain", {"text": " "}, [], {})] }
+            kids = kids + [_piece_of(word, i, "wd", shared)]
+            i = i + 1
+        }
+    } else {
+        if how == "typing" { rules = rules + [_rule("m-type", "@keyframes m-type{0%{opacity:0}1%,99%{opacity:1;box-shadow:.09em 0 0 currentColor}}@keyframes m-caret{50%{box-shadow:.09em 0 0 transparent}}.ty{animation:m-type var(--g) linear calc(var(--d) + var(--i)*var(--g)) backwards var(--st)}.ty.end{box-shadow:.09em 0 0 currentColor;animation:m-type var(--g) linear calc(var(--d) + var(--i)*var(--g)) backwards var(--st),m-caret 1s step-end calc(var(--d) + var(--i)*var(--g)) infinite var(--st)}")] }
+        var groups = []
+        for word in words {
+            var letters = []
+            for c in word {
+                letters = letters + [_piece_of(c, i, if how == "typing" { "wd ty" } else { "wd" }, shared)]
+                i = i + 1
+            }
+            if len(groups) > 0 {
+                groups = groups + [part("plain", {"text": " "}, [], {})]
+            }
+            groups = groups + [part("span", {"names": "wg"}, letters, {})]
+        }
+        if how == "typing" and i > 0 {
+            // the caret stays at the last letter
+            var last = groups[len(groups) - 1]
+            var letters = last["c"]
+            if len(letters) > 0 {
+                letters[len(letters) - 1]["p"]["names"] = letters[len(letters) - 1]["p"]["names"] + " end"
+                last["c"] = letters
+                groups[len(groups) - 1] = last
+            }
+        }
+        // letter by letter is for the eyes: a screen reader and a search engine get the whole text
+        kids = [part("unseen", {"text": whole}, [], {}), part("span", {"mute": true}, groups, {})]
+    }
+    var out = item
+    var p = {}
+    for name in item["p"] { if name != "text" { p[name] = item["p"][name] } }
+    out["p"] = p
+    out["c"] = kids
+    return _effect("write", out, "", rules)
+}
+fn _piece_of(value, i, names, shared) {
+    // after two hundred pieces all come together
+    let at = _tiny("--i:" + str(if i > 200 { 200 } else { i }))
+    return _effect("write", part("span", {"text": value}, [], {}), names, [shared, at], null, false)
+}
+// colours that run through the letters
+fn flow(item, colors, seconds = 6) {
+    if not py.is_list(colors) or len(colors) < 2 { _fail("flow", "expected at least two colours: [\"#7aa2ff\", \"#ff7ad9\"]") }
+    let line = string.join(",", (colors + [colors[0]]).map(fn(c) => _color("flow", c)))
+    let css = "background:linear-gradient(90deg," + line + ") 0 0/200% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;--own:m-flow " + str(_number("flow", "seconds", seconds, 0.1, 3600)) + "s steps(" + str(int(seconds * 20) + 1) + ") infinite var(--st)"
+    let rules = [_rule("mv", _BASE), _rule("m-flow", "@keyframes m-flow{to{background-position:-200% 0}}"), _tiny(css)]
+    // letters that move by themselves carry the colours themselves
+    if py.is_map(item) and len(item["c"]) > 0 { return _effect("flow", _flowing(item, "background:linear-gradient(90deg," + line + ");-webkit-background-clip:text;background-clip:text;color:transparent"), "", []) }
+    return _effect("flow", item, "", rules, {"again": "1"})
+}
+fn _flowing(node, css) {
+    var out = node
+    if collections.contains(node["p"], "text") and node["k"] == "span" { return _effect("flow", node, "", [_tiny(css)], null, false) }
+    var kids = []
+    for kid in node["c"] { kids = kids + [_flowing(kid, css)] }
+    out["c"] = kids
+    return out
+}
+// a number that runs up when it comes into sight.  split: what stands between the thousands
+fn count_up(number, before = "", after = "", style = null, seconds = 2, digits = 0, split = ",") {
+    _number("count_up", "number", number, 0, 1000000000000)
+    _number("count_up", "digits", digits, 0, 6)
+    for c in str(before) { if string.is_digit(c) { _fail("count_up", "the text before the number has digits of its own") } }
+    let shown = str(before) + _grouped(number, digits, str(split)) + str(after)
+    return _effect("count_up", part("text", {"text": shown}, [], {}, style), "", [_rule("cu", ".cu{font-variant-numeric:tabular-nums}")], {"count": str(number), "digits": str(digits), "split": str(split), "seconds": str(_number("count_up", "seconds", seconds, 0.1, 60))})
+}
+fn _grouped(number, digits, split) {
+    var whole = str(number)
+    if digits > 0 or py.is_float(number) {
+        var scale = 1
+        for i in range(digits) { scale = scale * 10 }
+        let all = str(int(number * scale + 0.5))
+        let padded = if len(all) <= digits { "0" * (digits + 1 - len(all)) + all } else { all }
+        whole = string.slice(padded, 0, len(padded) - digits)
+        if digits > 0 { return _grouped(int(whole), 0, split) + "." + string.slice(padded, len(padded) - digits, len(padded)) }
+    }
+    var out = ""
+    var i = 0
+    for c in whole {
+        if i > 0 and (len(whole) - i) % 3 == 0 { out = out + split }
+        out = out + c
+        i = i + 1
+    }
+    return out
+}
+
+// ---- blocks
+// a row that runs by without an end; it stands still under the mouse.  back: to the right
+fn marquee(children, seconds = 30, back = false, style = null, gap = 48) {
+    let own = _tiny("--own:m-run " + str(_number("marquee", "seconds", seconds, 1, 3600)) + "s linear infinite" + (if back { " reverse" } else { "" }) + " var(--st)")
+    let air = _tiny("gap:" + str(_number("marquee", "gap", gap, 0, 1000)) + "px;padding-right:" + str(gap) + "px")
+    let rules = [_rule("mv", _BASE), _rule("m-run", "@keyframes m-run{to{translate:-100% 0}}"), own, air]
+    let one = _effect("marquee", part("row", {}, children, {}), "mq-in", rules, {"again": "1"})
+    var two = one
+    two["p"]["mute"] = true
+    return _effect("marquee", part("column", {}, [one, two], {}, style), "", [_rule("mq", ".mq{flex-direction:row;gap:0;overflow:clip;-webkit-mask-image:linear-gradient(90deg,transparent,#000 8%,#000 92%,transparent);mask-image:linear-gradient(90deg,transparent,#000 8%,#000 92%,transparent)}.mq-in{flex:none;flex-wrap:nowrap;min-width:100%;justify-content:space-around;white-space:nowrap}.mq:hover .mq-in{--st:paused}@media(prefers-reduced-motion:reduce){.mq{overflow-x:auto}}")])
+}
+// parts side by side that are turned with a finger or two buttons.  width: of one part; seconds: turns by itself; back_label and next_label are what a screen reader says
+fn carousel(children, label, width = 340, seconds = 0, style = null, back_label = "Back", next_label = "Next") {
+    let row_of = _effect("carousel", part("row", {}, children, {}), "", [_rule("turn", ".turn{flex-wrap:nowrap;align-items:stretch;overflow-x:auto;overscroll-behavior-x:contain;scroll-snap-type:x mandatory;scrollbar-width:none;padding:4px}.turn::-webkit-scrollbar{display:none}.turn>*{flex:none;width:min(var(--w),86vw);scroll-snap-align:start}.turns{display:flex;gap:10px}.turns button{width:48px;min-height:48px;padding:0;border-radius:50%;font-size:24px;line-height:1;background:none;color:inherit;border:1px solid var(--line)}"), _tiny("--w:" + str(_number("carousel", "width", width, 40, 4000)) + "px")])
+    return _effect("carousel", region("section", [row_of], style, str(label)), "column", [], {"turn": str(back_label) + "|" + str(next_label), "seconds": str(_number("carousel", "seconds", seconds, 0, 3600))})
+}
+
+// ---- what lies behind
+// Parts in front of a background: a backdrop, a picture, a video, a 3D scene, a program (ui.embed)
+fn over(behind, children, style = null) {
+    let back = _effect("over", behind, "bh", [_rule("bh", ".over>.bh{position:absolute;inset:0;width:100%;height:100%;max-width:none;object-fit:cover;border-radius:0;z-index:-1}")], null, false)
+    return _effect("over", part("column", {}, [back] + children, {}, style), "", [_rule("over", ":where(.over){position:relative;isolation:isolate;overflow:clip}")], null, false)
+}
+// A background that lives: "aurora" (soft lights), "silk" (folded light), "orb" (a body in space), "stars", "particles", "grid", "grain".  colors: up to three; strength: 0 to 2
+fn backdrop(kind, colors = ["#5b7cff", "#b26bff", "#35d6c0"], strength = 1, style = null) {
+    _one_of("backdrop", "kind", kind, ["aurora"] + _LIVING)
+    if not py.is_list(colors) or len(colors) == 0 { _fail("backdrop", "expected a list of colours: [\"#5b7cff\", \"#b26bff\"]") }
+    for c in colors { _color("backdrop", c) }
+    _number("backdrop", "strength", strength, 0, 2)
+    let base = _rule("bd", ".bd{position:absolute;inset:0;overflow:clip;pointer-events:none;display:block}.bd canvas{position:absolute;inset:0;width:100%;height:100%;max-width:none;border-radius:0}")
+    if kind == "aurora" {
+        let ways = [[{"move": ["-10%", "-6%"], "scale": 1}, {"move": ["18%", "12%"], "scale": 1.25}], [{"move": ["12%", "8%"], "scale": 1.15}, {"move": ["-16%", "-10%"], "scale": 0.95}], [{"move": ["0%", "14%"], "scale": 1}, {"move": ["10%", "-12%"], "scale": 1.3}]]
+        let places = ["left:-10%;top:-30%", "right:-12%;top:-18%", "left:22%;bottom:-46%"]
+        var lights = []
+        for i in range(3) {
+            let blob = _effect("backdrop", part("column", {}, [], {}), "", [_rule("au", ".au{position:absolute;width:62%;aspect-ratio:1;border-radius:50%}"), _tiny("background:radial-gradient(circle," + colors[i % len(colors)] + " 0%,transparent 66%);opacity:" + str(strength * 0.55) + ";" + places[i])])
+            lights = lights + [animate(blob, ways[i], 14 + i * 5, "in_out", true, 0, true)]
+        }
+        return _effect("backdrop", part("column", {}, lights, {}, style), "", [base])
+    }
+    // what is seen before the script draws, and where it cannot
+    let plain = "radial-gradient(circle at 50% 45%," + colors[0] + "66," + colors[(len(colors) - 1) % len(colors)] + "22 45%,transparent 70%)"
+    let name = _name_of(plain)
+    var out = _effect("backdrop", part("column", {}, [], {}, style), name, [base] + (if kind == "silk" or kind == "orb" { [_rule(name, "." + name + ":not(:has(canvas)){background:" + plain + "}")] } else { [] }), {"living": kind, "colors": string.join(" ", colors), "strength": str(strength)}, false)
+    out["p"]["living"] = "\u0001yumiscript-more living."
+    return out
+}
+// A living background of your own, computed for every point by the graphics card: layers of light that are added to each other.
+//   ui.paint([["fog", "#ff8f6b", {"size": 1.4, "speed": 0.5}], ["rays", "#ffd9a0", {"amount": 0.6}], ["dots", "#ffffff"]])
+// kinds: "fog", "waves", "rays", "rings", "lights", "dots"; size 0.1 to 20, speed 0 to 5, amount 0 to 2 (each 1 when left out)
+fn paint(layers, style = null) {
+    if not py.is_list(layers) or len(layers) == 0 or len(layers) > 8 { _fail("paint", "expected 1 to 8 layers: [[\"fog\", \"#ff8f6b\", {\"size\": 2}]]") }
+    var all = []
+    for one in layers {
+        if not py.is_list(one) or len(one) < 2 or len(one) > 3 { _fail("paint", "a layer is [kind, colour] or [kind, colour, {\"size\": 2, \"speed\": 0.5, \"amount\": 1}]") }
+        let more = if len(one) == 3 { one[2] } else { {} }
+        for name in more { _one_of("paint", "value of a layer", name, ["size", "speed", "amount"]) }
+        all.add([_one_of("paint", "kind", one[0], _PAINTS), _color("paint", one[1]), _number("paint", "size", more.get("size", 1), 0.1, 20), _number("paint", "speed", more.get("speed", 1), 0, 5), _number("paint", "amount", more.get("amount", 1), 0, 2)])
+    }
+    var out = backdrop("silk", [all[0][1], all[len(all) - 1][1]], 1, style)
+    out["p"]["data"] = {"living": "paint", "layers": json.encode(all), "colors": all[0][1], "strength": "1"}
+    return out
+}
+// a pane of glass: what is behind shines through softly.  cover: how much the tint hides, 0 to 1; a bar over a text needs a dark tint and 0.94.
+// Blurring costs work in every picture, so from 0.9 on, where nobody would see it, there is none
+fn glass(item, blur = 18, tint = "#ffffff", cover = 0.12) {
+    let c = _color("glass", tint)
+    let soft = if _number("glass", "cover", cover, 0, 1) >= 0.9 { "" } else { "-webkit-backdrop-filter:blur(" + str(_number("glass", "blur", blur, 0, 200)) + "px) saturate(1.5);backdrop-filter:blur(" + str(blur) + "px) saturate(1.5)" }
+    let full = if len(c) == 4 { "#" + c[1] + c[1] + c[2] + c[2] + c[3] + c[3] } else { c }
+    return _effect("glass", item, "", [_tiny("background:linear-gradient(145deg," + full + _two_hex(cover) + "," + full + _two_hex(if cover > 0.5 { cover } else { cover / 3 }) + ");border:1px solid rgba(255,255,255,.14);" + soft)], null, false)
+}
+fn _two_hex(share) {
+    let n = int(_number("glass", "cover", share, 0, 1) * 255 + 0.5)
+    let signs = "0123456789abcdef"
+    return signs[int(n / 16)] + signs[n % 16]
+}
+// a picture or a video that comes a little nearer under the mouse, cut at its frame
+fn zoom(item, scale = 1.07) {
+    return _effect("zoom", part("column", {}, [item], {}), "", [_rule("zm", ".zm{overflow:clip;border-radius:var(--radius)}.zm>*{transition:scale 1s cubic-bezier(.22,1,.36,1)}@media(hover:hover){.zm:hover>*,.card:hover .zm>*{scale:var(--z)}}"), _tiny("--z:" + str(_number("zoom", "scale", scale, 0.5, 4)))], null, false)
+}
+// a film: without sound it plays by itself, in a circle and only in sight; sound = true: with the buttons of the browser.  A file like in ui.picture (MP4 or WebM)
+fn video(address, label, style = null, sound = false) {
+    return _effect("video", part("video", {"address": _address(address, true), "label": str(label), "silent": not sound}, [], {}, style), "", [_rule("movie", ".movie{display:block;max-width:100%;object-fit:cover;border-radius:var(--radius)}")])
+}
+// a program with an interface as a part of a page: web.program(app, "/lamp", "lamp.yus", {"inside": true}) serves it, ui.embed("/lamp", "The lamp") shows it.
+// It is loaded when the page is ready and the reader comes near
+fn embed(address, label, style = null) {
+    return _effect("embed", part("embed", {"address": _address(address, false, true), "label": str(label)}, [], {}, style), "", [_rule("embed", ".embed{border:0;display:block;width:100%;color-scheme:normal}")])
+}
+
+// ---- values for styles
+// gradient(["#7aa2ff", "#ff7ad9"], 135) for "background", "fill", "mask".  A colour can have its place in percent: ["#000", 40].  kind: "linear", "round", "cone"
+fn gradient(colors, angle = 135, kind = "linear", at = "center") {
+    _one_of("gradient", "kind", kind, ["linear", "round", "cone"])
+    if not py.is_list(colors) or len(colors) < 2 { _fail("gradient", "expected at least two colours: [\"#7aa2ff\", \"#ff7ad9\"]") }
+    var parts = []
+    for c in colors { parts = parts + [if py.is_list(c) and len(c) == 2 { _plain_value("gradient", c[0]) + " " + str(_number("gradient", "place", c[1], -100, 300)) + "%" } else { _plain_value("gradient", c) }] }
+    let line = string.join(",", parts)
+    if kind == "round" { return "radial-gradient(circle at " + _plain_value("gradient", at) + "," + line + ")" }
+    let turned = str(_number("gradient", "angle", angle, -3600, 3600)) + "deg"
+    if kind == "cone" { return "conic-gradient(from " + turned + " at " + _plain_value("gradient", at) + "," + line + ")" }
+    return "linear-gradient(" + turned + "," + line + ")"
+}
+// a mask for the style "mask": the part vanishes towards "bottom", "top", "left", "right", "sides" or "edges" (all around)
+fn fade_out(side = "bottom", solid = 60) {
+    _one_of("fade_out", "side", side, ["bottom", "top", "left", "right", "sides", "edges"])
+    let part_of = str(_number("fade_out", "solid", solid, 0, 100))
+    if side == "edges" { return "radial-gradient(closest-side,#000 " + part_of + "%,transparent)" }
+    if side == "sides" { return "linear-gradient(90deg,transparent,#000 " + str((100 - solid) / 2) + "%,#000 " + str(100 - (100 - solid) / 2) + "%,transparent)" }
+    return "linear-gradient(to " + side + ",#000 " + part_of + "%,transparent)"
+}
+// a size that grows with the screen: `small` on a phone, `large` on a computer
+fn fluid(small, large) {
+    _number("fluid", "small", small, -1000, 1000)
+    _number("fluid", "large", large, small, 4000)
+    return "clamp(" + str(small) + "px,calc(" + str(small) + "px + " + str(large - small) + "*(100vw - 390px)/1050)," + str(large) + "px)"
+}
+// a font of the project: let BIG = ui.font("Unbounded", "/files/unbounded.woff2"), then {"font": BIG}.  In a program the file lies in `assets`.  weight: "400", or "200 900" when the file holds them all
+fn font(name, file, weight = "100 900", other = "system-ui, sans-serif") {
+    for c in name { if not (string.is_letter(c) or string.is_digit(c) or c == " " or c == "-") { _fail("font", "a name of a font has letters, digits and spaces") } }
+    let address = _address(file, true)
+    let thick = _plain_value("font", weight)
+    _fonts[name] = ["@font-face{font-family:\"" + name + "\";src:url(\"" + address + "\");font-weight:" + thick + ";font-display:swap}", address, thick]
+    if _app != null { _send(["font", name, address, thick]) }
+    return "\"" + name + "\", " + _plain_value("font", other)
+}
+
+// how one page gives way to the next one: "fade", "slide" or "zoom".  In a page of a server it is an option of ui.html: {"page_change": "fade"}; browsers that cannot do it change at once
+fn page_change(kind = "fade") {
+    let rule = _change_rule(kind)
+    if _app == null { _fail("page_change", "it is for a program (ui.run); a page of a server has the option \"page_change\" of ui.html") }
+    if not collections.contains(_classes, "@change-" + kind) {
+        _rule("change-" + kind, rule)
+        _send(["change", kind])
+    }
+}
+fn _change_rule(kind) {
+    _one_of("page_change", "kind", kind, ["fade", "slide", "zoom"])
+    let ways = {"fade": ["opacity:0", "opacity:0"], "slide": ["opacity:0;transform:translateX(-60px)", "opacity:0;transform:translateX(60px)"], "zoom": ["opacity:0;transform:scale(1.04)", "opacity:0;transform:scale(.96)"]}
+    return "@media(prefers-reduced-motion:no-preference){@view-transition{navigation:auto}@keyframes m-out{to{" + ways[kind][0] + "}}@keyframes m-new{from{" + ways[kind][1] + "}}::view-transition-old(root){animation:m-out .25s ease-in both}::view-transition-new(root){animation:m-new .5s cubic-bezier(.22,1,.36,1) both}}"
+}
+
+// a part with a height of its own (style "height" or "grow", and "overflow": "auto") that stays at its end while entries are added, like the messages of a chat.  When the
+// reader has scrolled up it does not move; another value of `turn` brings it to the end again
+fn follow(item, turn = 0) {
+    var out = item
+    var p = item["p"]
+    p["follow"] = turn
+    out["p"] = p
+    return out
+}
+
+// The main button of a screen.  In a Telegram Mini App it is the big button under the page that Telegram draws, everywhere else a button where it stands.
+// shown = false: not now; busy = true: it shows that something is going on and does not react
+fn main_button(label, press, style = null, shown = true, busy = false) { return part("main_button", {"text": str(label), "shown": shown, "busy": busy}, [], {"press": press}, style) }
+// the way back from a screen: Telegram's own arrow in a Mini App, a button elsewhere.  It is there while the view returns it
+fn back_button(label, press, style = null) { return part("back_button", {"text": str(label)}, [], {"press": press}, style) }
+
+// a number between low and high; `change(number)`
+fn slider(label, value, low, high, change = null, step = 1, style = null, name = "") { return part("slider", _asked({"text": str(label), "low": low, "high": high, "step": step, "value": value}, name, {}, ""), [], _on("change", change), style) }
+
+// a picture: a file of the project's `assets` directory ("assets/cat.png"), an https address, the bytes of a PNG, JPEG, GIF or WebP file, or the text of an SVG picture (std.chart; scripts in it do not run).  `label` says what it shows ("": decoration)
+fn picture(source, label, style = null) {
+    var address = source
+    if py.is_str(source) and string.starts_with(source, "<svg ") { address = "data:image/svg+xml;base64," + encoding.base64(encoding.utf8(source)) } else if py.is_list(source) { address = "data:" + _picture_kind(source) + ";base64," + encoding.base64(source) } else { address = _address(source, true) }
+    return part("picture", {"address": address, "label": str(label)}, [], {}, style)
+}
+
+fn _picture_kind(bytes) {
+    if len(bytes) > 11 {
+        if bytes[0] == 137 and bytes[1] == 80 { return "image/png" }
+        if bytes[0] == 255 and bytes[1] == 216 { return "image/jpeg" }
+        if bytes[0] == 71 and bytes[1] == 73 { return "image/gif" }
+        if bytes[0] == 82 and bytes[8] == 87 { return "image/webp" }
+    }
+    _fail("picture", "expected the bytes of a PNG, JPEG, GIF or WebP picture")
+}
+
+// https and http addresses, mail, telephone; for pictures also files of `assets`: never a script
+fn _address(value, asset = false, local = false) {
+    if py.is_str(value) {
+        if local and _local_url(value) { return value }
+        for start in ["https://", "http://"] { if string.starts_with(value, start) { return value } }
+        if asset and (string.starts_with(value, "assets/") or ((_app == null or host.local()) and _local_url(value))) and len(string.split(value, "..")) == 1 { return value }
+        if not asset {
+            for start in ["mailto:", "tel:"] { if string.starts_with(value, start) { return value } }
+        }
+    }
+    if asset { _fail("picture", "expected \"assets/NAME\", an https address or the bytes of a picture") }
+    _fail("link", "expected an https address, or one of this site like \"/page\" (without spaces and quotes: http.quote(text) makes a part of an address out of any text)")
+}
+
+// a button that lets the user choose a file; `opened({"name", "bytes"})`; `kinds` as in ".txt,.csv" or "image/*"
+fn open_file(label, opened, kinds = "", style = null) { return part("open_file", {"text": str(label), "kinds": kinds}, [], {"file": opened}, style) }
+
+// several parts that are pressed as one, for example a line of a list; `name` is what a screen reader says, when the texts inside are not enough
+fn tap(children, press, style = null, name = "") { return part("tap", {"label": name}, children, {"press": press}, style) }
+
+// a list of texts or parts; lines = false: without the lines between its entries
+fn list(items, style = null, lines = true) {
+    var rows = []
+    for item in items {
+        if py.is_map(item) { rows = rows + [item] } else { rows = rows + [text(item)] }
+    }
+    if not lines { return part("list", {"names": "bare"}, rows, {}, style) }
+    return part("list", {}, rows, {}, style)
+}
+
+// a table: table(["Order", "Total"], [["A-1", "12.50"], [ui.link("A-2", "/orders/2"), "7.00"]]).  On a phone every row becomes a block with the heads as labels
+fn table(heads, rows, style = null) {
+    var lines = []
+    for row in rows {
+        var cells = []
+        var i = 0
+        for value in row {
+            var label = ""
+            if i < len(heads) { label = str(heads[i]) }
+            cells = cells + [part("cell", {"label": label}, _pieces([value]), {})]
+            i = i + 1
+        }
+        lines = lines + [part("line", {}, cells, {})]
+    }
+    var texts = []
+    for head in heads { texts = texts + [str(head)] }
+    return part("table", {"heads": texts}, lines, {}, style)
+}
+
+// a window over the page; it is shown while the view returns it; `close()` is called at the Escape key or the back gesture
+fn dialog(children, close, style = null) { return part("dialog", {}, children, {"close": close}, style) }
+
+// ---------------------------------------------------------------- what a program can ask for
+// run a function every `seconds`, or once `after` them; the number they return ends it with stop(number)
+fn every(seconds, action) { return _timer(seconds, action, true) }
+fn after(seconds, action) { return _timer(seconds, action, false) }
+fn _timer(seconds, action, again) {
+    let id = _next()
+    _timers[str(id)] = [action, again]
+    _send(["timer", id, seconds, again])
+    return id
+}
+fn stop(timer) {
+    var kept = {}
+    for id in _timers { if id != str(timer) { kept[id] = _timers[id] } }
+    _timers = kept
+    _send(["stop", timer])
+}
+
+// long work: the screen is updated first, then `work()` runs, then `done(result)`.  On the desktop the window stays alive while the work waits (a request, a sleep, a
+// child task of std.tasks); in a browser and on a phone the work itself stops the page, so give it in small steps there
+fn task(work, done = null) { host.later(work, done, _wake) }
+fn _wake() { _send(["wake"]) }
+
+// an HTTP request that does not stop the interface; `done({"status", "body", "headers", "error"})`: error is "" when an answer came (also with a status like 404)
+// In a program that a server carries (web.program) the address may also be one of that server: "/api/tasks"
+fn request(method, address, done, body = null, headers = {}) {
+    _address(address, false, host.local())
+    if host.request(method, address, body, headers, done, _wake) { return null }
+    let id = _next()
+    _answers[str(id)] = done
+    _send(["fetch", id, {"method": method, "address": address, "body": body, "headers": headers}])
+    return null
+}
+
+// ---- a live connection
+// connect(address, got, changed, alive): a WebSocket that comes back by itself.  `got(text)` for every message; `changed(state, code)`: "open", "waiting" (it is lost and tried
+// again after 0.5, 1, 2 ... 15 seconds, at once when the network returns) or "closed" (close() was called); code: the close code.  `address`: "/ws/room", an https address, or a function that
+// returns it, asked before every attempt.  `alive`: a text sent every 20 seconds; when nothing has come for 50 seconds the connection counts as lost.
+//   line.send(text)          sent now, or when the connection is there; at most once
+//   line.send(text, id)      waits until the program calls line.done(id), and is sent again on every new connection.  The server must remember the ids and answer a known one
+//                            without doing it twice: then every message counts exactly once
+//   line.waiting()           the ids that are not done;   line.tries  attempts since the last message;   line.close()
+class Connection(address, got, changed, alive, number, state = "connecting", tries = 0, queue = [], extensions = "", timer = 0, beat = 0, heard = 0.0) {
+    fn send(value, id = "") {
+        self.queue = self.queue + [[str(value), str(id), false]]
+        self._flush()
+    }
+    fn done(id) {
+        var rest = []
+        for one in self.queue { if one[1] == "" or one[1] != str(id) { rest = rest + [one] } }
+        self.queue = rest
+    }
+    fn waiting() {
+        var ids = []
+        for one in self.queue { if one[1] != "" { ids = ids + [one[1]] } }
+        return ids
+    }
+    fn close() {
+        if self.state == "closed" { return null }
+        self.state = "closed"
+        self._quiet()
+        _send(["socket_end", self.number])
+        var rest = {}
+        for n in _lines { if n != str(self.number) { rest[n] = _lines[n] } }
+        _lines = rest
+        self._tell(1000)
+    }
+    fn begin() {
+        self.timer = 0
+        var where = self.address
+        if not py.is_str(where) { where = where() }
+        _address(where, false, host.local())
+        _send(["socket", self.number, where])
+    }
+    fn _flush() {
+        if self.state != "open" { return null }
+        var rest = []
+        for one in self.queue {
+            if not one[2] { _send(["socket_send", self.number, one[0]]) }
+            if one[1] != "" { rest = rest + [[one[0], one[1], true]] }
+        }
+        self.queue = rest
+    }
+    fn _quiet() {
+        if self.timer != 0 { stop(self.timer) }
+        if self.beat != 0 { stop(self.beat) }
+        self.timer = 0
+        self.beat = 0
+    }
+    fn _tell(code) {
+        let changed = self.changed
+        if changed != null { changed(self.state, code) }
+    }
+    fn take(what, value, code) {
+        if what == "open" {
+            self.state = "open"
+            self.extensions = value
+            self.heard = time.unix()
+            if self.alive != "" { self.beat = every(20, fn() => self._beat()) }
+            self._tell(0)
+            self._flush()
+        } else if what == "text" {
+            self.tries = 0
+            self.heard = time.unix()
+            let got = self.got
+            got(value)
+        } else if what == "close" { self._lost(code) } else if what == "online" and self.state == "waiting" {
+            self._quiet()
+            self.tries = 0
+            self.begin()
+        }
+    }
+    fn _beat() {
+        if time.unix() - self.heard > 50 {
+            _send(["socket_end", self.number])
+            self._lost(1006)
+        } else { _send(["socket_send", self.number, self.alive]) }
+    }
+    fn _lost(code) {
+        if self.state == "closed" { return null }
+        self._quiet()
+        self.state = "waiting"
+        var again = []
+        for one in self.queue { again = again + [[one[0], one[1], false]] }
+        self.queue = again
+        self._tell(code)
+        if self.state != "waiting" { return null }          // changed() closed it
+        var wait = 15.0
+        if self.tries < 5 { wait = [0.5, 1.0, 2.0, 4.0, 8.0][self.tries] }
+        self.tries = self.tries + 1
+        // not all at the same moment: many visitors lose a server together
+        let now = time.unix() * 1000.0
+        self.timer = after(wait * (0.5 + (now - math.floor(now / 1000.0) * 1000.0) / 2000.0), fn() => self.begin())
+    }
+}
+fn connect(address, got, changed = null, alive = "") {
+    let line = Connection(address, got, changed, alive, _next())
+    _lines[str(line.number)] = line
+    line.begin()
+    return line
+}
+
+// ---- the user of a Telegram Mini App
+// the data that Telegram signed for this user (for the server: tg.verify_init_data), "" outside Telegram
+fn telegram() { return host.telegram() }
+// a short vibration in Telegram: "success", "warning", "error", "light", "medium", "heavy", "selection"
+fn haptic(kind) {
+    if not _has(["success", "warning", "error", "light", "medium", "heavy", "selection"], kind) { _fail("haptic", "unknown kind \"" + str(kind) + "\"") }
+    _send(["haptic", kind])
+}
+
+// account("/api/session"): signs in with Telegram's data and asks the server in the name of the user.  The first request signs in: POST to the address with the header
+// "Authorization: tma DATA" and the body {"init_data": DATA}; the answer is JSON with a "token".  Every request carries "Authorization: Bearer TOKEN"; when the server answers 401 the
+// account signs in again and repeats the request once, without a word to the user.  The token stays in this tab only.
+//   me.ask("POST", "/api/tasks", fn(answer) { ... }, {"title": "Milk"})     answer: {"status", "data": the JSON, "error": ""} (error: "offline", "telegram" outside Telegram, the "error" of the JSON, or "http 500")
+//   me.sign_in(fn(answer) { ... })    me.answer   what the server said at the sign-in (null before)     me.forget()
+class Account(address, answer = null, asked = [], signing: bool = false, looked: bool = false) {
+    fn sign_in(done) {
+        let ticket = telegram()
+        if ticket == "" {
+            done({"status": 0, "data": null, "error": "telegram"})
+            return null
+        }
+        if not self.looked {
+            self.looked = true
+            try {
+                let old = json.parse(host.session("account " + self.address))
+                if old["ticket"] == ticket { self.answer = old["answer"] }
+            } catch problem { self.answer = null }
+        }
+        if self.answer != null {
+            done({"status": 200, "data": self.answer, "error": ""})
+            return null
+        }
+        // several requests at the start wait for one sign-in: Telegram's data may count only once
+        self.asked = self.asked + [done]
+        if self.signing { return null }
+        self.signing = true
+        request("POST", self.address, fn(reply) {
+            let told = _told(reply)
+            self.signing = false
+            if told["error"] == "" {
+                self.answer = told["data"]
+                _send(["session", "account " + self.address, json.encode({"ticket": ticket, "answer": told["data"]})])
+            }
+            let all = self.asked
+            self.asked = []
+            for one in all { one(told) }
+        }, json.encode({"init_data": ticket}), {"Authorization": "tma " + ticket, "Content-Type": "application/json"})
+    }
+    fn forget() {
+        self.answer = null
+        _send(["session", "account " + self.address, null])
+    }
+    fn ask(method, path, done, body = null) {
+        // the token is for this server: an address of another one, perhaps from data of a visitor, must not get it
+        if not _local_url(path) or path[0] != "/" { _fail("account.ask", "expected an address of this server, \"/...\"") }
+        self._ask(method, path, done, body, true)
+    }
+    fn _ask(method, path, done, body, again) {
+        self.sign_in(fn(entry) {
+            if entry["error"] != "" { done(entry) } else { self._go(method, path, done, body, again) }
+        })
+    }
+    fn _go(method, path, done, body, again) {
+        var headers = {"Authorization": "Bearer " + self.answer["token"]}
+        var text = null
+        if body != null {
+            text = _packed("account.ask", "what is sent", body)
+            headers["Content-Type"] = "application/json"
+        }
+        let token = self.answer["token"]
+        request(method, path, fn(reply) {
+            if reply["status"] == 401 and again {
+                if self.answer != null and self.answer["token"] == token { self.forget() }
+                self._ask(method, path, done, body, false)
+            } else { done(_told(reply)) }
+        }, text, headers)
+    }
+}
+fn account(address) { return Account(address) }
+
+fn _told(reply) {
+    if reply["status"] == 0 { return {"status": 0, "data": null, "error": "offline"} }
+    var data = null
+    try { data = json.parse(reply["body"]) } catch problem { data = null }
+    var problem_text = ""
+    if reply["status"] < 200 or reply["status"] > 299 {
+        problem_text = "http " + str(reply["status"])
+        if py.is_map(data) and collections.contains(data, "error") { problem_text = str(data["error"]) }
+    }
+    return {"status": reply["status"], "data": data, "error": problem_text}
+}
+
+// ---- the window
+// the name of the window or tab from now on
+fn window_title(value) { _send(["title", str(value)]) }
+// the path of the page that a server answered with this program, "/room/7" ("" elsewhere), and another one in its place without loading anything
+fn page_address() { return host.address() }
+fn show_address(path) {
+    if not host.local() { return null }
+    if not _local_url(path) or path[0] != "/" { _fail("show_address", "expected an address of this server, \"/...\"") }
+    _send(["address", path])
+}
+// the cursor goes into the field with this name or id
+fn focus(name) { _send(["focus", str(name)]) }
+
+// pages: `go("settings")` changes the place, the back button returns to the earlier one, `place()` says where the user is ("" at the start)
+fn place() { return _place }
+fn go(name) {
+    if name != _place {
+        _place = str(name)
+        _send(["go", _place])
+    }
+}
+fn back() { _send(["back"]) }
+
+// values that are still there the next time the program starts: keep("notes", notes) and kept("notes", [])
+fn keep(name, value) {
+    _load()
+    let kept = _packed("keep", "ui.keep", value)
+    _saved[name] = value
+    if not host.keep(_saved) { _send(["keep", name, kept]) }
+}
+fn kept(name, default = null) {
+    _load()
+    if collections.contains(_saved, name) { return _saved[name] }
+    return default
+}
+fn _load() { if _saved == null { _saved = host.saved() } }
+
+// another look from now on, for example a dark one; what `look` does not name is as in the look of `run`
+fn theme(look) { _send(["theme", _look_of(look), null]) }
+
+fn _look_of(changes) {
+    var all = _LOOK
+    if _app != null { for name in _app["theme"] { all[name] = _app["theme"][name] } }
+    for name in changes {
+        if not collections.contains(_LOOK, name) { _fail("theme", "unknown theme name \"" + str(name) + "\", the names are: " + string.join(", ", collections.sorted(_LOOK.keys()))) }
+        all[name] = changes[name]
+    }
+    return all
+}
+
+fn copy(value) { _send(["copy", str(value)]) }
+// a short message over the page; `notify` asks the system to show it outside the window (and falls back to a notice where that is not allowed)
+fn notice(value) { _send(["notice", str(value)]) }
+fn notify(heading, value) { if not host.notify(str(heading), str(value)) { _send(["notify", str(heading), str(value)]) } }
+
+// give the user a file: `data` is text or bytes.  On the desktop it goes to the Downloads directory
+fn save_file(name, data) {
+    var bytes = data
+    if py.is_str(data) { bytes = encoding.utf8(data) }
+    if name == "" or string.starts_with(name, ".") or len(string.split(name, "/")) > 1 or len(string.split(name, "\\")) > 1 { _fail("save_file", "expected a file name without a directory") }
+    let where = host.save(name, bytes)
+    if where != "" { notice(where) } else { _send(["save", name, encoding.base64(bytes)]) }
+}
+
+// for std.draw
+fn emit(op) { _send(op) }
+fn asset(name) { return _address(name, true) }
+
+// the time where the user is, "18:05": now, or at a moment in seconds since 1970 (std.time.unix)
+fn clock(moment = null) {
+    var at = moment
+    if at == null { at = time.unix() }
+    let minutes = math.floor((at + host.offset() * 60) / 60)
+    let of_day = minutes - math.floor(minutes / 1440) * 1440
+    return _two(math.floor(of_day / 60)) + ":" + _two(of_day % 60)
+}
+
+// today's date where the user is, "2026-12-31"
+fn today() {
+    let days = math.floor((time.unix() + host.offset() * 60) / 86400)
+    // the civil date of a number of days since 1970-01-01 (Howard Hinnant's days_from_civil, backwards)
+    let z = days + 719468
+    let era = math.floor(z / 146097)
+    let doe = z - era * 146097
+    let yoe = math.floor((doe - math.floor(doe / 1460) + math.floor(doe / 36524) - math.floor(doe / 146096)) / 365)
+    let doy = doe - (365 * yoe + math.floor(yoe / 4) - math.floor(yoe / 100))
+    let mp = math.floor((5 * doy + 2) / 153)
+    let day = doy - math.floor((153 * mp + 2) / 5) + 1
+    var month = mp + 3
+    if month > 12 { month = month - 12 }
+    var year = yoe + era * 400
+    if month < 3 { year = year + 1 }
+    return str(year) + "-" + _two(month) + "-" + _two(day)
+}
+fn _two(n) {
+    if n < 10 { return "0" + str(n) }
+    return str(n)
+}
+
+// ---------------------------------------------------------------- the difference of two trees
+// a part without its functions; the names of its events stay
+fn _plain(node) {
+    if node["k"] == "form" and len(node["on"]) == 0 { _fail("run", "a form of a program needs a function: ui.form(\"/\", [...], send = fn(values) { ... })") }
+    if collections.contains(node["p"], "address") and node["k"] != "form" and node["k"] != "picture" and not host.local() and string.starts_with(node["p"]["address"], "/") { _fail("run", "a link of a program needs a whole address: https://..., not " + node["p"]["address"]) }
+    var kids = []
+    for c in node["c"] { kids = kids + [_plain(c)] }
+    var events = []
+    for e in node["on"] { events = events + [e] }
+    return {"k": node["k"], "p": node["p"], "c": kids, "on": events}
+}
+
+fn _diff(old, new, path, out) {
+    if old["k"] != new["k"] or len(old["on"]) != len(new["on"]) {
+        out.push(["new", path, _plain(new)])
+        return null
+    }
+    var changed = {}
+    var any = false
+    for name in new["p"] {
+        if not collections.contains(old["p"], name) or old["p"][name] != new["p"][name] {
+            changed[name] = new["p"][name]
+            any = true
+        }
+    }
+    for name in old["p"] {
+        if not collections.contains(new["p"], name) {
+            changed[name] = null
+            any = true
+        }
+    }
+    if any { out.push(["set", path, changed]) }
+    var a = old["c"]
+    let b = new["c"]
+    if _has_keys(a) and _has_keys(b) {
+        // bring the shown items into the new order first, then compare them one by one
+        var at = {}
+        var i = 0
+        for item in a {
+            at[item["key"]] = i
+            i = i + 1
+        }
+        var order = []
+        var fresh = []
+        var arranged = []
+        var seen = {}
+        var same = len(a) == len(b)
+        i = 0
+        for item in b {
+            if collections.contains(seen, item["key"]) { _fail("keyed", "two items have the key " + item["key"]) }
+            seen[item["key"]] = true
+            if collections.contains(at, item["key"]) {
+                let from = at[item["key"]]
+                order = order + [from]
+                arranged = arranged + [a[from]]
+                if from != i { same = false }
+            } else {
+                order = order + [-1]
+                fresh = fresh + [_plain(item)]
+                arranged = arranged + [item]
+                same = false
+            }
+            i = i + 1
+        }
+        if not same { out.push(["order", path, order, fresh]) }
+        a = arranged
+    }
+    var i = 0
+    while i < len(b) {
+        if i < len(a) { _diff(a[i], b[i], path + [i], out) } else { out.push(["add", path, _plain(b[i])]) }
+        i = i + 1
+    }
+    if len(a) > len(b) { out.push(["cut", path, len(b)]) }
+    return null
+}
+
+fn _has_keys(items) {
+    if len(items) == 0 { return true }
+    for item in items { if not collections.contains(item, "key") { return false } }
+    return true
+}
+
+// what `frame(event)` gets: dt, the seconds since the last frame; held("Left") while a key is down, pressed("Space") once when it goes down (Left Right Up Down Space Enter
+// Escape, A ... Z, 0 ... 9: the place on the keyboard, whatever the language); x, y where the pointer or finger is in the picture, down while it touches, tapped once at its touch; away: the page was
+// hidden since the last frame (another tab, a locked phone): the moment for a pause
+class Frame(dt, keys, fresh, x, y, down: bool, tapped: bool, away: bool = false) {
+    fn held(key) { return collections.contains(self.keys, key) }
+    fn pressed(key) { return collections.contains(self.fresh, key) }
+}
+
+// ---------------------------------------------------------------- the program and its host
+// the last line of a program.  `frame(event)` is called about 60 times a second when given; `language` ("ru", "en") tells a screen reader how to speak; `dark`: what is different in
+// the look when the system (or Telegram) is dark.  In a Telegram Mini App the colours of the user's Telegram come before both, also when the user changes them
+fn run(title, view, theme = {}, frame = null, language = "", dark = null) {
+    _app = null
+    if py.is_str(view) or py.is_map(view) or py.is_list(view) { _fail("run", "the second value is the function that gives the parts, without brackets: ui.run(\"Title\", view)") }
+    if not py.is_map(theme) { _fail("run", "the theme is a map such as {\"accent\": \"#0f7b6c\"}, not " + _kind_of(theme)) }
+    _look_of(theme)
+    let night = if dark == true { _night_of(theme) } else { dark }
+    if night != null { _look_of(night) }
+    _app = {"title": str(title), "view": view, "theme": theme, "frame": frame, "language": language, "dark": night}
+    host.open(_app["title"], _start, _handle)
+}
+
+fn _view() {
+    let view = _app["view"]
+    let given = view()
+    let tree = if py.is_list(given) { _page_of(given) } else { given }
+    if not _is_part(tree) { _fail("run", "the view must return a part or a list of parts, for example ui.column([...])") }
+    return tree
+}
+
+fn _answer(ops) {
+    let all = _queue + ops
+    _queue = []
+    return _packed("run", "a part of the view", all)
+}
+
+// the first picture; `where` is the place the page was opened at
+fn _start(where) {
+    _place = where
+    let theme = _look_of({})
+    let tree = _view()
+    // every rule goes out once, here: a page that is loaded again needs them all
+    var rest = []
+    for op in _queue { if op[0] != "css" and op[0] != "font" { rest = rest + [op] } }
+    _queue = rest
+    _shown = tree
+    // the look of `run` first: the view may already have asked for another one
+    var night = null
+    if _app["dark"] != null { night = _look_of(_app["dark"]) }
+    var first = [["theme", theme, night]]
+    for name in _fonts { first = first + [["font", name, _fonts[name][1], _fonts[name][2]]] }
+    for key in _classes { first = first + [["css", _classes[key][1]]] }
+    _queue = first + _queue
+    return _answer([["title", _app["title"]], ["language", _app["language"]], ["mount", _plain(tree)], ["loop", _app["frame"] != null]])
+}
+
+fn _part_at(path) {
+    var node = _shown
+    for i in path {
+        if i >= len(node["c"]) { return null }
+        node = node["c"][i]
+    }
+    return node
+}
+
+fn _call_part(event) {
+    let node = _part_at(event["id"])
+    if node == null { return null }
+    let kind = event["on"]
+    if not collections.contains(node["on"], kind) { return null }
+    let handler = node["on"][kind]
+    if kind == "press" or kind == "enter" or kind == "close" {
+        handler()
+    } else if kind == "file" and node["k"] != "el" {
+        handler({"name": event["v"]["name"], "bytes": encoding.unbase64(event["v"]["data"])})
+    } else if kind == "send" or node["k"] == "el" or kind == "moved" {
+        handler(event["v"])
+    } else {
+        // the host already shows what the user chose: the comparison must start from it, or a handler that rejects it could not put the old value back
+        _shown = _with_value(_shown, event["id"], 0, event["v"])
+        handler(event["v"])
+    }
+}
+
+// one event in, the operations out (JSON texts)
+fn _handle(line) {
+    let event = json.parse(line)
+    let kind = event["on"]
+    if kind == "start" {
+        host.set_offset(event["offset"])
+        _screen = event.get("screen")
+        return _start(event["v"])
+    }
+    if kind == "frame" {
+        let frame = _app["frame"]
+        if frame != null { frame(Frame(event["dt"], event["keys"], event["fresh"], event["x"], event["y"], event["down"], event["tapped"], collections.get(event, "away", false))) }
+    } else if kind == "timer" {
+        let id = str(event["id"])
+        if not collections.contains(_timers, id) { return "[]" }
+        let timer = _timers[id]
+        let action = timer[0]
+        if not timer[1] { stop(event["id"]) }
+        action()
+    } else if kind == "answer" {
+        let id = str(event["id"])
+        if not collections.contains(_answers, id) { return "[]" }
+        let done = _answers[id]
+        var rest = {}
+        for k in _answers { if k != id { rest[k] = _answers[k] } }
+        _answers = rest
+        done(event["v"])
+    } else if kind == "socket" {
+        for number in _lines { if number == str(event["id"]) or event["id"] == 0 { _lines[number].take(event["v"]["what"], event["v"]["text"], event["v"]["code"]) } }
+    } else if kind == "wake" {
+        host.work()
+    } else if kind == "told" {
+        let told = _told_to.get(str(event["id"]))
+        if told != null { told(event["v"]) }
+    } else if kind == "screen" {
+        _screen = event["v"]
+    } else if kind == "go" {
+        _place = event["v"]
+    } else { _call_part(event) }
+    let tree = _view()
+    let out = collections.list_builder()
+    _diff(_shown, tree, [], out)
+    _shown = tree
+    return _answer(out.to_list())
+}
+
+fn _with_value(node, path, at, value) {
+    var copy = node
+    if at == len(path) {
+        var p = node["p"]
+        // a field without a value keeps what was typed to itself
+        if node["k"] in ["field", "area", "date"] and "value" not in p { return node }
+        p["value"] = value
+        copy["p"] = p
+        return copy
+    }
+    var kids = node["c"]
+    kids[path[at]] = _with_value(kids[path[at]], path, at + 1, value)
+    copy["c"] = kids
+    return copy
+}
+
+// ================================================================ parts for which other languages are used elsewhere: in a program and in the page of a server alike
+// An element of the page with attributes that this file wrote.  more: the piece of selfhost/ui/more_* that it needs, as the mark that the finished program is searched for.
+// (functions, not values: a value would stand in every program)
+let _EL = ["div", "section", "details", "summary", "button", "input", "audio", "video", "iframe", "label", "canvas", "span", "figure", "time", "ol", "li", "h3", "a"]
+fn _el(tag, names, attributes, children = [], events = {}, style = null, more = "", text = null) {
+    var p = {"tag": tag, "a": attributes}
+    if names != "" { p["names"] = names }
+    if more != "" { p["more"] = more }
+    if text != null { p["text"] = str(text) }
+    return part("el", p, children, events, style)
+}
+fn _for_parts() { return "\u0001yumiscript-more parts." }
+fn _for_drag() { return "\u0001yumiscript-more drag." }
+fn _for_device() { return "\u0001yumiscript-more device." }
+
+// pages one behind the other: tabs([["Tea", [ui.text("...")]], ["Coffee", [...]]]); change(number of the page).  Without JavaScript they stand below each other
+fn tabs(pages, change = null, style = null) {
+    var all = []
+    for page in pages {
+        if not py.is_list(page) or len(page) != 2 { _fail("tabs", "expected [name, parts] for every page") }
+        let inside = if py.is_list(page[1]) { page[1] } else { [page[1]] }
+        all = all + [_el("section", "tab", {"data-name": str(page[0])}, [_el("h3", "tab-name", {}, text = page[0])] + inside)]
+    }
+    return _el("div", "tabs", {}, all, _on("change", change), style, _for_parts())
+}
+
+// a line that opens and shows more: questions and answers.  name: of several folds with the same name only one is open
+fn fold(label, children, open = false, name = "", style = null) {
+    var a = {}
+    if open { a["open"] = "" }
+    if name != "" { a["name"] = _mark_name(name) }
+    return _el("details", "fold", a, [_el("summary", "", {}, text = label), _el("div", "fold-in", {}, if py.is_list(children) { children } else { [children] })], style = style, more = _for_parts())
+}
+
+// a window over the page and the button that opens it, tied by a name; it works without JavaScript.  Escape or a press beside it closes it; popup_button(..., close = true) is a button inside
+fn popup(name, children, style = null) { return mark(_el("div", "popup", {"popover": "auto"}, children, style = style, more = _for_parts()), name) }
+fn popup_button(label, name, close = false, style = null) {
+    return _el("button", "", {"type": "button", "popovertarget": _mark_name(name), "popovertargetaction": if close { "hide" } else { "toggle" }}, style = style, text = label)
+}
+
+// a button that puts a text on the clipboard: copy_button("Copy", "https://...")
+fn copy_button(label, value, style = null) { return _el("button", "", {"type": "button", "data-copy": str(value)}, style = style, more = _for_parts(), text = label) }
+
+fn _for_show() { return "\u0001yumiscript-more show." }
+
+// a picture (or any part) that opens a window with more of it: lightbox(ui.picture("small.jpg", "The sea"), [ui.picture("large.jpg", "The sea"), ui.text("...")], "sea", "The sea").
+// Arrows and a swipe go to the next one on the page, Escape or a press beside it closes; it opens without JavaScript too.  name: another one for every window
+fn lightbox(item, children, name, label = "") {
+    let close = _el("button", "lb-x", {"type": "button", "popovertarget": _mark_name(name), "popovertargetaction": "hide", "aria-label": "Close"}, text = "\u00d7")
+    let box = mark(_el("div", "popup lb-box", {"popover": "auto"} + (if label == "" { {} } else { {"role": "dialog", "aria-label": str(label)} }), [close] + children, more = _for_parts() + _for_show()), name)
+    return _el("div", "", {}, [_el("button", "lb", {"type": "button", "popovertarget": name} + (if label == "" { {} } else { {"aria-label": str(label)} }), [item]), box])
+}
+// two pictures of the same size on each other and a line that the reader moves: compare(ui.picture("before.jpg", "Before"), ui.picture("after.jpg", "After"), "How much of the first is seen")
+fn compare(before, after, label, style = null) {
+    return _el("div", "cmp", {}, [after, _el("div", "cmp-top", {}, [before]), _el("input", "", {"type": "range", "min": "0", "max": "100", "value": "50", "aria-label": str(label)})], style = style, more = _for_show())
+}
+// words over a picture that come up when the mouse is over the part around them (or the keyboard is there): ui.column([picture, ui.reveal(words)], {"position": "relative"})
+fn reveal(item) {
+    return _effect("reveal", item, "", [_rule("rv", ".rv{opacity:0;translate:0 8px;transition:opacity .3s,translate .3s}*:hover>.rv,:focus-visible .rv{opacity:1;translate:0 0}@media(hover:none){.rv{display:none}}")], null, false)
+}
+// a picture or a silent film that bends under the pointer like water, drawn by the graphics card while the mouse is there: bend(ui.picture("/sea.jpg", "The sea")).  strength: 0.1 to 3.
+// A phone, a computer without WebGL and a person who asked for less movement see the picture as it is.  The file has to come from this site
+fn bend(item, strength = 1, style = null) {
+    _number("bend", "strength", strength, 0.1, 3)
+    if item["k"] != "picture" and item["k"] != "video" { _fail("bend", "expected ui.picture or ui.video") }
+    let look = _rule("bn", ".bn{position:relative;overflow:clip;border-radius:var(--radius)}.bn>canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;border-radius:0}")
+    var out = _effect("bend", part("column", {}, [item], {}, style), "", [look], {"bend": str(strength)}, false)
+    out["p"]["more"] = _for_show()
+    return out
+}
+// one shape that flows into the next one and back to the first: morph(["M12 3l9 18H3z", "M4 4h16v16H4z"], 6, "#ffb86b").  Shapes as in ui.icon, each one closed line; seconds: the whole round
+fn morph(shapes, seconds = 6, color = "currentColor", style = null) {
+    if not py.is_list(shapes) or len(shapes) < 2 or len(shapes) > 12 { _fail("morph", "expected 2 to 12 shapes: [\"M12 3l9 18H3z\", \"M4 4h16v16H4z\"]") }
+    for one in shapes { icon(one) }
+    _number("morph", "seconds", seconds, 0.5, 600)
+    if color != "currentColor" { _color("morph", color) }
+    var out = _effect("morph", icon(shapes[0], style), "", [_rule("mf", ".mf.icon{width:auto;height:auto;stroke:none}"), _tiny("fill:" + color)], {"morph": json.encode(shapes), "seconds": str(seconds)}, false)
+    out["p"]["names"] = "mf " + out["p"]["names"]
+    out["p"]["more"] = _for_show()
+    return out
+}
+// a menu for the keyboard: Ctrl+K (Cmd+K) or ui.popup_button("Search", name) opens it, letters make it shorter, arrows and Enter choose.  items: [what it says, address] or [what it says, address, a note]
+fn commands(items, hint, name = "commands") {
+    var all = []
+    for one in items {
+        if not py.is_list(one) or len(one) < 2 or len(one) > 3 { _fail("commands", "an item is [what it says, address] or [what it says, address, a note]") }
+        all.add(link_to(one[1], [span(one[0]), span(if len(one) == 3 { one[2] } else { "" })]))
+    }
+    return mark(_el("div", "popup cmd", {"popover": "auto"}, [_el("input", "", {"type": "text", "placeholder": str(hint), "aria-label": str(hint), "autocomplete": "off"}), _el("div", "cmd-list", {}, all)], more = _for_parts() + _for_show()), name)
+}
+// pictures of different heights in columns without holes.  width: the least width of a column
+fn masonry(children, width = 260, gap = 16, style = null) {
+    _number("masonry", "width", width, 40, 2000)
+    _number("masonry", "gap", gap, 0, 200)
+    return _effect("masonry", part("column", {}, children, {}, style), "ms", [_rule("ms", ".ms.column{display:block;columns:var(--w) auto;column-gap:var(--gp)}.ms>*{break-inside:avoid;margin:0 0 var(--gp)}"), _tiny("--w:" + str(width) + "px;--gp:" + str(gap) + "px")], null, false)
+}
+// grey lines that shimmer where something is still on its way, for example inside ui.slot
+fn skeleton(lines = 3, style = null) {
+    _number("skeleton", "lines", lines, 1, 50)
+    let look = _rule("sk", ".sk{height:14px;border-radius:7px;background:linear-gradient(100deg,var(--line) 35%,color-mix(in srgb,var(--line),var(--text) 16%) 50%,var(--line) 65%) 0 0/300% 100%;animation:sk 1.6s linear infinite}@keyframes sk{from{background-position:120% 0}to{background-position:-30% 0}}@media(prefers-reduced-motion:reduce){.sk{animation:none}}")
+    var all = []
+    for i in range(lines) { all.add(_effect("skeleton", part("column", {}, [], {}, {"width": if i == lines - 1 and lines > 1 { "60%" } else { "100%" }}), "", [look], null, false)) }
+    return part("column", {"mute": true}, all, {}, style)
+}
+// a sound as bars: levels from 0 to 1; share: how much of it has been played, in `color`
+fn wave(levels, share = 0, color = "#7aa2ff", style = null) {
+    if not py.is_list(levels) or len(levels) == 0 or len(levels) > 400 { _fail("wave", "expected 1 to 400 levels from 0 to 1") }
+    _number("wave", "share", share, 0, 1)
+    let look = _rule("wv", ".wv.row{display:flex;flex-wrap:nowrap;align-items:center;gap:2px;height:44px}.wv>*{flex:1 1 0;min-width:1px;border-radius:9px;background:var(--line)}")
+    var bars = []
+    for i in range(len(levels)) { bars.add(part("column", {}, [], {}, {"height": str(max(6, int(_number("wave", "level", levels[i], 0, 1) * 100))) + "%"} + (if i < share * len(levels) { {"background": _color("wave", color)} } else { {} }))) }
+    return _effect("wave", part("row", {"mute": true}, bars, {}, style), "wv", [look], null, false)
+}
+
+// the time that is left until a moment (seconds since 1970, time.unix() + 3600), counted in the page: "2 d 03:20:15", then `over`.  done(): in a program, when it is over
+fn countdown(moment, over = "", done = null, days = "d", style = null) {
+    let left = max(0, int(moment - time.unix()))
+    let whole = left div 86400
+    let begin = if left == 0 and over != "" { over } else { (if whole > 0 { str(whole) + " " + str(days) + " " } else { "" }) + _two(left div 3600 % 24) + ":" + _two(left div 60 % 60) + ":" + _two(left % 60) }
+    return _el("time", "countdown", {"role": "timer", "data-until": str(moment), "data-over": str(over), "data-days": str(days)}, events = _on("over", if done == null { null } else { fn(none) => done() }), style = style, more = _for_parts(), text = begin)
+}
+
+// a line at the bottom until the visitor has answered: consent("We count visits.", "Yes", "No").  The answer stands in the cookie yumiscript-NAME ("yes" or "no") for the server, and in a program
+// answer(true or false) is called.  Set nothing that needs a consent before it is "yes"
+fn consent(text_, yes, no = "", answer = null, name = "consent", style = null) {
+    var all = [_el("span", "", {}, text = text_), _el("button", "", {"type": "button", "data-answer": "yes"}, text = yes)]
+    if no != "" { all = all + [_el("button", "", {"type": "button", "data-answer": "no"}, text = no)] }
+    return _el("div", "consent", {"role": "region", "aria-label": str(text_), "data-consent": _mark_name(name)}, all, _on("answer", answer), style, _for_parts())
+}
+
+// action() when the reader gets to this part, and again as long as it is in sight: a list that goes on by itself ends with when_seen(ui.text("..."), load_more)
+fn when_seen(item, action) { return _el("div", "", {"data-seen": "1"}, [item], {"seen": fn(none) => action()}, more = _for_parts()) }
+
+// sortable(ui.table([...], [...])): a press on a head puts the rows in order by that column, numbers by their size
+fn sortable(table_) { return _with(table_, "sort", "1", _for_parts()) }
+fn _with(item, name, value, more) {
+    var p = item["p"]
+    var data = p.get("data", {})
+    data[name] = value
+    p["data"] = data
+    p["more"] = more
+    var out = item
+    out["p"] = p
+    return out
+}
+// movable(ui.list(names), moved): the entries can be taken to another place, with the mouse, a finger or Alt and the arrows.  moved(from, to): the program changes its list,
+// names.insert(to, names.remove(from)).  In the form of a server page there is no `moved`: the entries carry hidden fields, ui.item([name, ui.hidden("order", id)]), and arrive in the new order;
+// send = true: the form goes off by itself after every move
+fn movable(list_, moved = null, send = false) {
+    if moved == null {
+        let there = _with(list_, "moved", "form", _for_drag())
+        return if send { _with(there, "send", "1", _for_drag()) } else { there }
+    }
+    var out = _with(list_, "moved", "program", _for_drag())
+    var events = list_["on"]
+    events["moved"] = fn(way) => moved(way[0], way[1])
+    out["on"] = events
+    return out
+}
+
+// ---- things that are dragged.  drag(part, value) can be taken to drop(part, got): got(value), a text.  drop_files(part, opened): files from the desktop, opened({"name", "bytes"}) for each
+fn drag(item, value) { return _el("div", "", {"data-drag": str(value)}, [item], more = _for_drag()) }
+fn drop(item, got) { return _el("div", "", {"data-drop": "1"}, [item], {"dropped": got}, more = _for_drag()) }
+fn drop_files(item, opened) { return _el("div", "", {"data-files": "1"}, [item], {"file": _taken(opened)}, more = _for_drag()) }
+
+// ---- files, pictures and sounds.  In a program each function gives {"name", "bytes", "kind"}; in a form of a page (`name`) the file is sent with it and stands in req["files"][name]
+fn _for_media() { return "\u0001yumiscript-more media." }
+fn _for_upload() { return "\u0001yumiscript-more upload." }
+fn _taken(done) { return fn(file) { done(if file == null { null } else { {"name": file["name"], "bytes": encoding.unbase64(file["data"]), "kind": file["kind"]} }) } }
+fn _held(item) {
+    var out = item
+    var p = item["p"]
+    p["holds_file"] = true
+    out["p"] = p
+    return out
+}
+fn _hidden_file(name) { return _held(_el("input", "", {"type": "file", "name": _mark_name(name), "hidden": "", "tabindex": "-1"})) }
+
+// a file in the form of a server page: file("Photo", "photo", "image/*").  many: several at once; most: bytes, larger ones are refused in the page with the words `large` (web.limits and
+// web.save_upload check it on the server).  Pictures are shown before they are sent, and with `into` in ui.form the page tells how far the sending is.  A program has ui.open_file and ui.upload.
+// icon: a sign before the label, drawn as in ui.icon.  shrink = 1600: a photograph whose longer side is greater is made smaller in the page before it is sent (as JPEG)
+fn _sign_of(lines) { return icon(lines, {"width": 20, "height": 20}) }
+fn file(label, name, kinds = "", many = false, most = 0, large = "This file is too large", required = false, style = null, icon = "", shrink = 0) {
+    var a = {"type": "file", "name": _mark_name(name), "accept": kinds}
+    if many { a["multiple"] = "" }
+    if required { a["required"] = "" }
+    if shrink > 0 { a["data-shrink"] = str(shrink) }
+    if most > 0 {
+        a["data-most"] = str(most)
+        a["data-large"] = str(large)
+    }
+    return _held(_el("label", "file", {}, [_el("span", "", {}, (if icon == "" { [] } else { [_sign_of(icon)] }) + [span(label)]), _held(_el("input", "", a)), _el("div", "previews", {})], style = style, more = _for_upload()))
+}
+// sends a file of a program ({"name", "bytes"}) to its server: done(answer) as in ui.request, progress(share from 0 to 1).  The server reads req["files"]["file"]
+fn upload(address, given, done, progress = null, name = "file", fields = {}, headers = {}) {
+    if not _local_url(address) or not host.local() { _fail("upload", "expected an address of this server, \"/...\", in a program that it carries (web.program)") }
+    var far = 0
+    if progress != null {
+        far = _next()
+        _told_to[str(far)] = progress
+    }
+    var texts = {}
+    for key, value in fields { texts[str(key)] = str(value) }
+    if _for_upload() != "" { _wanted("upload", done, {"address": address, "data": encoding.base64(given["bytes"]), "file": given["name"], "kind": given.get("kind", "application/octet-stream"), "name": name, "fields": texts, "headers": headers, "far": far}) }
+}
+var _told_to = {}              // number -> function that is told something several times
+
+// takes a photo with the camera of a phone; elsewhere it chooses a picture.  front: the camera that looks at the user
+fn camera(label, opened = null, front = false, name = "", style = null) {
+    var a = {"type": "file", "accept": "image/*", "capture": if front { "user" } else { "environment" }}
+    if name != "" { a["name"] = _mark_name(name) }
+    return _held(_el("label", "shot", {}, [_el("span", "", {}, text = label), _held(_el("input", "", a))], if opened == null { {} } else { {"file": _taken(opened)} }, style, _for_media()))
+}
+// a button that records the voice until it is pressed again, at most `most` seconds; failed("refused" or "no microphone")
+fn record(label, done = null, failed = null, most = 120, name = "", style = null) {
+    var events = if done == null { {} } else { {"file": _taken(done)} }
+    if failed != null { events["failed"] = failed }
+    var inside = [_el("span", "", {}, text = label)]
+    if name != "" { inside.add(_hidden_file(name)) }
+    return _el("button", "record", {"type": "button", "data-most": str(most)}, inside, events, style, _for_media())
+}
+// a field to draw or to sign on: done(file) after every line with the picture so far (PNG, transparent), done(null) when it was wiped
+fn sketch(width, height, done = null, color = "#10141f", thick = 3, clear = "Clear", name = "", style = null) {
+    var inside = [_el("canvas", "", {"width": str(width), "height": str(height), "role": "img", "aria-label": "drawing"}), _el("button", "", {"type": "button"}, text = clear)]
+    if name != "" { inside.add(_hidden_file(name)) }
+    return _el("div", "sketch", {"data-color": _plain_value("color", color), "data-thick": str(thick)}, inside, if done == null { {} } else { {"file": _taken(done)} }, style, _for_media())
+}
+// a piece of a picture: the user moves it behind a frame and makes it larger.  source: as in ui.picture; ratio: width / height; most: points of the longer side; sharp = true: a PNG
+fn crop(source, done = null, ratio = 1, label = "Done", most = 1024, sharp = false, name = "", style = null) {
+    var inside = [_el("div", "crop-in", {"aria-label": "Move with the arrows"}, [picture(source, "")]), _el("input", "", {"type": "range", "min": "1", "max": "5", "step": "0.01", "value": "1", "aria-label": "zoom"}), _el("button", "", {"type": "button"}, text = label)]
+    if name != "" { inside.add(_hidden_file(name)) }
+    return _el("div", "crop", {"data-ratio": str(ratio), "data-most": str(most), "data-kind": if sharp { "image/png" } else { "image/jpeg" }}, inside, if done == null { {} } else { {"file": _taken(done)} }, style, _for_media())
+}
+// the bytes of a picture made smaller, at most `most` points on the longer side, as a JPEG: done({"name", "bytes", "error"})
+fn shrink(bytes, most, done) { if _for_media() != "" { _wanted("shrink", fn(r) => done({"name": r["name"], "bytes": encoding.unbase64(r["data"]), "error": r["error"]}), {"data": encoding.base64(bytes), "most": most}) } }
+// a picture or a file that the user pastes (Ctrl+V): opened({"name", "bytes", "kind"})
+fn when_pasted(opened) {
+    let id = _next()
+    _told_to[str(id)] = _taken(opened)
+    if _for_media() != "" { _send(["paste", id]) }
+}
+// the live picture of the camera: seen({"width", "height", "pixels": light of every point, 0 to 255, row by row, "error"}) every `wait` seconds, for a reader of codes.  It is on while the view returns it
+fn viewfinder(seen, wait = 0.25, wide = 480, front = false, style = null) {
+    return _el("video", "viewfinder", {"data-side": if front { "user" } else { "environment" }, "data-wide": str(wide), "data-wait": str(int(wait * 1000))}, [], {"light": fn(f) => seen({"width": f["width"], "height": f["height"], "pixels": encoding.unbase64(f["data"]), "error": f["error"]})}, style, _for_media())
+}
+// the live picture of the camera that reads QR codes: found(text) when it sees one, once for each code in a row.  failed(words): there is no camera, or it is not allowed.
+// It is on while the view returns it.  To make a code: ui.picture(qr.svg(text), "...")
+var _scanned = null
+fn scanner(found, failed = null, front = false, style = null) {
+    return viewfinder(fn(seen) {
+        if seen["error"] != null and seen["error"] != "" {
+            if failed != null { failed(seen["error"]) }
+            return null
+        }
+        if seen["width"] < 1 or seen["height"] < 1 { return null }
+        let text = codes.read(seen["pixels"], seen["width"], seen["height"])
+        if text != null and text != _scanned {
+            _scanned = text
+            found(text)
+        }
+    }, front = front, style = style)
+}
+// a player for a sound: a file of `assets`, an address of this server or https
+fn audio(source, label, again = false, style = null) {
+    var a = {"controls": "", "preload": "metadata", "src": _address(source, true), "aria-label": str(label)}
+    if again { a["loop"] = "" }
+    return _el("audio", "", a, style = style)
+}
+
+// ---- something of another site in the page.  It cannot touch the page around it.  web.page opens the content policy for exactly the site that is named here
+fn frame(address, label, height = 480, style = null) {
+    let own = py.is_str(address) and _local_url(address) and string.starts_with(address, "/")
+    if not own and (not py.is_str(address) or not string.starts_with(address, "https://")) { _fail("frame", "expected an https address, or a page of this site (web.alone)") }
+    return _el("iframe", "frame", {"src": address, "title": str(label), "height": str(height), "loading": "lazy", "referrerpolicy": "strict-origin-when-cross-origin", "sandbox": "allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox" + (if own { "" } else { " allow-same-origin" }), "allow": "payment; fullscreen"}, style = style, more = _for_frame())
+}
+// a film of YouTube by its id, "dQw4w9WgXcQ".  Until the press it is a picture of words and YouTube knows nothing; without JavaScript it is a link
+fn youtube(id, label, style = null) {
+    let film = _mark_name(id)
+    return _el("div", "film", {"data-film": "https://www.youtube-nocookie.com/embed/" + film + "?autoplay=1"}, [_el("a", "", {"href": "https://www.youtube.com/watch?v=" + film, "rel": "noopener"}, text = "\u25b6 " + str(label))], style = style, more = _for_frame())
+}
+// A button for messages of the site that come also when it is closed (web.notices on the server).  The browser asks its user after the press; pressed again it ends them
+fn notices_button(label, off, style = null) {
+    return _el("div", "notices", {"data-label": str(label), "data-off": str(off)}, [_el("button", "", {"type": "button", "aria-pressed": "false"}, text = str(label)), _el("p", "note", {"role": "status"}, text = "")], style = style, more = _for_push())
+}
+// The script of another service: a chat of support, a form of payment, a calendar.  Such a script can do everything that a page can, so it gets a page of its own:
+//
+//   web.get(app, "/chat", fn() => web.alone(ui.html("Chat", ui.widget("https://widget.example.com/chat.js", data = {"id": "42"}))))
+//   ui.frame("/chat", "Ask us", height = 500)                        in the page where the visitor sees it
+//
+// There it reaches neither the pages nor the cookies of the site.  A service that must remember its visitor does not work so; then ui.widget stands in the page itself, and web.page opens the
+// content policy for exactly the sites named here.  start: what the script is asked for, one after the other: ["new Checkout", {"token": t}], [".render", "place"], ["Chat.open"].
+// place: the id of the empty part that the service fills.  sites: other addresses of the service, "https://*.example.com" too.  data: the data-... of its tag
+fn widget(script, start = [], place = "widget", sites = [], data = {}, height = 0, failed = "This part could not be loaded.", style = null) {
+    if not py.is_str(script) or not string.starts_with(script, "https://") { _fail("widget", "expected the https address of the script") }
+    if not py.is_list(start) { _fail("widget", "start is a list: [[\"new Checkout\", {...}], [\".render\", \"place\"]]") }
+    for one in start {
+        if not py.is_list(one) or len(one) == 0 or not regex.has("^(new |[.])?[A-Za-z_$][A-Za-z0-9_$]*([.][A-Za-z_$][A-Za-z0-9_$]*)*$", str(one[0])) { _fail("widget", "a step of start is a list with a name and values: [\"Chat.open\", 1], [\"new Checkout\", {...}], [\".render\", \"place\"], not " + str(one)) }
+        for word in string.split(string.replace(one[0], "new ", ""), ".") { if word in ["eval", "Function", "constructor", "setTimeout", "setInterval", "document", "location"] { _fail("widget", "start calls the functions of the service, not " + word) } }
+    }
+    for site in sites { if not py.is_str(site) or not regex.has("^https://([*][.])?[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+(:[0-9]+)?$", site) { _fail("widget", "sites are like \"https://api.example.com\" or \"https://*.example.com\", not " + str(site)) } }
+    for name in data { _mark_name(name) }
+    let inner = if height == 0 { null } else { {"min_height": height} }
+    return _el("div", "widget", {"data-widget": script, "data-start": json.encode(start), "data-sites": string.join(" ", sites), "data-more": json.encode(data), "data-failed": failed}, [_el("div", "", {"id": _mark_name(place)}, style = inner)], style = style, more = _for_widget())
+}
+fn _for_widget() { return "\u0001yumiscript-more widget." }
+fn _for_push() { return "\u0001yumiscript-more push." }
+fn _for_rich() { return "\u0001yumiscript-more rich." }
+fn _for_frame() { return "\u0001yumiscript-more frame." }
+
+// A map.  marks: [[latitude, longitude, "Name"], ...], chosen(number of the mark), place(latitude, longitude) where the user pressed.  The pictures come from OpenStreetMap, a free service of volunteers for
+// ordinary use (https://operations.osmfoundation.org/policies/tiles/): a busy site names its own server in `tiles`, with {z}, {x}, {y}, and in `whose` whose map it is
+fn map(latitude, longitude, zoom = 13, marks = [], chosen = null, place = null, tiles = "https://tile.openstreetmap.org/{z}/{x}/{y}.png", whose = "\u00a9 OpenStreetMap", whose_address = "https://www.openstreetmap.org/copyright", label = "Map", style = null) {
+    if not string.starts_with(tiles, "https://") and not _local_url(string.replace(string.replace(tiles, "{", ""), "}", "")) { _fail("map", "expected https:// or an address of this server with {z}, {x} and {y} in `tiles`") }
+    var events = _on("chosen", chosen)
+    if place != null { events["place"] = fn(at) => place(at[0], at[1]) }
+    var pins = []
+    for one in marks { pins = pins + [[one[0], one[1], str(one[2])]] }
+    return _el("div", "map", {"role": "application", "aria-label": str(label), "data-latitude": str(latitude), "data-longitude": str(longitude), "data-zoom": str(zoom), "data-least": "1", "data-most": "19", "data-tiles": tiles, "data-marks": json.encode(pins)},
+        [_el("span", "whose", {}, [_el("a", "", {"href": _address(whose_address), "rel": "noopener", "target": "_blank"}, text = whose)])], events, style, "\u0001yumiscript-more map.")
+}
+
+// A text with its look: bold, italic, a heading, a list, a link, a quote, with buttons and with Ctrl+B, Ctrl+I, Ctrl+K.  The value is Markdown (ui.markdown shows it elsewhere).
+// signs = true: the user sees and writes the signs of Markdown themselves
+let _TOOLS = [["B", ["**", "**"], "Bold"], ["I", ["*", "*"], "Italic"], ["H", ["## ", null], "Heading"], ["\u2022", ["- ", null], "List"], ["\u275d", ["> ", null], "Quote"], ["\u2197", ["[", "](https://)"], "Link"]]
+fn editor(label, value = null, change = null, lines = 10, name = "", rules = {}, problem = "", style = null, signs = false) {
+    var tools = []
+    if not signs {
+        for i in range(len(_TOOLS)) { tools = tools + [_el("button", "", {"type": "button", "data-do": ["bold", "italic", "head", "list", "quote", "link"][i], "aria-pressed": "false", "aria-label": _TOOLS[i][2], "title": _TOOLS[i][2]}, text = _TOOLS[i][0])] }
+        return _el("div", "editor rich", {}, [_el("div", "editor-tools", {"role": "toolbar", "aria-label": str(label)}, tools), area(label, value, change, lines, name = name, rules = rules, problem = problem)], style = style, more = _for_rich())
+    }
+    for one in _TOOLS { tools = tools + [_el("button", "", {"type": "button", "data-around": json.encode(one[1]), "aria-label": one[2], "title": one[2]}, text = one[0])] }
+    return _el("div", "editor", {}, [_el("div", "editor-tools", {"role": "toolbar", "aria-label": str(label)}, tools), area(label, value, change, lines, name = name, rules = rules, problem = problem)], style = style, more = _for_parts())
+}
+
+// ---- what a program asks the device for.  The browser asks its user first: call these from a press
+fn _wanted(op, done, given = null) {
+    let id = _next()
+    _answers[str(id)] = done
+    _send([op, id, given])
+    return null
+}
+fn _device() { return _for_device() != "" }
+
+// the window of the system for sharing (Telegram's in a Mini App); without one the text goes to the clipboard.  done("shared" | "copied" | "closed" | "failed")
+fn share(title_, text_ = "", address = "", done = null) {
+    if _device() { _wanted("share", fn(how) { if done != null { done(how) } }, {"title": str(title_), "text": str(text_), "url": if address == "" { "" } else { _address(address) }}) }
+}
+// where the user is: done({"latitude", "longitude", "accuracy": metres, "error": "" or "refused" ...})
+fn position(done) { if _device() { _wanted("position", done) } }
+// the window of the system for printing, which also makes a PDF
+fn print_page() { if _device() { _send(["print"]) } }
+// shortcut("Ctrl+K", action): Ctrl is the command key on a Mac.  Names: letters, digits, Enter, Escape, Up, Down, F2 ..., with Ctrl+, Shift+, Alt+ before; the number ends it with stop(number)
+fn shortcut(keys, action) {
+    let id = _next()
+    _timers[str(id)] = [action, true]
+    if _device() { _send(["shortcut", id, str(keys)]) }
+    return id
+}
+// while it is true the browser asks before the page is left
+fn unsaved(on: bool) { if _device() { _send(["unsaved", on]) } }
+// brings the part with this name (ui.mark(part, "name")) into sight
+fn scroll_to(name) { if _device() { _send(["scroll", _mark_name(name)]) } }
+// the size of the window in pixels, {"width", "height"}; the view is asked again when it changes
+var _screen = null
+var _watched = false
+fn screen() {
+    if _screen == null { _screen = host.screen() }
+    if not _watched {
+        _watched = true
+        if _device() { _send(["screen"]) }
+    }
+    if not py.is_list(_screen) { return {"width": 1024, "height": 768} }
+    return {"width": _screen[0], "height": _screen[1]}
+}
+
+// ================================================================ pages that a server sends (docs/yep/YEP-0005-server-pages.md)
+// The same parts, written as HTML: reading, links and forms work without JavaScript.  Nothing is kept between two calls, so one program serves many visitors.
+// "scripts": [address, or {"address", "data": {name: value}}] of another site, for a counter of visits; web.page allows exactly these.  "app": the address of web.installable, "/app.webmanifest"
+// options: "theme" and "dark" (as in run; dark follows the system), "language", "description", "bar" (colour of the browser's bar), "icon" (address of a picture),
+// "picture" (of a link to this page in a messenger) and "address" (the one address of a page that has several): web.about completes both,
+// "telegram": true (a Mini App: Telegram's own script, its colours and slots with a ticket), "style" and "script" (addresses where the server answers ui.page_style(theme, dark) and ui.page_script(); without them both stand in the page: use web.page then)
+let _OPTIONS = {"theme": 1, "dark": 1, "language": 1, "description": 1, "bar": 1, "icon": 1, "style": 1, "script": 1, "telegram": 1, "picture": 1, "address": 1, "scripts": 1, "app": 1, "page_change": 1, "look": 1}
+let _TELEGRAM = "--background:var(--tg-theme-bg-color,#fff);--surface:var(--tg-theme-secondary-bg-color,#f2f3f7);--text:var(--tg-theme-text-color,#111);--muted:var(--tg-theme-hint-color,#667);--accent:var(--tg-theme-button-color,#2481cc);--on_accent:var(--tg-theme-button-text-color,#fff);--line:color-mix(in srgb,var(--tg-theme-hint-color,#889) 35%,transparent);"
+let _MD_TAGS = ["h2", "h3", "h4", "h5", "h6", "pre", "code", "blockquote", "hr", "br", "ol", "ul", "li", "strong", "em", "s"]
+let _INNER = {"text": "p", "title": "h1", "span": "span", "column": "div", "row": "div", "grid": "div", "card": "section", "words": "p", "item": "li"}
+
+// what a page needs besides its text: the rules of its styles, once each, and the script
+class _Sheet(rules, seen, script: bool = false, more = []) {
+    // a piece of selfhost/ui/more_*: "\u0001yumiscript-more NAME."
+    fn need(mark) {
+        // one mark or several behind each other
+        for one in string.split(mark, "\u0001yumiscript-more ")[1:] {
+            let name = one[0:len(one) - 1]
+            if name not in self.more { self.more = self.more + [name] }
+        }
+    }
+    fn use(name, css) {
+        if not collections.contains(self.seen, name) {
+            var seen = self.seen
+            seen[name] = true
+            self.seen = seen
+            self.rules.push(css)
+        }
+    }
+}
+
+// writes a page of your own; to read a page somebody else wrote there is std.html.  tree: a part, or a list of parts that stand below each other
+fn html(title, tree, given = {}) {
+    var options = given
+    if collections.contains(options, "look") {
+        let shared = options["look"]
+        if not py.is_map(shared) or not collections.contains(shared, "css") { _fail("html", "the option \"look\" is what ui.look gives") }
+        options["style"] = shared["style"]
+        options["script"] = shared["script"]
+    }
+    if _app != null { _fail("html", "ui.html is for a server; a program shows its parts with ui.run") }
+    for name in options { if not collections.contains(_OPTIONS, name) { _fail("html", "unknown option \"" + str(name) + "\"") } }
+    let out = collections.string_builder()
+    let sheet = _Sheet(collections.string_builder(), {})
+    _write(if py.is_list(tree) { _page_of(tree) } else { tree }, out, sheet, false)
+    var body = out.to_string()
+    let head = collections.string_builder()
+    head.push("<!doctype html>\n<html")
+    if collections.contains(options, "language") { head.push(" lang=\"" + _escape(options["language"]) + "\"") }
+    head.push(">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>" + _escape(title) + "</title>\n")
+    if collections.contains(options, "description") { head.push("<meta name=\"description\" content=\"" + _escape(options["description"]) + "\">\n") }
+    if collections.contains(options, "bar") { head.push("<meta name=\"theme-color\" content=\"" + _escape(options["bar"]) + "\">\n") }
+    if collections.contains(options, "address") { head.push("<link rel=\"canonical\" href=\"" + _escape(_address(options["address"], false, true)) + "\">\n") }
+    if collections.contains(options, "picture") { head.push("<meta property=\"og:image\" content=\"" + _escape(_address(options["picture"], true)) + "\">\n") }
+    if collections.contains(options, "icon") { head.push("<link rel=\"icon\" href=\"" + _escape(_address(options["icon"], false, true)) + "\">\n") }
+    var rules = sheet.rules.to_string()
+    for name in _fonts { if len(string.split(rules, name)) > 1 or len(string.split(str(options), name)) > 1 { rules = _fonts[name][0] + rules } }
+    if collections.contains(options, "page_change") { rules = rules + _change_rule(options["page_change"]) }
+    if collections.contains(options, "style") {
+        head.push("<link rel=\"stylesheet\" href=\"" + _escape(_address(options["style"], false, true)) + "\">\n")
+    } else {
+        var theme = {}
+        if collections.contains(options, "theme") { theme = options["theme"] }
+        var dark = null
+        if collections.contains(options, "dark") { dark = options["dark"] }
+        rules = page_style(theme, dark) + rules
+    }
+    rules = rules + extras.styles(sheet.more)
+    if collections.contains(options, "telegram") and options["telegram"] {
+        head.push("<script src=\"https://telegram.org/js/telegram-web-app.js\"></script>\n")
+        rules = rules + ":root{" + _TELEGRAM + "}@media(prefers-color-scheme:dark){:root{" + _TELEGRAM + "}}"
+        sheet.script = true
+    }
+    if rules != "" { head.push("<style>" + rules + "</style>\n") }
+    if collections.contains(options, "app") {
+        head.push("<link rel=\"manifest\" href=\"" + _escape(_address(options["app"], false, true)) + "\">\n")
+        sheet.need("\u0001yumiscript-more offline.")
+    }
+    if collections.contains(options, "scripts") {
+        for one in options["scripts"] {
+            let from = if py.is_map(one) { one["address"] } else { one }
+            if not py.is_str(from) or not string.starts_with(from, "https://") { _fail("html", "expected https addresses in \"scripts\"") }
+            head.push("<script src=\"" + _escape(from) + "\"")
+            if py.is_map(one) { for name in one.get("data", {}) { head.push(_attribute("data-" + _mark_name(name), one["data"][name])) } }
+            head.push(" defer></script>\n")
+        }
+    }
+    // `yumiscript dev`: the open page loads itself again when the program was started anew
+    var inline = reload_script()
+    if sheet.script {
+        if collections.contains(options, "script") { head.push("<script src=\"" + _escape(_address(options["script"], false, true)) + "\" defer></script>\n") } else { inline = pages.script() + inline }
+    }
+    inline = inline + extras.scripts(sheet.more)
+    if inline != "" { body = body + "\n<script>" + inline + "</script>" }
+    head.push("</head>\n<body>\n")
+    if len(_classes) > 5000 { _classes = {} }          // only a cache here: every part carries its own rules
+    return head.to_string() + body + "\n</body>\n</html>\n"
+}
+
+fn reload_script() {
+    if system.getenv("YUMI_DEV_RELOAD") != "1" { return "" }
+    return "\nsetInterval(async () => { try { const r = await fetch('/__yumiscript_reload', { cache: 'no-store' }); if (r.ok && (await r.text()) !== '" + reload.RELOAD_ID + "') location.reload(); } catch (_) { } }, 1200);"
+}
+
+// the style sheet that all pages share
+fn page_style(theme = {}, dark = null) {
+    let look = _look_of(theme)
+    if dark == true { return page_style(theme, _night_of(theme)) }
+    var css = ":root{" + (if _night(look["background"]) { "color-scheme:dark;" } else { "" }) + _variables(look) + "}"
+    if dark != null {
+        var both = theme
+        for name in dark { both[name] = dark[name] }
+        css = ":root{color-scheme:light dark;" + _variables(_look_of(theme)) + "}@media(prefers-color-scheme:dark){:root:not([data-theme=light]){" + _variables(_look_of(both)) + "}}:root[data-theme=dark]{color-scheme:dark;" + _variables(_look_of(both)) + "}:root[data-theme=light]{color-scheme:light}"
+    }
+    return css + pages.css()
+}
+fn page_script() { return pages.script() }
+// The look that all pages of a site share, given out once as a file instead of in every page: let LOOK = ui.look("/static/site", THEME, DARK), then ui.html(title, tree, {"look": LOOK}) and
+// web.look(app, LOOK), which answers /static/site.css and /static/site.js
+fn look(address, theme = {}, dark = null) {
+    if not _local_url(address) or string.starts_with(address, "#") or address == "/" { _fail("look", "expected the beginning of an address of this site, for example \"/static/site\"") }
+    return {"style": address + ".css", "script": address + ".js", "css": page_style(theme, dark), "js": pages.script()}
+}
+
+// the picture in the browser's tab, as an SVG text: lines as in ui.icon on a round field.  web.asset(app, "/icon.svg", ui.page_icon("M5 12l4 4L19 7")), and "icon": "/icon.svg" in the options
+fn page_icon(lines, color = "#ffffff", background = "#3156d9") {
+    let drawn = icon(lines)
+    return "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"-6 -6 36 36\"><rect x=\"-6\" y=\"-6\" width=\"36\" height=\"36\" rx=\"9\" fill=\"" + _escape(background) + "\"/><path fill=\"none\" stroke=\"" + _escape(color) + "\" stroke-width=\"2.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\"" + drawn["p"]["lines"] + "\"/></svg>\n"
+}
+
+// ---- "dark": true: the dark look is made from the light one.  It is asked for and never comes by itself: a picture or a colour of the author was chosen for the ground that he saw
+fn _rgb(color) {
+    let word = string.lower(str(color))
+    if len(word) != 4 and len(word) != 7 or word[0] != "#" { return null }
+    var out = []
+    for i in range(3) {
+        var part = 0
+        for sign in if len(word) == 4 { [word[1 + i], word[1 + i]] } else { [word[1 + i * 2], word[2 + i * 2]] } {
+            let digit = ord(sign) - (if sign < "a" { 48 } else { 87 })
+            if digit < 0 or digit > 15 or sign < "a" and digit > 9 { return null }
+            part = part * 16 + digit
+        }
+        out = out + [part]
+    }
+    return out
+}
+fn _mixed(a, b, share) {
+    var out = "#"
+    for i in range(3) { out = out + py.hex_pad(int(a[i] + (b[i] - a[i]) * share + 0.5), 2) }
+    return out
+}
+// how light a colour is for the eye, 0 to 1 (WCAG), and how well two of them can be told apart, 1 to 21
+fn _light(rgb) {
+    var sum = 0.0
+    for i in range(3) {
+        let part = rgb[i] / 255
+        sum = sum + [0.2126, 0.7152, 0.0722][i] * (if part <= 0.04045 { part / 12.92 } else { ((part + 0.055) / 1.055) ** 2.4 })
+    }
+    return sum
+}
+fn _apart(a, b) {
+    let one = _light(a) + 0.05
+    let two = _light(b) + 0.05
+    return if one > two { one / two } else { two / one }
+}
+// the dark look of a light theme: a night with a breath of its accent, and the accent as light as reading needs it
+fn _night_of(theme) {
+    let look = _look_of(theme)
+    let accent = _rgb(look["accent"])
+    let day = _rgb(look["background"])
+    if accent == null or day == null or _light(day) < 0.5 { return null }
+    let night = _mixed([13, 16, 23], accent, 0.05)
+    // first the same colour at its full strength, then towards white
+    let most = max(accent[0], accent[1], accent[2], 1)
+    let full = [int(accent[0] * 250 / most), int(accent[1] * 250 / most), int(accent[2] * 250 / most)]
+    var bright = _mixed(accent, accent, 0)
+    var step = 0
+    while step < 14 and _apart(_rgb(bright), _rgb(_mixed([24, 28, 38], accent, 0.08))) < 5.5 {
+        step = step + 1
+        bright = if step <= 5 { _mixed(accent, full, step / 5) } else { _mixed(full, [255, 255, 255], (step - 5) / 10) }
+    }
+    let ink = if _apart(_rgb(bright), [255, 255, 255]) > 4.5 { "#ffffff" } else { "#0b0f18" }
+    return {"background": night, "surface": _mixed([24, 28, 38], accent, 0.08), "text": "#eef1f7", "muted": "#a6b0c0", "line": _mixed([46, 53, 68], accent, 0.12), "accent": bright, "on_accent": ink}
+}
+
+// a dark background as #rgb or #rrggbb: the browser's own lists, calendars and scroll bars are dark on such a page too
+fn _night(color) {
+    let word = str(color)
+    if len(word) != 4 and len(word) != 7 or word[0] != "#" { return false }
+    var light = 0
+    for i in range(3) {
+        let sign = ord(word[1 + i * int((len(word) - 1) / 3)])                  // the first digit of red, of green, of blue
+        light = light + [3, 6, 1][i] * (if sign < 58 { sign - 48 } else { sign % 32 + 9 })
+    }
+    return light < 69
+}
+fn _variables(look) {
+    var css = ""
+    for name in look {
+        var value = _plain_value(name, look[name])
+        if name == "radius" or name == "space" { value = value + "px" }
+        css = css + "--" + name + ":" + value + ";"
+    }
+    return css
+}
+
+fn _attribute(name, value) { return " " + name + "=\"" + _escape(value) + "\"" }
+
+// class and id; `own`: the class that the shared style sheet knows
+fn _marks(p, own) {
+    var names = own
+    if collections.contains(p, "names") { names = string.trim(p["names"] + " " + names) }
+    if collections.contains(p, "class") { names = string.trim(names + " " + p["class"]) }
+    if collections.contains(p, "appear") { names = string.trim(names + " appear") }
+    var out = ""
+    if names != "" { out = _attribute("class", names) }
+    if collections.contains(p, "id") and p["id"] != "" { out = out + _attribute("id", p["id"]) }
+    if collections.contains(p, "mute") { out = out + " aria-hidden=\"true\"" + (if collections.contains(p, "moves") { " inert" } else { "" }) }
+    if collections.contains(p, "data") { for name in p["data"] { out = out + _attribute("data-" + name, p["data"][name]) } }
+    return out
+}
+
+// text between tags: quotes stay as they are
+fn _escape_text(s) { return _signs(string.replace(string.replace(string.replace(_pystr(s), "&", "&amp;"), "<", "&lt;"), ">", "&gt;")) }
+
+// Signs that are letters by the rules of Unicode, which some phones draw as coloured pictures all the same: a mark after them (U+FE0E) says "as a letter".
+// Who wants the picture writes U+FE0F after the sign
+let _SIGNS = "↔↕↖↗↘↙↩↪⌨⏏⏭⏮⏯⏱⏲⏸⏹⏺Ⓜ▪▫▶◀◻◼☀☁☂☃☄☎☑☘☠☢☣☦☪☮☯☸☹☺♀♂♟♠♣♥♦♨♻♾⚒⚔⚕⚖⚗⚙⚛⚜⚠⚧⚰⚱⛈⛏⛑⛓⛩⛰⛱⛴⛷⛸✂✈✉✏✒✔✖✝✡✳✴❄❇❣❤➡⤴⤵⬅⬆⬇〰〽"
+fn _signs(text) {
+    var found = false
+    for c in text { if ord(c) > 8595 and ord(c) < 12350 and _has_letter(_SIGNS, c) { found = true } }
+    if not found { return text }
+    let out = collections.string_builder()
+    var before = ""
+    for c in text {
+        if before != "" and not _has(["\uFE0E", "\uFE0F", "\u200D"], c) { out.push("\uFE0E") }
+        out.push(c)
+        before = if ord(c) > 8595 and ord(c) < 12350 and _has_letter(_SIGNS, c) { c } else { "" }
+    }
+    if before != "" { out.push("\uFE0E") }
+    return out.to_string()
+}
+
+fn _label_of(p) {
+    if collections.contains(p, "label") and p["label"] != "" { return _attribute("aria-label", p["label"]) }
+    return ""
+}
+
+fn _kids(node, out, sheet, inside) { for kid in node["c"] { _write(kid, out, sheet, inside) } }
+
+fn _write(node, out, sheet, inside) {
+    if not _is_part(node) { _fail("html", "expected a part, for example ui.column([...])") }
+    let kind = node["k"]
+    let p = node["p"]
+    if collections.contains(node, "css") { sheet.use(p["class"], node["css"]) }
+    if collections.contains(node, "more") {
+        for pair in node["more"] { sheet.use(pair[0], pair[1]) }
+        if collections.contains(p, "moves") { sheet.need(p["moves"]) }
+        if collections.contains(p, "living") { sheet.need(p["living"]) }
+    }
+    if collections.contains(p, "appear") or collections.contains(p, "groups") or kind == "menu" or kind == "slot" or kind == "theme_button" or (kind == "form" and (collections.contains(p, "ask") or collections.contains(p, "into"))) { sheet.script = true }
+    if collections.contains(p, "more") { sheet.need(p["more"]) }
+    if kind == "plain" {
+        out.push(_escape_text(p["text"]))
+    } else if kind == "el" {
+        out.push("<" + p["tag"] + _marks(p, ""))
+        for name in p["a"] { out.push(_attribute(name, p["a"][name])) }
+        out.push(">")
+        if collections.contains(p, "text") { out.push(_escape_text(p["text"])) }
+        if p["tag"] != "input" {
+            _kids(node, out, sheet, inside)
+            out.push("</" + p["tag"] + ">")
+        }
+    } else if kind == "heading" {
+        out.push("<h" + str(p["level"]) + _marks(p, "") + ">")
+        if collections.contains(p, "text") { out.push(_escape_text(p["text"])) }
+        _kids(node, out, sheet, inside)
+        out.push("</h" + str(p["level"]) + ">")
+    } else if kind == "text" or kind == "title" or kind == "span" or kind == "column" or kind == "row" or kind == "grid" or kind == "card" or kind == "words" or kind == "item" {
+        let tag = _INNER[kind]
+        var own = ""
+        if kind == "column" or kind == "row" or kind == "grid" or kind == "card" { own = kind }
+        out.push("<" + tag + _marks(p, own) + ">")
+        if collections.contains(p, "text") { out.push(_escape_text(p["text"])) }
+        _kids(node, out, sheet, inside)
+        out.push("</" + tag + ">")
+    } else if kind == "tag" {
+        if not _has(_MD_TAGS, p["tag"]) { _fail("html", "unknown part of a text: " + str(p["tag"])) }
+        out.push("<" + p["tag"] + _marks(p, "") + (if collections.contains(p, "start") { _attribute("start", p["start"]) } else { "" }) + ">")
+        if p["tag"] != "hr" and p["tag"] != "br" {
+            _kids(node, out, sheet, inside)
+            out.push("</" + p["tag"] + ">")
+        }
+    } else if kind == "skip" {
+        out.push("<a class=\"skip\"" + _attribute("href", p["address"]) + ">" + _escape_text(p["text"]) + "</a>")
+    } else if kind == "theme_button" {
+        out.push("<button type=\"button\"" + _marks(p, "theme-button") + ">" + _escape_text(p["text"]) + "</button>")
+    } else if kind == "said" {
+        out.push("<p" + _marks(p, "said") + " role=\"status\"" + _attribute("data-lost", p["lost"]) + "></p>")
+    } else if kind == "unseen" {
+        out.push("<span class=\"unseen\">" + _escape_text(p["text"]) + "</span>")
+    } else if kind == "slot" {
+        out.push("<div" + _marks(p, "slot") + " aria-live=\"polite\"")
+        if p["source"] != "" {
+            out.push(_attribute("data-" + p["how"], p["source"]))
+            if p["again"] > 0 { out.push(_attribute("data-again", p["again"])) }
+            if p["how"] == "feed" or p["how"] == "stream" { out.push(_attribute("data-event", p["event"])) }
+            if p["hello"] != "" { out.push(_attribute("data-hello", p["hello"])) }
+            if p["ticket"] != "" { out.push(_attribute("data-ticket", p["ticket"])) }
+            out.push(_attribute("data-lost", p["lost"]))
+        }
+        out.push(">")
+        _kids(node, out, sheet, inside)
+        out.push("</div>")
+    } else if kind == "table" {
+        out.push("<table" + _marks(p, "table") + "><thead><tr>")
+        for head in p["heads"] { out.push("<th scope=\"col\">" + _escape_text(head) + "</th>") }
+        out.push("</tr></thead><tbody>")
+        for line in node["c"] {
+            out.push("<tr>")
+            for cell in line["c"] {
+                out.push("<td" + _attribute("data-label", cell["p"]["label"]) + ">")
+                _kids(cell, out, sheet, inside)
+                out.push("</td>")
+            }
+            out.push("</tr>")
+        }
+        out.push("</tbody></table>")
+    } else if kind == "alert" or kind == "flash" {
+        var role = "alert"
+        if kind == "flash" { role = "status" }
+        out.push("<div" + _marks(p, kind) + _attribute("role", role) + ">")
+        _kids(node, out, sheet, inside)
+        out.push("</div>")
+    } else if kind == "region" {
+        out.push("<" + p["kind"] + _marks(p, "") + _label_of(p) + ">")
+        _kids(node, out, sheet, inside)
+        out.push("</" + p["kind"] + ">")
+    } else if kind == "list" {
+        out.push("<ul" + _marks(p, "list") + ">")
+        for kid in node["c"] {
+            if kid["k"] == "item" { _write(kid, out, sheet, inside) } else {
+                out.push("<li>")
+                _write(kid, out, sheet, inside)
+                out.push("</li>")
+            }
+        }
+        out.push("</ul>")
+    } else if kind == "link" or kind == "link_to" {
+        out.push("<a" + _marks(p, "") + _attribute("href", p["address"]))
+        if collections.contains(p, "current") { out.push(" aria-current=\"page\"") }
+        if not string.starts_with(p["address"], "/") and not string.starts_with(p["address"], "#") { out.push(" rel=\"noopener\"") }
+        out.push(_label_of(p) + ">")
+        if kind == "link" { out.push(_escape_text(p["text"])) } else { _kids(node, out, sheet, inside) }
+        out.push("</a>")
+    } else if kind == "menu" {
+        out.push("<div class=\"menu\"><button class=\"nav-toggle\" type=\"button\" aria-expanded=\"false\"" + _attribute("aria-controls", p["id"]) + "><span class=\"unseen\">" + _escape(p["label"]) + "</span><span class=\"bars\" aria-hidden=\"true\"></span></button>")
+        out.push("<nav" + _marks(p, "nav") + _label_of(p) + ">")
+        _kids(node, out, sheet, inside)
+        out.push("</nav></div>")
+    } else if kind == "icon" {
+        out.push("<svg" + _marks(p, "icon") + " viewBox=\"0 0 24 24\"")
+        if p["label"] == "" { out.push(" aria-hidden=\"true\"") } else { out.push(" role=\"img\"" + _label_of(p)) }
+        out.push("><path" + _attribute("d", p["lines"]) + "/></svg>")
+    } else if kind == "picture" {
+        out.push("<img" + _marks(p, "") + _attribute("src", p["address"]) + _attribute("alt", p["label"]) + ">")
+    } else if kind == "video" {
+        out.push("<video" + _marks(p, "") + _attribute("src", p["address"]) + _attribute("aria-label", p["label"]) + " playsinline preload=\"metadata\"")
+        if p["silent"] { out.push(" autoplay muted loop data-quiet") } else { out.push(" controls") }
+        out.push("></video>")
+    } else if kind == "embed" {
+        out.push("<iframe" + _marks(p, "embed") + _attribute("data-later", p["address"]) + _attribute("title", p["label"]) + "></iframe>")
+    } else if kind == "progress" {
+        out.push("<progress" + _marks(p, "") + _attribute("value", p["value"]) + "></progress>")
+    } else if kind == "form" {
+        if inside { _fail("html", "a form cannot stand in a form") }
+        out.push("<form" + _marks(p, "") + _attribute("method", p["method"]) + _attribute("action", p["address"]))
+        if collections.contains(p, "ask") { out.push(_attribute("data-ask", p["ask"])) }
+        if collections.contains(p, "into") { out.push(_attribute("data-into", p["into"])) }
+        if collections.contains(p, "live") { out.push(" data-live=\"1\"") }
+        if _has_file(node) { out.push(" enctype=\"multipart/form-data\"") }
+        out.push(" novalidate>")
+        _kids(node, out, sheet, true)
+        out.push("</form>")
+    } else if kind == "hidden" {
+        out.push("<input type=\"hidden\"" + _attribute("name", p["name"]) + _attribute("value", p["value"]) + (if collections.contains(p, "once") { " data-once=\"1\"" } else { "" }) + ">")
+    } else if kind == "trap" {
+        out.push("<div class=\"trap\" aria-hidden=\"true\"><label>Leave this empty <input type=\"text\"" + _attribute("name", p["name"]) + " tabindex=\"-1\" autocomplete=\"off\"></label></div>")
+    } else if kind == "submit" {
+        if not inside { _fail("html", "ui.submit belongs in a form: ui.form(address, [...])") }
+        out.push("<button" + _marks(p, "") + " type=\"submit\"")
+        if collections.contains(p, "name") { out.push(_attribute("name", p["name"]) + _attribute("value", p["value"])) }
+        out.push(_label_of(p) + ">" + _escape_text(p["text"]) + "</button>")
+    } else if kind == "field" or kind == "area" or kind == "choice" or kind == "date" or kind == "toggle" or kind == "slider" {
+        _write_field(kind, p, out, inside)
+    } else {
+        _fail("html", "the part \"" + kind + "\" needs a running program (ui.run); a page of a server has ui.link, ui.form and ui.submit")
+    }
+    return null
+}
+
+fn _has_file(node) {
+    for kid in node["c"] { if kid["p"].get("holds_file", false) or _has_file(kid) { return true } }
+    return false
+}
+
+fn _write_field(kind, p, out, inside) {
+    if not inside or not collections.contains(p, "name") or p["name"] == "" { _fail("html", "the field \"" + p["text"] + "\" needs a form and a name: ui.form(address, [ui.field(..., name = \"...\")])") }
+    let id = _escape(p["id"])
+    var common = " id=\"" + id + "\"" + _attribute("name", p["name"])
+    if collections.contains(p, "required") and p["required"] { common = common + " required" }
+    if collections.contains(p, "max") { common = common + _attribute("maxlength", p["max"]) }
+    if collections.contains(p, "min") { common = common + _attribute("minlength", p["min"]) }
+    if collections.contains(p, "hint") { common = common + _attribute("placeholder", p["hint"]) }
+    if collections.contains(p, "complete") { common = common + _attribute("autocomplete", p["complete"]) }
+    if collections.contains(p, "groups") { common = common + _attribute("data-groups", p["groups"]) + " inputmode=\"numeric\"" }
+    let wrong = collections.contains(p, "problem")
+    if wrong { common = common + " aria-invalid=\"true\" aria-describedby=\"" + id + "-err\"" }
+    var shell = p
+    shell["id"] = ""
+    out.push("<div" + _marks(shell, kind) + ">")
+    if kind == "toggle" {
+        out.push("<input type=\"checkbox\"" + common + " value=\"yes\"")
+        if p["value"] { out.push(" checked") }
+        out.push(">")
+    }
+    if collections.contains(p, "quiet") and p["quiet"] { out.push("<label class=\"unseen\" for=\"" + id + "\">") } else { out.push("<label for=\"" + id + "\">") }
+    out.push(_escape_text(p["text"]) + "</label>")
+    if kind == "field" or kind == "date" or kind == "slider" {
+        var type = "text"
+        if collections.contains(p, "kind") {
+            type = p["kind"]
+            if not _has(["text", "email", "search", "number", "tel", "url", "password", "color", "time", "month", "week", "datetime-local"], type) { _fail("field", "unknown kind of a field: " + str(type)) }
+        }
+        if collections.contains(p, "hidden") and p["hidden"] { type = "password" }
+        if kind == "date" { type = "date" }
+        if kind == "slider" { type = "range" }
+        if collections.contains(p, "low") { common = common + _attribute("min", p["low"]) }
+        if collections.contains(p, "high") { common = common + _attribute("max", p["high"]) }
+        if collections.contains(p, "step") { common = common + _attribute("step", p["step"]) }
+        if collections.contains(p, "options") { common = common + " list=\"" + id + "-list\"" }
+        out.push("<input type=\"" + type + "\"" + common)
+        // a password never goes back to the page
+        if type != "password" { out.push(_attribute("value", _value_of(p))) }
+        out.push(">")
+        if collections.contains(p, "options") {
+            out.push("<datalist id=\"" + id + "-list\">")
+            for option in p["options"] { out.push("<option" + _attribute("value", option) + "></option>") }
+            out.push("</datalist>")
+        }
+    } else if kind == "area" {
+        // a line break right after the tag is not part of the text
+        out.push("<textarea" + common + _attribute("rows", p["lines"]) + (if p.get("send", "") == "enter" { " data-send=\"enter\" enterkeyhint=\"send\"" } else { "" }) + ">")
+        if string.starts_with(_value_of(p), "\n") { out.push("\n") }
+        out.push(_escape(_value_of(p)) + "</textarea>")
+    } else if kind == "choice" {
+        out.push("<select" + common + ">")
+        for option in p["options"] {
+            var pair = option
+            if py.is_str(option) { pair = [option, option] }
+            out.push("<option" + _attribute("value", pair[0]))
+            if pair[0] == p["value"] { out.push(" selected") }
+            out.push(">" + _escape_text(pair[1]) + "</option>")
+        }
+        out.push("</select>")
+    }
+    if collections.contains(p, "note") { out.push("<p class=\"note\">" + _escape_text(p["note"]) + "</p>") }
+    if wrong { out.push("<p class=\"problem\" id=\"" + id + "-err\">" + _escape_text(p["problem"]) + "</p>") }
+    out.push("</div>")
+}

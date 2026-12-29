@@ -1,0 +1,560 @@
+// What the language server knows beyond one document: what stands behind a dot, the names of other files of the project, renaming over files.  lsp_core.yus uses it when the editor
+// says which folder is open (every editor does; the comparison with the reference server sends no folder and gets the answers of the reference).
+//
+//   complete(project, text, line, column)          the entries of the list behind the cursor
+//   definition(project, line, column)              {"path", "line", "col", "size"} or null, also in another file
+//   usages(project, line, column)                  [{"path", "line", "col"}], the declaration first, or null
+//   rename_problem(project, name, new_name)        "" or why not
+// `project`: {"root": folder or null, "path": of the document or null, "open": {path: text}}.  Lines and columns count from 1.
+import "../../selfhost/analyzer.yus" as analyzer
+import "../../selfhost/analyzer_std.yus" as std_names
+import "../../selfhost/hints.yus" as hints
+
+let MOST_FILES = 2000
+let MOST_FOLDERS = 1000
+let WORDS = ["let", "var", "fn", "if", "else", "while", "for", "in", "return", "true", "false", "null", "and", "or", "not", "break", "continue", "class", "match", "case", "try", "catch", "finally", "throw", "import", "as", "self"]
+let FUNCTIONS = {"print": "print(value)", "input": "input(\"question\")", "len": "len(xs)", "range": "range(3)", "int": "int(text)", "float": "float(text)", "str": "str(value)", "abs": "abs(x)", "min": "min(a, b)", "max": "max(a, b)", "sum": "sum(xs)", "round": "round(x, 1)", "ord": "ord(letter)", "chr": "chr(number)"}
+
+// name, what is written, English, Russian
+let OF_TEXT = [["upper", "upper()", "BIG LETTERS", "БОЛЬШИМИ БУКВАМИ"], ["lower", "lower()", "small letters", "маленькими буквами"], ["trim", "trim()", "without spaces at both ends", "без пробелов по краям"], ["split", "split($1)", "a list of the parts", "список частей"],
+    ["lines", "lines()", "a list of the lines", "список строк"], ["replace", "replace(${1:old}, ${2:new})", "a new text with one thing put for another", "новый текст, одно заменено другим"], ["starts", "starts(${1:text})", "does it begin with this?", "начинается ли с этого?"],
+    ["ends", "ends(${1:text})", "does it end with this?", "кончается ли этим?"], ["has", "has(${1:text})", "is this in it?", "есть ли это внутри?"], ["find", "find(${1:text})", "the place, -1 when it is not there", "место, -1 если нет"]]
+let OF_LIST = [["add", "add(${1:value})", "puts it at the end", "добавляет в конец"], ["insert", "insert(${1:0}, ${2:value})", "puts it at this place", "ставит на это место"], ["remove", "remove(${1:0})", "takes the one at this place out", "убирает элемент с этого места"],
+    ["has", "has(${1:value})", "is it in the list?", "есть ли в списке?"], ["find", "find(${1:value})", "its place, -1 when it is not there", "его место, -1 если нет"], ["sort", "sort()", "a new list in order", "новый список по порядку"], ["reverse", "reverse()", "a new list, the last one first", "новый список с конца"],
+    ["map", "map(fn(${1:x}) => ${2:x})", "a new list, something made of every item", "новый список, из каждого элемента что-то сделано"], ["keep", "keep(fn(${1:x}) => ${2:x > 0})", "a new list of the items that fit", "новый список из подходящих"], ["join", "join(${1:\", \"})", "a text of all items", "текст из всех элементов"],
+    ["first", "first()", "the first item", "первый элемент"], ["last", "last()", "the last item", "последний элемент"],
+    ["get", "get(${1:0}, ${2:null})", "the item at this place, or the second one when there is no such place", "элемент с этого места, а если места нет, то второе"]]
+let OF_MAP = [["get", "get(${1:key}, ${2:0})", "the value, or the second one when the key is not there", "значение, а если имени нет, то второе"], ["has", "has(${1:key})", "is the key there?", "есть ли такое имя?"], ["add", "add(${1:key}, ${2:1})", "counts: adds to the number of this key", "счёт: прибавляет к числу под этим именем"],
+    ["remove", "remove(${1:key})", "takes the pair out", "убирает пару"], ["sort", "sort()", "a new map in the order of the values", "новый словарь по порядку значений"], ["top", "top(${1:3})", "the largest ones", "самые большие"], ["keys", "keys()", "a list of the keys", "список имён"],
+    ["values", "values()", "a list of the values", "список значений"], ["items", "items()", "a list of [key, value]", "список пар [имя, значение]"]]
+let KINDS = {"text": OF_TEXT, "list": OF_LIST, "map": OF_MAP}
+// what the methods and functions give: for the next dot
+let GIVES = {"upper": "text", "lower": "text", "trim": "text", "replace": "text", "join": "text", "split": "list", "lines": "list", "map": "list", "keep": "list", "keys": "list", "values": "list", "items": "list", "top": "map", "has": "", "find": "", "starts": "", "ends": ""}
+let RESULTS = {"str": "text", "input": "text", "chr": "text", "range": "list", "files.read_text": "text", "json.encode": "text", "files.list": "list", "files.walk": "list", "random.shuffle": "list", "random.sample": "list", "system.getenv": "text", "cli.args": "list", "datetime.now": "text", "datetime.today": "text", "csv.records": "list"}
+
+// ---- files
+fn text_of(project, file) {
+    if project["open"].has(file) { return project["open"][file] }
+    try { return files.read_text(file) } catch problem { return "" }
+}
+
+fn files_of(project) {
+    let root = project["root"]
+    var out = []
+    if project["path"] != null { out = [project["path"]] }
+    if root == null or root == "" or root == "/" or root == system.getenv("HOME", "/") { return out }
+    var folders = [root]
+    var at = 0
+    while at < len(folders) and at < MOST_FOLDERS and len(out) < MOST_FILES {
+        let here = folders[at]
+        at += 1
+        var names = []
+        try { names = files.list_dir(here) } catch problem { continue }
+        for name in names {
+            let full = here + "/" + name
+            if name.ends(".yus") { if not out.has(full) { out.add(full) } } else if not name.starts(".") and not name.has(".") and name != "node_modules" and name != "build" and name != "target" {
+                try { if files.lstat(full)["kind"] == "dir" { folders.add(full) } } catch problem { }
+            }
+        }
+    }
+    return out
+}
+
+fn analysis(text) {
+    var issues = []
+    try { issues = analyzer.analyze_source(text, null, false) } catch problem { return {"symbols": [], "tokens": [], "complete": false} }
+    if len(issues) > 0 { if issues[0][0] == "E001" { return {"symbols": [], "tokens": [], "complete": false} } }
+    return {"symbols": analyzer.editor_symbols(), "tokens": analyzer.editor_tokens(), "complete": analyzer.editor_rename_complete()}
+}
+
+// {alias: path} of `import "util.yus" as util`
+fn imports_of(text, file) {
+    var out = {}
+    if file == null { return out }
+    for line in text.lines() {
+        let words = line.trim()
+        if words.starts("import \"") or words.starts("import '") {
+            let quote = words[7:8]
+            let parts = words[8:].split(quote)
+            if len(parts) > 1 {
+                let after = parts[1].trim().split(" ")
+                if len(after) > 1 and after[0] == "as" { out[after[1]] = path.normalize(path.join(path.parent(file), parts[0])) }
+            }
+        }
+    }
+    return out
+}
+
+// ---- what stands before the dot
+fn is_word(c) { return c == "_" or (c >= "0" and c <= "9") or c.lower() != c.upper() }
+
+// the text before `end` that belongs together: xs, names[0], "a b".split(" ")
+fn chain_before(text, end) {
+    var at = end
+    while at > 0 {
+        let c = text[at - 1]
+        if is_word(c) or c == "." { at -= 1 } else if c == ")" or c == "]" or c == "}" or c == "\"" {
+            let open = {")": "(", "]": "[", "}": "{", "\"": "\""}[c]
+            var depth = 1
+            var quoted = false
+            at -= 1
+            while at > 0 and depth > 0 {
+                at -= 1
+                let here = text[at]
+                if c != "\"" and here == "\"" { quoted = not quoted }
+                if not quoted { if here == open { depth -= 1 } else if here == c { depth += 1 } }
+            }
+            // a list, a map or a text that is written out: nothing stands before it
+            if c == "}" or c == "\"" { return text[at:end] }
+            if at == 0 or not is_word(text[at - 1]) { return text[at:end] }
+        } else { return text[at:end] }
+    }
+    return text[at:end]
+}
+
+// xs.map(f)[0] -> ["xs", ".map(f)", "[0]"]
+fn steps_of(chain) {
+    var out = []
+    var now = ""
+    var depth = 0
+    var quoted = false
+    for c in chain {
+        if c == "\"" { quoted = not quoted }
+        if not quoted {
+            if depth == 0 and (c == "." or (c == "[" and now != "")) {
+                out.add(now)
+                now = ""
+            }
+            if c == "(" or c == "[" or c == "{" { depth += 1 }
+            if c == ")" or c == "]" or c == "}" { depth -= 1 }
+        }
+        now += c
+    }
+    return out + [now]
+}
+
+fn name_in(step) {
+    var out = ""
+    for c in step { if is_word(c) { out += c } else if out != "" { return out } else if c != "." { return "" } }
+    return out
+}
+
+// "text", "list", "map", "number", "module NAME", "file PATH", "class NAME" (of this file), "class NAME in PATH", or "" when it is not certain.   lines: the lines above the cursor, the last one with it
+fn kind_of(project, value, lines, depth) {
+    let given = value.trim()
+    if given == "" or depth > 6 { return "" }
+    let first = given[0]
+    if first == "\"" or first == "'" or given.starts("f\"") { return after_steps(project, "text", steps_of(given)[1:], lines, depth) }
+    if first == "[" { return after_steps(project, "list", steps_of(given)[1:], lines, depth) }
+    if first == "{" { return after_steps(project, "map", steps_of(given)[1:], lines, depth) }
+    if first >= "0" and first <= "9" { return "number" }
+    let steps = steps_of(chain_from(given))
+    let name = name_in(steps[0])
+    if name == "" { return "" }
+    if steps[0].ends(")") {
+        if RESULTS.has(name) { return after_steps(project, RESULTS[name], steps[1:], lines, depth) }
+        if class_named(project, name, lines) != null { return after_steps(project, "class " + name, steps[1:], lines, depth) }
+        return ""
+    }
+    return after_steps(project, kind_of_name(project, name, lines, depth), steps[1:], lines, depth)
+}
+
+// `xs.sort() + ys` -> `xs.sort()`: the first thing of an expression, "" when something is done with it
+fn chain_from(text) {
+    var depth = 0
+    var quoted = false
+    var at = 0
+    for c in text {
+        if c == "\"" { quoted = not quoted }
+        if not quoted {
+            if depth == 0 and c == " " { return if text[at:].trim() == "" or text[at:].trim().starts("//") { text[0:at] } else { "" } }
+            if c == "(" or c == "[" or c == "{" { depth += 1 }
+            if c == ")" or c == "]" or c == "}" { depth -= 1 }
+        }
+        at += 1
+    }
+    return text
+}
+
+fn after_steps(project, start, steps, lines, depth) {
+    var kind = start
+    for step in steps {
+        if step.starts("[") { kind = if kind == "text" or (kind == "list" and step.has(":")) { kind } else { "" } } else {
+            let name = name_in(step)
+            if kind.starts("file ") { kind = if step.ends(")") and class_named(project, name, text_of(project, kind[5:]).split("\n")) != null { "class " + name + " in " + kind[5:] } else { "" } } else if kind.starts("module ") { kind = RESULTS.get(kind[7:] + "." + name, "") } else if name == "sort" or name == "reverse" { kind = kind } else { kind = if step.ends(")") { GIVES.get(name, "") } else { "" } }
+        }
+        if kind == "" { return "" }
+    }
+    return kind
+}
+
+fn kind_of_name(project, name, lines, depth) {
+    if name == "self" {
+        for at in range(len(lines) - 1, -1, -1) { if lines[at].trim().starts("class ") { return "class " + name_in(lines[at].trim()[6:]) } }
+        return ""
+    }
+    // the nearest line above that gives the name a value
+    for at in range(len(lines) - 1, -1, -1) {
+        let line = lines[at].trim()
+        for start in ["let ", "var "] {
+            if line.starts(start) and name_in(line[4:]) == name and line.has("=") {
+                let head = line.split("=")[0]
+                if head.has(":") { return kind_of_type(head.split(":")[1].trim()) }
+                return kind_of(project, line[line.find("=") + 1:], lines[0:at], depth + 1)
+            }
+        }
+        if line.starts(name + " = ") { return kind_of(project, line[len(name) + 3:], lines[0:at], depth + 1) }
+        if line.starts("fn ") and line.has("(") {
+            for part in line[line.find("(") + 1:].split(")")[0].split(",") {
+                if name_in(part.trim()) == name {
+                    if part.has(":") { return kind_of_type(part.split(":")[1].trim()) }
+                    if part.has("=") { return kind_of(project, part.split("=")[1], [], depth + 1) }
+                    return ""
+                }
+            }
+        }
+        if line.starts("for ") and line.has(" in ") and name_in(line[4:]) == name { return if line.has(".lines()") or line.has(".split(") { "text" } else { "" } }
+    }
+    let known = imports_of(lines.join("\n"), project["path"])
+    if known.has(name) { return "file " + known[name] }
+    if std_names.STD_MEMBERS.has(name) and not name.starts("_") { return "module " + name }
+    return ""
+}
+
+fn kind_of_type(name) {
+    if name.starts("str") { return "text" }
+    if name.starts("list") { return "list" }
+    if name.starts("map") { return "map" }
+    if name.starts("int") or name.starts("float") { return "number" }
+    return ""
+}
+
+// ---- classes and what a file gives to others
+// {"fields": [...], "actions": [[name, "name(a, b)"]]} or null
+fn class_named(project, name, lines) {
+    var out = null
+    for line in lines {
+        let text = line.trim()
+        if out != null and line.starts("}") { return out }
+        if text.starts("class ") and name_in(text[6:]) == name {
+            out = {"fields": [], "actions": []}
+            if text.has("(") { for part in text.split("(")[1].split(")")[0].split(",") { if name_in(part.trim()) != "" { out["fields"].add(name_in(part.trim())) } } }
+        } else if out != null and text.starts("fn ") and text.has("(") { out["actions"].add([name_in(text[3:]), text[3:].split(")")[0] + ")"]) }
+    }
+    return out
+}
+
+// [name, "fn" or "value" or "class", how it is written, the line]
+fn exports_of(text) {
+    var out = []
+    for i, line in text.lines() {
+        for start in ["fn ", "let ", "var ", "class "] {
+            if line.starts(start) {
+                let name = name_in(line[len(start):])
+                if name != "" and not name.starts("_") {
+                    let shown = if line.has("(") and (start == "fn " or start == "class ") { line[len(start):].split(")")[0] + ")" } else { name }
+                    out.add([name, start.trim(), shown, i + 1])
+                }
+            }
+        }
+    }
+    return out
+}
+
+// ---- the list
+// kinds of the protocol: 2 method, 3 function, 5 field, 6 variable, 7 class, 9 module, 14 keyword
+fn entry(label, kind, insert = "", detail = "", about = "") {
+    var out = {"label": label, "kind": kind}
+    if insert != "" and insert != label {
+        out["insertText"] = insert
+        out["insertTextFormat"] = 2
+    }
+    if detail != "" { out["detail"] = detail }
+    if about != "" { out["documentation"] = about }
+    return out
+}
+
+// add(a, b) -> add(${1:a}, ${2:b})
+fn as_snippet(shown) {
+    if not shown.has("(") { return shown }
+    var parts = []
+    for part in shown.split("(")[1].split(")")[0].split(",") { if part.trim() != "" and not part.has("=") { parts.add("${" + str(len(parts) + 1) + ":" + name_in(part.trim()) + "}") } }
+    return shown.split("(")[0] + "(" + parts.join(", ") + ")"
+}
+
+fn methods(kinds) {
+    let russian = hints.in_russian()
+    var out = []
+    for kind in kinds { for m in KINDS[kind] { out.add(entry(m[0], 2, m[1], {"text": if russian { "текст" } else { "text" }, "list": if russian { "список" } else { "list" }, "map": if russian { "словарь" } else { "map" }}[kind], if russian { m[3] } else { m[2] })) } }
+    return out
+}
+
+fn complete(project, text, line, column) {
+    let all = text.split("\n")
+    if line > len(all) { return [] }
+    let before = all[line - 1][0:column - 1]
+    var start = len(before)
+    while start > 0 and is_word(before[start - 1]) { start -= 1 }
+    if start > 0 and before[start - 1] == "." and not (start > 1 and before[start - 2] == ".") { return behind_dot(project, text, all[0:line - 1] + [before[0:start - 1]], before[0:start - 1]) }
+    return names(project, text, line)
+}
+
+fn behind_dot(project, text, lines, before) {
+    let chain = chain_before(before, len(before))
+    let kind = kind_of(project, chain, lines, 0)
+    if KINDS.has(kind) { return methods([kind]) }
+    if kind == "number" { return [] }
+    var out = []
+    if kind.starts("module ") {
+        for name in hints.std_member_names(kind[7:]) { out.add(entry(name, 3, "", "std." + kind[7:])) }
+        return out
+    }
+    if kind.starts("file ") {
+        for e in exports_of(text_of(project, kind[5:])) { out.add(entry(e[0], {"fn": 3, "let": 6, "var": 6, "class": 7}[e[1]], as_snippet(e[2]), e[2], path.name(kind[5:]))) }
+        return out
+    }
+    if kind.starts("class ") {
+        let words = kind[6:].split(" in ")
+        let found = class_named(project, words[0], (if len(words) > 1 { text_of(project, words[1]) } else { text }).split("\n"))
+        if found != null {
+            for name in found["fields"] { out.add(entry(name, 5, "", words[0])) }
+            for action in found["actions"] { out.add(entry(action[0], 2, as_snippet(action[1]), action[1])) }
+            return out
+        }
+    }
+    // not certain: everything a value can have, with the kind beside it
+    return methods(["list", "text", "map"])
+}
+
+fn names(project, text, line) {
+    var out = []
+    var seen = {}
+    let lines = text.split("\n")
+    let scan = hints.scan_file(lines)
+    for name, at in scan["declared"] {
+        let head = if at <= len(lines) { lines[at - 1].trim() } else { "" }
+        // a name of a function or a class counts everywhere, another one only below its line
+        let global = head.starts("fn " + name) or head.starts("class " + name)
+        if (at < line or global) and not seen.has(name) {
+            seen[name] = true
+            if global { out.add(entry(name, if head.starts("fn ") { 3 } else { 7 }, as_snippet(head.split(" ")[1:].join(" ").split(")")[0] + if head.has("(") { ")" } else { "" }), head.split("{")[0].trim())) } else { out.add(entry(name, 6)) }
+        }
+    }
+    for name, shown in FUNCTIONS { if not seen.has(name) { out.add(entry(name, 3, name + "($1)", shown)) } }
+    for word in WORDS { out.add(entry(word, 14)) }
+    for name in std_names.STD_MODULES { if not name.starts("_") and not seen.has(name) { out.add(entry(name, 9, "", "std." + name)) } }
+    return out
+}
+
+// ---- names over files
+fn symbol_here(text, info, line, col) {
+    for symbol in info["symbols"] {
+        let size = len(symbol["name"])
+        for place in [[symbol["line"], symbol["col"]]] + symbol["uses"] { if place[0] == line and place[1] <= col and col <= place[1] + size { return symbol } }
+    }
+    // the $name of a text belongs to the only thing with this name
+    var one = null
+    for symbol in info["symbols"] {
+        for place in in_texts(text, symbol["name"]) {
+            if place[0] == line and place[1] - 1 <= col and col <= place[1] + len(symbol["name"]) {
+                if one != null { return null }
+                one = symbol
+            }
+        }
+    }
+    return one
+}
+
+// the token at the place and the two before it: [name, dot, owner] or null
+fn member_here(info, line, col) {
+    let tokens = info["tokens"]
+    for i, t in tokens {
+        if i > 1 and t[0] == "ID" and t[2] == line and t[3] <= col and col <= t[3] + len(t[1]) and tokens[i - 1][0] == "." and tokens[i - 2][0] == "ID" { return [tokens[i][1], tokens[i - 2][1]] }
+    }
+    return null
+}
+
+// `class Dog(...)`: the place of the name, or null; the analysis keeps no symbol for a class
+fn class_place(info, name) {
+    let tokens = info["tokens"]
+    for i, t in tokens { if i > 0 and t[0] == "ID" and t[1] == name and ["class", "struct", "enum", "interface"].has(tokens[i - 1][1]) { return [t[2], t[3]] } }
+    return null
+}
+
+// the $name of texts, which the analysis does not list: [[line, column]]
+fn in_texts(text, name) {
+    var out = []
+    for number, line in text.split("\n") {
+        var from = 0
+        while line[from:].has("$" + name) {
+            let at = from + line[from:].find("$" + name)
+            let after = at + 1 + len(name)
+            if (at == 0 or line[at - 1] != "$") and (after >= len(line) or not is_word(line[after])) and (line[0:at].has("f\"") or line[0:at].has("f'")) { out.add([number + 1, at + 2]) }
+            from = after
+        }
+    }
+    return out
+}
+
+fn word_places(info, name) {
+    let tokens = info["tokens"]
+    var out = []
+    for i, t in tokens { if t[0] == "ID" and t[1] == name and (i == 0 or tokens[i - 1][0] != ".") and not (i + 1 < len(tokens) and tokens[i + 1][0] == "=" and in_call(tokens, i)) { out.add([t[2], t[3]]) } }
+    return out
+}
+
+// is the nearest open bracket before this place a ( ?
+fn in_call(tokens, at) {
+    var depth = 0
+    var i = at - 1
+    while i >= 0 {
+        let k = tokens[i][0]
+        if k == ")" or k == "]" or k == "}" { depth += 1 }
+        if k == "(" or k == "[" or k == "{" {
+            if depth == 0 { return k == "(" }
+            depth -= 1
+        }
+        i -= 1
+    }
+    return false
+}
+
+// the places of one symbol of a file (null: the class `name`): {"places": [[line, column]], "why": a reason why this list may lack one}
+fn places_of(text, info, symbol, name) {
+    var own = []
+    var all = []
+    var same = 0
+    for other in info["symbols"] {
+        if other["name"] == name {
+            all = all + [[other["line"], other["col"]]] + other["uses"]
+            same += 1
+        }
+    }
+    if symbol == null { own = word_places(info, name) } else { own = [[symbol["line"], symbol["col"]]] + symbol["uses"] }
+    let texts = in_texts(text, name)
+    let different = "`" + name + "` is the name of several things in this file; rename it by hand"
+    if (symbol == null and same > 0) or (len(texts) > 0 and same > 1) { return {"places": own, "why": different} }
+    if symbol != null { for place in word_places(info, name) { if not all.has(place) { return {"places": own, "why": different} } } }
+    return {"places": own + texts, "why": ""}
+}
+
+// where `name` is declared at the left edge of a file
+fn declared_in(project, file, name) {
+    let info = analysis(text_of(project, file))
+    for symbol in info["symbols"] { if symbol["top"] and symbol["name"] == name { return {"path": file, "line": symbol["line"], "col": symbol["col"], "size": len(name)} } }
+    let found = class_place(info, name)
+    return if found == null { null } else { {"path": file, "line": found[0], "col": found[1], "size": len(name)} }
+}
+
+// the name of a class of this file under the cursor, or ""
+fn class_here(info, line, col) {
+    for i, t in info["tokens"] { if t[0] == "ID" and t[2] == line and t[3] <= col and col <= t[3] + len(t[1]) and class_place(info, t[1]) != null and (i == 0 or info["tokens"][i - 1][0] != ".") { return t[1] } }
+    return ""
+}
+
+fn definition(project, line, col) {
+    let text = text_of(project, project["path"])
+    let info = analysis(text)
+    let member = member_here(info, line, col)
+    if member != null {
+        let known = imports_of(text, project["path"])
+        if known.has(member[1]) { return declared_in(project, known[member[1]], member[0]) }
+        // an action of a class of this file
+        for i, one in text.split("\n") { if one.trim().starts("fn " + member[0] + "(") and one.starts(" ") { return {"path": project["path"], "line": i + 1, "col": one.find("fn ") + 4, "size": len(member[0])} } }
+        return null
+    }
+    let symbol = symbol_here(text, info, line, col)
+    if symbol == null { return if class_here(info, line, col) == "" { null } else { declared_in(project, project["path"], class_here(info, line, col)) } }
+    let known = imports_of(text, project["path"])
+    if known.has(symbol["name"]) and symbol["top"] { return {"path": known[symbol["name"]], "line": 1, "col": 1, "size": 0} }
+    return {"path": project["path"], "line": symbol["line"], "col": symbol["col"], "size": len(symbol["name"])}
+}
+
+// every place of the name under the cursor in the whole project, its declaration first; {"name", "places", "why": "" or a reason against renaming}
+fn usages(project, line, col) {
+    let text = text_of(project, project["path"])
+    let info = analysis(text)
+    var home = project["path"]
+    var name = ""
+    let member = member_here(info, line, col)
+    if member != null {
+        let known = imports_of(text, project["path"])
+        if not known.has(member[1]) { return null }
+        home = known[member[1]]
+        name = member[0]
+    } else {
+        let symbol = symbol_here(text, info, line, col)
+        name = if symbol == null { class_here(info, line, col) } else { symbol["name"] }
+        if name == "" { return null }
+        if symbol != null {
+            if not symbol["top"] or imports_of(text, project["path"]).has(name) {
+                let found = places_of(text, info, symbol, name)
+                var why = found["why"]
+                if symbol["parameter"] and named_somewhere(project, name) { why = "somewhere a call names this value, like f(" + name + " = 1). Change it by hand" }
+                return {"name": name, "places": found["places"].map(fn(p) => {"path": home, "line": p[0], "col": p[1]}), "why": why}
+            }
+        }
+    }
+    let source = text_of(project, home)
+    let there = analysis(source)
+    var declared = null
+    for symbol in there["symbols"] { if symbol["top"] and symbol["name"] == name { declared = symbol } }
+    if declared == null and class_place(there, name) == null { return null }
+    let own = places_of(source, there, declared, name)
+    var places = own["places"].map(fn(p) => {"path": home, "line": p[0], "col": p[1]})
+    for file in files_of(project) {
+        let other = text_of(project, file)
+        if file != home and other.has(name) and other.has(path.name(home)) {
+            for alias, target in imports_of(other, file) {
+                if target == home {
+                    let tokens = analysis(other)["tokens"]
+                    for i, t in tokens { if i > 1 and t[0] == "ID" and t[1] == name and tokens[i - 1][0] == "." and tokens[i - 2][0] == "ID" and tokens[i - 2][1] == alias and not (i > 2 and tokens[i - 3][0] == ".") { places.add({"path": file, "line": t[2], "col": t[3]}) } }
+                }
+            }
+        }
+    }
+    return {"name": name, "places": places, "why": own["why"]}
+}
+
+fn named_somewhere(project, name) {
+    for file in files_of(project) {
+        let text = text_of(project, file)
+        if text.has(name + " =") or text.has(name + "=") {
+            let tokens = analysis(text)["tokens"]
+            for i, t in tokens { if i > 0 and i + 1 < len(tokens) and t[0] == "ID" and t[1] == name and tokens[i + 1][0] == "=" and (tokens[i - 1][0] == "(" or tokens[i - 1][0] == ",") and not in_head(tokens, i) { return true } }
+        }
+    }
+    return false
+}
+
+// is this the list of names of a `fn` or a `class` (fn f(a, b = 2))?
+fn in_head(tokens, at) {
+    var i = at
+    var depth = 0
+    while i > 1 {
+        if tokens[i][0] == ")" { depth += 1 }
+        if tokens[i][0] == "(" {
+            if depth == 0 { return tokens[i - 2][0] == "fn" or tokens[i - 2][0] == "class" or tokens[i - 2][1] == "class" or tokens[i - 1][0] == "fn" }
+            depth -= 1
+        }
+        i -= 1
+    }
+    return false
+}
+
+fn rename_problem(project, found, new_name) {
+    if new_name == "" or (new_name[0] >= "0" and new_name[0] <= "9") { return "a name begins with a letter and holds letters, digits and _" }
+    for c in new_name { if not is_word(c) { return "a name begins with a letter and holds letters, digits and _" } }
+    if WORDS.has(new_name) or FUNCTIONS.has(new_name) { return "`" + new_name + "` is a word of the language itself" }
+    if found["why"] != "" { return found["why"] }
+    var seen = []
+    for place in found["places"] {
+        if not seen.has(place["path"]) {
+            seen.add(place["path"])
+            let info = analysis(text_of(project, place["path"]))
+            if len(info["tokens"]) == 0 { return path.name(place["path"]) + " has a mistake; repair it first" }
+            for t in info["tokens"] { if t[0] == "ID" and t[1] == new_name { return "`" + new_name + "` is used in " + path.name(place["path"]) + " already" } }
+        }
+    }
+    return ""
+}

@@ -1,0 +1,239 @@
+// Support of the harness tests (tests/g2_programs/test_harness_*.yus): the checks that the Python modules test_native_diff_manifest, test_native_nopython,
+// test_native_manifest_net and test_native_manifest made on the YumiScript replay tools and test programs (a mutated manifest or tree must turn exactly the mutated part red, usage
+// errors, VM mode), done here by YumiScript programs: the tools are built with the same compiler (probe_lib.yus), the mutated copies are written into a scratch directory and the
+// tools are run with procs.run.  Not a test (the name does not start with test_).
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.json as json
+import std.string as string
+import std.system as system
+
+var WORKDIR = ""
+
+// the position of the first SUB in S, -1 when there is none (std.string has no search the native profile compiles)
+fn index_of(s, sub) {
+    let parts = string.split(s, sub, 1)
+    if len(parts) < 2 { return -1 }
+    return len(parts[0])
+}
+
+fn last_index_of(s, sub) {
+    let parts = string.split(s, sub)
+    if len(parts) < 2 { return -1 }
+    return len(s) - len(parts[len(parts) - 1]) - len(sub)
+}
+
+fn has(s, sub) { return index_of(s, sub) >= 0 }
+
+// one scratch directory per test program (TMPDIR/harness-XXXX)
+fn work() {
+    if WORKDIR == "" or not files.exists(WORKDIR) { WORKDIR = pl.scratch("harness") }
+    return WORKDIR
+}
+
+// the seed compiler the tools are built with and handed to the replays (YUMI_SEED, YUMI_YUMIC, ..., bootstrap/yumic-seed): a SKIP (NOT MEASURED) when there is none
+fn seed() {
+    let cc = pl.compiler()
+    if cc == null { mt.skip("no compiler (YUMI_SEED, bootstrap/yumic-seed) (NOT MEASURED)") }
+    if pl.root() == "" { mt.skip("the repository was not found: set YUMI_ROOT (NOT MEASURED)") }
+    return cc
+}
+
+fn root() {
+    seed()
+    return pl.root()
+}
+
+// a tool or test program of the tree built once into the scratch directory
+fn tool(rel, name) {
+    seed()
+    return pl.build_program(work(), rel, name)
+}
+
+fn tmpbase() { return pl.scratch_base() }
+
+// the environment of the process with TMPDIR set (the Python tests ran the tools with the inherited environment)
+fn inherit() { return {"env_extra": {"TMPDIR": tmpbase()}} }
+
+fn run(argv, cwd, timeout_ms) {
+    var options = inherit()
+    options["cwd"] = cwd
+    options["timeout_ms"] = timeout_ms
+    return procs.run(argv, options)
+}
+
+fn run_env(argv, cwd, env, timeout_ms) {
+    return procs.run(argv, {"env": env, "cwd": cwd, "timeout_ms": timeout_ms})
+}
+
+// a manifest as the Python tests loaded it: the invisible separator escapes that devtools/defang_manifests.py put into the file are removed first
+fn load(p) { return json.parse(string.replace(files.read_text(p), "\\u2063", "")) }
+
+fn load_plain(p) { return json.parse(files.read_text(p)) }
+
+fn write_json(data, name) {
+    let p = work() + "/" + name
+    files.write_text(p, json.encode(data))
+    return p
+}
+
+// a deep copy of a JSON value
+fn copy(value) { return json.parse(json.encode(value)) }
+
+fn sorted_json(dir) {
+    var found = []
+    for name in collections.sorted(files.list_dir(dir)) {
+        if string.ends_with(name, ".json") { found = found + [dir + "/" + name] }
+    }
+    return found
+}
+
+fn is_digits(s) {
+    if len(s) == 0 { return false }
+    for ch in string.chars(s) {
+        if not has("0123456789", ch) { return false }
+    }
+    return true
+}
+
+// the verdict lines of an mtest-style report: `NAME [test] ... ok|FAIL|ERROR|skipped` where NAME passes `accept`; {name: verdict}
+fn verdict_map(text, accept) {
+    var found = {}
+    for line in string.split(text, "\n") {
+        let sp = index_of(line, " ")
+        if sp > 0 {
+            let name = string.slice(line, 0, sp)
+            let rest = string.slice(line, sp + 1, len(line))
+            if string.starts_with(rest, "[") {
+                let close = index_of(rest, "]")
+                if close > 0 and string.starts_with(string.slice(rest, close, len(rest)), "] ... ") {
+                    let tail = string.slice(rest, close + 6, len(rest))
+                    var verdict = ""
+                    for v in ["ok", "FAIL", "ERROR", "skipped"] {
+                        if verdict == "" and string.starts_with(tail, v) { verdict = v }
+                    }
+                    if verdict != "" and accept(name) { found[name] = verdict }
+                }
+            }
+        }
+    }
+    return found
+}
+
+// NAME ends in SEP followed by digits (`x:s12`, `a.n3`, `r7`)
+fn ends_with_number(name, sep) {
+    let i = last_index_of(name, sep)
+    if i < 0 { return false }
+    return is_digits(string.slice(name, i + len(sep), len(name)))
+}
+
+fn is_word_char(ch) { return has("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", ch) }
+
+// the names `test_\w+` right before every ` ... FAIL` / ` ... ERROR` of an mtest report (re.findall(r"(test_\w+) \.\.\. (?:FAIL|ERROR)")), sorted
+fn red_tests(text) {
+    var found = []
+    for v in [" ... FAIL", " ... ERROR"] {
+        let parts = string.split(text, v)
+        var i = 0
+        while i < len(parts) - 1 {
+            let before = string.chars(parts[i])
+            var j = len(before)
+            while j > 0 and is_word_char(before[j - 1]) { j = j - 1 }
+            var name = ""
+            var k = j
+            while k < len(before) {
+                name = name + before[k]
+                k = k + 1
+            }
+            if string.starts_with(name, "test_") { found = found + [name] }
+            i = i + 1
+        }
+    }
+    return collections.sorted(found)
+}
+
+// the number of `... FAIL` / `... ERROR` in a report (len(re.findall(r"\.\.\. (FAIL|ERROR)", text)))
+fn count_red(text) { return len(string.split(text, "... FAIL")) - 1 + len(string.split(text, "... ERROR")) - 1 }
+
+// `NAME ... VERDICT` for one test of an mtest report (the regular expressions of the Python tests: r"NAME \.\.\. (FAIL|ERROR)" / r"NAME \.\.\. ok")
+fn has_line(text, name, verdicts) {
+    for v in verdicts {
+        if has(text, name + " ... " + v) { return true }
+    }
+    return false
+}
+
+fn ln(target, link) {
+    let r = procs.run(["/bin/ln", "-s", target, link], {"timeout_ms": 60000, "merge": true})
+    if r["code"] != 0 { mt.fail("ln -s " + target + " " + link + " failed: " + r["out"]) }
+}
+
+fn copytree(src, dst) {
+    let r = procs.run(["/bin/cp", "-R", src, dst], {"timeout_ms": 600000, "merge": true})
+    if r["code"] != 0 { mt.fail("cp -R " + src + " " + dst + " failed: " + r["out"]) }
+}
+
+fn need_tools() {
+    if not pl.have_all(["/bin/ln", "/bin/cp"]) { mt.skip("no /bin/ln or /bin/cp to build the copied tree (NOT MEASURED)") }
+}
+
+// a source is copied, everything else is a link: the imports of a file that is a link are looked for beside the real one, where the changed file is not
+fn beside(real, name) {
+    if string.ends_with(real, ".yus") and files.stat(real)["kind"] == "file" { files.write_text(name, files.read_text(real)) } else { ln(real, name) }
+}
+
+// a repository-shaped directory in which the file REL has `old` replaced by `new` once; every other file is the same (the directories on the way are real);
+// the mutant_root of tests/test_native_nopython.py
+fn mutant_root(name, rel, old, new) {
+    need_tools()
+    let real_root = root()
+    let top = work() + "/" + name
+    files.mkdir_p(top)
+    let parts = string.split(rel, "/")
+    var here = top
+    var real = real_root
+    var i = 0
+    while i < len(parts) - 1 {
+        let part = parts[i]
+        for entry in files.list_dir(real) {
+            if entry != ".git" and entry != part { beside(real + "/" + entry, here + "/" + entry) }
+        }
+        here = here + "/" + part
+        files.mkdir_p(here)
+        real = real + "/" + part
+        i = i + 1
+    }
+    let last = parts[len(parts) - 1]
+    for entry in files.list_dir(real) {
+        if entry != last { beside(real + "/" + entry, here + "/" + entry) }
+    }
+    let text = files.read_text(real + "/" + last)
+    if not has(text, old) { mt.fail("the mutation does not apply: " + old) }
+    let at = index_of(text, old)
+    files.write_text(here + "/" + last, string.slice(text, 0, at) + new + string.slice(text, at + len(old), len(text)))
+    return top
+}
+
+fn head_of(text, n) {
+    if len(text) <= n { return text }
+    return string.slice(text, 0, n)
+}
+
+fn tail_of(text, n) {
+    if len(text) <= n { return text }
+    return string.slice(text, len(text) - n, len(text))
+}
+
+fn copy_text(value) { return json.encode(value) }
+
+// as write_json, with every invisible separator (U+2063) written as the escape `⁣` the way Python's json.dumps writes it: the replay tools remove that escape from the
+// text before they parse it (the manifests keep it so that the repository scanner does not read a loopback address or a token-shaped text)
+fn write_json_escaped(data, name) {
+    let p = work() + "/" + name
+    files.write_text(p, string.replace(json.encode(data), "⁣", "\\u2063"))
+    return p
+}

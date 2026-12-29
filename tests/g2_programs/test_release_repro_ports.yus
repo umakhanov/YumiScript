@@ -1,0 +1,187 @@
+// Direct YumiScript ports of two methods of tests/test_release_repro.py and one of tests/test_native_zip_deflate.py (G.3), on the tree of a FIXED commit (tests/manifests/snippets/release_repro.json, written by
+// devtools/record_release_repro.py) so that the recorded reference stays valid when the working tree moves on:
+//   Reproducible.test_git_archive_extracted_twice_gives_identical_archives: `git archive COMMIT` extracted twice (umask 022 and 077, like the Python method) and packed by the
+//     NATIVE release tool (selfhost/build/release.yus with selfhost/build/build.yus beside it, built by the seed) under different TZ gives byte-identical ZIP, wheel, ZIP
+//     with that wheel and tar; and the ZIP is byte for byte the reference ZIP of scripts/release.py restored STORED with the same ZipInfo fields (the Python method's
+//     restored_stored; its sha-256 recorded from the same commit, where the Python reference ran twice and agreed with itself).
+//   AgainstPython.test_the_zip_is_the_python_zip_restored_without_compression_byte_for_byte: one STORED `release zip` of the tree is byte for byte the reference ZIP of
+//     scripts/release.py written again STORED with the same ZipInfo fields (the Python test's restored_stored; its size and sha-256 recorded from the same commit), and the reference itself is smaller (deflated) than the STORED native ZIP.  The Python method takes the working tree; the port takes the fixed commit.
+//   tests/test_native_zip_deflate.py DeflatedZip.test_same_members_order_crc_sizes_modes_and_times_as_the_reference_zip: the DEFLATED `release zip` of the same tree, read
+//     back by the native `release zipcheck` (every member inflated, CRC-32 and size checked) and with its central directory read here from the end of the file, has the members, order, CRC-32, sizes, time stamps
+//     and create_system of the reference ZIP of scripts/release.py (recorded per member: reference_members), most members deflated, a stored member stored whole and a
+//     deflated member smaller than the original.
+// Uses the system git, tar and sh (as the Python method does); the bytes are hashed with std.crypto.sha256_file.
+// Run: testrun --yus tests/g2_programs/test_release_repro_ports.yus
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.json as json
+import std.string as string
+import std.system as system
+
+var DIR = ""
+var REC = null
+
+fn dir() {
+    if DIR == "" { DIR = pl.scratch("repro") }
+    return DIR
+}
+
+fn rec() {
+    if REC == null { REC = json.parse(files.read_text(pl.root() + "/tests/manifests/snippets/release_repro.json")) }
+    return REC
+}
+
+fn tools() {
+    let d = dir() + "/tools"
+    files.mkdir_p(d)
+    pl.build_program(d, "selfhost/build/build.yus", "build")
+    return pl.build_program(d, "selfhost/build/release.yus", "release")
+}
+
+fn sh(script, cwd) {
+    let r = procs.run(["/bin/sh", "-c", script], {"cwd": cwd, "env": {"PATH": "/usr/bin:/bin"}, "timeout_ms": 600000})
+    mt.assert_equal(r["code"], 0, script + ": " + r["out"] + r["err"])
+    return r
+}
+
+// `git archive COMMIT` extracted into a fresh directory under UMASK
+fn extract(name, umask) {
+    // the tree comes from `git archive` of the recorded commit: a git checkout (the object store) and the system git, tar and sh, as the Python method uses.
+    // The shipped tree in the isolated root of the independence run has none of them: a SKIP naming it (NOT MEASURED, never a pass)
+    if not files.exists(pl.root() + "/.git") { mt.skip("needs a git checkout of the tree (.git), which the shipped tree does not have: NOT MEASURED") }
+    for p in ["git", "tar"] {
+        if procs.exists_program(p) == null { mt.skip("needs the system program " + p + ", which is not installed here: NOT MEASURED") }
+    }
+    if not files.exists("/bin/sh") { mt.skip("needs /bin/sh, which this root file system does not have: NOT MEASURED") }
+    // the recorded commit is one of the project's own repository.  The public copy (it has no governance/internal) has a history of its own without it: NOT MEASURED there.
+    // In the project's repository a commit that is missing stays an error, below
+    if not files.exists(pl.root() + "/governance/internal") {
+        let known = procs.run(["/bin/sh", "-c", "git -C '" + pl.root() + "' cat-file -e " + rec()["commit"] + "^{tree}"], {"env": {"PATH": "/usr/bin:/bin"}, "timeout_ms": 60000})
+        if known["code"] != 0 { mt.skip("the recorded commit " + string.slice(rec()["commit"], 0, 12) + " is not in this repository (the public copy has a history of its own): NOT MEASURED") }
+    }
+    let tree = dir() + "/" + name
+    files.mkdir_p(tree)
+    sh("umask " + umask + "; git -C '" + pl.root() + "' archive " + rec()["commit"] + " | tar -x --no-same-permissions -C '" + tree + "'", dir())
+    return tree
+}
+
+fn wheel_name(tree) {
+    // the version of the tree (yumiscript_core/version.py), PEP 440 spelling, like the Python module's WHEEL_VERSION
+    var version = ""
+    for line in string.split(files.read_text(tree + "/yumiscript_core/version.py"), "\n") {
+        if string.starts_with(line, "VERSION = ") { version = string.replace(string.replace(line, "VERSION = ", ""), "\"", "") }
+    }
+    mt.assert_true(version != "", "VERSION of the tree")
+    return "yumiscript_language-" + string.replace(string.replace(version, "-dev.", ".dev"), "-rc.", "rc") + "-py3-none-any.whl"
+}
+
+fn release(args, cwd, tz) {
+    let r = procs.run([tools()] + args, {"cwd": cwd, "env": {"PATH": "/usr/bin:/bin", "TZ": tz}, "timeout_ms": 900000})
+    mt.assert_equal(r["code"], 0, string.join(" ", args) + ": " + r["out"] + r["err"])
+    return r
+}
+
+// {kind: path} of the four archives of the tree (the Python module's products(); zip and wheel STORED like release_support.release)
+fn products(tree, out, cwd, tz) {
+    files.mkdir_p(out)
+    let wheel = out + "/" + wheel_name(tree)
+    let made = {"zip": out + "/yumiscript.zip", "wheel": wheel, "zipwheel": out + "/yumiscript-with-wheel.zip", "tar": out + "/yumiscript.tar"}
+    release(["zip", "--store", "-o", made["zip"], "--root", tree], cwd, tz)
+    release(["wheel", "--store", "-o", wheel, "--root", tree], cwd, tz)
+    release(["zip", "--store", "-o", made["zipwheel"], "--root", tree, "--wheel", wheel], cwd, tz)
+    release(["package", "-o", made["tar"], "--root", tree], cwd, tz)
+    return made
+}
+
+fn test_git_archive_extracted_twice_gives_identical_archives() {
+    let t0 = extract("tree0", "022")
+    let t1 = extract("tree1", "077")
+    let one = products(t0, dir() + "/out0", dir(), "UTC")
+    let two = products(t1, dir() + "/out1", dir(), "America/Sao_Paulo")
+    for pair in collections.items(one) {
+        mt.assert_equal(crypto.sha256_file(pair[1]), crypto.sha256_file(two[pair[0]]), pair[0])
+    }
+    mt.assert_equal(crypto.sha256_file(one["zip"]), rec()["restored_sha256"], "the ZIP is the Python reference ZIP restored STORED")
+}
+
+fn test_the_zip_is_the_python_zip_restored_without_compression_byte_for_byte() {
+    let tree = extract("tree2", "022")
+    let out = dir() + "/cmp"
+    files.mkdir_p(out)
+    let mine = out + "/mine.zip"
+    release(["zip", "--store", "-o", mine, "--root", tree], out, "UTC")
+    mt.assert_equal(files.size(mine), rec()["restored_size"])
+    mt.assert_equal(crypto.sha256_file(mine), rec()["restored_sha256"])
+    mt.assert_true(files.size(mine) > rec()["reference_size"], "the deflated reference is smaller than the STORED native ZIP")
+}
+
+fn u16(d, at) { return d[at] + d[at + 1] * 256 }
+fn u32(d, at) { return u16(d, at) + u16(d, at + 2) * 65536 }
+
+fn test_same_members_order_crc_sizes_modes_and_times_as_the_reference_zip() {
+    let tree = extract("tree3", "022")
+    let out = dir() + "/deflated"
+    files.mkdir_p(out)
+    let mine = out + "/d.zip"
+    release(["zip", "-o", mine, "--root", tree], out, "UTC")
+    // every member read back (local header against the directory, CRC-32 and size of the inflated bytes): the native `release zipcheck` (the Python method: testzip)
+    let check = release(["zipcheck", mine], out, "UTC")
+    mt.assert_true(string.ends_with(string.trim(check["out"]), " 0 problems"), check["out"])
+    // the central directory, read from the end of the file (the archive is larger than one read_bytes)
+    let size = files.size(mine)
+    var tail_len = 2000000
+    if tail_len > size { tail_len = size }
+    let base = size - tail_len
+    let d = files.read_chunk(mine, base, tail_len)
+    var eocd = len(d) - 22
+    while eocd >= 0 and u32(d, eocd) != 101010256 { eocd = eocd - 1 }
+    mt.assert_true(eocd >= 0, "end of central directory")
+    let total = u16(d, eocd + 10)
+    var at = u32(d, eocd + 16) - base
+    mt.assert_true(at >= 0, "the central directory is within the last bytes read")
+    let ref = rec()["reference_members"]
+    mt.assert_equal(total, len(ref))
+    var deflated = 0
+    var k = 0
+    while k < total {
+        mt.assert_equal(u32(d, at), 33639248, "central directory signature")
+        let made_by = u16(d, at + 4)
+        let method = u16(d, at + 10)
+        let t = u16(d, at + 12)
+        let dt = u16(d, at + 14)
+        let crc = u32(d, at + 16)
+        let csize = u32(d, at + 20)
+        let usize = u32(d, at + 24)
+        let nlen = u16(d, at + 28)
+        var raw = []
+        var i = 0
+        while i < nlen {
+            raw = raw + [d[at + 46 + i]]
+            i = i + 1
+        }
+        let name = encoding.text(raw)
+        let r = ref[k]
+        let stamp = [1980 + int(dt / 512), int(dt / 32) % 16, dt % 32, int(t / 2048), int(t / 32) % 64, (t % 32) * 2]
+        mt.assert_equal([name, crc, usize, stamp, int(made_by / 256)], r, "member " + str(k + 1))
+        mt.assert_true(method == 0 or method == 8, name)
+        if method == 8 {
+            deflated = deflated + 1
+            mt.assert_true(csize < usize, "a deflated member is smaller than the original: " + name)
+        } else {
+            mt.assert_equal(csize, usize, "a stored member is stored whole: " + name)
+        }
+        at = at + 46 + nlen + u16(d, at + 30) + u16(d, at + 32)
+        k = k + 1
+    }
+    mt.assert_true(deflated > int(total / 2), "most members are deflated: " + str(deflated) + " of " + str(total))
+}
+
+mt.test("test_same_members_order_crc_sizes_modes_and_times_as_the_reference_zip", test_same_members_order_crc_sizes_modes_and_times_as_the_reference_zip)
+mt.test("test_git_archive_extracted_twice_gives_identical_archives", test_git_archive_extracted_twice_gives_identical_archives)
+mt.test("test_the_zip_is_the_python_zip_restored_without_compression_byte_for_byte", test_the_zip_is_the_python_zip_restored_without_compression_byte_for_byte)
+system.exit(mt.run())

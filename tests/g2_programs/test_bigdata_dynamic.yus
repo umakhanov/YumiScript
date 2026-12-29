@@ -1,0 +1,192 @@
+// Dynamic tests of large files and buffers written in YumiScript (no recording, no Python, no shell): files of tens of MiB with checksums taken by INDEPENDENT oracles - the bytes
+// that were generated in memory by a formula, the pure-YumiScript SHA-256 of selfhost/build/sha256.yus (arithmetic only, no runtime primitive) and, when the machine has it,
+// `sha256sum` - read in chunks, refused above the 8 MiB limit of read_bytes (and of read_text with limit = 8 MiB), written from a buffer of 8 MiB, streamed through a pipe into a child (the helper
+// proc_probe.yus, probe_lib.yus) that sums them, and the standard output of a child of 24 MB collected by procs.run.  Covers what tests/test_native_fsx.py::
+// test_read_chunk_and_files_over_8_mib, test_native_digest.py and the large-input tests check with hashlib.   Nothing compares a speed; the ceilings are large.
+// Run: testrun --yus tests/g2_programs
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "../../selfhost/build/sha256.yus" as purehash
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.crypto as crypto
+import std.files as files
+import std.process as process
+import std.string as string
+import std.system as system
+
+let MIB = 1048576
+let LINE = "abcdefghij\n"
+
+var DIR = ""
+
+fn dir() {
+    if DIR == "" { DIR = pl.scratch("bigdata-dynamic") }
+    return DIR
+}
+
+fn P() { return pl.probe(dir()) }
+
+// bytes from a formula (a linear congruential walk): the expected content of every file below
+fn pattern(n) {
+    let out = collections.list_builder()
+    var i = 0
+    var v = 7
+    while i < n {
+        v = (v * 31 + 7) % 251
+        out.push(v)
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+fn part(data, from, count) {
+    let out = collections.list_builder()
+    var i = from
+    let stop = from + count
+    while i < stop {
+        out.push(data[i])
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+// the first word of `sha256sum FILE`, or null when the machine has no sha256sum
+fn os_sha256(path) {
+    if not files.exists("/usr/bin/sha256sum") { return null }
+    let r = procs.run(["/usr/bin/sha256sum", path], {"env": {}, "timeout_ms": 300000})
+    mt.assert_equal(r["code"], 0)
+    return string.split(string.trim(r["out"]), " ")[0]
+}
+
+fn repeat(piece, times) {
+    var parts = []
+    var i = 0
+    while i < times {
+        parts = parts + [piece]
+        i = i + 1
+    }
+    return string.join("", parts)
+}
+
+fn lines_chunk(count) { return repeat(LINE, count) }
+
+// 25231360 bytes of text (560 pieces of 4096 lines): text is cheap to build and to slice, a list of bytes of that size is not (it is read back only in chunks)
+var BIGTEXT = ""
+
+fn bigtext() {
+    if BIGTEXT == "" { BIGTEXT = repeat(lines_chunk(4096), 560) }
+    return BIGTEXT
+}
+
+fn test_the_checksum_of_a_24_mib_file_equals_the_text_that_was_written() {
+    let text = bigtext()
+    let path = dir() + "/big24"
+    files.write_text(path, text)
+    mt.assert_equal(files.size(path), len(text))
+    mt.assert_true(len(text) > 24 * MIB)
+    let want = crypto.sha256(text)
+    mt.assert_equal(crypto.sha256_file(path), want)
+    let outside = os_sha256(path)
+    if outside != null { mt.assert_equal(outside, want) }
+}
+
+fn test_the_pure_yumiscript_sha256_agrees_with_the_runtime_on_binary_data() {
+    // a buffer of 256 KiB of bytes (not valid text), written, hashed by the runtime from the file and from the buffer, and by the pure-YumiScript SHA-256
+    let data = pattern(256 * 1024)
+    let path = dir() + "/binary"
+    files.write_bytes(path, data)
+    mt.assert_equal(files.size(path), 256 * 1024)
+    let back = files.read_bytes(path)
+    mt.assert_true(back == data, "the bytes read back differ from the bytes written")
+    let want = purehash.hex(data)
+    mt.assert_equal(crypto.sha256_file(path), want)
+    mt.assert_equal(crypto.sha256_bytes(back), want)
+}
+
+fn test_read_chunk_walks_a_file_of_24_mib_and_every_chunk_matches() {
+    let text = bigtext()
+    let path = dir() + "/chunks"
+    files.write_text(path, text)
+    let size = len(text)
+    mt.assert_equal(files.size(path), size)
+    let step = 4 * MIB
+    var pos = 0
+    var total = 0
+    while pos < size {
+        let got = files.read_chunk(path, pos, step)
+        var want = size - pos
+        if want > step { want = step }
+        mt.assert_equal(len(got), want)
+        mt.assert_equal(crypto.sha256_bytes(got), crypto.sha256(string.slice(text, pos, pos + want)), "chunk at " + str(pos))
+        total = total + len(got)
+        pos = pos + step
+    }
+    mt.assert_equal(total, size)
+    mt.assert_equal(len(files.read_chunk(path, size, 10)), 0)
+    mt.assert_equal(len(files.read_chunk(path, size + 5, 10)), 0)
+    mt.assert_equal(len(files.read_chunk(path, size - 3, 10)), 3)
+    mt.assert_equal(len(files.read_chunk(path, 7, 0)), 0)
+    mt.assert_raises_with(fn() => files.read_chunk(path, 0, 8 * MIB + 1), "length must be an integer in 0..8388608")
+    mt.assert_raises_with(fn() => files.read_chunk(path, -1, 5), "offset must be a non-negative integer")
+    let first = files.read_chunk(path, 0, 8 * MIB)
+    mt.assert_equal(crypto.sha256_bytes(first), crypto.sha256(string.slice(text, 0, 8 * MIB)))
+    let missing = dir() + "/missing"
+    mt.assert_equal(mt.assert_raises(fn() => files.read_chunk(missing, 0, 5)),
+                    pl.at("tests/g2_programs/test_bigdata_dynamic.yus", 135, 46) + "std.files.read_chunk: [Errno 2] No such file or directory: '" + missing + "'")
+}
+
+fn test_a_file_over_8_mib_is_refused_by_read_bytes_and_by_the_limit_of_read_text_and_a_file_of_8_mib_is_exact() {
+    let text = bigtext()
+    let over = dir() + "/over8"
+    files.write_text(over, text)
+    mt.assert_raises_with(fn() => files.read_bytes(over), "file exceeds 8 MiB")
+    mt.assert_raises_with(fn() => files.read_text(over, 8 * MIB), "file exceeds 8 MiB")
+    mt.assert_true(files.read_text(over) == text, "read_text takes files up to 256 MiB")
+    // 8380416 bytes: below the limit, read back exactly as text and as bytes
+    let exact = string.slice(text, 0, 11264 * 744)
+    let path = dir() + "/exact8"
+    files.write_text(path, exact)
+    mt.assert_true(files.read_text(path) == exact, "the text read back differs")
+    let back = files.read_bytes(path)
+    mt.assert_equal(len(back), len(exact))
+    mt.assert_equal(crypto.sha256_bytes(back), crypto.sha256(exact))
+}
+
+fn test_32_and_more_mib_streamed_through_a_pipe_arrive_with_the_same_checksum() {
+    // 768 pieces of 45056 bytes (4096 lines) = 34603008 bytes of text, sent to a child that reads them by lines and sums them
+    let piece = lines_chunk(4096)
+    mt.assert_equal(len(piece), 45056)
+    let p = process.spawn([P(), "shalines"])
+    var sent = 0
+    var parts = []
+    while sent < 768 {
+        process.write(p, piece)
+        sent = sent + 1
+    }
+    process.close_stdin(p)
+    let answer = string.split(string.trim(process.read_line(p)), " ")
+    mt.assert_equal(process.wait(p), 0)
+    mt.assert_equal(answer[0], str(768 * 45056))
+    mt.assert_equal(answer[1], crypto.sha256(repeat(piece, 768)))
+}
+
+fn test_24_mb_of_standard_output_of_a_child_arrive_whole() {
+    // 366 pieces of 65538 bytes = 23986908 bytes; the child writes them in one go and the parent collects them
+    let n = 65538 * 366
+    let r = procs.run([P(), "flood", str(n)], {"env": {}, "timeout_ms": 300000})
+    mt.assert_equal(r["code"], 0)
+    mt.assert_false(r["timed_out"])
+    mt.assert_equal(len(r["out"]), n)
+    mt.assert_equal(crypto.sha256(r["out"]), crypto.sha256(repeat(lines_chunk(5958), 366)))
+}
+
+mt.test("test_the_checksum_of_a_24_mib_file_equals_the_text_that_was_written", test_the_checksum_of_a_24_mib_file_equals_the_text_that_was_written)
+mt.test("test_the_pure_yumiscript_sha256_agrees_with_the_runtime_on_binary_data", test_the_pure_yumiscript_sha256_agrees_with_the_runtime_on_binary_data)
+mt.test("test_read_chunk_walks_a_file_of_24_mib_and_every_chunk_matches", test_read_chunk_walks_a_file_of_24_mib_and_every_chunk_matches)
+mt.test("test_a_file_over_8_mib_is_refused_by_read_bytes_and_by_the_limit_of_read_text_and_a_file_of_8_mib_is_exact", test_a_file_over_8_mib_is_refused_by_read_bytes_and_by_the_limit_of_read_text_and_a_file_of_8_mib_is_exact)
+mt.test("test_32_and_more_mib_streamed_through_a_pipe_arrive_with_the_same_checksum", test_32_and_more_mib_streamed_through_a_pipe_arrive_with_the_same_checksum)
+mt.test("test_24_mb_of_standard_output_of_a_child_arrive_whole", test_24_mb_of_standard_output_of_a_child_arrive_whole)
+let code = mt.run()
+if DIR != "" { pl.finish(DIR) }
+system.exit(code)

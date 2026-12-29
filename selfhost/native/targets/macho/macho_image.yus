@@ -1,0 +1,240 @@
+// Mach-O executables with imports and writable data (stage I): what the `aarch64-macos` target writes.  macho.yus (the format proven on a real Mac on
+// 2026-12-06: dyld, libSystem, LC_MAIN, ad-hoc signature) has neither; this file adds, with the same helpers:
+//   * a __DATA segment: section __got (one pointer per imported function, filled by dyld) and section __bss (zero-filled: the runtime's globals);
+//   * the bind information, in one of two forms: "info" (LC_DYLD_INFO_ONLY bind opcodes, every macOS since 10.6) or "chained" (LC_DYLD_CHAINED_FIXUPS and
+//     LC_DYLD_EXPORTS_TRIE, what current linkers write for macOS 12 and later); both describe the same pointers;
+//   * undefined symbols and the indirect symbol table for the __got entries;
+//   * x86-64 as a second CPU (only the hello program of the Mac kit uses it).
+// The runtime's constants are in __TEXT,__const (8-byte aligned objects).
+import "macho.yus" as m
+import std.collections as collections
+
+let LC_DYLD_CHAINED_FIXUPS = 0x80000034
+let LC_DYLD_EXPORTS_TRIE = 0x80000033
+let TEXT_ALIGN = 16
+let CPU = {"arm64": [16777228, 0], "x86_64": [16777223, 3]}
+
+// 32 (header) + 72 + (72 + 160) + (72 + 160) + 72 + dyld info 48 or two linkedit commands 32 + 24 + 80 + 32 + 24 + 24 + 24 + 56 + 48
+fn commands_size(fixups) {
+    if fixups == "chained" { return 952 }
+    return 968
+}
+fn code_offset(fixups) { return m.align_up(32 + commands_size(fixups), TEXT_ALIGN) }
+
+// addresses for `code_len` bytes of code, `const_len` bytes of constants, `nimports` pointers and `bss_len` zero bytes
+fn layout(code_len, const_len, nimports, bss_len, fixups) {
+    let start = code_offset(fixups)
+    let const_off = m.align_up(start + code_len, TEXT_ALIGN)
+    let text_size = m.align_up(const_off + const_len, m.PAGE)
+    let got_len = m.align_up(8 * nimports, 16)
+    var place = {"code_off": start, "code_vaddr": m.BASE + start, "code_len": code_len, "const_off": const_off, "const_vaddr": m.BASE + const_off, "const_len": const_len}
+    place["text_size"] = text_size
+    place["nimports"] = nimports
+    place["got_len"] = got_len
+    place["got_pad"] = got_len - 8 * nimports          // the pointers end where the 16-byte aligned __bss begins
+    place["bss_vaddr"] = m.BASE + text_size + got_len
+    place["bss_len"] = bss_len
+    place["data_file"] = m.align_up(got_len, m.PAGE)
+    place["data_size"] = m.align_up(got_len + bss_len, m.PAGE)
+    place["fixups"] = fixups
+    return place
+}
+
+fn linkedit_command(out, cmd, offset, size) {
+    out.put_u32_le(cmd)
+    out.put_u32_le(16)
+    out.put_u32_le(offset)
+    out.put_u32_le(size)
+}
+
+// bind opcodes: every __got slot in order (slot i of the file is imports[i])
+fn bind_opcodes(imports, first) {
+    if len(imports) == 0 { return [] }
+    var out = [0x11, 0x51, 0x72, first]               // library 1, type pointer, segment 2 (__DATA), offset of the first pointer
+    for name in imports { out = out + [0x40] + m.encoding_utf8(name) + [0, 0x90] }
+    return m.pad_to_multiple(out + [0], 8)
+}
+
+// dyld_chained_fixups_header, starts (4 segments, only __DATA has fixups), imports (DYLD_CHAINED_IMPORT), names
+fn chained_fixups(place, imports) {
+    let out = collections.byte_buffer()
+    let n = len(imports)
+    var segment_starts = 0
+    if n > 0 { segment_starts = 24 }
+    let imports_at = 32 + 24 + segment_starts
+    let names_at = imports_at + 4 * n
+    for v in [0, 32, imports_at, names_at, n, 1, 0, 0] { out.put_u32_le(v) }
+    out.put_u32_le(4)                                 // dyld_chained_starts_in_image: 4 segments
+    for v in [0, 0, segment_starts, 0, 0] { out.put_u32_le(v) }
+    if n > 0 {
+        out.put_u32_le(24)                            // dyld_chained_starts_in_segment (size, page size, DYLD_CHAINED_PTR_64 like lld, offset of the segment, ...)
+        out.put_u16_le(m.PAGE)
+        out.put_u16_le(2)
+        out.put_u64_le(place["text_size"])
+        out.put_u32_le(0)
+        out.put_u16_le(1)
+        out.put_u16_le(place["got_pad"])
+    }
+    var at = 1
+    for name in imports {
+        out.put_u32_le(1 + at * 512)                  // library ordinal 1, not weak, offset of the name
+        at = at + len(name) + 1
+    }
+    out.push(0)
+    for name in imports {
+        out.extend(m.encoding_utf8(name))
+        out.push(0)
+    }
+    out.pad_to(8)
+    return out.to_list()
+}
+
+// the whole file.  imports: C symbol names in __got order (lowest address first)
+fn build(place, code, constants, imports, entry_offset, ident, cpu) {
+    let fixups = place["fixups"]
+    let text_size = place["text_size"]
+    let entry_off = place["code_off"] + entry_offset
+    let data_vaddr = m.BASE + text_size
+    let linkedit_off = text_size + place["data_file"]
+    let n = len(imports)
+    var binds = []
+    if fixups == "chained" { binds = chained_fixups(place, imports) } else { binds = bind_opcodes(imports, place["got_pad"]) }
+    let trie = m.export_trie(entry_off)
+    let fstarts = m.pad_to_multiple(m.uleb(entry_off) + [0], 8)
+    let names = collections.byte_buffer()
+    names.extend([32, 0])
+    names.extend(m.encoding_utf8("_start"))
+    names.push(0)
+    names.extend(m.encoding_utf8("__mh_execute_header"))
+    names.push(0)
+    var name_at = []
+    for name in imports {
+        name_at = name_at + [names.len()]
+        names.extend(m.encoding_utf8(name))
+        names.push(0)
+    }
+    names.pad_to(8)
+    let binds_off = linkedit_off
+    let trie_off = binds_off + len(binds)
+    let fstarts_off = trie_off + len(trie)
+    let symtab_off = fstarts_off + len(fstarts)
+    let indirect_off = symtab_off + 16 * (2 + n)
+    let strtab_off = indirect_off + 4 * n
+    let sig_off = m.align_up(strtab_off + names.len(), 16)
+    let sig_len = m.signature_size(sig_off, ident)
+    let linkedit_size = sig_off + sig_len - linkedit_off
+    var ncmds = 15
+    if fixups == "chained" { ncmds = 16 }
+    let out = collections.byte_buffer()
+    out.put_u32_le(m.MH_MAGIC_64)
+    out.put_u32_le(CPU[cpu][0])
+    out.put_u32_le(CPU[cpu][1])
+    out.put_u32_le(m.MH_EXECUTE)
+    out.put_u32_le(ncmds)
+    out.put_u32_le(commands_size(fixups))
+    out.put_u32_le(m.MH_FLAGS_DYLD)
+    out.put_u32_le(0)
+    m.segment(out, "__PAGEZERO", 0, m.BASE, 0, 0, 0, 0, [])
+    let text_sections = [{"name": "__text", "addr": place["code_vaddr"], "size": place["code_len"], "offset": place["code_off"], "align": 2, "flags": 2147484672},
+                         {"name": "__const", "addr": place["const_vaddr"], "size": place["const_len"], "offset": place["const_off"], "align": 4, "flags": 0}]
+    m.segment(out, "__TEXT", m.BASE, text_size, 0, text_size, 5, 5, text_sections)
+    var got_off = 0
+    if n > 0 { got_off = text_size + place["got_pad"] }
+    let data_sections = [{"name": "__got", "addr": data_vaddr + place["got_pad"], "size": 8 * n, "offset": got_off, "align": 3, "flags": 6},
+                         {"name": "__bss", "addr": place["bss_vaddr"], "size": place["bss_len"], "offset": 0, "align": 4, "flags": 1}]
+    m.segment(out, "__DATA", data_vaddr, place["data_size"], text_size, place["data_file"], 3, 3, data_sections)
+    m.segment(out, "__LINKEDIT", data_vaddr + place["data_size"], m.align_up(linkedit_size, m.PAGE), linkedit_off, linkedit_size, 1, 1, [])
+    if fixups == "chained" {
+        linkedit_command(out, LC_DYLD_CHAINED_FIXUPS, binds_off, len(binds))
+        linkedit_command(out, LC_DYLD_EXPORTS_TRIE, trie_off, len(trie))
+    } else {
+        out.put_u32_le(m.LC_DYLD_INFO_ONLY)
+        out.put_u32_le(48)
+        out.put_u32_le(0)
+        out.put_u32_le(0)
+        if n > 0 { out.put_u32_le(binds_off) } else { out.put_u32_le(0) }
+        out.put_u32_le(len(binds))
+        for i in range(4) { out.put_u32_le(0) }
+        out.put_u32_le(trie_off)
+        out.put_u32_le(len(trie))
+    }
+    out.put_u32_le(m.LC_SYMTAB)
+    out.put_u32_le(24)
+    out.put_u32_le(symtab_off)
+    out.put_u32_le(2 + n)
+    out.put_u32_le(strtab_off)
+    out.put_u32_le(names.len())
+    out.put_u32_le(m.LC_DYSYMTAB)
+    out.put_u32_le(80)
+    var indirect_at = 0
+    if n > 0 { indirect_at = indirect_off }
+    for v in [0, 0, 0, 2, 2, n, 0, 0, 0, 0, 0, 0, indirect_at, n, 0, 0, 0, 0] { out.put_u32_le(v) }
+    out.put_u32_le(m.LC_LOAD_DYLINKER)
+    out.put_u32_le(32)
+    out.put_u32_le(12)
+    out.extend(m.pad_to_multiple(m.encoding_utf8("/usr/lib/dyld") + [0], 8))
+    out.put_u32_le(0)
+    out.put_u32_le(m.LC_UUID)
+    out.put_u32_le(24)
+    out.extend(m.uuid_bytes(code, constants))
+    out.put_u32_le(m.LC_BUILD_VERSION)
+    for v in [24, 1, 0x000b0000, 0x000b0000, 0] { out.put_u32_le(v) }
+    out.put_u32_le(m.LC_MAIN)
+    out.put_u32_le(24)
+    out.put_u64_le(entry_off)
+    out.put_u64_le(0)
+    out.put_u32_le(m.LC_LOAD_DYLIB)
+    for v in [56, 24, 2, m.LIBSYSTEM_CURRENT, m.LIBSYSTEM_COMPAT] { out.put_u32_le(v) }
+    out.extend(m.pad_to_multiple(m.encoding_utf8(m.LIBSYSTEM) + [0], 8))
+    linkedit_command(out, m.LC_FUNCTION_STARTS, fstarts_off, len(fstarts))
+    linkedit_command(out, m.LC_DATA_IN_CODE, symtab_off, 0)
+    linkedit_command(out, m.LC_CODE_SIGNATURE, sig_off, sig_len)
+    if out.len() != 32 + commands_size(fixups) { throw "native: internal error: Mach-O load commands take " + str(out.len()) + " bytes" }
+    out.pad_to(TEXT_ALIGN)
+    out.extend(code)
+    out.pad_to(TEXT_ALIGN)
+    out.extend(constants)
+    out.pad_to(m.PAGE)
+    if place["got_pad"] > 0 { out.put_u64_le(0) }
+    var i = 0
+    while i < n {
+        if fixups == "chained" {
+            var next = 2                              // the next pointer is 2 * 4 bytes further
+            if i == n - 1 { next = 0 }
+            out.put_u32_le(i)
+            out.put_u32_le(2147483648 + next * 524288)
+        } else {
+            out.put_u64_le(0)
+        }
+        i = i + 1
+    }
+    out.pad_to(m.PAGE)
+    out.extend(binds)
+    out.extend(trie)
+    out.extend(fstarts)
+    // symbols: _start and __mh_execute_header (defined, external), then the imports (undefined, library 1)
+    for s in [[2, 0, m.BASE + entry_off], [9, 16, m.BASE]] {
+        out.put_u32_le(s[0])
+        out.push(15)
+        out.push(1)
+        out.put_u16_le(s[1])
+        out.put_u64_le(s[2])
+    }
+    for at in name_at {
+        out.put_u32_le(at)
+        out.push(1)
+        out.push(0)
+        out.put_u16_le(256)
+        out.put_u64_le(0)
+    }
+    i = 0
+    while i < n {
+        out.put_u32_le(2 + i)
+        i = i + 1
+    }
+    out.extend(names.to_list())
+    out.pad_to(16)
+    let prefix = out.to_list()
+    out.extend(m.signature(prefix, sig_off, text_size, ident))
+    return out.to_list()
+}

@@ -1,0 +1,766 @@
+// ecosystem/grpc/h2: one HTTP/2 connection (RFC 9113), either side of it, for std.grpc: frames, header blocks, streams, flow control in both directions, settings, ping, goaway, resets.
+//
+//   let c = h2.connect(link, on_stream)     link: send(bytes), pull_within(ms), close() (ecosystem/api/wire.yus); on_stream: null for a client, f(stream) for a server
+//   c.start()                               the preface and the settings; a green thread of its own reads the connection from now on
+//   let s = c.open(headers, end)            a client's new stream;   s.id
+//   s.send(bytes, end, until)               waits for the windows of the peer; until: the monotonic time in ms when waiting ends (0 = never)
+//   s.head(until) -> [[name, value]] of the first header block;  s.take(until) -> bytes, or null at the end;  s.trailers() after the end
+//   s.headers(list, end)                    more headers (a server's answer, trailers);   s.reset(code)
+//   c.close(code)                           GOAWAY, then the end
+//
+// A wait that fails throws text: "h2.timeout: ...", "h2.reset: CODE" (the peer reset the stream), "h2.closed: ..." (the connection is gone; the reason follows).
+//
+// Everything runs on green threads: a thread that waits is parked and woken by the reader when something for its stream arrives.  Writes of several threads never mix: they are queued and
+// one thread sends.
+//
+// Safety: every frame is checked as the RFC asks (length, stream number, order of CONTINUATION, header names, windows); a violation ends the stream or the connection with the error code of the
+// RFC.  Bounded: 16 KiB frames, 64 KiB header blocks, WINDOW bytes of unread data per stream, MAX_STREAMS streams at a time, and a budget for frames that cost much and carry nothing (resets,
+// pings, settings, empty data; "rapid reset" and its relatives): more than FLOOD of them in 10 seconds end the connection with ENHANCE_YOUR_CALM.
+// Not here: server push (refused), priorities (ignored, as RFC 9113 allows), HTTP/1.1 upgrade (prior knowledge or ALPN only).
+import std.collections as collections
+import std.coro as coro
+import std.string as string
+import std.time as time
+import "hpack.yus" as hpack
+
+let WINDOW = 1048576
+let MAX_STREAMS = 100
+let _FRAME = 16384
+let _BLOCK = 65536
+let _FLOOD = 1000
+let _PREFACE = [80, 82, 73, 32, 42, 32, 72, 84, 84, 80, 47, 50, 46, 48, 13, 10, 13, 10, 83, 77, 13, 10, 13, 10]
+// error codes (RFC 9113, section 7)
+let NO_ERROR = 0
+let PROTOCOL_ERROR = 1
+let INTERNAL_ERROR = 2
+let FLOW_CONTROL_ERROR = 3
+let STREAM_CLOSED = 5
+let FRAME_SIZE_ERROR = 6
+let REFUSED_STREAM = 7
+let CANCEL = 8
+let COMPRESSION_ERROR = 9
+let ENHANCE_YOUR_CALM = 11
+
+fn now() { return int(time.monotonic() * 1000) }
+
+// a violation that ends the whole connection
+fn _broken(code, text) { throw "h2.error: " + str(code) + " " + text }
+
+fn _u32(b, at) { return ((b[at] * 256 + b[at + 1]) * 256 + b[at + 2]) * 256 + b[at + 3] }
+fn _u31(b, at) { return ((b[at] % 128 * 256 + b[at + 1]) * 256 + b[at + 2]) * 256 + b[at + 3] }
+fn _four(n) { return [int(n / 16777216) % 256, int(n / 65536) % 256, int(n / 256) % 256, n % 256] }
+fn _bit(flags, weight) { return int(flags / weight) % 2 == 1 }
+
+fn frame(type, flags, stream, payload) {
+    let n = len(payload)
+    return [int(n / 65536), int(n / 256) % 256, n % 256, type, flags] + _four(stream) + payload
+}
+
+fn slice(b, from, to) {
+    if from == 0 and to == len(b) { return b }
+    let out = collections.list_builder()
+    out.reserve(to - from)
+    var i = from
+    while i < to {
+        out.push(b[i])
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+// ---------------------------------------------------------------- one stream
+class Stream(id: int, _conn, _blocks, _data, send_window: int, _recv_window: int, _credit: int = 0, _first: int = 0, _unread: int = 0, remote_end: bool = false, local_end: bool = false, _reset: int = -1, _dead = null, _waiters = null, on_end = null) {
+    // ---- used by the connection
+    fn wake() {
+        let list = self._waiters.to_list()
+        self._waiters.clear()
+        for w in list { coro.wake(w) }
+        return null
+    }
+    fn got_headers(headers, end) {
+        self._blocks.push(headers)
+        if end { self.remote_end = true }
+        return self.wake()
+    }
+    fn blocks() { return self._blocks.len() }
+    fn got_data(bytes, size, end) {
+        self._recv_window = self._recv_window - size
+        // padding is never read by anybody: its share of the window is given back with the data
+        self._credit = self._credit + size - len(bytes)
+        if len(bytes) > 0 {
+            self._data.push(bytes)
+            self._unread = self._unread + len(bytes)
+        }
+        if end { self.remote_end = true }
+        return self.wake()
+    }
+    fn window() { return self._recv_window }
+    fn widen(by) {
+        self.send_window = self.send_window + by
+        return self.wake()
+    }
+    fn got_reset(code) {
+        // for a client a reset after the complete answer only says that nothing more should be sent (8.1): the answer stays readable.
+        // for a server the request is often complete already: the reset is the client leaving the call
+        if self.remote_end and self._conn.is_client() {
+            self.local_end = true
+            return self.wake()
+        }
+        self._reset = code
+        self.remote_end = true
+        self.local_end = true
+        return self.wake()
+    }
+    fn died(why) {
+        if self._dead == null { self._dead = why }
+        self.remote_end = true
+        self.local_end = true
+        return self.wake()
+    }
+    fn ended() { return self.remote_end and self.local_end }
+    fn is_reset() { return self._reset >= 0 or self._dead != null }
+
+    // ---- used by the owner of the stream
+    fn pause(until) {
+        // one wait; the caller looks again afterwards
+        var ms = -1
+        if until > 0 {
+            ms = until - now()
+            if ms <= 0 { throw "h2.timeout: the time is over" }
+        }
+        self._waiters.push(coro.self())
+        coro.park(ms)
+        return null
+    }
+    fn check() {
+        if self._reset >= 0 { throw "h2.reset: " + str(self._reset) }
+        if self._dead != null { throw "h2.closed: " + self._dead }
+        return null
+    }
+    fn head(until = 0) {
+        while self._blocks.len() == 0 {
+            self.check()
+            if self.remote_end { throw "h2.closed: the stream ended without headers" }
+            self.pause(until)
+        }
+        return self._blocks.get(0)
+    }
+    // the next bytes of the body, null at its end; what arrived before a reset is still given
+    fn take(until = 0) {
+        while self._first >= self._data.len() {
+            self.check()
+            if self.remote_end { return null }
+            self.pause(until)
+        }
+        let bytes = self._data.get(self._first)
+        self._data.set(self._first, null)
+        self._first = self._first + 1
+        if self._first == self._data.len() {
+            self._data.clear()
+            self._first = 0
+        }
+        self._unread = self._unread - len(bytes)
+        self._credit = self._credit + len(bytes)
+        // the window is given back in larger pieces, and not at all for a stream that ended
+        if self._credit >= int(WINDOW / 4) and not self.remote_end {
+            self._conn.give(self.id, self._credit)
+            self._recv_window = self._recv_window + self._credit
+            self._credit = 0
+        }
+        return bytes
+    }
+    fn trailers() {
+        if self._blocks.len() < 2 { return null }
+        return self._blocks.get(self._blocks.len() - 1)
+    }
+    fn headers(list, end = false, secret = null) {
+        self.check()
+        if self.local_end { throw "h2.closed: this side of the stream has ended" }
+        if end { self.local_end = true }
+        self._conn.write_headers(self.id, list, end, secret)
+        self._conn.settle(self)
+        return null
+    }
+    fn send(bytes, end = false, until = 0) {
+        var at = 0
+        let n = len(bytes)
+        while true {
+            self.check()
+            if self.local_end { throw "h2.closed: this side of the stream has ended" }
+            let left = n - at
+            if left == 0 {
+                if end {
+                    self.local_end = true
+                    self._conn.write(frame(0, 1, self.id, []))
+                    self._conn.settle(self)
+                }
+                return null
+            }
+            var most = self._conn.peer_frame()
+            if self._conn.send_window() < most { most = self._conn.send_window() }
+            if self.send_window < most { most = self.send_window }
+            if left < most { most = left }
+            if most <= 0 {
+                self._conn.want_window(self)
+                self.pause(until)
+            } else {
+                self.send_window = self.send_window - most
+                self._conn.spend(most)
+                let last = end and most == left
+                var flags = 0
+                if last {
+                    flags = 1
+                    self.local_end = true
+                }
+                self._conn.write(frame(0, flags, self.id, slice(bytes, at, at + most)))
+                at = at + most
+                if last {
+                    self._conn.settle(self)
+                    return null
+                }
+            }
+        }
+    }
+    fn reset(code) {
+        if self.is_reset() or self.ended() { return null }
+        self._reset = code
+        self.remote_end = true
+        self.local_end = true
+        self._data.clear()
+        self._first = 0
+        self._conn.write_reset(self.id, code)
+        self._conn.settle(self)
+        return self.wake()
+    }
+}
+
+// ---------------------------------------------------------------- the connection
+class Connection(_link, _on_stream, _decoder, _streams, _buf, _pos: int = 0, _next: int = 1, _last: int = 0, _send_window: int = 65535, _recv_window: int = 65535, _peer_frame: int = 16384, _peer_window: int = 65535, _peer_streams: int = 2147483647, _open: int = 0, _block = null, _block_stream: int = 0, _block_end: bool = false, _out = null, _sending: bool = false, _closed = null, _goaway: bool = false, _starved = null, _flood: int = 0, _flood_at: int = 0, _preface: bool = false, _settled: bool = false, _slots = null, _proxied: bool = false, _unsent: bool = false) {
+    fn closed() { return self._closed }
+    fn usable() { return self._closed == null and not self._goaway and self._next < 2147483000 }
+    // after a failed open: nothing of the call has left, so it may be opened on another connection
+    fn unsent() { return self._unsent }
+    fn send_window() { return self._send_window }
+    fn peer_frame() { return self._peer_frame }
+    fn spend(n) {
+        self._send_window = self._send_window - n
+        return null
+    }
+    fn is_client() { return self._on_stream == null }
+    fn count() { return self._open }
+
+    // ---- writing
+    fn write(bytes) {
+        if self._closed != null { throw "h2.closed: " + self._closed }
+        self._out.extend(bytes)
+        if self._sending { return null }
+        self._sending = true
+        var first = true
+        try {
+            while self._out.len() > 0 {
+                let all = self._out.to_list()
+                self._out.clear()
+                // (so few bytes are taken together or not at all)
+                if len(all) > 4096 { first = false }
+                self._link.send(all)
+                first = false
+            }
+        } catch problem {
+            self._sending = false
+            self._unsent = first
+            self.fail("the connection broke while sending")
+            throw "h2.closed: " + str(self._closed)
+        }
+        self._sending = false
+        return null
+    }
+    fn write_headers(id, list, end, secret) {
+        let block = hpack.encode(list, secret)
+        var flags = 0
+        if end { flags = 1 }
+        if len(block) <= self._peer_frame { return self.write(frame(1, flags + 4, id, block)) }
+        // HEADERS and its CONTINUATIONs are one unit: queued together
+        var all = frame(1, flags, id, slice(block, 0, self._peer_frame))
+        var at = self._peer_frame
+        while at < len(block) {
+            var to = at + self._peer_frame
+            var last = 0
+            if to >= len(block) {
+                to = len(block)
+                last = 4
+            }
+            all = all + frame(9, last, id, slice(block, at, to))
+            at = to
+        }
+        return self.write(all)
+    }
+    fn write_reset(id, code) {
+        if self._closed == null { self.write(frame(3, 0, id, _four(code))) }
+        return null
+    }
+    fn give(id, n) {
+        if self._closed == null { self.write(frame(8, 0, id, _four(n))) }
+        return null
+    }
+    fn want_window(stream) {
+        self._starved.push(stream)
+        return null
+    }
+
+    // ---- life
+    fn start() {
+        // SETTINGS: no push, MAX_CONCURRENT_STREAMS, INITIAL_WINDOW_SIZE, MAX_HEADER_LIST_SIZE; then the window of the whole connection
+        var settings = [0, 3] + _four(MAX_STREAMS) + [0, 4] + _four(WINDOW) + [0, 6] + _four(_BLOCK)
+        var first = []
+        if self.is_client() {
+            settings = [0, 2, 0, 0, 0, 0] + settings
+            first = _PREFACE
+        }
+        self._recv_window = WINDOW * 4
+        self.write(first + frame(4, 0, 0, settings) + frame(8, 0, 0, _four(WINDOW * 4 - 65535)))
+        coro.start(fn() => _read_all(self))
+        return null
+    }
+    fn open(headers, end = false, secret = null, until = 0) {
+        self._unsent = false
+        // over the peer's limit a new call waits for one that ends
+        while self.usable() and self._open >= self._peer_streams {
+            var ms = -1
+            if until > 0 {
+                ms = until - now()
+                if ms <= 0 { throw "h2.timeout: the server allows no more calls at a time" }
+            }
+            self._slots.push(coro.self())
+            coro.park(ms)
+        }
+        if not self.usable() { self._unsent = true }
+        if self._closed != null { throw "h2.closed: " + self._closed }
+        if not self.usable() { throw "h2.closed: the server takes no new calls (GOAWAY)" }
+        let s = self.new_stream(self._next)
+        self._next = self._next + 2
+        s.headers(headers, end, secret)
+        return s
+    }
+    fn new_stream(id) {
+        let s = Stream(id, self, collections.list_builder(), collections.list_builder(), self._peer_window, WINDOW, _waiters = collections.list_builder())
+        self.keep(s)
+        return s
+    }
+    fn keep(s) {
+        var all = self._streams
+        all[str(s.id)] = s
+        self._streams = all
+        self._open = self._open + 1
+        return null
+    }
+    // a stream whose two sides have ended is forgotten
+    fn settle(s) {
+        if not s.ended() or not collections.contains(self._streams, str(s.id)) { return null }
+        var left = {}
+        for pair in collections.items(self._streams) { if pair[0] != str(s.id) { left[pair[0]] = pair[1] } }
+        self._streams = left
+        self._open = self._open - 1
+        if self._slots.len() > 0 {
+            let list = self._slots.to_list()
+            self._slots.clear()
+            for w in list { coro.wake(w) }
+        }
+        return null
+    }
+    fn stream(id) {
+        if collections.contains(self._streams, str(id)) { return self._streams[str(id)] }
+        return null
+    }
+    fn close(code = 0, text = "") {
+        if self._closed != null { return null }
+        var words = []
+        for ch in text { if ord(ch) < 127 { words = words + [ord(ch)] } }
+        try { self.write(frame(7, 0, 0, _four(self._last) + _four(code) + words)) } catch problem { }
+        if text != "" { return self.fail(text) }
+        return self.fail("the connection was closed")
+    }
+    // no new streams; those that run may finish
+    fn retire() {
+        if self._closed == null and not self._goaway {
+            self._goaway = true
+            try { self.write(frame(7, 0, 0, _four(self._last) + _four(0))) } catch problem { }
+        }
+        return null
+    }
+    fn fail(why) {
+        if self._closed == null {
+            self._closed = why
+            // the reader may be waiting on the socket: it sees the end and closes the link itself (a closed descriptor must not be waited on)
+            self._link.finish()
+        }
+        let all = self._streams
+        self._streams = {}
+        self._open = 0
+        for pair in collections.items(all) { pair[1].died(self._closed) }
+        for w in self._slots.to_list() { coro.wake(w) }
+        self._slots.clear()
+        return null
+    }
+
+    // ---- reading.  feed takes what arrived; it throws "h2.error: CODE text" for a violation that ends the connection
+    fn pull() { return self._link.pull_within(1000) }
+    fn hang_up() { return self._link.close() }
+    fn feed(bytes) {
+        if self._pos > 0 and self._pos == self._buf.len() {
+            self._buf.clear()
+            self._pos = 0
+        }
+        self._buf.extend(bytes)
+        if self._proxied {
+            // behind the TLS helper the connection starts with a line about the client (PROXY protocol v1)
+            var i = 0
+            while i < self._buf.len() and self._buf.get(i) != 10 { i = i + 1 }
+            if i > 107 { _broken(PROTOCOL_ERROR, "a bad PROXY line") }
+            if i == self._buf.len() { return null }
+            let rest = slice(self._buf.to_list(), i + 1, self._buf.len())
+            self._buf.clear()
+            self._buf.extend(rest)
+            self._proxied = false
+        }
+        if not self._preface {
+            if not self.is_client() {
+                var i = 0
+                while i < 24 and i < self._buf.len() {
+                    if self._buf.get(i) != _PREFACE[i] { _broken(PROTOCOL_ERROR, "the client does not speak HTTP/2") }
+                    i = i + 1
+                }
+                if self._buf.len() < 24 { return null }
+                self._pos = 24
+            }
+            self._preface = true
+        }
+        while true {
+            let have = self._buf.len() - self._pos
+            if have < 9 { return self._compact() }
+            let p = self._pos
+            let size = (self._buf.get(p) * 256 + self._buf.get(p + 1)) * 256 + self._buf.get(p + 2)
+            if size > _FRAME { _broken(FRAME_SIZE_ERROR, "a frame of " + str(size) + " bytes") }
+            if have < 9 + size { return self._compact() }
+            let id = ((self._buf.get(p + 5) % 128 * 256 + self._buf.get(p + 6)) * 256 + self._buf.get(p + 7)) * 256 + self._buf.get(p + 8)
+            let payload = collections.list_builder()
+            payload.reserve(size)
+            var i = p + 9
+            while i < p + 9 + size {
+                payload.push(self._buf.get(i))
+                i = i + 1
+            }
+            self._pos = p + 9 + size
+            self._frame(self._buf.get(p + 3), self._buf.get(p + 4), id, payload.to_list())
+        }
+    }
+    fn _compact() {
+        if self._pos > 262144 {
+            let rest = collections.list_builder()
+            var i = self._pos
+            while i < self._buf.len() {
+                rest.push(self._buf.get(i))
+                i = i + 1
+            }
+            self._buf.clear()
+            self._buf.extend(rest.to_list())
+            self._pos = 0
+        }
+        return null
+    }
+    // a frame that costs work and carries nothing
+    fn _costly() {
+        let t = now()
+        if t - self._flood_at > 10000 {
+            self._flood_at = t
+            self._flood = 0
+        }
+        self._flood = self._flood + 1
+        if self._flood > _FLOOD { _broken(ENHANCE_YOUR_CALM, "too many control frames") }
+        return null
+    }
+    fn _frame(type, flags, id, p) {
+        if self._block != null and (type != 9 or id != self._block_stream) { _broken(PROTOCOL_ERROR, "a header block was interrupted") }
+        if not self._settled and type != 4 { _broken(PROTOCOL_ERROR, "the first frame is not SETTINGS") }
+        if type == 0 { return self._on_data(flags, id, p) }
+        if type == 1 { return self._on_headers(flags, id, p) }
+        if type == 2 {
+            if id == 0 { _broken(PROTOCOL_ERROR, "PRIORITY on stream 0") }
+            if len(p) != 5 { self._stream_error(id, FRAME_SIZE_ERROR) }
+            return null
+        }
+        if type == 3 { return self._on_reset(id, p) }
+        if type == 4 { return self._on_settings(flags, id, p) }
+        if type == 5 { _broken(PROTOCOL_ERROR, "PUSH_PROMISE without permission") }
+        if type == 6 {
+            if id != 0 { _broken(PROTOCOL_ERROR, "PING on a stream") }
+            if len(p) != 8 { _broken(FRAME_SIZE_ERROR, "PING") }
+            if not _bit(flags, 1) {
+                self._costly()
+                self.write(frame(6, 1, 0, p))
+            }
+            return null
+        }
+        if type == 7 { return self._on_goaway(id, p) }
+        if type == 8 { return self._on_window(id, p) }
+        if type == 9 {
+            if self._block == null { _broken(PROTOCOL_ERROR, "CONTINUATION without HEADERS") }
+            if len(p) == 0 { self._costly() }
+            self._block.extend(p)
+            if self._block.len() > _BLOCK { _broken(ENHANCE_YOUR_CALM, "a header block is too large") }
+            if _bit(flags, 4) { return self._block_done() }
+        }
+        // unknown types are ignored (5.5)
+        return null
+    }
+    fn _padded(flags, p) {
+        // the payload without padding
+        if not _bit(flags, 8) { return p }
+        if len(p) == 0 or p[0] >= len(p) { _broken(PROTOCOL_ERROR, "padding longer than the frame") }
+        return slice(p, 1, len(p) - p[0])
+    }
+    fn _idle(id) {
+        // a stream nobody has opened yet
+        if self.is_client() { return id >= self._next or id % 2 == 0 }
+        return id > self._last or id % 2 == 0
+    }
+    fn _stream_error(id, code) {
+        let s = self.stream(id)
+        self.write_reset(id, code)
+        if s != null {
+            s.got_reset(code)
+            self.settle(s)
+        }
+        return null
+    }
+    fn _on_data(flags, id, p) {
+        if id == 0 { _broken(PROTOCOL_ERROR, "DATA on stream 0") }
+        let size = len(p)
+        let bytes = self._padded(flags, p)
+        let end = _bit(flags, 1)
+        if len(bytes) == 0 and not end { self._costly() }
+        self._recv_window = self._recv_window - size
+        if self._recv_window < 0 { _broken(FLOW_CONTROL_ERROR, "more data than the window of the connection") }
+        // the window of the connection is given back at once: what is kept unread is bounded by the windows of the streams
+        if self._recv_window < WINDOW * 2 {
+            let by = WINDOW * 4 - self._recv_window
+            self._recv_window = self._recv_window + by
+            self.give(0, by)
+        }
+        let s = self.stream(id)
+        if s == null {
+            if self._idle(id) { _broken(PROTOCOL_ERROR, "DATA on an idle stream") }
+            // late data of a stream that this side has reset or finished
+            return null
+        }
+        if s.remote_end { return self._stream_error(id, STREAM_CLOSED) }
+        if s.blocks() == 0 { return self._stream_error(id, PROTOCOL_ERROR) }
+        if size > s.window() { return self._stream_error(id, FLOW_CONTROL_ERROR) }
+        s.got_data(bytes, size, end)
+        if end { self.settle(s) }
+        return null
+    }
+    fn _on_headers(flags, id, p) {
+        if id == 0 { _broken(PROTOCOL_ERROR, "HEADERS on stream 0") }
+        var bytes = self._padded(flags, p)
+        if _bit(flags, 32) {
+            if len(bytes) < 5 { _broken(FRAME_SIZE_ERROR, "HEADERS") }
+            bytes = slice(bytes, 5, len(bytes))
+        }
+        self._block = collections.list_builder()
+        self._block.extend(bytes)
+        self._block_stream = id
+        self._block_end = _bit(flags, 1)
+        if _bit(flags, 4) { return self._block_done() }
+        return null
+    }
+    fn _block_done() {
+        let id = self._block_stream
+        let end = self._block_end
+        let bytes = self._block.to_list()
+        self._block = null
+        // always decoded, also for a stream that is refused: the table of the connection must stay right
+        var headers = null
+        try { headers = self._decoder.decode(bytes) } catch problem { _broken(COMPRESSION_ERROR, str(problem)) }
+        let s = self.stream(id)
+        if s != null {
+            if s.remote_end { return self._stream_error(id, STREAM_CLOSED) }
+            let first = s.blocks() == 0
+            // a second block without the end of the stream would be neither headers nor trailers
+            if not first and not end { return self._stream_error(id, PROTOCOL_ERROR) }
+            if not _well_formed(headers, first, self.is_client()) { return self._stream_error(id, PROTOCOL_ERROR) }
+            // 1xx answers come before the real one
+            if first and self.is_client() and string.starts_with(headers[0][1], "1") { return null }
+            s.got_headers(headers, end)
+            if end { self.settle(s) }
+            return null
+        }
+        if self.is_client() {
+            if self._idle(id) { _broken(PROTOCOL_ERROR, "HEADERS on an idle stream") }
+            return null
+        }
+        if id % 2 == 0 { _broken(PROTOCOL_ERROR, "an even stream number from a client") }
+        if id <= self._last { return null }
+        self._last = id
+        if self._goaway { return null }
+        if self._open >= MAX_STREAMS {
+            self._costly()
+            return self.write_reset(id, REFUSED_STREAM)
+        }
+        if not _well_formed(headers, true, false) { return self.write_reset(id, PROTOCOL_ERROR) }
+        let made = self.new_stream(id)
+        made.got_headers(headers, end)
+        let handle = self._on_stream
+        coro.start(fn() => _handled(handle, made))
+        return null
+    }
+    fn _on_reset(id, p) {
+        if id == 0 { _broken(PROTOCOL_ERROR, "RST_STREAM on stream 0") }
+        if len(p) != 4 { _broken(FRAME_SIZE_ERROR, "RST_STREAM") }
+        if self._idle(id) { _broken(PROTOCOL_ERROR, "RST_STREAM on an idle stream") }
+        self._costly()
+        let s = self.stream(id)
+        if s != null {
+            s.got_reset(_u32(p, 0))
+            self.settle(s)
+        }
+        return null
+    }
+    fn _on_settings(flags, id, p) {
+        if id != 0 { _broken(PROTOCOL_ERROR, "SETTINGS on a stream") }
+        if _bit(flags, 1) {
+            if len(p) != 0 { _broken(FRAME_SIZE_ERROR, "SETTINGS") }
+            if not self._settled { _broken(PROTOCOL_ERROR, "the first frame is not SETTINGS") }
+            return null
+        }
+        if len(p) % 6 != 0 { _broken(FRAME_SIZE_ERROR, "SETTINGS") }
+        self._costly()
+        self._settled = true
+        var at = 0
+        while at < len(p) {
+            let key = p[at] * 256 + p[at + 1]
+            let value = _u32(p, at + 2)
+            if key == 2 and value > 1 { _broken(PROTOCOL_ERROR, "ENABLE_PUSH") }
+            if key == 3 { self._peer_streams = value }
+            if key == 4 {
+                if value > 2147483647 { _broken(FLOW_CONTROL_ERROR, "INITIAL_WINDOW_SIZE") }
+                let by = value - self._peer_window
+                self._peer_window = value
+                for pair in collections.items(self._streams) { pair[1].widen(by) }
+            }
+            if key == 5 {
+                if value < 16384 or value > 16777215 { _broken(PROTOCOL_ERROR, "MAX_FRAME_SIZE") }
+                // larger frames would only cost memory here
+                self._peer_frame = 16384
+            }
+            at = at + 6
+        }
+        // MAX_CONCURRENT_STREAMS may have grown
+        for w in self._slots.to_list() { coro.wake(w) }
+        self._slots.clear()
+        return self.write(frame(4, 1, 0, []))
+    }
+    fn _on_goaway(id, p) {
+        if id != 0 { _broken(PROTOCOL_ERROR, "GOAWAY on a stream") }
+        if len(p) < 8 { _broken(FRAME_SIZE_ERROR, "GOAWAY") }
+        self._goaway = true
+        let last = _u31(p, 0)
+        let code = _u32(p, 4)
+        for pair in collections.items(self._streams) {
+            // the server has not touched these: they can be tried again elsewhere
+            if self.is_client() and pair[1].id > last {
+                pair[1].got_reset(REFUSED_STREAM)
+                self.settle(pair[1])
+            }
+        }
+        if code != 0 { self.fail("the peer closed the connection with error " + str(code)) }
+        for w in self._slots.to_list() { coro.wake(w) }
+        self._slots.clear()
+        return null
+    }
+    fn _on_window(id, p) {
+        if len(p) != 4 { _broken(FRAME_SIZE_ERROR, "WINDOW_UPDATE") }
+        let by = _u31(p, 0)
+        if id == 0 {
+            if by == 0 { _broken(PROTOCOL_ERROR, "a window update of 0") }
+            self._send_window = self._send_window + by
+            if self._send_window > 2147483647 { _broken(FLOW_CONTROL_ERROR, "the window of the connection is too large") }
+            let list = self._starved.to_list()
+            self._starved.clear()
+            for s in list { s.wake() }
+            return null
+        }
+        if self._idle(id) { _broken(PROTOCOL_ERROR, "WINDOW_UPDATE on an idle stream") }
+        let s = self.stream(id)
+        if s == null { return null }
+        if by == 0 { return self._stream_error(id, PROTOCOL_ERROR) }
+        if s.send_window + by > 2147483647 { return self._stream_error(id, FLOW_CONTROL_ERROR) }
+        return s.widen(by)
+    }
+}
+
+// the rules of 8.2 and 8.3 that gRPC depends on
+fn _well_formed(headers, first, answer) {
+    var regular = false
+    var seen = {}
+    for pair in headers {
+        let name = pair[0]
+        if name == "" { return false }
+        if name[0] == ":" {
+            // pseudo-headers: only in the first block, before the others, each once
+            if regular or not first or collections.contains(seen, name) { return false }
+            seen[name] = pair[1]
+            if answer { if name != ":status" { return false } } else { if name != ":method" and name != ":scheme" and name != ":path" and name != ":authority" { return false } }
+        } else {
+            regular = true
+            for ch in name {
+                let o = ord(ch)
+                if o <= 32 or o >= 127 or (o >= 65 and o <= 90) or ch == ":" { return false }
+            }
+            if name == "connection" or name == "keep-alive" or name == "proxy-connection" or name == "transfer-encoding" or name == "upgrade" { return false }
+            if name == "te" and pair[1] != "trailers" { return false }
+        }
+        for ch in pair[1] { if ch == "\n" or ch == "\r" or ord(ch) == 0 { return false } }
+    }
+    if not first { return true }
+    if answer { return collections.contains(seen, ":status") }
+    return collections.contains(seen, ":method") and collections.contains(seen, ":scheme") and collections.contains(seen, ":path")
+}
+
+fn _handled(handle, stream) {
+    try { handle(stream) } catch problem { try { stream.reset(INTERNAL_ERROR) } catch other { } }
+    coro.exit()
+}
+
+// the reader of a connection, on its own green thread
+fn _read_all(c) {
+    var why = "the peer closed the connection"
+    var code = -1
+    try {
+        while c.closed() == null {
+            let bytes = c.pull()
+            if bytes != null {
+                if len(bytes) == 0 { break }
+                c.feed(bytes)
+            }
+        }
+    } catch problem {
+        let text = str(problem)
+        why = "the connection broke"
+        if string.starts_with(text, "h2.error: ") {
+            let parts = string.split(string.slice(text, 10, len(text)), " ", 1)
+            code = int(parts[0])
+            why = "protocol error: " + parts[1]
+        }
+    }
+    if code >= 0 {
+        try { c.close(code, why) } catch problem { }
+    }
+    c.fail(why)
+    c.hang_up()
+    coro.exit()
+}
+
+// proxied: the peer is the TLS helper yhp-tlsd on this machine
+fn connect(link, on_stream = null, proxied = false) {
+    return Connection(link, on_stream, hpack.decoder(), {}, collections.list_builder(), _out = collections.list_builder(), _starved = collections.list_builder(), _slots = collections.list_builder(), _proxied = proxied)
+}

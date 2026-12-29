@@ -1,0 +1,2459 @@
+// IR (profile v3) -> AArch64 Linux machine code -> ELF, written in YumiScript.  Stage I, status PARTIAL (docs/PLATFORMS.md, docs/stages/i.md).
+//
+// A second code generator beside selfhost/native/codegen.yus (stage G's file, untouched).  It takes the SAME program record that driver.yus hands to
+// codegen.generate (functions in the IR of ir.yus/ir3.yus, string table, globals) and produces a static AArch64 ELF.  Only profile v3 exists here:
+// the v1/v2 operations (checked arithmetic, print, v2 strings/lists) are refused with `native: unsupported: ...`.
+//
+// Register model (see the matching table in codegen.yus):
+//   arguments x0..x5 (more: [sp + 8 * (i - 6)] of the caller's outgoing area), result x0, link register x30, frame pointer x29
+//   scratch x9..x15 (x13 = target of an indirect call), x16/x17 = address temporaries; never allocated
+//   allocated: x2..x8 x14 x15 (not live across a call) and x19..x23 (live across calls; the five registers that the runtime's collector scans through sys(-3))
+//   x28 = base of the bss segment (globals), set by _start and never changed
+//   every frame is a multiple of 16 bytes and sp never moves after the prologue; the frame holds, from sp upwards, the outgoing stack arguments, the saved
+//   callee-saved registers, the locals and the spill slots.
+// System calls: the runtime (rt/*.yus, stage G's files) is written with Linux x86-64 numbers and structures.  This backend translates them while it
+// emits code: renumbering, the calls that do not exist on AArch64 (open -> openat, stat -> newfstatat, poll -> ppoll, dup2 -> dup3, fork -> clone, rename
+// -> renameat2, ...) and the structures that differ (`struct stat`, open flags).  A call number it does not know is refused at compile time.  The
+// request for a per-target constant layer in rt/ is in docs/stages/i.md.
+import "a64.yus" as a
+import "elf_a64.yus" as elf
+import "../macho/darwin_rt.yus" as darwin
+import "../macho/macho_image.yus" as macho_image
+import "../../places.yus" as places
+import "../../check_places.yus" as checker
+import "../../store.yus" as store
+import "../../../std/_num.yus" as num
+import std.collections as collections
+import std.encoding as encoding
+import std.string as string
+
+let ARG_REGS = [0, 1, 2, 3, 4, 5]
+let CALLER_POOL = [2, 3, 4, 5, 6, 7, 8, 14, 15]
+let CALLEE_POOL = [19, 20, 21, 22, 23]
+let T0 = 9
+let T1 = 10
+let T2 = 11
+let T3 = 12
+let T4 = 13
+let IP0 = 16
+let IP1 = 17
+let BSS = 28
+let STACK_MARGIN = 4194304
+let STACK_LIMIT_AT = 0
+var dynamic_at = -1                             // where the addresses that the loader fills in lie, from the start of the zeroed data (-1: a static program)
+let GLOBALS_AT = 64
+let DEFAULT_HEAP_LIMIT = 2147483648
+let SUPPORTED_OPS = {"mov": true, "cmp": true, "load": true, "store": true, "call": true, "icall": true, "faddr": true, "bin": true, "ldw": true, "ldb": true, "stw": true, "stb": true, "sys": true, "memcpy": true, "unwind": true, "tryend": true}
+let AT_FDCWD_NOT = 99                          // movn x, #99 = -100 = AT_FDCWD
+
+var ro = collections.byte_buffer()
+var string_at = []
+var string_len = []
+var check_elided = false
+fn set_check_elided(on) { check_elided = on }
+
+// (as in codegen.yus)
+fn joined(reg) {
+    if not check_elided { return null }
+    a.lsl_imm(reg, reg, 12)
+    a.lsr_imm(reg, reg, 12)
+}
+var string_texts = []                 // the string literals themselves
+var const_space = 0
+var msg_recursion = [0, 0]
+var os = "linux"                      // "linux" | "macos" (program["os"]; macOS: ../macho/darwin_rt.yus reaches the system, ../macho/macho_image.yus writes the file)
+var attn_at = 0 - 1                   // bss offset of the runtime global rt_attn, -1 when the program has none
+var heap_limit = DEFAULT_HEAP_LIMIT
+var global_count = 0
+var lheads_at = 0
+var far = false                       // conditional branches between blocks as `b.!cc skip; b target` (when a function is larger than 1 MiB)
+var fn_labels = {}
+var l_write = 0
+var l_fatal = 0
+var l_recursion = 0
+var l_sig_tick = 0
+var l_sig_restore = 0
+var l_open = 0
+var l_stat = 0
+var l_poll = 0
+var l_dup2 = 0
+var l_pos_init = 0
+var l_code_base = 0
+var with_positions = false
+var storing = false
+var counts = collections.list_builder()   // the words that hold the number of globals (storing)
+var routines = {}
+var text_places = {}
+let NO_FIT = "native: the store does not fit"        // driver.yus builds the program again without it
+var symbol_text = ""
+var text_arch = 0
+var text_platform = 0
+var mac_access = "libsystem"          // program["mac_access"]: "libsystem" | "raw" (darwin_rt.yus)
+
+// per-function state
+var locs = []
+var callee_used = []
+var cur_nlocals = 0
+var cur_out = 0
+var cur_saved = 0
+var block_labels = []
+var epilogue = 0
+
+fn add_const(text) {
+    let at = ro.len()
+    ro.extend(encoding.utf8(text))
+    return at
+}
+
+fn utf8_len(text) { return len(encoding.utf8(text)) }
+
+fn cc_code(op) {
+    if op == "==" { return a.CC_EQ }
+    if op == "!=" { return a.CC_NE }
+    if op == "<" { return a.CC_LT }
+    if op == "<=" { return a.CC_LE }
+    if op == ">" { return a.CC_GT }
+    return a.CC_GE
+}
+
+fn invert(op) {
+    if op == "==" { return "!=" }
+    if op == "!=" { return "==" }
+    if op == "<" { return ">=" }
+    if op == "<=" { return ">" }
+    if op == ">" { return "<=" }
+    return "<"
+}
+
+// conditional branch to a block label
+fn jcc(cc, label) {
+    if far {
+        let skip = a.new_label()
+        a.b_cond(a.invert_cc(cc), skip)
+        a.b(label)
+        a.bind(skip)
+    } else {
+        a.b_cond(cc, label)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- memory access helpers
+
+// kind 0 ldr, 1 str (64 bit), 2 ldrb, 3 strb; `base` is a register (31 = sp); any offset
+fn mem(kind, rt, base, off) {
+    if kind < 2 {
+        if off >= 0 and off <= 32760 and off % 8 == 0 {
+            if kind == 0 { a.ldr(rt, base, off) } else { a.strx(rt, base, off) }
+            return null
+        }
+    } else {
+        if off >= 0 and off <= 4095 {
+            if kind == 2 { a.ldrb(rt, base, off) } else { a.strb(rt, base, off) }
+            return null
+        }
+    }
+    if off >= -256 and off <= 255 {
+        if kind == 0 { a.ldur(rt, base, off) }
+        if kind == 1 { a.stur(rt, base, off) }
+        if kind == 2 { a.ldurb(rt, base, off) }
+        if kind == 3 { a.sturb(rt, base, off) }
+        return null
+    }
+    if base == a.SP {
+        a.mov_imm64(IP1, off)
+        a.add_ext(IP0, base, IP1)
+    } else {
+        a.mov_imm64(IP0, off)
+        a.add(IP0, base, IP0)
+    }
+    if kind == 0 { a.ldr(rt, IP0, 0) }
+    if kind == 1 { a.strx(rt, IP0, 0) }
+    if kind == 2 { a.ldrb(rt, IP0, 0) }
+    if kind == 3 { a.strb(rt, IP0, 0) }
+}
+
+// rd = base register + constant (rd may be sp-relative: base 31)
+fn add_const_reg(rd, base, n) {
+    if n >= 0 and n <= 4095 {
+        a.add_imm(rd, base, n)
+    } else if n < 0 and n >= -4095 {
+        a.sub_imm(rd, base, 0 - n)
+    } else {
+        a.mov_imm64(IP1, n)
+        if base == a.SP { a.add_ext(rd, base, IP1) } else { a.add(rd, base, IP1) }
+    }
+}
+
+// sp = sp - n (down) or sp + n (up), n >= 0
+fn sp_adjust(n, down) {
+    if n == 0 { return null }
+    if n <= 4095 {
+        if down { a.sub_imm(a.SP, a.SP, n) } else { a.add_imm(a.SP, a.SP, n) }
+    } else if n <= 16777215 {
+        let hi = int((n - n % 4096) / 4096)
+        let lo = n % 4096
+        if down {
+            a.sub_imm_hi(a.SP, a.SP, hi)
+            if lo > 0 { a.sub_imm(a.SP, a.SP, lo) }
+        } else {
+            a.add_imm_hi(a.SP, a.SP, hi)
+            if lo > 0 { a.add_imm(a.SP, a.SP, lo) }
+        }
+    } else {
+        a.mov_imm64(IP0, n)
+        if down { a.sub_ext(a.SP, a.SP, IP0) } else { a.add_ext(a.SP, a.SP, IP0) }
+    }
+}
+
+fn bss_load(reg, off) { mem(0, reg, BSS, off) }
+fn bss_store(reg, off) { mem(1, reg, BSS, off) }
+
+// ---------------------------------------------------------------------------------------------- runtime
+
+fn emit_trap(label, message) {
+    a.bind(label)
+    a.lea_data(1, 0, message[0])
+    a.mov_imm64(2, message[1])
+    a.b(l_fatal)
+}
+
+// what is left of the stack belongs to the runtime: it tells the error and the calls that led here (rt/core.yus WHO CALLED)
+fn emit_recursion() {
+    if not with_positions or not collections.contains(fn_labels, "f_rt_deep") {
+        emit_trap(l_recursion, msg_recursion)
+        return null
+    }
+    a.bind(l_recursion)
+    a.mov_imm64(T0, 0)
+    bss_store(T0, STACK_LIMIT_AT)
+    a.bl(fn_labels["f_rt_deep"])
+}
+
+fn syscall(nr) {
+    a.mov_imm64(8, nr)
+    a.svc(0)
+}
+
+// macOS: dyld calls the entry like main(argc, argv, envp, apple) on the main thread's stack.  The runtime reads the start of a Linux stack (argc, argv, 0, envp, 0):
+// that block is built here.  The globals are reached through x28, which C functions preserve
+fn emit_runtime_macos(main_label) {
+    let count = a.new_label()
+    let counted = a.new_label()
+    let copy_args = a.new_label()
+    let copy_env = a.new_label()
+    let margin_set = a.new_label()
+    a.mov_imm(29, 0)                      // the end of the chain of frame records
+    a.mov(19, 0)
+    a.mov(20, 1)
+    a.mov(21, 2)
+    a.mov_imm(22, 0)
+    a.bind(count)
+    a.lsl_imm(T0, 22, 3)
+    a.add(T0, 21, T0)
+    a.ldr(T0, T0, 0)
+    a.cbz(T0, counted)
+    a.add_imm(22, 22, 1)
+    a.b(count)
+    a.bind(counted)
+    a.add(T0, 19, 22)
+    a.add_imm(T0, T0, 4)                  // argc, argv, 0, envp, 0 and one word that keeps the block a multiple of 16 bytes
+    a.lsr_imm(T0, T0, 1)
+    a.lsl_imm(T0, T0, 4)
+    a.sub_ext(a.SP, a.SP, T0)
+    a.add_imm(T1, a.SP, 0)
+    a.mov(23, T1)
+    a.str_post(19, T1, 8)
+    a.bind(copy_args)
+    a.ldr_post(T0, 20, 8)
+    a.str_post(T0, T1, 8)
+    a.cbnz(T0, copy_args)
+    a.bind(copy_env)
+    a.ldr_post(T0, 21, 8)
+    a.str_post(T0, T1, 8)
+    a.cbnz(T0, copy_env)
+    a.lea_data(BSS, 1, 0)
+    bss_store(23, GLOBALS_AT + 8)
+    let scratch = lheads_at + 8 * 64
+    a.mov_imm64(0, 3)
+    add_const_reg(1, BSS, scratch)
+    darwin.emit_call(97)
+    a.mov_imm64(T1, STACK_MARGIN)
+    a.cbnz(0, margin_set)
+    bss_load(T2, scratch)
+    a.lsr_imm(T0, T2, 2)
+    a.sub(T2, T2, T0)
+    a.mov_imm64(T4, STACK_MARGIN)
+    a.cmp(T2, T4)
+    a.b_cond(a.CC_HI, margin_set)
+    a.mov(T1, T2)
+    a.bind(margin_set)
+    a.sub(T0, 23, T1)
+    bss_store(T0, STACK_LIMIT_AT)
+    if with_positions { a.bl(l_pos_init) }
+    a.bl(main_label)
+    a.mov_imm64(0, 0)
+    darwin.emit_call(60)
+
+    // fatal(x1 = message, x2 = length): the message to standard error, exit status 1
+    let write_loop = a.new_label()
+    let write_done = a.new_label()
+    a.bind(l_fatal)
+    a.mov(19, 1)
+    a.mov(20, 2)
+    a.bind(write_loop)
+    a.cbz(20, write_done)
+    a.mov_imm64(0, 2)
+    a.mov(1, 19)
+    a.mov(2, 20)
+    darwin.emit_call(1)
+    a.cmp_imm(0, 0)
+    a.b_cond(a.CC_LE, write_done)
+    a.add(19, 19, 0)
+    a.sub(20, 20, 0)
+    a.b(write_loop)
+    a.bind(write_done)
+    a.mov_imm64(0, 1)
+    darwin.emit_call(60)
+    emit_recursion()
+    if attn_at >= 0 {
+        // the tick handler: called by the system's signal trampoline like a C function, possibly in the middle of one (x28 is not the bss base there)
+        a.bind(l_sig_tick)
+        a.lea_data(T0, 1, attn_at)
+        a.strx(0, T0, 0)          // the number of the signal
+        a.ret()
+    }
+}
+
+fn emit_runtime(main_label) {
+    // _start: entry_sp (the second global), the bss base in x28, the stack limit (getrlimit(RLIMIT_STACK) soft limit * 3/4, at most STACK_MARGIN deep), main, exit(0)
+    let margin_set = a.new_label()
+    a.add_imm(T0, a.SP, 0)
+    a.lea_data(BSS, 1, 0)
+    bss_store(T0, GLOBALS_AT + 8)
+    a.mov(T3, T0)
+    let scratch = lheads_at + 8 * 64
+    a.mov_imm64(0, 3)
+    add_const_reg(1, BSS, scratch)
+    syscall(163)
+    a.mov_imm64(T1, STACK_MARGIN)
+    a.cbnz(0, margin_set)
+    bss_load(T2, scratch)
+    a.lsr_imm(T0, T2, 2)
+    a.sub(T2, T2, T0)
+    a.mov_imm64(T4, STACK_MARGIN)
+    a.cmp(T2, T4)
+    a.b_cond(a.CC_HI, margin_set)
+    a.mov(T1, T2)
+    a.bind(margin_set)
+    a.sub(T0, T3, T1)
+    bss_store(T0, STACK_LIMIT_AT)
+    if with_positions { a.bl(l_pos_init) }
+    a.bl(main_label)
+    a.mov_imm64(0, 0)
+    syscall(93)
+
+    // write(x0 = fd, x1 = pointer, x2 = length): loops over short writes, exit status 1 on an error
+    let write_loop = a.new_label()
+    let write_done = a.new_label()
+    let write_fail = a.new_label()
+    a.bind(l_write)
+    a.bind(write_loop)
+    a.cbz(2, write_done)
+    syscall(64)
+    a.cmp_imm(0, 0)
+    a.b_cond(a.CC_LE, write_fail)
+    a.add(1, 1, 0)
+    a.sub(2, 2, 0)
+    a.b(write_loop)
+    a.bind(write_done)
+    a.ret()
+    a.bind(write_fail)
+    a.mov_imm64(0, 1)
+    syscall(93)
+
+    // fatal(x1 = message, x2 = length): the message to standard error, exit status 1
+    a.bind(l_fatal)
+    a.mov_imm64(0, 2)
+    a.bl(l_write)
+    a.mov_imm64(0, 1)
+    syscall(93)
+    emit_recursion()
+    if attn_at >= 0 {
+        // the tick handler of the CPU budgets (rt/coro.yus): rt_attn = 1; the kernel saved every register.  Its restorer is rt_sigreturn (139)
+        a.bind(l_sig_tick)
+        a.lea_data(T0, 1, attn_at)
+        a.strx(0, T0, 0)          // the number of the signal
+        a.ret()
+        a.bind(l_sig_restore)
+        syscall(139)
+    }
+
+    emit_shims()
+}
+
+// open(path x0, flags x1, mode x2) -> openat(AT_FDCWD, path, flags', mode).  The x86-64 values of O_DIRECT (0x4000), O_LARGEFILE (0x8000), O_DIRECTORY (0x10000)
+// and O_NOFOLLOW (0x20000) are bits 14..17; AArch64 Linux assigns them in a different order (O_DIRECTORY 0x4000, O_NOFOLLOW 0x8000, O_DIRECT 0x10000,
+// O_LARGEFILE 0x20000), so the 4-bit field is rotated by two.  Every other flag has the same value on both.
+fn emit_shim_open() {
+    a.bind(l_open)
+    a.lsr_imm(T1, 1, 14)
+    a.and_imm(T1, T1, 15)
+    a.lsl_imm(T2, T1, 14)
+    a.eor(1, 1, T2)
+    a.and_imm(T2, T1, 3)
+    a.lsl_imm(T2, T2, 2)
+    a.lsr_imm(T1, T1, 2)
+    a.orr(T1, T1, T2)
+    a.lsl_imm(T1, T1, 14)
+    a.orr(1, 1, T1)
+    a.mov(3, 2)
+    a.mov(2, 1)
+    a.mov(1, 0)
+    a.movn(0, AT_FDCWD_NOT, 0)
+    syscall(56)
+    a.ret()
+}
+
+// stat/lstat(path x0, buf x1, flags x3 = 0 or AT_SYMLINK_NOFOLLOW) -> newfstatat, then the first 48 bytes of the result are rearranged from the AArch64
+// layout (dev, ino, mode:4, nlink:4, uid, gid, rdev) to the x86-64 layout the runtime reads (dev, ino, nlink:8, mode:4, uid, gid, pad, rdev).  From offset
+// 48 (size, blksize, blocks, times) both layouts agree.
+fn emit_shim_stat() {
+    let out = a.new_label()
+    a.bind(l_stat)
+    a.mov(T0, 1)
+    a.mov(2, 1)
+    a.mov(1, 0)
+    a.movn(0, AT_FDCWD_NOT, 0)
+    syscall(79)
+    a.cbnz(0, out)
+    a.ldp(T1, T2, T0, 0)
+    a.ldr_w(T3, T0, 16)
+    a.ldr_w(T4, T0, 20)
+    a.ldr_w(IP0, T0, 24)
+    a.ldr_w(IP1, T0, 28)
+    a.ldr(1, T0, 32)
+    a.stp(T1, T2, T0, 0)
+    a.strx(T4, T0, 16)
+    a.str_w(T3, T0, 24)
+    a.str_w(IP0, T0, 28)
+    a.str_w(IP1, T0, 32)
+    a.str_w(a.XZR, T0, 36)
+    a.strx(1, T0, 40)
+    a.bind(out)
+    a.ret()
+}
+
+// poll(fds x0, nfds x1, timeout_ms x2) -> ppoll(fds, nfds, &timespec or NULL for a negative timeout, NULL, 8)
+fn emit_shim_poll() {
+    let infinite = a.new_label()
+    a.bind(l_poll)
+    a.cmp_imm(2, 0)
+    a.b_cond(a.CC_LT, infinite)
+    a.sub_imm(a.SP, a.SP, 16)
+    a.mov_imm64(T0, 1000)
+    a.sdiv(T1, 2, T0)
+    a.msub(T2, T1, T0, 2)
+    a.mov_imm64(T3, 1000000)
+    a.mul(T2, T2, T3)
+    a.stp(T1, T2, a.SP, 0)
+    a.add_imm(2, a.SP, 0)
+    a.mov(3, a.XZR)
+    a.mov_imm64(4, 8)
+    syscall(73)
+    a.add_imm(a.SP, a.SP, 16)
+    a.ret()
+    a.bind(infinite)
+    a.mov(2, a.XZR)
+    a.mov(3, a.XZR)
+    a.mov_imm64(4, 8)
+    syscall(73)
+    a.ret()
+}
+
+// dup2(old x0, new x1) -> dup3(old, new, 0); dup3 refuses old == new where dup2 returns `new` after checking that old is open
+fn emit_shim_dup2() {
+    let same = a.new_label()
+    let out = a.new_label()
+    a.bind(l_dup2)
+    a.cmp(0, 1)
+    a.b_cond(a.CC_EQ, same)
+    a.mov(2, a.XZR)
+    syscall(24)
+    a.ret()
+    a.bind(same)
+    a.mov(T0, 1)
+    a.mov_imm64(1, 1)
+    syscall(25)
+    a.cmp_imm(0, 0)
+    a.b_cond(a.CC_LT, out)
+    a.mov(0, T0)
+    a.bind(out)
+    a.ret()
+}
+
+fn emit_shims() {
+    emit_shim_open()
+    emit_shim_stat()
+    emit_shim_poll()
+    emit_shim_dup2()
+}
+
+// ---------------------------------------------------------------------------------------------- allocation
+
+// Where values live is decided by ../../places.yus, as for x86-64.  Registers here: x1..x8, x14, x15 are lost in a call (x0: the result, x1: only arguments), x19..x23 are kept; of the
+// registers for doubles d2..d7 and d16..d31 are used, a call destroys them (100 + number in places.yus).
+let INLINE_CALLS = {"rt_mulh": true, "rt_share": true, "rt_form": true, "rt_is_obj": true, "rt_floats_at": true}
+let FAST_ARITH = {"rt_add": true, "rt_add_own": true, "rt_sub": true, "rt_mul": true, "rt_mod": true}
+var small_place = false                      // the place that check_place looks at is a small int for sure (opt.yus small_ints)
+let FAST_CALLS = {"rt_tag": 1, "rt_index_bool": 2, "rt_index_set_bool": 3, "rt_index_float": 2, "rt_index_set_float": 3, "rt_push_float": 2, "rt_index": 2, "rt_index_set": 3, "rt_unshare": 1, "rt_m_get": 2, "rt_m_push": 2, "rt_list_add": 2, "rt_push_own": 2, "rt_truthy": 1, "rt_field_get": 4, "rt_field_at": 4, "rt_object_of": 6, "rt_field_spot": 4, "rt_field_set": 6, "rt_method_find": 5, "rt_clos_entry_n": 2, "rt_float_bits": 1, "rt_float_side": 3, "rt_float_div": 2, "rt_split_div": 4, "rt_sqrt_word": 1, "rt_check": 7, "rt_clos_check": 1, "rt_changes": 2}
+let FLOAT_POOL = [102, 103, 104, 105, 106, 107, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131]
+
+fn configure_places() {
+    places.configure({"caller": CALLER_POOL, "slots": [4, 5, 6, 7, 8, 14, 15], "callee": CALLEE_POOL, "floats": FLOAT_POOL, "inline": INLINE_CALLS, "arith": FAST_ARITH, "calls": FAST_CALLS, "slow_paths": true})
+}
+
+var slot_reg = {}                     // local -> register
+var cur_pos = 0                       // position of the instruction being generated
+var sp_bias = 0                       // how far a slow path has moved sp down
+var slow_paths = collections.list_builder()
+var slow_since = 0                    // where the oldest pending slow path is needed: its branches reach 32 KiB
+
+// The label of the call that stands in for the expanded case.  It leaves its result in `to` (["r", n] or ["x", n]) and goes on at `done` (after: null, or [yes, no] of a comparison).
+fn slow_call(ins, to, done, after) {
+    let at = a.new_label()
+    if slow_paths.len() == 0 { slow_since = a.here() }
+    let saved = places.live_registers(cur_pos)
+    checker.called_behind(cur_pos, saved)
+    slow_paths.push([at, ins, saved, a.note, to, done, after])
+    return at
+}
+
+fn gen_slow_paths() {
+    for x in slow_paths.to_list() {
+        a.bind(x[0])
+        let regs = x[2]
+        // the outgoing arguments stay at the bottom, the registers lie above them
+        var space = 0
+        if len(regs) > 0 { space = cur_out + 8 * (len(regs) + len(regs) % 2) }
+        sp_adjust(space, true)
+        for i, r in regs { if r >= 100 { fmem(1, r - 100, a.SP, cur_out + 8 * i) } else { mem(1, r, a.SP, cur_out + 8 * i) } }
+        sp_bias = space
+        a.set_note(x[3])
+        gen_call(x[1])
+        a.set_note(0)
+        sp_bias = 0
+        for i, r in regs { if r >= 100 { fmem(0, r - 100, a.SP, cur_out + 8 * i) } else { mem(0, r, a.SP, cur_out + 8 * i) } }
+        sp_adjust(space, false)
+        if x[6] == null {
+            if x[4][0] == "x" { a.fmov_dx(x[4][1], 0) } else if x[4][1] != 0 { a.mov(x[4][1], 0) }
+            a.b(x[5])
+        } else {
+            a.cmp_imm(0, 2)
+            jcc(a.CC_NE, x[6][0])
+            a.b(x[6][1])
+        }
+    }
+    slow_paths = collections.list_builder()
+}
+
+// branches to slow paths: the short forms reach 32 KiB (a bit) and 1 MiB (a condition); in a program with longer functions (far) every one goes over a plain branch
+fn slow_bit(reg, bit, set, label) {
+    if far {
+        let skip = a.new_label()
+        if set { a.tbz(reg, bit, skip) } else { a.tbnz(reg, bit, skip) }
+        a.b(label)
+        a.bind(skip)
+    } else if set { a.tbnz(reg, bit, label) } else { a.tbz(reg, bit, label) }
+}
+
+// not zero: false when the value under 4096 is a constant such as null, true, MISSING
+fn slow_small(reg, label) {
+    a.lsr_imm(T2, reg, 12)
+    if far {
+        let skip = a.new_label()
+        a.cbnz(T2, skip)
+        a.b(label)
+        a.bind(skip)
+    } else { a.cbz(T2, label) }
+}
+
+// ---------------------------------------------------------------------------------------------- code generation
+
+fn saved_off(i) { return cur_out + 8 * i }
+
+fn local_off(index) { return cur_out + 8 * (cur_saved + places.homes[index]) + sp_bias }
+
+fn spill_off(k) { return cur_out + 8 * (cur_saved + cur_nlocals + k) + sp_bias }
+
+// load (0) or store (1) a register for doubles
+fn fmem(kind, d, base, off) {
+    if off >= 0 and off <= 32760 and off % 8 == 0 {
+        if kind == 0 { a.ldr_d(d, base, off) } else { a.str_d(d, base, off) }
+        return null
+    }
+    add_const_reg(IP0, base, off)
+    if kind == 0 { a.ldr_d(d, IP0, 0) } else { a.str_d(d, IP0, 0) }
+}
+
+fn load_operand(reg, o) {
+    if o[0] == "i" {
+        a.mov_imm64(reg, o[1])
+        return null
+    }
+    if o[0] == "s" {
+        a.lea_data(reg, 0, string_at[o[1]])
+        return null
+    }
+    if o[0] == "g" {
+        mem(0, reg, BSS, GLOBALS_AT + 8 * o[1])
+        return null
+    }
+    let loc = locs[o[1]]
+    if loc[0] == "r" {
+        if loc[1] != reg { a.mov(reg, loc[1]) }
+    } else if loc[0] == "x" { a.fmov_xd(reg, loc[1]) } else {
+        mem(0, reg, a.SP, spill_off(loc[1]))
+    }
+}
+
+// the register for doubles that holds an operand, or `scratch` (d0 or d1) with the operand in it
+fn src_d(o, scratch) {
+    if o[0] == "v" {
+        let loc = locs[o[1]]
+        if loc[0] == "x" { return loc[1] }
+        if loc[0] == "r" { a.fmov_dx(scratch, loc[1]) } else { fmem(0, scratch, a.SP, spill_off(loc[1])) }
+        return scratch
+    }
+    const_d(scratch, o)
+    return scratch
+}
+
+fn const_d(d, o) {
+    if o[0] == "i" and o[1] == 0 { a.fmov_dx(d, a.XZR) } else {
+        load_operand(T0, o)
+        a.fmov_dx(d, T0)
+    }
+}
+
+// the register where a double is computed: the place of dst, or d0
+fn dest_d(dst) {
+    if locs[dst][0] == "x" { return locs[dst][1] }
+    return 0
+}
+
+fn finish_d(dst, d) {
+    let loc = locs[dst]
+    if loc[0] == "x" { if loc[1] != d { a.fmov_dd(loc[1], d) } } else if loc[0] == "r" { a.fmov_xd(loc[1], d) } else { fmem(1, d, a.SP, spill_off(loc[1])) }
+}
+
+// the register that holds an operand: its own register when it lives in one, else `scratch` loaded with it
+fn src(o, scratch) {
+    if o[0] == "v" {
+        let loc = locs[o[1]]
+        if loc[0] == "r" { return loc[1] }
+    }
+    if o[0] == "i" and o[1] == 0 { return a.XZR }
+    load_operand(scratch, o)
+    return scratch
+}
+
+// the register a result may be computed into, and the store that completes it
+fn dest(dst) {
+    if dst == null { return T0 }
+    let loc = locs[dst]
+    if loc[0] == "r" { return loc[1] }
+    return T0
+}
+
+// the same when the operands are still needed after the result is there: T0 when dst has the register of one of them
+fn dest_apart(dst, operands) {
+    let d = dest(dst)
+    for o in operands { if o[0] == "v" { if locs[o[1]][0] == "r" and locs[o[1]][1] == d { return T0 } } }
+    return d
+}
+
+fn finish(dst, reg) {
+    let loc = locs[dst]
+    if loc[0] == "s" {
+        mem(1, reg, a.SP, spill_off(loc[1]))
+    } else if loc[0] == "x" { a.fmov_dx(loc[1], reg) } else if loc[1] != reg {
+        a.mov(loc[1], reg)
+    }
+}
+
+fn gen_compare(x, y) {
+    var rx = src(x, T0)
+    if y[0] == "i" and y[1] >= 0 and y[1] <= 4095 {
+        a.cmp_imm(plain(rx), y[1])
+    } else if y[0] == "i" and y[1] < 0 and y[1] >= -4095 {
+        a.cmn_imm(plain(rx), 0 - y[1])
+    } else {
+        let ry = src(y, T1)
+        a.cmp(rx, ry)
+    }
+}
+
+// register 31 is sp and not zero in an instruction with a constant
+// a register that holds the operand (T3 when it needs one)
+fn plain1_of(o) {
+    if o[0] == "v" { if locs[o[1]][0] == "r" { return locs[o[1]][1] } }
+    load_operand(T3, o)
+    return T3
+}
+
+fn plain(reg) {
+    if reg != a.XZR { return reg }
+    a.mov_imm64(T0, 0)
+    return T0
+}
+
+// operands -> registers, whatever overlaps: first the values that sit in registers, in an order that overwrites none that is still needed (a ring of moves goes through x17), then the
+// constants and what is in memory
+fn load_arguments(args, count, to) {
+    var moves = []
+    var i = 0
+    while i < count {
+        let o = args[i]
+        if o[0] == "v" { if locs[o[1]][0] == "r" { if locs[o[1]][1] != to[i] { moves = moves + [[to[i], locs[o[1]][1]]] } } }
+        i = i + 1
+    }
+    while len(moves) > 0 {
+        var left = []
+        var done = false
+        for m in moves {
+            var needed = false
+            if not done { for other in moves { if other[1] == m[0] { needed = true } } }
+            if done or needed { left = left + [m] } else {
+                a.mov(m[0], m[1])
+                done = true
+            }
+        }
+        if not done {
+            let from = left[0][0]
+            a.mov(IP1, from)
+            var turned = []
+            for m in left { if m[1] == from { turned = turned + [[m[0], IP1]] } else { turned = turned + [m] } }
+            left = turned
+        }
+        moves = left
+    }
+    i = 0
+    while i < count {
+        let o = args[i]
+        var kept = false
+        if o[0] == "v" { kept = locs[o[1]][0] == "r" }
+        if not kept { load_operand(to[i], o) }
+        i = i + 1
+    }
+}
+
+// A direct or indirect call: arguments 0-5 in x0..x5, the rest in the outgoing area at the bottom of the frame; the result is in x0.
+fn gen_call(ins) {
+    let args = ins[3]
+    let n = len(args)
+    var k = 6
+    while k < n {
+        let r = src(args[k], T0)
+        mem(1, r, a.SP, 8 * (k - 6))
+        k = k + 1
+    }
+    var in_regs = n
+    if n > 6 { in_regs = 6 }
+    if ins[0] == "icall" { load_arguments(args[:in_regs] + [ins[2]], in_regs + 1, ARG_REGS[:in_regs] + [T4]) } else { load_arguments(args, in_regs, ARG_REGS) }
+    if ins[0] == "icall" { a.blr(T4) } else { a.bl(fn_labels["f_" + ins[2]]) }
+}
+
+// a small call in line (the result lands in dst)
+fn gen_inline_call(ins) {
+    let name = ins[2]
+    let done = a.new_label()
+    if name == "rt_mulh" {
+        let x = src(ins[3][0], T1)
+        a.umulh(T0, x, src(ins[3][1], T2))
+    } else if name == "rt_share" {
+        // an int, null, bool or small constant is its own result; a list (2, 18) or map (3) gets the shared flag (copy on write)
+        load_operand(T0, ins[3][0])
+        a.tbnz(T0, 0, done)
+        a.lsr_imm(T1, T0, 12)
+        a.cbz(T1, done)
+        a.ldr(T1, T0, 0)
+        a.and_imm(T2, T1, 14)                             // 2, 3 and 18 have these bits in common, and no other tag has them
+        a.cmp_imm(T2, 2)
+        a.b_cond(a.CC_NE, done)
+        a.orr_imm(T1, T1, 256)
+        a.strx(T1, T0, 0)
+        a.bind(done)
+    } else if name == "rt_floats_at" {
+        let none = a.new_label()
+        let r = check_object(ins[3][0], 255, 18, none)
+        small_place = false
+        check_place(ins[3][1], r, none)
+        a.ldr(T0, r, 24)
+        joined(T0)
+        a.add_shifted(T0, T0, T1, 3)
+        a.b(done)
+        a.bind(none)
+        a.mov_imm64(T0, 0)
+        a.bind(done)
+    } else {
+        // rt_form: the tag byte of an object, 0 for a non-object; rt_is_obj: 1 / 0
+        let r = src(ins[3][0], T1)
+        a.mov_imm64(T0, 0)
+        a.tbnz(r, 0, done)
+        a.lsr_imm(T2, r, 12)
+        a.cbz(T2, done)
+        if name == "rt_form" { a.ldrb(T0, plain(r), 0) } else { a.mov_imm64(T0, 1) }
+        a.bind(done)
+    }
+    if ins[1] != null { finish(ins[1], T0) }
+}
+
+// rt_add / rt_sub / rt_mul / rt_mod: two tagged small ints are computed in line (anything else, an overflow, a zero or negative divisor: the call)
+fn gen_fast_arith(ins) {
+    let name = ins[2]
+    let x = ins[3][0]
+    let y = ins[3][1]
+    let done = a.new_label()
+    let d = dest_apart(ins[1], [x, y])
+    let slow = slow_call(ins, ["r", d], done, null)
+    let sum = name != "rt_mul" and name != "rt_mod"
+    let small = y[0] == "i" and y[1] % 2 != 0
+    let known = if ins[4] == 1 or ins[4] == 2 or ins[4] == 3 { ins[4] } else { 0 }           // operands that are small ints for sure (opt.yus small_ints)
+    let rx = src(x, T0)
+    if small {
+        if known % 2 == 0 { slow_bit(rx, 0, false, slow) }
+        if sum {
+            // x + (y - 1) = 2(x + y) + 1,  x - (y - 1) = 2(x - y) + 1
+            var k = y[1] - 1
+            if name == "rt_sub" { k = 0 - k }
+            if k >= 0 and k <= 4095 { a.adds_imm(d, plain(rx), k) } else if k < 0 and k >= -4095 { a.subs_imm(d, plain(rx), 0 - k) } else {
+                a.mov_imm64(T1, y[1] - 1)
+                if name == "rt_sub" { a.subs(d, rx, T1) } else { a.adds(d, rx, T1) }
+            }
+            slow_cc(a.CC_VS, slow)
+            a.bind(done)
+            finish(ins[1], d)
+            return null
+        }
+        let by = int((y[1] - 1) / 2)
+        if name == "rt_mod" and y[1] > 2 and y[1] < 2147483648 {
+            var s = 0
+            while 2 ** s < by { s = s + 1 }
+            if 2 ** s == by {
+                // the low bits, for a negative number too
+                a.and_imm(d, rx, 2 * by - 1)
+            } else {
+                // the quotient is a multiplication by ceil(2 ** (62 + s) / by), exact for every 0 <= x < 2 ** 62 (Granlund and Montgomery)
+                slow_bit(rx, 63, true, slow)
+                let top = 2 ** (62 + s)
+                let magic = num.exact_quot(top + by - 1 - (top + by - 1) % by, by)
+                a.lsr_imm(T0, rx, 1)
+                a.mov_imm64(T1, magic)
+                a.umulh(T1, T0, T1)
+                if s > 2 { a.lsr_imm(T1, T1, s - 2) }
+                a.mov_imm64(T2, by)
+                a.msub(T0, T1, T2, T0)
+                a.add_shifted(d, T0, T0, 0)
+                a.orr_imm(d, d, 1)
+            }
+            a.bind(done)
+            finish(ins[1], d)
+            return null
+        }
+        a.mov_imm64(T1, y[1])
+    } else {
+        let ry = src(y, T1)
+        if known == 1 { slow_bit(ry, 0, false, slow) } else if known == 2 { slow_bit(rx, 0, false, slow) } else if known == 0 {
+            a.and_(T2, rx, ry)
+            slow_bit(T2, 0, false, slow)
+        }
+        if sum {
+            a.sub_imm(T1, plain1(ry), 1)
+            if name == "rt_sub" { a.subs(d, rx, T1) } else { a.adds(d, rx, T1) }
+            slow_cc(a.CC_VS, slow)
+            a.bind(done)
+            finish(ins[1], d)
+            return null
+        }
+        if ry != T1 { a.mov(T1, ry) }
+    }
+    if name == "rt_mul" {
+        // (x - 1) * (y >> 1) = 2xy, plus the tag; the product overflows when the high half is not the sign extension of the low half
+        a.sub_imm(T0, plain(rx), 1)
+        a.asr_imm(T1, T1, 1)
+        a.mul(T2, T0, T1)
+        a.smulh(T3, T0, T1)
+        a.cmp_asr63(T3, T2)
+        slow_cc(a.CC_NE, slow)
+        a.orr_imm(d, T2, 1)
+    } else {
+        // x % y for x >= 0 and y > 0 (the divisor's sign and zero are the call's business)
+        slow_bit(rx, 63, true, slow)
+        a.cmp_imm(T1, 1)
+        slow_cc(a.CC_LE, slow)
+        a.asr_imm(T0, rx, 1)
+        a.asr_imm(T1, T1, 1)
+        a.udiv(T2, T0, T1)
+        a.msub(T0, T2, T1, T0)
+        a.lsl_imm(T0, T0, 1)
+        a.orr_imm(d, T0, 1)
+    }
+    a.bind(done)
+    finish(ins[1], d)
+}
+
+fn plain1(reg) {
+    if reg != a.XZR { return reg }
+    a.mov_imm64(T1, 0)
+    return T1
+}
+
+fn slow_cc(cc, label) { jcc(cc, label) }
+
+// the register of an object of the wanted kind (T0 when it lives in none), or the slow path.  `bits`, `want`: (header & bits) == want; T2 is used
+fn check_object(o, bits, want, slow) {
+    let r = src(o, T0)
+    slow_bit(r, 0, true, slow)
+    slow_small(r, slow)
+    if bits == 255 { a.ldrb(T2, plain(r), 0) } else {
+        a.ldr(T2, plain(r), 0)
+        if a.is_logical_imm(bits) { a.and_imm(T2, T2, bits) } else {
+            a.mov_imm64(T3, bits)
+            a.and_(T2, T2, T3)
+        }
+    }
+    a.cmp_imm(T2, want)
+    slow_cc(a.CC_NE, slow)
+    return plain(r)
+}
+
+// T1 = the place that the tagged int k names, below the length at [r + 8] (a negative place and one outside: the slow path)
+fn check_place(k, r, slow) {
+    if k[0] == "i" and k[1] % 2 == 1 and k[1] > 0 { a.mov_imm64(T1, int(k[1] / 2)) } else {
+        let rk = src(k, T1)
+        if not small_place { slow_bit(rk, 0, false, slow) }
+        a.asr_imm(T1, rk, 1)
+    }
+    a.ldr(T2, r, 8)
+    a.cmp(T1, T2)
+    slow_cc(a.CC_HS, slow)
+}
+
+// `to` = the small int o as a double that is exactly it, or the slow path (T0 = its plain number, T2 is used)
+fn exact_d(to, o, slow) {
+    if o[0] == "i" and o[1] % 2 == 1 and o[1] > 0 and o[1] < 9007199254740992 { a.mov_imm64(T0, int(o[1] / 2)) } else {
+        let r = src(o, T0)
+        slow_bit(r, 0, false, slow)
+        a.asr_imm(T0, r, 1)
+        a.asr_imm(T2, T0, 53)
+        a.add_imm(T2, T2, 1)
+        a.cmp_imm(T2, 1)
+        slow_cc(a.CC_HI, slow)
+    }
+    a.scvtf(to, T0)
+}
+
+fn gen_fast_call(ins) {
+    let name = ins[2]
+    let args = ins[3]
+    let dst = ins[1]
+    let done = a.new_label()
+    small_place = ins[4] == 2 or ins[4] == 3
+    if name == "rt_float_bits" or name == "rt_float_side" {
+        // the raw bits of a small int or of a float
+        var to = 0
+        if dst != null { to = dest_d(dst) }
+        let slow = slow_call(ins, ["x", to], done, null)
+        let boxed = a.new_label()
+        let r = src(args[0], T0)
+        a.tbz(r, 0, boxed)
+        a.asr_imm(T1, r, 1)
+        a.scvtf(to, T1)
+        a.b(done)
+        a.bind(boxed)
+        a.ldr_d(to, check_object(args[0], 255, 7, slow), 8)
+        a.bind(done)
+        if dst != null { finish_d(dst, to) }
+        return null
+    }
+    if name == "rt_split_div" {
+        // two small ints that are doubles, no zero below
+        var to = 0
+        if dst != null { to = dest_d(dst) }
+        let slow = slow_call(ins, ["x", to], done, null)
+        exact_d(0, args[0], slow)
+        exact_d(1, args[2], slow)
+        a.fcmp_zero(1)
+        slow_cc(a.CC_EQ, slow)
+        a.fdiv(to, 0, 1)
+        a.bind(done)
+        if dst != null { finish_d(dst, to) }
+        return null
+    }
+    if name == "rt_sqrt_word" {
+        // the call says what is wrong with a number below zero
+        var to = 0
+        if dst != null { to = dest_d(dst) }
+        let slow = slow_call(ins, ["x", to], done, null)
+        let from = src_d(args[0], 0)
+        a.fmov_xd(T0, from)
+        slow_bit(T0, 63, true, slow)
+        a.fsqrt(to, from)
+        a.bind(done)
+        if dst != null { finish_d(dst, to) }
+        return null
+    }
+    if name == "rt_float_div" {
+        // anything but a zero divides
+        var to = 0
+        if dst != null { to = dest_d(dst) }
+        let slow = slow_call(ins, ["x", to], done, null)
+        let right = src_d(args[1], 1)
+        a.fcmp_zero(right)
+        slow_cc(a.CC_EQ, slow)
+        a.fdiv(to, src_d(args[0], 0), right)
+        a.bind(done)
+        if dst != null { finish_d(dst, to) }
+        return null
+    }
+    if name == "rt_index_float" and dst != null {
+        if locs[dst][0] == "x" {
+            let to = locs[dst][1]
+            let slow = slow_call(ins, ["x", to], done, null)
+            let r = check_object(args[0], 255, 18, slow)
+            check_place(args[1], r, slow)
+            a.ldr(T0, r, 24)
+            joined(T0)
+            a.ldr_d_index(to, T0, T1)
+            a.bind(done)
+            return null
+        }
+    }
+    let d = dest_apart(dst, args)
+    let slow = slow_call(ins, ["r", d], done, null)
+    if name == "rt_index_bool" {
+        // a list with a bit for each item, for sure (ir3.yus "LISTS OF TRUE AND FALSE")
+        let r = plain(src(args[0], T0))
+        check_place(args[1], r, slow)
+        a.ldr(T0, r, 24)
+        joined(T0)
+        a.lsr_imm(T2, T1, 6)
+        a.ldr_index(T0, T0, T2)
+        a.lsr(T0, T0, T1)
+        a.and_imm(T0, T0, 1)
+        // FALSE is 2, TRUE is 4
+        a.lsl_imm(T0, T0, 1)
+        a.add_imm(d, T0, 2)
+    } else if name == "rt_index_set_bool" {
+        let r = plain(src(args[0], T0))
+        check_place(args[1], r, slow)
+        a.ldr(T2, r, 24)
+        joined(T2)
+        a.lsr_imm(T3, T1, 6)
+        a.add_shifted(T2, T2, T3, 3)
+        a.ldr(T0, T2, 0)
+        // the bit goes away; its new value, 1 for TRUE (4) and 0 for FALSE (2), takes the place
+        a.mov_imm64(T3, 1)
+        a.lsl(T3, T3, T1)
+        a.orr(T0, T0, T3)
+        a.eor(T0, T0, T3)
+        a.lsr_imm(T3, plain1_of(args[2]), 2)
+        a.lsl(T3, T3, T1)
+        a.orr(T0, T0, T3)
+        a.strx(T0, T2, 0)
+        if dst != null { a.mov_imm64(d, 0) }
+    } else if name == "rt_index" or name == "rt_m_get" or name == "rt_index_float" {
+        var kind = 2
+        if name == "rt_m_get" { kind = 4 } else if name == "rt_index_float" { kind = 18 }
+        let r = check_object(args[0], 255, kind, slow)
+        check_place(args[1], r, slow)
+        a.ldr(T0, r, 24)
+        if name == "rt_index_float" { joined(T0) }
+        a.ldr_index(d, T0, T1)
+        // a list_builder gives its item away: an object is marked shared by the call
+        if name == "rt_m_get" { slow_bit(d, 0, false, slow) }
+    } else if name == "rt_index_set" {
+        let r = check_object(args[0], 1279, 2, slow)      // a list and no tuple
+        check_place(args[1], r, slow)
+        a.ldr(T0, r, 24)
+        a.str_index(src(args[2], T2), T0, T1)
+        if dst != null { a.mov_imm64(d, 0) }
+    } else if name == "rt_index_set_float" {
+        let r = check_object(args[0], 255, 18, slow)
+        check_place(args[1], r, slow)
+        a.ldr(T2, r, 24)
+        joined(T2)
+        let x = src_d(args[2], 0)
+        a.fcmp(x, x)
+        slow_cc(a.CC_VS, slow)
+        a.str_d_index(x, T2, T1)
+        if dst != null { a.mov_imm64(d, 0) }
+    } else if name == "rt_push_float" or name == "rt_m_push" or name == "rt_list_add" or name == "rt_push_own" {
+        var r = 0
+        if name == "rt_push_float" { r = check_object(args[0], 511, 18, slow) } else if name == "rt_m_push" { r = check_object(args[0], 255, 4, slow) } else if name == "rt_list_add" { r = check_object(args[0], 255, 2, slow) } else { r = check_object(args[0], 1535, 2, slow) }
+        a.ldp(T1, T2, r, 8)
+        a.cmp(T1, T2)
+        slow_cc(a.CC_HS, slow)
+        if name == "rt_push_float" {
+            // (a constant is loaded through T0, where the object may be)
+            if args[1][0] == "i" and r == T0 {
+                a.mov(T3, r)
+                r = T3
+            }
+            let x = src_d(args[1], 0)
+            a.fcmp(x, x)
+            slow_cc(a.CC_VS, slow)
+            a.ldr(T2, r, 24)
+            joined(T2)
+            a.str_d_index(x, T2, T1)
+        } else {
+            a.ldr(T2, r, 24)
+            a.str_index(src(args[1], T3), T2, T1)
+        }
+        a.add_imm(T1, T1, 1)
+        a.strx(T1, r, 8)
+        if dst != null { if name == "rt_push_own" or name == "rt_push_float" { if d != r { a.mov(d, r) } } else { a.mov_imm64(d, 0) } }
+    } else if name == "rt_tag" {
+        // the tag byte of an object, 0 for anything else; a list of unboxed floats: the call opens it
+        let r = src(args[0], T1)
+        a.mov_imm64(d, 0)
+        a.tbnz(r, 0, done)
+        a.lsr_imm(T2, r, 12)
+        a.cbz(T2, done)
+        a.ldrb(d, plain1(r), 0)
+        a.cmp_imm(d, 18)
+        slow_cc(a.CC_EQ, slow)
+    } else if name == "rt_field_get" or name == "rt_field_at" or name == "rt_field_spot" or name == "rt_field_set" or name == "rt_method_find" or name == "rt_object_of" {
+        // an object of the class that this place saw last (core.yus): [class descriptor][where the member is][the contract of the field]
+        var cell = 3
+        if name == "rt_field_set" { cell = 5 }
+        let at = GLOBALS_AT + 8 * args[cell][1]
+        let r = check_object(args[0], 255, 13, slow)
+        bss_load(T1, at)
+        a.ldr(T2, r, 8)
+        a.cmp(T1, T2)
+        slow_cc(a.CC_NE, slow)
+        if name == "rt_object_of" { if d != r { a.mov(d, r) } } else if name == "rt_method_find" {
+            bss_store(r, GLOBALS_AT + 8 * args[4][1])
+            bss_load(d, at + 8)
+        } else {
+            if name == "rt_field_set" {
+                bss_load(T1, at + 16)
+                a.cmp_imm(T1, 0)
+                slow_cc(a.CC_NE, slow)
+            }
+            bss_load(T1, at + 8)
+            if name == "rt_field_at" or name == "rt_field_spot" { a.add(d, r, T1) } else if name == "rt_field_get" { a.ldr_sum(d, r, T1) } else {
+                a.str_sum(src(args[2], T2), r, T1)
+                if dst != null { a.mov_imm64(d, 0) }
+            }
+        }
+    } else if name == "rt_clos_entry_n" {
+        // the entry of a function value for this number of arguments: between the two numbers in it
+        let r = check_object(args[0], 255, 9, slow)
+        a.ldp(T1, T2, r, 8)
+        a.mov_imm64(T3, args[1][1])
+        a.cmp(T3, T1)
+        slow_cc(a.CC_HI, slow)
+        a.subs(T3, T3, T2)
+        slow_cc(a.CC_LO, slow)
+        a.add_shifted(T3, r, T3, 3)
+        a.ldr(d, T3, 32)
+    } else if name == "rt_clos_check" or name == "rt_changes" {
+        // a function is called; an object of a class is no list or map that a method of the same name would change
+        if name == "rt_clos_check" { check_object(args[0], 255, 9, slow) } else { check_object(args[0], 255, 13, slow) }
+        if dst != null { a.mov_imm64(d, 0) }
+    } else if name == "rt_check" {
+        // the contract of a parameter, a result, a variable or a field
+        let kind = places.contract_kind(args)
+        let r = plain(src(args[0], T0))
+        if dst != null { a.mov(d, r) }
+        if kind[0] { a.cbz(r, done) }
+        if kind[1] == 1 { slow_bit(r, 0, false, slow) } else if kind[1] == 3 {
+            a.sub_imm(T1, r, 2)
+            a.tst_imm(T1, -3)
+            slow_cc(a.CC_NE, slow)
+        } else {
+            var header = kind[1]
+            if header > 100 { header = 100 }
+            slow_bit(r, 0, true, slow)
+            slow_small(r, slow)
+            a.ldr(T2, r, 0)
+            a.mov_imm64(T3, places.HEADERS[header][0])
+            a.and_(T2, T2, T3)
+            a.cmp_imm(T2, places.HEADERS[header][1])
+            slow_cc(a.CC_NE, slow)
+            if kind[1] >= 100 {
+                // an object of this very class: the first number of the lineage in its descriptor; one of a class below it: the call
+                a.ldr(T2, r, 8)
+                for k in range(3) { a.ldr(T2, T2, 24) }
+                a.ldr(T2, T2, 0)
+                a.mov_imm64(T3, 2 * (kind[1] - 100) + 1)
+                a.cmp(T2, T3)
+                slow_cc(a.CC_NE, slow)
+            }
+        }
+    } else if name == "rt_unshare" {
+        // anything that is not marked shared is its own copy
+        load_operand(d, args[0])
+        a.tbnz(d, 0, done)
+        a.lsr_imm(T2, d, 12)
+        a.cbz(T2, done)
+        a.ldr(T2, d, 0)
+        slow_bit(T2, 8, true, slow)
+    } else {
+        // rt_truthy: the raw 1 / 0 of true and false (4 and 2)
+        let r = src(args[0], T0)
+        a.sub_imm(T1, plain(r), 2)
+        a.tst_imm(T1, -3)
+        slow_cc(a.CC_NE, slow)
+        a.lsr_imm(d, T1, 1)
+    }
+    a.bind(done)
+    if dst != null { finish(dst, d) }
+}
+
+// `if a < b` over dynamic values: two small ints are compared and branched on in line; the call is the fallback
+fn gen_fast_branch(call, t, next) {
+    let op = places.FAST_COMPARE[call[2]]
+    let yes = block_labels[t[4]]
+    let no = block_labels[t[5]]
+    let x = call[3][0]
+    let y = call[3][1]
+    let text = places.text_test(call, string_texts)
+    if text != null {
+        // a text that is written in the program: its length and, up to eight bytes, the bytes themselves are compared here
+        var same = yes
+        var differs = no
+        if op == "!=" {
+            same = no
+            differs = yes
+        }
+        let slow = slow_call(call, null, null, [yes, no])
+        let bytes = text[1]
+        let r = plain(src(text[0], T0))
+        slow_bit(r, 0, true, differs)
+        a.lsr_imm(T2, r, 12)
+        a.cmp_imm(T2, 0)
+        jcc(a.CC_EQ, differs)
+        a.ldr(T1, r, 0)
+        a.mov_imm64(T2, 8447)
+        a.and_(T2, T1, T2)
+        a.cmp_imm(T2, 1)
+        slow_cc(a.CC_NE, slow)
+        a.lsr_imm(T1, T1, 16)
+        a.mov_imm64(T2, len(bytes))
+        a.cmp(T1, T2)
+        jcc(a.CC_NE, differs)
+        if len(bytes) > 8 {
+            a.b(slow)
+            return null
+        }
+        if len(bytes) == 0 {
+            a.b(same)
+            return null
+        }
+        a.ldr(T1, r, 8)
+        if len(bytes) < 8 { a.lsl_imm(T1, T1, 64 - 8 * len(bytes)) }
+        a.mov_imm64(T2, places.text_word(bytes))
+        a.cmp(T1, T2)
+        if t[4] == next { jcc(cc_code(invert(op)), no) } else {
+            jcc(cc_code(op), yes)
+            if t[5] != next { a.b(no) }
+        }
+        return null
+    }
+    // `x == null` / `x != null` (an operand that is the constant 0): nothing but null equals null, one compare decides
+    let null_side = (op == "==" or op == "!=") and (y[0] == "i" and y[1] == 0 or x[0] == "i" and x[1] == 0)
+    var rx = src(x, T0)
+    if not null_side {
+        let slow = slow_call(call, null, null, [yes, no])
+        if y[0] == "i" and y[1] % 2 != 0 { slow_bit(rx, 0, false, slow) } else {
+            a.and_(T2, rx, src(y, T1))
+            slow_bit(T2, 0, false, slow)
+        }
+    }
+    if y[0] == "i" and y[1] >= 0 and y[1] <= 4095 { a.cmp_imm(plain(rx), y[1]) } else if y[0] == "i" and y[1] < 0 and y[1] >= -4095 { a.cmn_imm(plain(rx), 0 - y[1]) } else { a.cmp(rx, src(y, T1)) }
+    if t[4] == next { jcc(cc_code(invert(op)), no) } else {
+        jcc(cc_code(op), yes)
+        if t[5] != next { a.b(no) }
+    }
+}
+
+// ---- system calls: Linux x86-64 numbers of the runtime -> AArch64.  Same arguments, other number:
+let DIRECT = {0: 63, 1: 64, 3: 57, 9: 222, 10: 226, 11: 215, 13: 134, 14: 135, 16: 29, 17: 67, 35: 101, 38: 103, 39: 172, 41: 198, 42: 203, 43: 202, 44: 206, 45: 207, 48: 210, 49: 200, 50: 201, 51: 204, 52: 205, 54: 208, 55: 209, 59: 221, 60: 93, 61: 260, 62: 129, 121: 155, 72: 25, 79: 17, 80: 49, 97: 163, 160: 164, 110: 173, 112: 157, 157: 167, 217: 61, 228: 113, 231: 94, 288: 242, 289: 74, 293: 59, 318: 278, 319: 279}
+
+// the arguments are in x0.. already (x86 order); the result is left in x0
+fn emit_syscall(n) {
+    if os == "macos" {
+        darwin.emit_call(n)
+    } else if collections.contains(DIRECT, n) {
+        syscall(DIRECT[n])
+    } else if n == 2 {
+        a.bl(l_open)
+    } else if n == 4 {
+        a.mov(3, a.XZR)
+        a.bl(l_stat)
+    } else if n == 6 {
+        a.mov_imm64(3, 256)
+        a.bl(l_stat)
+    } else if n == 7 {
+        a.bl(l_poll)
+    } else if n == 33 {
+        a.bl(l_dup2)
+    } else if n == 57 {
+        // fork = clone(SIGCHLD, 0, 0, 0, 0)
+        a.mov_imm64(0, 17)
+        a.mov(1, a.XZR)
+        a.mov(2, a.XZR)
+        a.mov(3, a.XZR)
+        a.mov(4, a.XZR)
+        syscall(220)
+    } else if n == 82 {
+        // rename(old, new) = renameat2(AT_FDCWD, old, AT_FDCWD, new, 0)
+        a.mov(3, 1)
+        a.mov(1, 0)
+        a.movn(0, AT_FDCWD_NOT, 0)
+        a.movn(2, AT_FDCWD_NOT, 0)
+        a.mov(4, a.XZR)
+        syscall(276)
+    } else if n == 83 {
+        a.mov(2, 1)
+        a.mov(1, 0)
+        a.movn(0, AT_FDCWD_NOT, 0)
+        syscall(34)
+    } else if n == 84 {
+        a.mov(1, 0)
+        a.movn(0, AT_FDCWD_NOT, 0)
+        a.mov_imm64(2, 512)
+        syscall(35)
+    } else if n == 87 {
+        a.mov(1, 0)
+        a.movn(0, AT_FDCWD_NOT, 0)
+        a.mov(2, a.XZR)
+        syscall(35)
+    } else if n == 89 {
+        a.mov(3, 2)
+        a.mov(2, 1)
+        a.mov(1, 0)
+        a.movn(0, AT_FDCWD_NOT, 0)
+        syscall(78)
+    } else if n == 90 {
+        a.mov(2, 1)
+        a.mov(1, 0)
+        a.movn(0, AT_FDCWD_NOT, 0)
+        syscall(53)
+    } else {
+        throw "native: unsupported: aarch64 target: system call number " + str(n) + " (x86-64 numbering) has no translation"
+    }
+}
+
+fn gen_sys(ins) {
+    let args = ins[3]
+    let dst = ins[1]
+    if args[0][0] == "i" {
+        load_arguments(args[1:], len(args) - 1, ARG_REGS)
+        emit_syscall(args[0][1])
+    } else {
+        // a number that is not a constant (the runtime's std.files stat / lstat chooser): only those two exist
+        let not_stat = a.new_label()
+        let not_lstat = a.new_label()
+        let done = a.new_label()
+        load_arguments(args[1:] + [args[0]], len(args), ARG_REGS[:len(args) - 1] + [T0])
+        a.cmp_imm(T0, 4)
+        a.b_cond(a.CC_NE, not_stat)
+        emit_syscall(4)
+        a.b(done)
+        a.bind(not_stat)
+        a.cmp_imm(T0, 6)
+        a.b_cond(a.CC_NE, not_lstat)
+        emit_syscall(6)
+        a.b(done)
+        a.bind(not_lstat)
+        a.movn(0, 37, 0)
+        a.bind(done)
+    }
+    if dst != null { finish(dst, 0) }
+}
+
+// One block of SHA-256 with the instructions of the processor.  x9: the state, eight words of 64 bits (the values in the low halves); x10: the 16 words of the block, the same way; x11: the
+// 64 constants, 32 bits each.  v0 holds a b c d, v1 e f g h, v2..v5 the last 16 words of the schedule.
+fn gen_sha_block() {
+    var k = 0
+    while k < 6 {
+        var from = T1
+        var at = 32 * (k - 2)
+        if k < 2 {
+            from = T0
+            at = 32 * k
+        }
+        a.ldr_q(6, from, at)
+        a.ldr_q(7, from, at + 16)
+        a.uzp1_4s(k, 6, 7)
+        k = k + 1
+    }
+    a.mov_q(16, 0)
+    a.mov_q(17, 1)
+    var i = 0
+    while i < 16 {
+        let w = 2 + i % 4
+        a.ldr_q(6, T2, 16 * i)
+        a.add_4s(6, 6, w)
+        a.mov_q(7, 0)
+        a.sha256h(0, 1, 6)
+        a.sha256h2(1, 7, 6)
+        if i < 12 {
+            a.sha256su0(w, 2 + (i + 1) % 4)
+            a.sha256su1(w, 2 + (i + 2) % 4, 2 + (i + 3) % 4)
+        }
+        i = i + 1
+    }
+    a.add_4s(0, 0, 16)
+    a.add_4s(1, 1, 17)
+    a.widen_low(2, 0)
+    a.widen_high(3, 0)
+    a.widen_low(4, 1)
+    a.widen_high(5, 1)
+    k = 0
+    while k < 4 {
+        a.str_q(2 + k, T0, 16 * k)
+        k = k + 1
+    }
+}
+
+// Pseudo system calls of the v3 memory manager (rt/mem.yus): `sys(-N, ...)` with a negative constant number is not a kernel call.
+//   sys(-1, 0) heap limit   sys(-1, 1) address of the first global slot   sys(-1, 2) number of global slots   sys(-1, 3) initial sp
+//   sys(-2) current sp   sys(-3, buf) store x19 x20 x21 x22 x23 at buf, buf+8 ...   sys(-4, p, n) store n zero quadwords at p
+//   sys(-5, save_at, new_sp, arg) switch stacks (green threads)   sys(-6, limit) set / sys(-7) get the recursion limit
+fn gen_pseudo_sys(ins) {
+    let args = ins[3]
+    let dst = ins[1]
+    let number = args[0][1]
+    if number == -1 {
+        let which = args[1][1]
+        if which == 0 {
+            a.mov_imm64(T0, heap_limit)
+        } else if which == 1 {
+            add_const_reg(T0, BSS, GLOBALS_AT)
+        } else if which == 2 {
+            if storing { counts.push(a.places_now()[0]) }
+            a.mov_imm64(T0, global_count)
+        } else {
+            bss_load(T0, GLOBALS_AT + 8)
+        }
+    } else if number == -2 {
+        a.add_imm(T0, a.SP, 0)
+    } else if number == -3 {
+        load_operand(T1, args[1])
+        a.stp(19, 20, T1, 0)
+        a.stp(21, 22, T1, 16)
+        a.strx(23, T1, 32)
+        a.mov_imm64(T0, 0)
+    } else if number == -4 {
+        let loop = a.new_label()
+        let done = a.new_label()
+        load_operand(T1, args[1])
+        load_operand(T2, args[2])
+        a.bind(loop)
+        a.cbz(T2, done)
+        a.str_post(a.XZR, T1, 8)
+        a.sub_imm(T2, T2, 1)
+        a.b(loop)
+        a.bind(done)
+        a.mov_imm64(T0, 0)
+    } else if number == -5 {
+        // sys(-5, save_at, new_sp, arg): switch stacks (green threads, rt/coro.yus).  A suspended stack ends with 8 words: x19..x23, x29, the resume address and
+        // one free word: the size and the place of the resume address (word 6) are those of the x86-64 code generator, so rt_coro_start prepares a new stack
+        // the same way for both (word 6 = the entry, x0 = arg is its first argument, the closure).  x28 is the same on every stack.  The result is 0.
+        let resume = a.new_label()
+        load_operand(T1, args[1])
+        load_operand(T2, args[2])
+        load_operand(0, args[3])
+        a.lea_label(T3, resume)
+        a.sub_imm(a.SP, a.SP, 64)
+        a.stp(19, 20, a.SP, 0)
+        a.stp(21, 22, a.SP, 16)
+        a.stp(23, 29, a.SP, 32)
+        a.strx(T3, a.SP, 48)
+        a.add_imm(T3, a.SP, 0)
+        a.strx(T3, T1, 0)
+        a.add_imm(a.SP, T2, 0)
+        a.ldp(19, 20, a.SP, 0)
+        a.ldp(21, 22, a.SP, 16)
+        a.ldp(23, 29, a.SP, 32)
+        a.ldr(T3, a.SP, 48)
+        a.ldr(30, a.SP, 56)          // a new stack: rt_coro_exit, where the function of the thread returns to; elsewhere the free word
+        a.add_imm(a.SP, a.SP, 64)
+        a.br(T3)
+        a.bind(resume)
+        a.mov_imm64(T0, 0)
+    } else if number == -6 {
+        load_operand(T0, args[1])
+        bss_store(T0, STACK_LIMIT_AT)
+        a.mov_imm64(T0, 0)
+    } else if number == -7 {
+        bss_load(T0, STACK_LIMIT_AT)
+    } else if number == -12 {
+        // sys(-12, n, a, b, c): the Linux system call n (x86-64 number), or -38 on another system; macOS counts its processors in place of sched_getaffinity
+        if os == "macos" and args[1][1] != 204 { a.mov_imm64(T0, -38) } else {
+            let own = {204: 123, 436: 436}
+            load_operand(T0, args[2])
+            load_operand(T1, args[3])
+            load_operand(T2, args[4])
+            a.mov(0, T0)
+            a.mov(1, T1)
+            a.mov(2, T2)
+            if os == "macos" { darwin.emit_call(204) } else { syscall(own[args[1][1]]) }
+            a.mov(T0, 0)
+        }
+    } else if number == -13 {
+        // fork works on Linux and macOS
+        a.mov_imm64(T0, 1)
+    } else if number == -14 {
+        load_arguments(args[1:], 3, [T0, T1, T2])
+        gen_sha_block()
+        a.mov_imm64(T0, 0)
+    } else if number == -15 {
+        // does the processor have the instructions for SHA-256?  Every Mac with this processor has them; Linux says so in the auxiliary vector (type 16, AT_HWCAP, bit 6) behind the
+        // arguments and the environment on the first stack
+        if os == "macos" { a.mov_imm64(T0, 1) } else {
+            let words = a.new_label()
+            let pairs = a.new_label()
+            let done = a.new_label()
+            bss_load(T1, GLOBALS_AT + 8)
+            a.ldr_post(T0, T1, 8)
+            a.add_shifted(T1, T1, T0, 3)
+            a.add_imm(T1, T1, 8)
+            a.bind(words)
+            a.ldr_post(T0, T1, 8)
+            a.cbnz(T0, words)
+            a.bind(pairs)
+            a.ldp_post(T0, T2, T1, 16)
+            a.cbz(T0, done)
+            a.cmp_imm(T0, 16)
+            a.b_cond(a.CC_NE, pairs)
+            a.lsr_imm(T0, T2, 6)
+            a.and_imm(T0, T0, 1)
+            a.bind(done)
+        }
+    } else if number == -16 {
+        // sys(-16, function, 8 words, 8 doubles, 16 words of the stack, 2 words for the results): a C function by the rules of ARM64 (rt/clib.yus)
+        load_arguments(args[1:], 5, [T0, T1, T2, T3, T4])
+        a.stp_pre(30, T4, a.SP, -16)
+        a.sub_imm(a.SP, a.SP, 128)
+        for k in range(8) {
+            a.ldp(IP0, IP1, T3, k * 16)
+            a.stp(IP0, IP1, a.SP, k * 16)
+        }
+        for k in range(8) { a.ldr_d(k, T2, k * 8) }
+        a.mov(IP0, T0)
+        for k in range(8) { a.ldr(k, T1, k * 8) }
+        a.blr(IP0)
+        a.add_imm(a.SP, a.SP, 128)
+        a.ldp_post(30, T4, a.SP, 16)
+        a.strx(0, T4, 0)
+        a.str_d(0, T4, 8)
+        a.mov_imm64(T0, 0)
+    } else if number == -17 {
+        // sys(-17, k): the address of dlopen, dlsym, dlerror, filled in by the loader
+        if os == "macos" {
+            a.lea_data(T0, 1, darwin.import_place(["_dlopen", "_dlsym", "_dlerror"][args[1][1]]))
+            a.ldr(T0, T0, 0)
+        } else {
+            // (always as long, wherever the zeroed data ends: store.yus)
+            a.lea_data(T0, 1, dynamic_at + 8 * args[1][1])
+            a.ldr(T0, T0, 0)
+        }
+    } else if number == -18 {
+        // sys(-18): by which rules this program calls C libraries; with raw system calls there is no loader that would bring one
+        a.mov_imm64(T0, if os != "macos" { 8 } else if mac_access == "libsystem" { 9 } else { 0 })
+    } else if number == -19 {
+        // sys(-19): the handler of a crash inside a C function (macOS has another structure for it: none so far)
+        if os == "macos" { a.mov_imm64(T0, 0) } else { a.lea_label(T0, fn_labels["f_rt_c_crashed"]) }
+    } else if number == -20 or number == -21 {
+        // the bits of a double -> the bits of a float of 32 bits, and back
+        load_operand(T0, args[1])
+        a.fmov_dx(0, T0)
+        if number == -20 { a.fcvt_sd(0, 0) } else { a.fcvt_ds(0, 0) }
+        a.fmov_xd(T0, 0)
+        if number == -20 { a.and_imm(T0, T0, 4294967295) }
+    } else if number == -11 {
+        // lists of floats without boxes (their tag 18 is known here)
+        a.mov_imm64(T0, 1)
+    } else if number == -10 {
+        // large pages for a big block: madvise(MADV_HUGEPAGE), a hint (Linux only)
+        if os == "macos" { a.mov_imm64(T0, 0) } else {
+            load_operand(T1, args[1])
+            load_operand(T2, args[2])
+            a.mov(0, T1)
+            a.mov(1, T2)
+            a.mov_imm64(2, 14)
+            syscall(233)
+            a.mov(T0, 0)
+        }
+    } else if number == -8 or number == -9 {
+        // sys(-8) / sys(-9): the address of the tick handler / of its restorer (0 when the program has no rt_attn global; macOS has no restorer)
+        if attn_at < 0 or number == -9 and os == "macos" {
+            a.mov_imm64(T0, 0)
+        } else if number == -8 {
+            a.lea_label(T0, l_sig_tick)
+        } else {
+            a.lea_label(T0, l_sig_restore)
+        }
+    } else {
+        throw "native: internal error: unknown pseudo system call " + str(number)
+    }
+    if dst != null { finish(dst, T0) }
+}
+
+// address operand + displacement operand -> (register, constant offset); the register may be T0
+fn address(base_op, disp_op) {
+    let rb = plain(src(base_op, T0))
+    if disp_op[0] == "i" { return [rb, disp_op[1]] }
+    let rd = src(disp_op, T1)
+    a.add(T0, rb, rd)
+    return [T0, 0]
+}
+
+fn gen_instruction(ins) {
+    let op = ins[0]
+    let dst = ins[1]
+    if op == "mov" {
+        if ins[2][0] == "v" and locs[dst][0] == "x" { finish_d(dst, src_d(ins[2], dest_d(dst))) } else if ins[2][0] == "v" {
+            let r = src(ins[2], T0)
+            finish(dst, r)
+        } else {
+            let d = dest(dst)
+            load_operand(d, ins[2])
+            finish(dst, d)
+        }
+    } else if op == "cmp" {
+        gen_compare(ins[2], ins[3])
+        let d = dest(dst)
+        a.cset(d, cc_code(ins[4]))
+        finish(dst, d)
+    } else if op == "load" {
+        let slot = ins[2]
+        if slot[0] == "l" and collections.contains(slot_reg, slot[1]) {
+            let reg = slot_reg[slot[1]]
+            if reg >= 100 { finish_d(dst, reg - 100) } else { finish(dst, reg) }
+            return null
+        }
+        if locs[dst][0] == "x" and slot[0] == "l" {
+            fmem(0, locs[dst][1], a.SP, local_off(slot[1]))
+            return null
+        }
+        let d = dest(dst)
+        if slot[0] == "l" { mem(0, d, a.SP, local_off(slot[1])) } else { mem(0, d, BSS, GLOBALS_AT + 8 * slot[1]) }
+        finish(dst, d)
+    } else if op == "store" {
+        let slot = ins[2]
+        if slot[0] == "l" and collections.contains(slot_reg, slot[1]) {
+            let reg = slot_reg[slot[1]]
+            if reg < 100 { load_operand(reg, ins[3]) } else if ins[3][0] == "v" {
+                let x = src_d(ins[3], reg - 100)
+                if x != reg - 100 { a.fmov_dd(reg - 100, x) }
+            } else { const_d(reg - 100, ins[3]) }
+            return null
+        }
+        if ins[3][0] == "v" and slot[0] == "l" {
+            if locs[ins[3][1]][0] == "x" {
+                fmem(1, locs[ins[3][1]][1], a.SP, local_off(slot[1]))
+                return null
+            }
+        }
+        let r = src(ins[3], T0)
+        if slot[0] == "l" { mem(1, r, a.SP, local_off(slot[1])) } else { mem(1, r, BSS, GLOBALS_AT + 8 * slot[1]) }
+    } else if op == "call" and collections.contains(INLINE_CALLS, ins[2]) {
+        gen_inline_call(ins)
+    } else if op == "call" and collections.contains(FAST_ARITH, ins[2]) and len(ins[3]) == 2 and dst != null {
+        gen_fast_arith(ins)
+    } else if op == "call" and places.has_slow_path(ins) {
+        gen_fast_call(ins)
+    } else if places.is_cold(ins) {
+        let done = a.new_label()
+        a.b(slow_call(ins, ["r", 0], done, null))
+        a.bind(done)
+        if dst != null { finish(dst, 0) }
+    } else if op == "call" or op == "icall" {
+        gen_call(ins)
+        if dst != null { finish(dst, 0) }
+    } else if op == "faddr" {
+        let d = dest(dst)
+        a.lea_label(d, fn_labels["f_" + ins[2]])
+        finish(dst, d)
+    } else if op == "bin" {
+        gen_bin(ins[4], dst, ins[2], ins[3])
+    } else if op == "ldw" or op == "ldb" {
+        let at = address(ins[2], ins[3])
+        if op == "ldw" and locs[dst][0] == "x" {
+            fmem(0, locs[dst][1], at[0], at[1])
+            return null
+        }
+        let d = dest(dst)
+        if op == "ldw" { mem(0, d, at[0], at[1]) } else { mem(2, d, at[0], at[1]) }
+        finish(dst, d)
+    } else if op == "ldx" {
+        let base = src(ins[2], T0)
+        let at = src(ins[3], T1)
+        if locs[dst][0] == "x" { a.ldr_d_index(locs[dst][1], plain(base), at) } else {
+            let d = dest(dst)
+            a.ldr_index(d, plain(base), at)
+            finish(dst, d)
+        }
+    } else if op == "stx" {
+        let base = plain(src(ins[2], T0))
+        a.str_index(src(ins[4], T2), base, src(ins[3], T1))
+    } else if op == "stw" or op == "stb" {
+        let at = address(ins[2], ins[3])
+        let v = src(ins[4], T2)
+        if op == "stw" { mem(1, v, at[0], at[1]) } else { mem(3, v, at[0], at[1]) }
+    } else if op == "sys" and ins[3][0][0] == "i" and ins[3][0][1] < 0 {
+        gen_pseudo_sys(ins)
+    } else if op == "sys" {
+        gen_sys(ins)
+    } else if op == "memcpy" {
+        // memcpy(dst, src, nbytes): forward copy; 8 bytes at a time when that cannot differ from a byte-by-byte forward copy (dst - src >= 8 as an unsigned number)
+        let bytes = a.new_label()
+        let words = a.new_label()
+        let byte_loop = a.new_label()
+        let done = a.new_label()
+        load_operand(T0, ins[2])
+        load_operand(T1, ins[3])
+        load_operand(T2, ins[4])
+        a.sub(T3, T0, T1)
+        a.cmp_imm(T3, 8)
+        a.b_cond(a.CC_LO, bytes)
+        a.cmp_imm(T2, 8)
+        a.b_cond(a.CC_LO, bytes)
+        a.bind(words)
+        a.ldr_post(T3, T1, 8)
+        a.str_post(T3, T0, 8)
+        a.sub_imm(T2, T2, 8)
+        a.cmp_imm(T2, 8)
+        a.b_cond(a.CC_HS, words)
+        a.bind(bytes)
+        a.cbz(T2, done)
+        a.bind(byte_loop)
+        a.ldrb_post(T3, T1, 1)
+        a.strb_post(T3, T0, 1)
+        a.sub_imm(T2, T2, 1)
+        a.cbnz(T2, byte_loop)
+        a.bind(done)
+    } else if op == "unwind" {
+        // jump to the innermost exception handler record (see gen_try): restore sp, fp, x19-x23 and pop the handler
+        // the record pointer is word 0; word k is 8k bytes below it: from word 9 (T2 - 72) word k is at +8 * (9 - k)
+        load_operand(T2, ins[2])
+        a.sub_imm(T2, T2, 72)
+        a.ldr(T0, T2, 8)
+        a.ldr(T1, T2, 72)
+        bss_store(T1, GLOBALS_AT)
+        a.ldp(20, 19, T2, 40)
+        a.ldp(22, 21, T2, 24)
+        a.ldr(23, T2, 16)
+        a.ldr(T3, T2, 64)
+        a.add_imm(a.SP, T3, 0)
+        a.ldr(29, T2, 56)
+        a.br(T0)
+    } else if op == "tryend" {
+        // leave a try body normally: the handler chain head becomes the record's `previous` word
+        mem(0, T0, a.SP, try_word(ins[2][1], 0))
+        bss_store(T0, GLOBALS_AT)
+    } else {
+        throw "native: unsupported: aarch64 target has no code for the IR operation " + op + " (only profile v3 is implemented)"
+    }
+}
+
+// A try record is 10 consecutive local slots starting at `slot`, laid out as on x86-64: the record pointer is word 0 (slot + 9), word k at (address of word 0) - 8k:
+// 0 previous handler, 1 sp, 2 x29, 3..7 x19..x23, 8 catch address, 9 the "handler never reads the error" flag.
+// The head of the handler chain is the first global (the runtime's `handler_top`, bss offset GLOBALS_AT).
+fn try_word(slot, k) { return local_off(slot + 9 - k) }
+
+fn gen_try(t, next) {
+    let slot = t[3]
+    a.lea_label(T0, block_labels[t[2]])
+    mem(1, T0, a.SP, try_word(slot, 8))
+    bss_load(T0, GLOBALS_AT)
+    mem(1, T0, a.SP, try_word(slot, 0))
+    a.add_imm(T0, a.SP, 0)
+    mem(1, T0, a.SP, try_word(slot, 1))
+    mem(1, 29, a.SP, try_word(slot, 2))
+    var k = 0
+    while k < 5 {
+        mem(1, CALLEE_POOL[k], a.SP, try_word(slot, 3 + k))
+        k = k + 1
+    }
+    // word 9: 1 when the handler never reads the error (rt_fail builds no position text for it; rt/core.yus reads it at handler_top - 72)
+    if len(t) > 4 {
+        a.mov_imm64(T0, t[4])
+        mem(1, T0, a.SP, try_word(slot, 9))
+    }
+    add_const_reg(T0, a.SP, try_word(slot, 0))
+    bss_store(T0, GLOBALS_AT)
+    if t[1] != next { a.b(block_labels[t[1]]) }
+}
+
+// dst = a OP b for the raw (wrapping) operations of the v3 runtime
+fn gen_bin(kind, dst, x, y) {
+    if kind == "fadd" or kind == "fsub" or kind == "fmul" or kind == "fdiv" or kind == "feq" or kind == "flt" {
+        // Float64: raw IEEE-754 bit patterns; d0 / d1 are scratch
+        let left = src_d(x, 0)
+        let right = src_d(y, 1)
+        if kind == "feq" or kind == "flt" {
+            // a comparison with NaN is false: EQ is false after an unordered fcmp, and so is MI (N is only set for an ordered "less")
+            let to = dest(dst)
+            a.fcmp(left, right)
+            if kind == "feq" { a.cset(to, a.CC_EQ) } else { a.cset(to, a.CC_MI) }
+            finish(dst, to)
+            return null
+        }
+        let to = dest_d(dst)
+        if kind == "fadd" { a.fadd(to, left, right) }
+        if kind == "fsub" { a.fsub(to, left, right) }
+        if kind == "fmul" { a.fmul(to, left, right) }
+        if kind == "fdiv" { a.fdiv(to, left, right) }
+        finish_d(dst, to)
+        return null
+    }
+    if kind == "i2f" {
+        let to = dest_d(dst)
+        a.scvtf(to, src(x, T0))
+        finish_d(dst, to)
+        return null
+    }
+    if kind == "fsqrt" {
+        let to = dest_d(dst)
+        a.fsqrt(to, src_d(x, 0))
+        finish_d(dst, to)
+        return null
+    }
+    let d = dest(dst)
+    if kind == "wadd" or kind == "wsub" {
+        let rx = src(x, T0)
+        if rx == a.XZR and y[0] == "i" and y[1] >= -4095 and y[1] <= 4095 {
+            if kind == "wadd" { a.mov_imm64(d, y[1]) } else { a.mov_imm64(d, 0 - y[1]) }
+        } else if y[0] == "i" and y[1] >= 0 and y[1] <= 4095 {
+            if kind == "wadd" { a.add_imm(d, rx, y[1]) } else { a.sub_imm(d, rx, y[1]) }
+        } else if y[0] == "i" and y[1] < 0 and y[1] >= -4095 {
+            if kind == "wadd" { a.sub_imm(d, rx, 0 - y[1]) } else { a.add_imm(d, rx, 0 - y[1]) }
+        } else {
+            let ry = src(y, T1)
+            if kind == "wadd" { a.add(d, rx, ry) } else { a.sub(d, rx, ry) }
+        }
+    } else if kind == "and" or kind == "or" or kind == "xor" {
+        let rx = src(x, T0)
+        if y[0] == "i" and a.is_logical_imm(y[1]) {
+            if kind == "and" { a.and_imm(d, rx, y[1]) }
+            if kind == "or" { a.orr_imm(d, rx, y[1]) }
+            if kind == "xor" { a.eor_imm(d, rx, y[1]) }
+        } else {
+            let ry = src(y, T1)
+            if kind == "and" { a.and_(d, rx, ry) }
+            if kind == "or" { a.orr(d, rx, ry) }
+            if kind == "xor" { a.eor(d, rx, ry) }
+        }
+    } else if kind == "wmul" {
+        let rx = src(x, T0)
+        let ry = src(y, T1)
+        a.mul(d, rx, ry)
+    } else if kind == "shl" or kind == "shr" or kind == "sar" {
+        let rx = src(x, T0)
+        if y[0] == "i" {
+            let n = y[1] % 64
+            if n == 0 {
+                a.mov(d, rx)
+            } else if kind == "shl" {
+                a.lsl_imm(d, rx, n)
+            } else if kind == "shr" {
+                a.lsr_imm(d, rx, n)
+            } else {
+                a.asr_imm(d, rx, n)
+            }
+        } else {
+            let ry = src(y, T1)
+            if kind == "shl" { a.lsl(d, rx, ry) }
+            if kind == "shr" { a.lsr(d, rx, ry) }
+            if kind == "sar" { a.asr(d, rx, ry) }
+        }
+    } else if kind == "ror32" {
+        a.ror32_imm(d, src(x, T0), y[1])
+    } else if kind == "wdiv" or kind == "wrem" {
+        // AArch64 sdiv does not trap (division by zero gives 0): the runtime tests the divisor before it divides
+        let rx = src(x, T0)
+        let ry = src(y, T1)
+        if kind == "wdiv" {
+            a.sdiv(d, rx, ry)
+        } else {
+            a.sdiv(T2, rx, ry)
+            a.msub(d, T2, ry, rx)
+        }
+    } else if kind == "f2i" {
+        // x86 cvttsd2si answers INT64_MIN for NaN and for every out-of-range value; fcvtzs saturates (and answers 0 for NaN): the runtime tests for the
+        // indefinite value, so it is reproduced
+        let rx = src(x, T0)
+        a.fmov_dx(0, rx)
+        a.fcvtzs(T0, 0)
+        a.movn(T1, 32768, 3)
+        a.cmp(T0, T1)
+        a.movz(T2, 32768, 3)
+        a.csel(T0, T2, T0, a.CC_EQ)
+        a.fcmp(0, 0)
+        a.csel(T0, T2, T0, a.CC_VS)
+        a.mov(d, T0)
+    } else if kind == "fp" {
+        // the frame pointer (rt/core.yus walks the frame records to the call site in the position table)
+        a.add_imm(d, a.FP, 0)
+    } else {
+        throw "native: internal error: unknown raw operation " + kind
+    }
+    finish(dst, d)
+}
+
+fn gen_terminator(t, index, last) {
+    let next = index + 1
+    if t[0] == "try" {
+        gen_try(t, next)
+    } else if t[0] == "jmp" {
+        if t[1] != next { a.b(block_labels[t[1]]) }
+    } else if t[0] == "br" {
+        gen_compare(t[2], t[3])
+        let yes = t[4]
+        let no = t[5]
+        if yes == next {
+            jcc(cc_code(invert(t[1])), block_labels[no])
+        } else {
+            jcc(cc_code(t[1]), block_labels[yes])
+            if no != next { a.b(block_labels[no]) }
+        }
+    } else {
+        if t[1] != null { load_operand(0, t[1]) }
+        if not last { a.b(epilogue) }
+    }
+}
+
+// RUNTIME-ERROR POSITIONS (ir3.yus; the same table as selfhost/native/codegen.yus): the packed (module + 1) << 40 | line << 20 | column of a user
+// instruction (its column carries the module), else 0
+let POS_TAG = 1048576
+fn pos_note(x) {
+    let col = x[6]
+    let line = x[5]
+    if col == null or line == null or col < POS_TAG or line < 0 or line >= POS_TAG { return 0 }
+    let m = int(col / POS_TAG)
+    return m * 1099511627776 + line * POS_TAG + col % POS_TAG
+}
+
+// the position table: rows [return-address offset from the start of the code, note] (sorted: the code only grows), the module paths ([offset of the bytes
+// from the table, byte length] per module), and a function that stores their addresses in the runtime globals pos_rows / pos_count / pos_mods / pos_base
+// (called by _start before main); rt/core.yus rt_pos_text walks the frame records [saved x29][x30], the same shape as [saved rbp][return address]
+fn add_function_names(functions, bodies) {
+    var named = {}
+    let table = collections.list_builder()
+    var open = false
+    for f in functions {
+        let known = collections.contains(f, "shown")
+        if known or open {
+            table.push(a.label_offset(fn_labels[f["name"]]))
+            if known {
+                let text = add_const(f["shown"])
+                named[f["shown"]] = text
+                table.push(text)
+                table.push(utf8_len(f["shown"]))
+            } else {
+                table.push(null)
+                table.push(0)
+            }
+        }
+        open = known
+    }
+    let count = table.len() div 3
+    // the bodies that went to the places of their calls (inline.yus): [position of the call, name, byte length] of body 1, 2, ...
+    for one in bodies {
+        table.push(pos_note(["call", null, null, null, null, one[0], one[1]]))
+        // (one text for one name: rt_path_add tells by it that a function calls itself)
+        if not collections.contains(named, one[2]) { named[one[2]] = add_const(one[2]) }
+        table.push(named[one[2]])
+        table.push(utf8_len(one[2]))
+    }
+    // (the empty name of the main program has no bytes: it must not begin where the table does, a distance of 0 says that there is no name)
+    ro.push(0)
+    while ro.len() % 8 != 0 { ro.push(0) }
+    let at = ro.len()
+    for i, w in table.to_list() {
+        if w == null { ro.put_u64_le(0) } else if i % 3 == 1 { ro.put_i64_le(w - at) } else { ro.put_u64_le(w) }
+    }
+    return [at, count]
+}
+
+fn emit_position_table(program) {
+    let g = program["pos_globals"]
+    let rows = a.position_rows() + program["dots"]
+    while ro.len() % 8 != 0 { ro.push(0) }
+    let rows_at = ro.len()
+    for w in rows { ro.put_u64_le(w) }
+    let mods = program["pos_mods"]
+    var texts = []
+    for m in mods {
+        if m == null { texts = texts + [[-1, 0]] } else { texts = texts + [[add_const(m), utf8_len(m)]] }
+    }
+    while ro.len() % 8 != 0 { ro.push(0) }
+    let mods_at = ro.len()
+    for t in texts {
+        if t[0] < 0 { ro.put_u64_le(0) } else { ro.put_i64_le(t[0] - mods_at) }
+        ro.put_u64_le(t[1])
+    }
+    // who was called (rt/core.yus WHO CALLED): see add_function_names in codegen.yus
+    let fns_at = add_function_names(program["functions"], program["inlined"])
+    a.bind(l_pos_init)
+    a.lea_data(T0, 0, rows_at)
+    bss_store(T0, GLOBALS_AT + 8 * g["pos_rows"])
+    a.mov_imm64(T0, int(len(rows) / 2))
+    bss_store(T0, GLOBALS_AT + 8 * g["pos_count"])
+    a.lea_data(T0, 0, mods_at)
+    bss_store(T0, GLOBALS_AT + 8 * g["pos_mods"])
+    a.lea_data(T0, 0, fns_at[0])
+    bss_store(T0, GLOBALS_AT + 8 * g["pos_fns"])
+    a.mov_imm64(T0, fns_at[1])
+    bss_store(T0, GLOBALS_AT + 8 * g["pos_fn_count"])
+    a.lea_label(T0, l_code_base)
+    bss_store(T0, GLOBALS_AT + 8 * g["pos_base"])
+    a.ret()
+}
+
+// Runtime functions whose answer is the target itself.  rt/sys.yus answers for Linux x86-64; the same functions are written here for this target.
+// (A runtime that asks the code generator for the names would be cleaner, but it would change the x86-64 output.)
+fn gen_replaced(f) {
+    let name = f["name"]
+    if name == "f_rt_sys_architecture" or name == "f_rt_sys_platform" {
+        var at = text_arch
+        if name == "f_rt_sys_platform" { at = text_platform }
+        a.bind(fn_labels[name])
+        a.lea_data(0, 0, at)
+        a.ret()
+        return true
+    }
+    if name == "f_rt_sys_executable" and os == "macos" and mac_access == "libsystem" {
+        // _NSGetExecutablePath(buffer, &size), then the runtime's realpath
+        let none = a.new_label()
+        let loop = a.new_label()
+        let done = a.new_label()
+        a.bind(fn_labels[name])
+        a.stp_pre(a.FP, a.LR, a.SP, -16)
+        a.add_imm(a.FP, a.SP, 0)
+        a.sub_imm(a.SP, a.SP, 2064)
+        a.mov_imm64(T0, 2048)
+        a.str_w(T0, a.SP, 2056)
+        a.add_imm(0, a.SP, 0)
+        a.add_imm(1, a.SP, 2056)
+        darwin.c_call("__NSGetExecutablePath")
+        a.mov_imm64(1, 0)
+        a.ldr_w(T0, a.SP, 2056)
+        a.add_imm(0, a.SP, 0)
+        a.bind(loop)
+        a.add(T1, 0, 1)
+        a.ldrb(T1, T1, 0)
+        a.cbz(T1, done)
+        a.add_imm(1, 1, 1)
+        a.b(loop)
+        a.bind(done)
+        a.bl(fn_labels["f_rt_str_from"])
+        a.bl(fn_labels["f_rt_files_realpath"])
+        a.add_imm(a.SP, a.SP, 2064)
+        a.ldp_post(a.FP, a.LR, a.SP, 16)
+        a.ret()
+        return true
+    }
+    return false
+}
+
+// a text object in the read-only segment (the same shape as the program's string constants); its offset
+fn add_text_object(text) {
+    while ro.len() % 8 != 0 { ro.push(0) }
+    let at = ro.len()
+    ro.put_u64_le(1 + 65536 * len(text) + 512)
+    add_const(text)
+    return at
+}
+
+// the text of the symbol table of the program generated last (yumic build --symbols=FILE): one "address name" line per function, as the x86-64 generator writes it
+fn symbols() { return symbol_text }
+
+fn note_symbols(program, code_vaddr) {
+    let table = collections.string_builder()
+    for f in program["functions"] { table.push(str(code_vaddr + a.label_offset(fn_labels[f["name"]])) + " " + f["name"] + "\n") }
+    symbol_text = table.to_string()
+}
+
+// the arguments go to their locals: first those that live in memory, then the registers in an order that overwrites none that is still needed 
+fn gen_parameters(count) {
+    var moves = []
+    var i = 0
+    while i < count and i < 6 {
+        if collections.contains(slot_reg, i) { moves = moves + [[slot_reg[i], ARG_REGS[i]]] } else if places.homes[i] >= 0 { mem(1, ARG_REGS[i], a.SP, local_off(i)) }
+        i = i + 1
+    }
+    var again = len(moves) > 0
+    while again {
+        again = false
+        for k, m in moves {
+            var needed = false
+            for j, other in moves { if j != k and other[1] == m[0] { needed = true } }
+            if not needed {
+                if m[0] != m[1] { a.mov(m[0], m[1]) }
+                moves = moves[:k] + moves[k + 1:]
+                again = len(moves) > 0
+                break
+            }
+        }
+        if not again and len(moves) > 0 {
+            // a ring: one of its values waits in x9
+            let from = moves[0][1]
+            a.mov(T0, from)
+            var turned = []
+            for m in moves { if m[1] == from { turned = turned + [[m[0], T0]] } else { turned = turned + [m] } }
+            moves = turned
+            again = true
+        }
+    }
+    i = 6
+    while i < count {
+        // stack-passed argument: [x29 + 16 + 8 * (i - 6)] (the saved x29 / x30 are below it)
+        if collections.contains(slot_reg, i) { mem(0, slot_reg[i], a.FP, 16 + 8 * (i - 6)) } else if places.homes[i] >= 0 {
+            mem(0, T0, a.FP, 16 + 8 * (i - 6))
+            mem(1, T0, a.SP, local_off(i))
+        }
+        i = i + 1
+    }
+}
+
+// the callee-saved registers of the frame, two at a time: store (true) or load
+fn saved_registers(store) {
+    var i = 0
+    while i < cur_saved {
+        if i + 1 < cur_saved and saved_off(i) <= 504 {
+            if store { a.stp(callee_used[i], callee_used[i + 1], a.SP, saved_off(i)) } else { a.ldp(callee_used[i], callee_used[i + 1], a.SP, saved_off(i)) }
+            i = i + 2
+        } else {
+            if store { mem(1, callee_used[i], a.SP, saved_off(i)) } else { mem(0, callee_used[i], a.SP, saved_off(i)) }
+            i = i + 1
+        }
+    }
+}
+
+var at_work = null                    // the function that is being generated (driver.yus refusal)
+
+fn gen_function(given) {
+    at_work = given
+    if gen_replaced(given) { return null }
+    var f = places.order_blocks(given)
+    f = places.scale_addresses(f, places.count_reads(f))
+    let vuse = places.count_reads(f)
+    let spills = places.allocate(f, vuse)
+    checker.begin()
+    locs = places.locs
+    callee_used = places.callee_used
+    slot_reg = places.slot_reg
+    cur_nlocals = places.home_count
+    cur_saved = len(callee_used)
+    // outgoing stack arguments: the arguments 7.. of the calls this function makes
+    var max_args = 0
+    for b in f["blocks"] {
+        for ins in b["ins"] {
+            if ins[0] == "call" or ins[0] == "icall" {
+                if len(ins[3]) > max_args { max_args = len(ins[3]) }
+            }
+        }
+    }
+    cur_out = 0
+    if max_args > 6 { cur_out = 8 * (max_args - 6) }
+    if cur_out % 16 != 0 { cur_out = cur_out + 8 }
+    var frame = cur_out + 8 * (cur_saved + cur_nlocals + spills)
+    if frame % 16 != 0 { frame = frame + 8 }
+    let labels = collections.list_builder()
+    for b in f["blocks"] { labels.push(a.new_label()) }
+    block_labels = labels.to_list()
+    epilogue = a.new_label()
+    a.bind(fn_labels[f["name"]])
+    a.stp_pre(a.FP, a.LR, a.SP, -16)
+    a.add_imm(a.FP, a.SP, 0)
+    sp_adjust(frame, true)
+    saved_registers(true)
+    // runaway recursion: sp below the limit kept in bss ends the program with an error
+    let stack_ok = a.new_label()
+    bss_load(T0, STACK_LIMIT_AT)
+    a.cmp_sp(T0)
+    a.b_cond(a.CC_HS, stack_ok)
+    a.b(l_recursion)
+    a.bind(stack_ok)
+    gen_parameters(f["nparams"])
+    let count = len(f["blocks"])
+    cur_pos = 0
+    var i = 0
+    while i < count {
+        let b = f["blocks"][i]
+        a.bind(block_labels[i])
+        var plain_ones = len(b["ins"])
+        let fused = places.fusable(b, vuse)
+        if fused { plain_ones = plain_ones - 1 }
+        var k = 0
+        for ins in b["ins"] {
+            if k < plain_ones {
+                a.set_note(pos_note(ins))
+                let before = a.calls
+                gen_instruction(ins)
+                if a.calls != before { checker.called(cur_pos) }
+                cur_pos = cur_pos + 1
+            }
+            k = k + 1
+        }
+        if fused {
+            a.set_note(pos_note(b["ins"][plain_ones]))
+            let before = a.calls
+            gen_fast_branch(b["ins"][plain_ones], b["term"], i + 1)
+            if a.calls != before { checker.called(cur_pos) }
+            a.set_note(0)
+            cur_pos = cur_pos + 1
+        } else {
+            a.set_note(0)
+            gen_terminator(b["term"], i, i == count - 1)
+        }
+        cur_pos = cur_pos + 1
+        i = i + 1
+        // a long function: the slow paths so far go here, within reach
+        if slow_paths.len() > 0 and i < count and a.here() - slow_since > 10000 {
+            let over = a.new_label()
+            a.b(over)
+            gen_slow_paths()
+            a.bind(over)
+        }
+    }
+    a.bind(epilogue)
+    saved_registers(false)
+    sp_adjust(frame, false)
+    a.ldp_post(a.FP, a.LR, a.SP, 16)
+    a.ret()
+    gen_slow_paths()
+    checker.check(f, {"locs": locs, "slot_reg": slot_reg, "homes": places.homes, "callee_used": callee_used, "kept": CALLEE_POOL, "values": spills, "home_count": places.home_count})
+}
+
+// ---- CODE THAT IS MADE ONCE: the same as in codegen.yus ("stored_functions", "place_stored") for this processor.  A place is the number of a word.
+var stored_list = []
+fn set_storing(on) { storing = on }
+fn stored() { return stored_list }
+
+fn routine_labels() { return {"@recursion": l_recursion, "@sig_tick": l_sig_tick, "@sig_restore": l_sig_restore, "@code_base": l_code_base, "@pos_init": l_pos_init, "@write": l_write, "@fatal": l_fatal, "@open": l_open, "@stat": l_stat, "@poll": l_poll, "@dup2": l_dup2} }
+
+fn stored_functions(spans, texts) {
+    var names = {}
+    for name in fn_labels { names[fn_labels[name]] = name }
+    for name in routines { names[routines[name]] = name }
+    if os == "macos" { for name in darwin.labels { names[darwin.labels[name]] = "#" + name } }
+    var at_string = {}
+    for i, at in string_at { at_string[at] = i }
+    let out = collections.list_builder()
+    for span in spans {
+        let start = span[1][0]
+        let end = span[2][0]
+        let found = a.references(span[1], span[2])
+        let code = collections.list_builder()
+        for i in range(start, end) { code.push(a.word_at(i)) }
+        let jumps = collections.list_builder()
+        let words = collections.list_builder()
+        for one in found[0] {
+            let at = one[0] - start
+            if collections.contains(names, one[2]) { jumps.push([at, one[1], names[one[2]]]) } else {
+                let to = a.label_word(one[2])
+                if to < start or to >= end { throw "native: internal error: " + span[0] + " names a place that has no name" }
+                if one[1] == 4 { jumps.push([at, 4, "@in" + str(to - start)]) } else { code.set(at, a.branch_to(code.get(at), one[1], to - one[0])) }
+            }
+        }
+        for one in found[1] {
+            let at = one[0] - start
+            if one[1] == 0 {
+                if one[2] == text_arch { words.push([at, store.PROCESSOR, 0]) } else if one[2] == text_platform { words.push([at, store.SYSTEM, 0]) } else {
+                    if not collections.contains(at_string, one[2]) { throw "native: internal error: " + span[0] + " reads a constant that is no string" }
+                    words.push([at, store.TEXT, texts[at_string[one[2]]]])
+                }
+            } else if dynamic_at >= 0 and one[2] >= dynamic_at and one[2] < dynamic_at + 64 { words.push([at, store.LOADER, one[2] - dynamic_at]) } else if one[2] < 0 { words.push([at, store.IMPORT, darwin.imports[(0 - one[2]) div 8 - 1]]) } else if one[2] >= lheads_at { words.push([at, store.BEHIND, one[2] - lheads_at]) } else { words.push([at, store.GLOBAL, one[2]]) }
+        }
+        for at in counts.to_list() {
+            if at >= start and at < end {
+                if global_count > 65535 { throw "native: internal error: too many globals for a store" }
+                code.set(at - start, code.get(at - start) - global_count * 32)
+                words.push([at - start, store.COUNT, 0])
+            }
+        }
+        let bytes = collections.byte_buffer()
+        for w in code.to_list() { bytes.put_u32_le(w) }
+        out.push({"name": span[0], "code": encoding.base64(bytes.to_list()), "jumps": jumps.to_list(), "words": words.to_list()})
+    }
+    return out.to_list()
+}
+
+var ready = null                      // the unpacked store
+
+fn place_stored(f) {
+    if far { throw NO_FIT }
+    let one = f["stored"]
+    a.bind(fn_labels[f["name"]])
+    let start = a.places_now()[0]
+    a.append(encoding.unbase64(one["code"]))
+    let jumps = one["jumps"]
+    var k = 0
+    while k < len(jumps) {
+        let to = store.target_of(ready, jumps[k + 2])
+        var label = 0
+        if collections.contains(fn_labels, to) { label = fn_labels[to] } else if to[0] == "#" { label = darwin.sub(string.slice(to, 1, len(to))) } else if collections.contains(routines, to) { label = routines[to] } else {
+            label = a.new_label()
+            a.bind_at(label, start + int(string.slice(to, 3, len(to))))
+        }
+        a.refer_to_label(start + jumps[k], jumps[k + 1], label)
+        k = k + 3
+    }
+    let words = one["words"]
+    k = 0
+    while k < len(words) {
+        let at = start + words[k]
+        let kind = words[k + 1]
+        let word = [0, 0, if store.is_named(kind) { ready["texts"][words[k + 2]] } else { words[k + 2] }]
+        k = k + 3
+        if kind == store.TEXT { a.refer_to_data(at, 0, text_places[word[2]]) } else if kind == store.GLOBAL { a.refer_to_data(at, 1, word[2]) } else if kind == store.BEHIND { a.refer_to_data(at, 1, lheads_at + word[2]) } else if kind == store.PROCESSOR { a.refer_to_data(at, 0, text_arch) } else if kind == store.SYSTEM { a.refer_to_data(at, 0, text_platform) } else if kind == store.LOADER { a.refer_to_data(at, 1, dynamic_at + word[2]) } else if kind == store.IMPORT { a.refer_to_data(at, 1, darwin.import_place(word[2])) } else {
+            // (the number stands in one instruction of 16 bits)
+            if global_count > 65535 { throw NO_FIT }
+            a.add_to_word(at, global_count * 32)
+        }
+    }
+}
+
+fn generate_once(program, use_far) {
+    far = use_far
+    configure_places()
+    slow_paths = collections.list_builder()
+    a.reset()
+    ro = collections.byte_buffer()
+    string_at = []
+    string_len = []
+    string_texts = program["strings"]
+    heap_limit = DEFAULT_HEAP_LIMIT
+    if collections.contains(program, "heap_limit") and program["heap_limit"] != null { heap_limit = program["heap_limit"] }
+    global_count = program["nglobals"]
+    lheads_at = GLOBALS_AT + 8 * program["nglobals"]
+    for f in program["functions"] {
+        for b in f["blocks"] {
+            for x in b["ins"] {
+                if not collections.contains(SUPPORTED_OPS, x[0]) {
+                    throw "native: unsupported: aarch64 target has no code for the IR operation " + x[0] + " (only profile v3 is implemented)"
+                }
+            }
+        }
+    }
+    // string objects (profile v3): header word = tag 1 | ascii flag (bit 9) | byte length << 16, then the bytes
+    for text in program["strings"] {
+        while ro.len() % 8 != 0 { ro.push(0) }
+        string_at = string_at + [ro.len()]
+        string_len = string_len + [utf8_len(text)]
+        var header = 1 + 65536 * utf8_len(text)
+        if utf8_len(text) == len(text) { header = header + 512 }
+        ro.put_u64_le(header)
+        add_const(text)
+    }
+    const_space = add_const(" ")
+    msg_recursion = [add_const("YumiScript error: maximum nesting or recursion depth exceeded\n"), utf8_len("YumiScript error: maximum nesting or recursion depth exceeded\n")]
+    attn_at = 0 - 1
+    if collections.contains(program, "attn") and program["attn"] != null { attn_at = GLOBALS_AT + 8 * program["attn"] }
+    if os == "macos" {
+        text_arch = add_text_object("arm64")
+        text_platform = add_text_object("Darwin")
+        darwin.begin(mac_access, ro.len())
+        ro.extend(darwin.constants())
+        darwin.set_bss_at(lheads_at + 8 * 64 + 16)
+    } else {
+        text_arch = add_text_object("aarch64")
+        text_platform = add_text_object("Linux")
+    }
+    l_write = a.new_label()
+    l_fatal = a.new_label()
+    l_recursion = a.new_label()
+    l_sig_tick = a.new_label()
+    l_sig_restore = a.new_label()
+    l_open = a.new_label()
+    l_stat = a.new_label()
+    l_poll = a.new_label()
+    l_dup2 = a.new_label()
+    fn_labels = {}
+    for f in program["functions"] { fn_labels[f["name"]] = a.new_label() }
+    l_code_base = a.new_label()
+    a.bind(l_code_base)
+    l_pos_init = a.new_label()
+    routines = routine_labels()
+    counts = collections.list_builder()
+    text_places = {}
+    if collections.contains(program, "store") { ready = program["store"] }
+    if collections.contains(program, "stored") { for i, text in program["strings"] { text_places[text] = string_at[i] } }
+    with_positions = collections.contains(program, "pos_globals") and program["pos_globals"] != null and len(program["pos_globals"]) == 6
+    dynamic_at = -1
+    if os == "linux" and collections.contains(fn_labels, "f_rt_c_open") { dynamic_at = elf.dynamic_offset(lheads_at + 8 * 64 + 16) }
+    if os == "macos" { emit_runtime_macos(fn_labels["main"]) } else { emit_runtime(fn_labels["main"]) }
+    let spans = collections.list_builder()
+    for f in program["functions"] {
+        let from = a.places_now()
+        if collections.contains(f, "stored") { place_stored(f) } else { gen_function(f) }
+        if storing { spans.push([f["name"], from, a.places_now()]) }
+    }
+    if storing { stored_list = stored_functions(spans.to_list(), program["strings"]) }
+    if with_positions { emit_position_table(program) }
+    if os == "macos" { return finish_macos(program) }
+    a.link_labels()
+    let bss_len = lheads_at + 8 * 64 + 16
+    let place = elf.layout(a.here(), ro.len(), bss_len, dynamic_at)
+    note_symbols(program, place["code_vaddr"])
+    a.link_data(place["code_vaddr"], place["ro_vaddr"], place["bss_vaddr"])
+    return elf.build(place, a.to_bytes(), ro.to_list(), 0)
+}
+
+
+fn finish_macos(program) {
+    darwin.emit_used()
+    a.link_labels()
+    var names = []
+    for name in darwin.imports { names = [name] + names }      // entry i is 8 * (i + 1) bytes below the bss: the last one has the lowest address
+    var fixups = "info"
+    if collections.contains(program, "mac_fixups") and program["mac_fixups"] != null { fixups = program["mac_fixups"] }
+    let bss_len = lheads_at + 8 * 64 + 16 + darwin.BSS_BYTES
+    let place = macho_image.layout(a.here(), ro.len(), len(names), bss_len, fixups)
+    note_symbols(program, place["code_vaddr"])
+    a.link_data(place["code_vaddr"], place["const_vaddr"], place["bss_vaddr"])
+    return macho_image.build(place, a.to_bytes(), ro.to_list(), names, 0, "yumiscript-program", "arm64")
+}
+
+// The whole executable (a list of bytes) for an IR program of profile v3.  A conditional branch further than 1 MiB makes the first attempt fail with
+// "a64: signed immediate out of range"; the second attempt then uses the long form for every conditional branch between blocks.
+fn generate(program) {
+    os = "linux"
+    mac_access = "libsystem"
+    if collections.contains(program, "os") and program["os"] != null { os = program["os"] }
+    if collections.contains(program, "mac_access") and program["mac_access"] != null { mac_access = program["mac_access"] }
+    if not (collections.contains(program, "v3") and program["v3"]) {
+        throw "native: unsupported: the aarch64 target implements profile v3 only (--profile=v3)"
+    }
+    if collections.contains(program, "far_branches") and program["far_branches"] { return generate_once(program, true) }
+    var image = null
+    var failed = null
+    try {
+        image = generate_once(program, false)
+    } catch problem {
+        failed = problem
+    }
+    if failed == null { return image }
+    if string_starts(str(failed), "a64: signed immediate out of range") { return generate_once(program, true) }
+    throw failed
+}
+
+fn string_starts(text, prefix) {
+    if len(text) < len(prefix) { return false }
+    var i = 0
+    while i < len(prefix) {
+        if text[i] != prefix[i] { return false }
+        i = i + 1
+    }
+    return true
+}

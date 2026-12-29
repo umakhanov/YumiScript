@@ -1,0 +1,111 @@
+// Orders, invoices, payments, credit notes and the PDF.
+import std.testing as test
+import "common.yus" as common
+import "../src/data/db.yus" as db
+import "../src/core/days.yus" as days
+import "../src/core/form.yus" as form
+import "../src/core/pdf.yus" as pdf
+import "../src/customers/customers.yus" as customers
+import "../src/products/products.yus" as products
+import "../src/products/prices.yus" as prices
+import "../src/stock/stock.yus" as stock
+import "../src/sales/orders.yus" as orders
+import "../src/sales/invoices.yus" as invoices
+import "../src/sales/invoice_pdf.yus" as invoice_pdf
+
+let file = common.fresh()
+let boss = common.person("ann", "owner")
+let oak = customers.create(boss, customers.read(form.Form({"name": "Oak (& Son)", "price_list": "partner", "credit_limit": "200", "pay_days": "10", "address": "1 Main St\nOslo"})))
+let mug = products.create(boss, products.read(form.Form({"sku": "MUG", "name": "Mug", "category": "Kitchen", "price": "10.05", "cost": "4", "vat": "21"})))
+let book = products.create(boss, products.read(form.Form({"sku": "BOOK", "name": "Book", "price": "20", "cost": "9", "vat": "9"})))
+stock.move(boss, mug, 10, "start", "", 400)
+stock.move(boss, book, 3, "start", "", 900)
+prices.set(boss, {"price_list": "partner", "category": "Kitchen", "from_count": 5, "rate": 1000})
+
+let first = orders.create(boss, oak)
+common.refuses(fn() => orders.confirm(boss, first), "refused", "empty")
+orders.set_line(first, mug, 4)
+test.equal(orders.lines(first)[0]["price"], 1005)
+orders.set_line(first, mug, 5)
+test.equal([orders.lines(first)[0]["price"], orders.lines(first)[0]["discount"]], [904, 1000])
+orders.set_line(first, book, 2)
+let sums = orders.totals(orders.lines(first))
+test.equal([sums["net"], sums["vat"], sums["total"], sums["cost"]], [8520, 949 + 360, 9829, 3800])
+
+// what is promised to one customer is not free for the next
+orders.confirm(boss, first)
+test.equal([stock.on_hand(mug), stock.reserved(mug), stock.free(mug)], [10, 5, 5])
+let second = orders.create(boss, oak)
+orders.set_line(second, book, 2)
+common.refuses(fn() => orders.confirm(boss, second), "refused", "BOOK (1 left)")
+orders.set_line(second, book, 0)
+orders.set_line(second, mug, 5)
+products.archive(boss, book, true)
+common.refuses(fn() => orders.set_line(second, book, 1), "refused", "not sold")
+products.archive(boss, book, false)
+common.refuses(fn() => orders.set_line(first, mug, 1), "refused", "confirmed")
+common.refuses(fn() => orders.ship(boss, second), "refused", "draft")
+
+// shipping: the goods leave, the invoice is there
+let bill = orders.ship(boss, first)
+let invoice = invoices.by_id(bill)
+let year = days.today()[:4]
+test.equal([invoice["number"], invoice["total"], invoice["due"]], [year + "-0001", 9829, days.later(days.today(), 10)])
+test.equal([stock.on_hand(mug), stock.on_hand(book), customers.owes(oak)], [5, 1, 9829])
+
+// the credit limit counts what is owed and what is on the way
+db.update("customers", {"credit_limit": 15000}, {"id": oak})
+common.refuses(fn() => orders.confirm(boss, second), "refused", "would owe 152.98, the limit is 150.00")
+db.update("customers", {"credit_limit": 0}, {"id": oak})
+orders.confirm(boss, second)
+
+// payments
+let today = days.today()
+test.equal(invoices.status(invoice, 0, today), "open")
+test.equal(invoices.status(invoice, 0, days.later(today, 11)), "late")
+common.refuses(fn() => invoices.pay(boss, bill, 9830, "bank", today), "refused", "98.29")
+invoices.pay(boss, bill, 5000, "bank", today, "ref 1")
+test.equal(invoices.status(invoice, invoices.paid(bill), today), "part")
+test.equal(invoices.search("open").rows.map(fn(i) => i["paid"]), [5000])
+
+// a credit note takes the rest back and returns the goods; 50.00 are owed to the customer
+let note = invoices.credit(boss, bill, true)
+test.equal([invoices.by_id(note)["number"], invoices.by_id(note)["total"], customers.owes(oak)], ["C" + year + "-0001", -9829, -5000])
+test.equal([stock.on_hand(mug), stock.on_hand(book)], [10, 3])
+common.refuses(fn() => invoices.credit(boss, bill, true), "refused", "already")
+common.refuses(fn() => invoices.credit(boss, note, true), "refused", "credit note")
+test.equal(invoices.search("open").rows.map(fn(i) => i["kind"]), ["credit"])
+
+// the second order; its invoice has the next number
+let bill2 = orders.ship(boss, second)
+test.equal(invoices.by_id(bill2)["number"], year + "-0002")
+common.refuses(fn() => orders.cancel(boss, second), "refused", "shipped")
+let third = orders.repeat(boss, first)
+test.equal(orders.lines(third).map(fn(l) => [l["sku"], l["count"]]), [["MUG", 5], ["BOOK", 2]])
+orders.cancel(boss, third, "typed by mistake")
+test.equal(orders.search("cancelled").rows.map(fn(o) => [o["customer"], o["net"]]), [["Oak (& Son)", 8520]])
+test.equal(orders.search("", "oak").total, 3)
+
+// a shipment that fails in the middle leaves nothing behind
+let fourth = orders.create(boss, oak)
+orders.set_line(fourth, mug, 1)
+orders.set_line(fourth, book, 1)
+orders.confirm(boss, fourth)
+db.execute("DELETE FROM moves WHERE product_id = ?", [book])
+common.refuses(fn() => orders.ship(boss, fourth), "refused", "BOOK")
+test.equal([orders.by_id(fourth)["status"], stock.on_hand(mug), db.count("invoices")], ["confirmed", 5, 3])
+
+// the PDF
+db.set_setting("company", "North & Co")
+let page = invoice_pdf.build(bill)
+test.require(page.starts("%PDF-1.4") and page.ends("%%EOF\n"), "a PDF")
+for words in ["(Oak \\(& Son\\))", "(98.29)", "(" + year + "-0001)", "/Count 1 >>"] { test.require(words in page, words) }
+test.require("(-98.29)" in invoice_pdf.build(note), "a credit note is below zero")
+let place = int(page.split("startxref\n")[1].lines()[0])
+test.equal(page[place:place + 4], "xref")
+test.equal(pdf.width("Mug", 10.0), 19.45)
+db.execute("INSERT INTO products (sku, name, price) WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40) SELECT 'P' || i, 'Product with a long name that does not fit into the column ' || i, 100 FROM n")
+db.execute("INSERT INTO order_lines (order_id, product_id, count, price, vat) SELECT ?, id, 1, 100, 2100 FROM products WHERE sku LIKE 'P%'", [first])
+test.require("/Count 2 >>" in invoice_pdf.build(bill), "many lines take a second page")
+
+common.finish(file, "sales")

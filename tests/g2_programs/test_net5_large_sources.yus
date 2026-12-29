@@ -1,0 +1,179 @@
+// tests/test_large_sources.py without Python, four methods: the generated source (the Python generate() ported line by line, its numbers recorded ONCE from the reference by
+// devtools/record_large_sources.py in tests/manifests/large_sources_loads.json) and the bytecode envelope (instruction limit, file size limit, older versions) given to the native YumiScript VM
+// (yumiscript-vm built from this tree).  The Python test's own assertions are all made; what the Python reference loader answered is the recorded manifest.
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "cliruns_lib.yus" as cl
+import std.collections as collections
+import std.files as files
+import std.json as json
+import std.string as string
+import std.encoding as encoding
+import std.system as system
+
+let MAX_INSNS = 500000
+let MAX_BYTES = 16777216
+let MAGICS = {"v1": "YUMISCBC\u0001\n", "v2": "YUMISCBC\u0002\n", "v3": "YUMISCBC\u0003\n"}
+let MAX_STEPS = "4000000000"
+
+fn manifest() { return json.parse(files.read_text(pl.root() + "/tests/manifests/large_sources_loads.json")) }
+
+fn function_text(i) {
+    return "fn calc_" + str(i) + "(a, b) {\n    var total = 0\n    let items = [a, b, " + str(i) + ", \"item_" + str(i) + "\"]\n    for x in items {\n        if x != null { total = total + 1 }\n    }\n    return total * 2 + b\n}\n"
+}
+
+// [source length, expected output, number of functions]: about `size` bytes of generated functions plus a tail calling every n-th one (every call is 10)
+fn generate(size) {
+    var count = 0
+    var total = 0
+    var body = []
+    while total < size - 8000 {
+        let text = function_text(count)
+        body = body + [text]
+        total = total + len(text)
+        count = count + 1
+    }
+    var step = int(count / 200)
+    if step < 1 { step = 1 }
+    var calls = 0
+    var tail = "var acc = 0\n"
+    var i = 0
+    while i < count {
+        tail = tail + "acc = acc + calc_" + str(i) + "(1, 2)\n"
+        calls = calls + 1
+        i = i + step
+    }
+    tail = tail + "print(acc)\n"
+    return [len(string.join("", body)) + len(tail), str(10 * calls), count]
+}
+
+fn test_the_sizes_are_what_the_tests_claim() {
+    let g = generate(100000)
+    let want = manifest()["sizes"]
+    mt.assert_equal(g[1], want["expected"])
+    mt.assert_equal(g[2], want["functions"])
+    mt.assert_equal(g[0], want["length"])
+    mt.assert_equal(int(g[1]) % 10, 0)
+    mt.assert_true(g[2] > 400, "functions: " + str(g[2]))
+}
+
+fn dir() {
+    let d = pl.scratch("net5large")
+    files.mkdir_p(d)
+    return d
+}
+
+fn run_vm(path) {
+    return procs.run([cl.tools() + "/yumiscript-vm", "--max-steps", MAX_STEPS, path], {"env": {"PATH": "/nonexistent", "LANG": "C.UTF-8"}, "timeout_ms": 1800000})
+}
+
+fn blob(chunks_json, magic) { return magic + "[\"x\"," + chunks_json + "]" }
+
+fn minimal_chunk(name) { return "{\"name\":\"" + name + "\",\"params\":[],\"result\":null,\"code\":[[\"CONST\",null,1,1],[\"RETURN\",null,1,1]]}" }
+
+fn chunk_program(count) {
+    var parts = ["{\"name\":\"<main>\",\"params\":[],\"result\":null,\"code\":[[\"HALT\",null,1,1]]}"]
+    var i = 0
+    while i < count - 1 {
+        parts = parts + [minimal_chunk("f" + str(i))]
+        i = i + 1
+    }
+    return "[" + string.join(",", parts) + "]"
+}
+
+// `text` repeated n times (by doubling)
+fn repeat(text, n) {
+    var out = ""
+    var piece = text
+    var k = n
+    while k > 0 {
+        if k % 2 == 1 { out = out + piece }
+        piece = piece + piece
+        k = int(k / 2)
+    }
+    return out
+}
+
+// one chunk of exactly `total` instructions: CONST, UNARY + (k times), DROP, HALT
+fn instruction_program(total) {
+    let code = "[\"CONST\",1,1,1]," + repeat("[\"UNARY\",\"+\",1,1],", total - 3) + "[\"DROP\",null,1,1],[\"HALT\",null,1,1]"
+    return "[{\"name\":\"<main>\",\"params\":[],\"result\":null,\"code\":[" + code + "]}]"
+}
+
+fn test_instruction_limit_in_both_loaders() {
+    let want = manifest()
+    let at = dir() + "/insns_at.ybc"
+    let over = dir() + "/insns_over.ybc"
+    files.write_bytes(at, encoding.utf8(blob(instruction_program(MAX_INSNS), MAGICS["v3"])))
+    files.write_bytes(over, encoding.utf8(blob(instruction_program(MAX_INSNS + 1), MAGICS["v3"])))
+    mt.assert_true(files.size(at) < MAX_BYTES)
+    mt.assert_equal(want["insns_at"]["ok"], true)
+    mt.assert_equal(want["insns_over"]["ok"], false)
+    mt.assert_true(collections.contains(want["insns_over"]["error"], "instruction limit exceeded"), want["insns_over"]["error"])
+    let ok = run_vm(at)
+    mt.assert_equal(ok["code"], 0, ok["err"])
+    let refused = run_vm(over)
+    mt.assert_true(refused["code"] != 0, "the over-limit program must be refused")
+    mt.assert_true(collections.contains(refused["err"], "instruction limit exceeded"), refused["err"])
+}
+
+fn test_file_size_limit_in_both_loaders() {
+    let want = manifest()
+    let magic = MAGICS["v3"]
+    // a v3 header and spaces: well-formed up to the size check, which both loaders do first
+    for accepted in [true, false] {
+        var extra = MAX_BYTES - len(magic)
+        if not accepted { extra = extra + 1 }
+        var spaces = " "
+        var have = 1
+        while have * 2 <= extra {
+            spaces = spaces + spaces
+            have = have * 2
+        }
+        spaces = spaces + string.slice(spaces, 0, extra - have)
+        let path = dir() + "/size_" + str(accepted) + ".ybc"
+        files.write_bytes(path, encoding.utf8(magic + spaces))
+        var expect = MAX_BYTES
+        if not accepted { expect = MAX_BYTES + 1 }
+        mt.assert_equal(files.size(path), expect)
+        var reference = want["size_over"]
+        if accepted { reference = want["size_at"] }
+        mt.assert_equal(reference["ok"], false)  // the reference loader refuses both
+        let done = run_vm(path)
+        mt.assert_true(done["code"] != 0, "refused")
+        if accepted {
+            mt.assert_true(not collections.contains(reference["error"], "size"), reference["error"])
+            mt.assert_true(not collections.contains(done["err"], "too large"), done["err"])  // past the size check: refused later, as a payload
+        } else {
+            mt.assert_true(collections.contains(reference["error"], "invalid magic, version or size"), reference["error"])
+            mt.assert_true(collections.contains(done["err"], "file too large"), done["err"])
+        }
+    }
+}
+
+// the native VM reads bytecode format v3 only (the older formats are the Python reference loader's): v3 with 3000 chunks (more than the 2048 of 0.4.8) runs, v1 and v2 are refused by name;
+// the recorded reference accepts all three, so this is NOT an equivalent of the Python method (PARTIAL: the Python loader's backward compatibility has no native counterpart)
+fn test_native_vm_reads_v3_with_3000_chunks_and_refuses_the_older_formats_by_name() {
+    let want = manifest()["older"]
+    let payload = chunk_program(3000)
+    for name in ["v1", "v2", "v3"] {
+        mt.assert_equal(want[name]["ok"], true)
+        mt.assert_equal(want[name]["chunks"], 3000)
+        let path = dir() + "/older_" + name + ".ybc"
+        files.write_bytes(path, encoding.utf8(blob(payload, MAGICS[name])))
+        let got = run_vm(path)
+        if name == "v3" {
+            mt.assert_equal(got["code"], 0, got["err"])
+        } else {
+            mt.assert_true(got["code"] != 0, name)
+            mt.assert_true(collections.contains(got["err"], "unsupported magic or format version"), got["err"])
+        }
+    }
+}
+
+mt.test("test_the_sizes_are_what_the_tests_claim", test_the_sizes_are_what_the_tests_claim)
+mt.test("test_instruction_limit_in_both_loaders", test_instruction_limit_in_both_loaders)
+mt.test("test_file_size_limit_in_both_loaders", test_file_size_limit_in_both_loaders)
+mt.test("test_native_vm_reads_v3_with_3000_chunks_and_refuses_the_older_formats_by_name", test_native_vm_reads_v3_with_3000_chunks_and_refuses_the_older_formats_by_name)
+system.exit(mt.run())

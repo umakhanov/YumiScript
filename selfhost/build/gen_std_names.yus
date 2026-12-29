@@ -1,0 +1,156 @@
+// gen_std_names: YumiScript port of scripts/gen_std_names.py. Generates selfhost/analyzer_std.yus (the member names of the standard library modules for the unknown-member
+// check E104, and the module names `import std.NAME` accepts, E107), byte for byte what the Python script writes.
+//
+//   gen_std_names                       write the table
+//   gen_std_names --check               exit 1 if the table on disk is not what the sources and the recorded reference say now
+//   options: --root=DIR (repository root, default: the current directory), --out=FILE (default ROOT/selfhost/analyzer_std.yus)
+//
+// A name is a member of std.MODULE when ANY executor has it: the Python reference (read from the snapshot tests/manifests/std_reference.json, which
+// devtools/record_std_names.py records from yumiscript_core.stdlib.MODULES and yumiscript_core.apps.get_module), the native library table (SYS_LIBRARY in selfhost/native/ir3.yus),
+// the YumiScript VM (STD_FUNCTIONS in selfhost/vm/yumiscript_vm.yus) or a public declaration of the module written in YumiScript (selfhost/std/MODULE.yus).
+// Exit codes: 0 ok / up to date, 1 stale table (--check) or a file could not be read or written, 2 usage error.
+// Build: ./bootstrap/yumic-seed build selfhost/build/gen_std_names.yus -o gen_std_names --profile=v3
+import "stdnames_lib.yus" as lib
+import "rtbundle_lib.yus" as rt
+import std.files as files
+import std.cli as cli
+import std.system as system
+import std.string as string
+import std.collections as collections
+import std.json as json
+import std.io as io
+import "../errtext.yus" as et
+
+let OUT = "selfhost/analyzer_std.yus"
+let APPLICATIONS = ["web", "ui", "game", "ai", "telegram"]
+// hidden native modules (leading underscore: not in the coverage tables) that bundled std files import: module -> members
+let NATIVE_ONLY = ["api", "archive", "chart", "draw", "email", "grpc", "html", "image", "parallel", "qr", "video", "clib", "secrets"]          // modules in YumiScript that no reference has
+let HIDDEN = {"_bits": ["two"], "_clib": ["buffer", "call", "copy", "have", "open", "read", "symbol", "write"], "_cls": ["missing", "of", "row"], "_dbg": ["frames", "global", "mark", "mode", "object", "value"], "_dec": ["is", "make", "minor", "parts", "read"], "_bytes": ["find", "move", "receive", "save"], "_draw": ["pack"], "_ec": ["check", "open", "public", "reduce", "seal", "shared", "sign"], "_fn": ["missing", "params"], "_image": ["do", "room", "write"], "_lines": ["piece"], "_par": ["collect", "cores", "deep", "exit", "fork", "next", "raise", "send", "stop"], "_re": ["all", "ask", "replace"], "_run": ["close", "folder", "hold", "memory"], "_sort": ["by"]}
+
+// json.encode(value, indent) is a wider form of a function that every executor has: it is not native only
+let ONE_ARGUMENT = ["sorted"]      // functions of _more_NAME.yus whose call with one argument every executor has
+let WIDER = {"json": ["encode", "parse"], "files": ["read_text"]}
+
+fn with_slash(dir) {
+    if dir == "" or string.ends_with(dir, "/") { return dir }
+    return dir + "/"
+}
+
+fn table(root, snap) {
+    var members = {}
+    for row in lib.universe(root, snap) {
+        if not collections.contains(members, row[0]) { members[row[0]] = [] }
+        members[row[0]] = members[row[0]] + [row[1]]
+    }
+    var out = {}
+    for pair in collections.items(members) {
+        out[pair[0]] = lib.union_sorted([pair[1], lib.yumiscript_names(root, pair[0]), lib.yumiscript_names(root, "_more_" + pair[0])])
+    }
+    for name in APPLICATIONS {
+        var have = []
+        if collections.contains(out, name) { have = out[name] }
+        out[name] = lib.union_sorted([have, snap["applications"][name], lib.yumiscript_names(root, name)])
+    }
+    for name in NATIVE_ONLY { out[name] = lib.union_sorted([lib.yumiscript_names(root, name)]) }
+    for pair in collections.items(HIDDEN) { out[pair[0]] = pair[1] }
+    var sorted_out = {}
+    for pair in collections.sorted(collections.items(out)) { sorted_out[pair[0]] = pair[1] }
+    return sorted_out
+}
+
+fn modules(root, tab) {
+    var names = []
+    for pair in collections.items(tab) { names = names + [pair[0]] }
+    names = names + ["python"] + APPLICATIONS
+    for pair in collections.items(HIDDEN) { names = names + [pair[0]] }
+    for entry in files.list_dir(root + "selfhost/std") {
+        if string.ends_with(entry, ".yus") and not string.starts_with(entry, "_") { names = names + [string.slice(entry, 0, len(entry) - 4)] }
+    }
+    names = names + rt.STD_MODULES
+    return lib.union_sorted([names])
+}
+
+// the functions that only a native build has although `yumiscript run` knows their module: those of selfhost/std/_more_NAME.yus, and std._fn
+fn more(root) {
+    var out = {"_fn": HIDDEN["_fn"]}
+    for name in rt.std_more(root) {
+        let module = string.slice(name, 6, len(name))
+        var wider = ["full"]
+        if collections.contains(WIDER, module) { wider = wider + WIDER[module] }
+        var names = []
+        for f in lib.union_sorted([lib.yumiscript_names(root, name)]) {
+            if not collections.contains(wider, f) { if collections.contains(ONE_ARGUMENT, f) { names = names + [f + "*"] } else { names = names + [f] } }      // *: the virtual machine has its call with one argument
+        }
+        out[module] = names
+    }
+    for name in NATIVE_ONLY { out[name] = lib.union_sorted([lib.yumiscript_names(root, name)]) }
+    var sorted_out = {}
+    for pair in collections.sorted(collections.items(out)) { sorted_out[pair[0]] = pair[1] }
+    return sorted_out
+}
+
+fn render(root) {
+    let snap = lib.read_snapshot(root)
+    let tab = table(root, snap)
+    let h1 = "// GENERATED by scripts/gen_std_names.py - do not edit; `python3 scripts/gen_std_names.py --check` verifies it.\n"
+    let h2 = "// Member names of the standard library modules (any executor having a name makes it a member), for the unknown-member check E104\n"
+    let h3 = "// of selfhost/analyzer.yus and yumiscript_core/tooling.py.\n"
+    let header = h1 + h2 + h3
+    let text = header + "let STD_MEMBERS = " + json.encode(tab) + "\n" + "let STD_MODULES = " + json.encode(modules(root, tab)) + "\n" + "let STD_MORE = " + json.encode(more(root)) + "\n"
+    for c in text {
+        if ord(c) > 126 { throw "a name outside ASCII: the Python json.dumps would escape it" }
+    }
+    return text
+}
+
+fn main(argv) {
+    var check = false
+    var root = ""
+    var out = null
+    for a in argv {
+        if a == "--check" {
+            check = true
+        } else if string.starts_with(a, "--root=") {
+            root = with_slash(string.slice(a, 7, len(a)))
+        } else if string.starts_with(a, "--out=") {
+            out = string.slice(a, 6, len(a))
+        } else {
+            print("usage: gen_std_names [--check] [--root=DIR] [--out=FILE]")
+            system.exit(2)
+        }
+    }
+    if out == null { out = root + OUT }
+    var wanted = ""
+    try {
+        wanted = render(root)
+    } catch problem {
+        io.write_err("gen_std_names: " + et.plain(problem) + "\n")
+        system.exit(1)
+    }
+    if check {
+        var have = ""
+        if files.exists(out) {
+            try {
+                have = rt.read_universal(out)
+            } catch problem {
+                io.write_err("gen_std_names: " + et.plain(problem) + "\n")
+                system.exit(1)
+            }
+        }
+        if have != wanted {
+            print(OUT + " is out of date: run gen_std_names (native) or python3 scripts/gen_std_names.py")
+            system.exit(1)
+        }
+        print("analyzer_std.yus is up to date")
+    } else {
+        try {
+            files.write_text(out, wanted)
+        } catch problem {
+            io.write_err("gen_std_names: cannot write " + out + ": " + et.plain(problem) + "\n")
+            system.exit(1)
+        }
+        print("wrote " + OUT)
+    }
+}
+
+main(cli.args())

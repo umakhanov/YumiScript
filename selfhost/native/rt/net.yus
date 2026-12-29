@@ -1,0 +1,404 @@
+// Profile v3 runtime, part 9: TCP sockets (std.net) on raw Linux x86-64 system calls: IPv4 client and server, BLOCKING, with optional
+// timeouts (SO_RCVTIMEO / SO_SNDTIMEO).  The handle table, the buffered reads and the data helpers live in rt/proc.yus.
+//
+// Decisions:
+//  * No name resolution: the static ELF has no resolver and no libc.  A host is a dotted IPv4 literal or "localhost" (127.0.0.1).  Names of
+//    real servers are the job of the TLS / HTTP helper (docs/SYSLIB_MECHANISM.md), which resolves them itself.
+//  * Sockets are created close-on-exec (SOCK_CLOEXEC, accept4 flag), so a spawned helper never inherits them.  SIGPIPE is ignored on first use.
+//  * TCP_NODELAY is set on every connection (request / response protocols over localhost).
+//  * Errors: "std.net.NAME: [Errno N] text", and "std.net.NAME: timed out" for EAGAIN / EINPROGRESS on a socket with a timeout.
+
+let NET_AF_INET = 2
+let NET_SOCK_STREAM_CLOEXEC = 524289
+
+// a 16 byte sockaddr_in for host (text) and port (tagged int); an error naming the function otherwise
+fn rt_net_sockaddr(host, portv, name) {
+    let port = rt_small(portv)
+    if port < 0 or port > 65535 { return rt_fail(rt_concat(name, ": port must be an integer in 0..65535")) }
+    if rt_tag(host) != T_STR { return rt_fail(rt_concat(name, ": host must be text")) }
+    let sa = rt_blk_alloc_raw(16, 1)
+    st(sa, 0, NET_AF_INET + shl(band(shr(port, 8), 255), 16) + shl(band(port, 255), 24))
+    if rt_str_eq(host, "localhost") == 1 {
+        st(sa, 4, 127 + shl(1, 24))
+        return sa
+    }
+    let n = shr(ld(host, 0), 16)
+    var part = 0
+    var digits = 0
+    var count = 0
+    var addr = 0
+    var i = 0
+    while i <= n {
+        var c = 46
+        if i < n { c = ldb(host + 8, i) }
+        if c == 46 {
+            if digits == 0 or part > 255 or count > 3 { return rt_fail(rt_concat(name, ": host must be an IPv4 address (dotted) or localhost; names are not resolved")) }
+            addr = addr + shl(part, count * 8)
+            count = count + 1
+            part = 0
+            digits = 0
+        } else if c >= 48 and c <= 57 {
+            part = part * 10 + (c - 48)
+            digits = digits + 1
+            if digits > 3 { return rt_fail(rt_concat(name, ": host must be an IPv4 address (dotted) or localhost; names are not resolved")) }
+        } else {
+            return rt_fail(rt_concat(name, ": host must be an IPv4 address (dotted) or localhost; names are not resolved"))
+        }
+        i = i + 1
+    }
+    if count != 4 { return rt_fail(rt_concat(name, ": host must be an IPv4 address (dotted) or localhost; names are not resolved")) }
+    st(sa, 4, addr)
+    return sa
+}
+
+fn rt_net_setint(fd, level, opt, value) {
+    let b = rt_blk_alloc_raw(8, 1)
+    st(b, 0, value)
+    let r = sys(54, fd, level, opt, b, 4)
+    rt_blk_free(b, 8)
+    return r
+}
+
+// SO_RCVTIMEO and SO_SNDTIMEO of fd in milliseconds (0 = none)
+fn rt_net_timeout_fd(fd, ms) {
+    let tv = rt_blk_alloc_raw(16, 1)
+    st(tv, 0, wdiv(ms, 1000))
+    st(tv, 8, wrem(ms, 1000) * 1000)
+    let a = sys(54, fd, 1, 20, tv, 16)
+    let b = sys(54, fd, 1, 21, tv, 16)
+    rt_blk_free(tv, 16)
+    if a < 0 { return a }
+    return b
+}
+
+fn rt_net_ms(v, name) {
+    let ms = rt_small(v)
+    if ms < 0 or ms > 3600000 { return rt_fail(rt_concat(name, ": timeout must be an integer in 0..3600000 (milliseconds)")) }
+    return ms
+}
+
+// std.net.listen(host, port, backlog = 128) -> listener handle (port 0 picks a free port; see local_port)
+// the options map of std.net.listen: 1 when options["reuse_port"] is true (SO_REUSEPORT before bind), 0 when it is false or absent; any other key
+// or a value that is not a bool is an error.  null means no options.
+fn rt_net_listen_options(options, name) {
+    if options == 0 { return 0 }
+    if rt_tag(options) != T_MAP { return rt_fail(rt_concat(name, ": options must be a map")) }
+    var reuse = 0
+    let n = ld(options, 8)
+    var i = 0
+    while i < n {
+        let ent = ld(options, 24) + i * 24
+        let key = ld(ent, 0)
+        let value = ld(ent, 8)
+        if rt_equal(key, "reuse_port") == 1 {
+            if value == TRUE { reuse = 1 } else if value != FALSE { return rt_fail(rt_concat(name, ": reuse_port must be true or false")) }
+        } else {
+            return rt_fail(rt_concat(name, ": unknown option"))
+        }
+        i = i + 1
+    }
+    return reuse
+}
+
+// H4: a server needs more descriptors than the default soft limit (1024 on Linux, 256 on macOS): the first listen raises the soft limit of
+// open files (RLIMIT_NOFILE, 7) to the hard limit, at most 1048576.  Done once; a failure changes nothing (the limit stays as it was).
+var nofile_done = 0
+fn rt_nofile_raise() {
+    if nofile_done == 1 { return 0 }
+    nofile_done = 1
+    let buf = mem_sys_map(4096)
+    if buf == 0 { return 0 }
+    if sys(97, 7, buf) == 0 {
+        let cur = ld(buf, 0)
+        var mx = ld(buf, 8)
+        if mx < 0 or mx > 1048576 { mx = 1048576 }
+        if cur >= 0 and cur < mx {
+            st(buf, 0, mx)
+            sys(160, 7, buf)
+        }
+    }
+    sys(11, buf, 4096)
+    return 0
+}
+
+fn rt_net_listen(host, port, backlog, options) {
+    let name = "std.net.listen"
+    let sa = rt_net_sockaddr(host, port, name)
+    var bl = 128
+    if backlog != 0 {
+        bl = rt_small(backlog)
+        if bl < 1 or bl > 65535 { return rt_fail(rt_concat(name, ": backlog must be an integer in 1..65535")) }
+    }
+    let reuse = rt_net_listen_options(options, name)
+    rt_ignore_sigpipe()
+    rt_nofile_raise()
+    let rec = rt_hs_new(HK_LISTEN, name)
+    let fd = sys(41, NET_AF_INET, NET_SOCK_STREAM_CLOEXEC, 0)
+    if fd < 0 {
+        rt_hs_free(rec)
+        return rt_os_fail_plain(name, 0 - fd)
+    }
+    rt_net_setint(fd, 1, 2, 1)
+    // SO_REUSEPORT (15) before bind: several processes of the same user may listen on one port, the kernel spreads the connections
+    if reuse == 1 { rt_net_setint(fd, 1, 15, 1) }
+    var r = sys(49, fd, sa, 16)
+    if r == 0 { r = sys(50, fd, bl) }
+    if r < 0 {
+        rt_sys_close(fd)
+        rt_hs_free(rec)
+        return rt_os_fail_plain(name, 0 - r)
+    }
+    st(rec, 24, fd)
+    return rt_tagint(ld(rec, 0))
+}
+
+// std.net.local_port(h): the port a listener or a connection is bound to
+fn rt_net_local_port(h) {
+    let name = "std.net.local_port"
+    var rec = 0
+    if rt_net_is_kind(h, HK_LISTEN) == 1 { rec = rt_hs_get(h, HK_LISTEN, name) } else { rec = rt_hs_get(h, HK_CONN, name) }
+    let sa = rt_blk_alloc_raw(32, 1)
+    let len = rt_blk_alloc_raw(8, 1)
+    st(len, 0, 16)
+    let r = sys(51, ld(rec, 24), sa, len)
+    if r < 0 { return rt_os_fail_plain(name, 0 - r) }
+    let hi = band(shr(ld(sa, 0), 16), 255)
+    let lo = band(shr(ld(sa, 0), 24), 255)
+    rt_blk_free(sa, 32)
+    rt_blk_free(len, 8)
+    return rt_tagint(hi * 256 + lo)
+}
+
+// std.net.peer(conn) -> "a.b.c.d:port", the address of the other end of a connection (getpeername)
+fn rt_net_peer(h) {
+    let name = "std.net.peer"
+    let rec = rt_hs_get(h, HK_CONN, name)
+    let sa = rt_blk_alloc_raw(32, 1)
+    let len = rt_blk_alloc_raw(8, 1)
+    st(len, 0, 16)
+    let r = sys(52, ld(rec, 24), sa, len)
+    if r < 0 {
+        rt_blk_free(sa, 32)
+        rt_blk_free(len, 8)
+        return rt_os_fail_plain(name, 0 - r)
+    }
+    let w = ld(sa, 0)
+    let port = band(shr(w, 16), 255) * 256 + band(shr(w, 24), 255)
+    let a = band(shr(w, 32), 255)
+    let b = band(shr(w, 40), 255)
+    let c = band(shr(w, 48), 255)
+    let d = band(shr(w, 56), 255)
+    rt_blk_free(sa, 32)
+    rt_blk_free(len, 8)
+    var t = rt_concat(rt_itos(a), ".")
+    t = rt_concat(rt_concat(t, rt_itos(b)), ".")
+    t = rt_concat(rt_concat(t, rt_itos(c)), ".")
+    t = rt_concat(rt_concat(t, rt_itos(d)), ":")
+    return rt_concat(t, rt_itos(port))
+}
+
+fn rt_net_is_kind(h, kind) {
+    let rec = rt_hs_lookup(h)
+    if rec != 0 and ld(rec, 8) == kind { return 1 }
+    return 0
+}
+
+fn rt_net_new_conn(fd, name) {
+    let rec = rt_hs_new(HK_CONN, name)
+    rt_net_setint(fd, 6, 1, 1)
+    st(rec, 16, fd)
+    st(rec, 24, fd)
+    return rt_tagint(ld(rec, 0))
+}
+
+// std.net.accept(listener) -> connection handle; blocks (see set_timeout)
+fn rt_net_accept(h) {
+    let name = "std.net.accept"
+    let rec = rt_hs_get(h, HK_LISTEN, name)
+    let id = ld(rec, 0)
+    if co_wait_io(ld(rec, 24), 1) == 0 { return rt_hs_err(name, 0 - 11) }
+    if ld(rec, 0) != id { return rt_hs_err(name, 0 - 9) }      // closed by another green thread during the wait
+    var fd = sys(288, ld(rec, 24), 0, 0, 524288)
+    while fd == -4 { fd = sys(288, ld(rec, 24), 0, 0, 524288) }
+    if fd < 0 { return rt_hs_err(name, fd) }
+    return rt_net_new_conn(fd, name)
+}
+
+// the connect of rt_net_connect while other green threads exist: O_NONBLOCK (fcntl F_SETFL = 4), connect, wait for the descriptor to become writable in the
+// scheduler (ms > 0: at most that long, else without limit), read SO_ERROR (getsockopt SOL_SOCKET = 1, SO_ERROR = 4), clear O_NONBLOCK again so that the
+// later reads and writes behave as before.  Same results as the blocking path: "timed out" or the connect error.
+fn rt_net_connect_coop(rec, fd, sa, ms, name) {
+    sys(72, fd, 4, 2048)
+    var r = sys(42, fd, sa, 16)
+    while r == -4 { r = sys(42, fd, sa, 16) }
+    if r == -115 {
+        var limit = 0 - 1
+        if ms > 0 { limit = ms }
+        co_wait_fd(fd, 4, limit)
+        if rt_poll_one(fd, 4, 0) == 0 {
+            rt_sys_close(fd)
+            rt_hs_free(rec)
+            return rt_fail(rt_concat(name, ": timed out"))
+        }
+        let box = rt_blk_alloc_raw(16, 1)
+        st(box, 0, 0)
+        st(box, 8, 4)
+        let g = sys(55, fd, 1, 4, box, box + 8)
+        var err = 0
+        if g == 0 { err = band(ld(box, 0), 4294967295) }
+        rt_blk_free(box, 16)
+        if g < 0 { r = g } else if err != 0 { r = 0 - err } else { r = 0 }
+    }
+    if r < 0 {
+        rt_sys_close(fd)
+        rt_hs_free(rec)
+        return rt_hs_err(name, r)
+    }
+    sys(72, fd, 4, 0)
+    rt_net_setint(fd, 6, 1, 1)
+    st(rec, 16, fd)
+    st(rec, 24, fd)
+    return rt_tagint(ld(rec, 0))
+}
+
+// std.net.connect(host, port, timeout_ms = null) -> connection handle
+fn rt_net_connect(host, port, timeout) {
+    let name = "std.net.connect"
+    let sa = rt_net_sockaddr(host, port, name)
+    var ms = 0
+    if timeout != 0 { ms = rt_net_ms(timeout, name) }
+    rt_ignore_sigpipe()
+    let rec = rt_hs_new(HK_CONN, name)
+    let fd = sys(41, NET_AF_INET, NET_SOCK_STREAM_CLOEXEC, 0)
+    if fd < 0 {
+        rt_hs_free(rec)
+        return rt_os_fail_plain(name, 0 - fd)
+    }
+    // with other green threads: a non-blocking connect that waits in the scheduler, so the others keep running (see rt_net_connect_wait)
+    if co_active != 0 { return rt_net_connect_coop(rec, fd, sa, ms, name) }
+    if ms > 0 { rt_net_timeout_fd(fd, ms) }
+    var r = sys(42, fd, sa, 16)
+    while r == -4 { r = sys(42, fd, sa, 16) }
+    if r < 0 {
+        rt_sys_close(fd)
+        rt_hs_free(rec)
+        if r == -115 { return rt_fail(rt_concat(name, ": timed out")) }
+        return rt_hs_err(name, r)
+    }
+    if ms > 0 { rt_net_timeout_fd(fd, 0) }
+    rt_net_setint(fd, 6, 1, 1)
+    st(rec, 16, fd)
+    st(rec, 24, fd)
+    return rt_tagint(ld(rec, 0))
+}
+
+// std.net.set_timeout(h, ms): receive / send / accept time out after ms milliseconds (0 = wait forever)
+fn rt_net_set_timeout(h, msv) {
+    let name = "std.net.set_timeout"
+    let ms = rt_net_ms(msv, name)
+    var rec = 0
+    if rt_net_is_kind(h, HK_LISTEN) == 1 { rec = rt_hs_get(h, HK_LISTEN, name) } else { rec = rt_hs_get(h, HK_CONN, name) }
+    let r = rt_net_timeout_fd(ld(rec, 24), ms)
+    if r < 0 { return rt_os_fail_plain(name, 0 - r) }
+    return NULL
+}
+
+// std.net.send(c, data): all of data (text or a list of bytes)
+fn rt_net_send(h, data) {
+    let name = "std.net.send"
+    let rec = rt_hs_get(h, HK_CONN, name)
+    if ld(rec, 16) < 0 { return rt_fail(rt_concat(name, ": connection is closed for writing")) }
+    rt_hs_data(data, name)
+    // the data block belongs to this call from here on: the globals hs_data_* are shared, and another green thread may use them while this one waits
+    let p = hs_data_p
+    let n = hs_data_n
+    let tmp = hs_data_tmp
+    hs_data_tmp = 0
+    hs_data_p = 0
+    var r = 0
+    if co_active == 0 { r = rt_sys_write_all(ld(rec, 16), p, n) } else { r = rt_net_write_coop(rec, p, n) }
+    if tmp != 0 { rt_blk_free(tmp, n + 1) }
+    if r < 0 { return rt_hs_err(name, r) }
+    return NULL
+}
+
+// rt_sys_write_all for a socket while other green threads exist: never blocks in the kernel; when the socket buffer is full the green thread waits for the
+// descriptor in the scheduler (the socket's send timeout, std.net.set_timeout, is honoured: -11 like the blocking write)
+// When another green thread closes the connection during such a wait, the descriptor number may already belong to a new connection: -9 (EBADF), never a write to it
+fn rt_net_write_coop(rec, p, n) {
+    let id = ld(rec, 0)
+    let fd = ld(rec, 16)
+    var left = n
+    var q = p
+    while left > 0 {
+        let w = sys(44, fd, q, left, MSG_DONTWAIT_NOSIGNAL, 0, 0)
+        if w == -11 {
+            if co_wait_io(fd, 4) == 0 { return 0 - 11 }
+            if ld(rec, 0) != id { return 0 - 9 }
+        } else if w < 0 {
+            if w != -4 { return w }
+        } else if w == 0 {
+            return -5
+        } else {
+            q = q + w
+            left = left - w
+        }
+    }
+    return 0
+}
+
+// std.net.read_line(h, max = 65536)
+fn rt_net_read_line(h, mv) {
+    let name = "std.net.read_line"
+    let rec = rt_hs_get(h, HK_CONN, name)
+    let limit = rt_line_limit(mv, name)
+    return rt_hs_read_line(rec, 1, name, limit)
+}
+
+fn rt_net_read_exact(h, n) {
+    let name = "std.net.read_exact"
+    let rec = rt_hs_get(h, HK_CONN, name)
+    return rt_hs_read_exact(rec, 1, n, name)
+}
+
+fn rt_net_read_bytes(h, mx) {
+    let name = "std.net.read_bytes"
+    let rec = rt_hs_get(h, HK_CONN, name)
+    return rt_hs_read_bytes(rec, 1, mx, name)
+}
+
+// std.net.shutdown_write(c): half-close (the peer sees end of stream)
+fn rt_net_shutdown_write(h) {
+    let name = "std.net.shutdown_write"
+    let rec = rt_hs_get(h, HK_CONN, name)
+    let r = sys(48, ld(rec, 24), 1)
+    if r < 0 { return rt_os_fail_plain(name, 0 - r) }
+    return NULL
+}
+
+// std.net.reset(c): abortive close of a connection (native-only extension: the reference has no std.net).  SO_LINGER {on, 0 s} (SOL_SOCKET 1, SO_LINGER 13,
+// struct linger = two 32-bit ints) and then close: the kernel sends an RST instead of a FIN and drops unsent data; the peer's next read or write fails with
+// "connection reset".  The handle becomes invalid, as after close.
+fn rt_net_reset(h) {
+    let name = "std.net.reset"
+    let rec = rt_hs_get(h, HK_CONN, name)
+    let b = rt_blk_alloc_raw(8, 1)
+    st(b, 0, 1)
+    let r = sys(54, ld(rec, 24), 1, 13, b, 8)
+    rt_blk_free(b, 8)
+    if r < 0 { return rt_os_fail_plain(name, 0 - r) }
+    rt_hs_close_fds(rec)
+    rt_hs_free(rec)
+    return NULL
+}
+
+// std.net.close(h): a listener or a connection; the handle becomes invalid
+fn rt_net_close(h) {
+    let name = "std.net.close"
+    var rec = 0
+    if rt_net_is_kind(h, HK_SIGNAL) == 1 { return rt_sig_close(h) }
+    if rt_net_is_kind(h, HK_LISTEN) == 1 { rec = rt_hs_get(h, HK_LISTEN, name) } else { rec = rt_hs_get(h, HK_CONN, name) }
+    rt_hs_close_fds(rec)
+    rt_hs_free(rec)
+    return NULL
+}

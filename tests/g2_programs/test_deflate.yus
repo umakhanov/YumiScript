@@ -1,0 +1,125 @@
+// Native YumiScript tests of deflate.yus and gzip.yus (selfhost/build/mtest.yus format; run: `yumiscript run tests/g2_programs/test_deflate.yus`, or with testrun).
+// The references (Python zlib / gzip / zipfile, `gzip -d`) are in tests/test_native_deflate.py; here are known vectors, round trips written in YumiScript itself,
+// determinism and the refusals of damaged input.
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/deflate.yus" as df
+import "../../selfhost/build/gzip.yus" as gz
+import std.system as system
+
+// a deterministic pseudo-random byte list (a linear congruential generator, 31-bit)
+fn lcg_bytes(n, seed) {
+    var out = [0] * n
+    var x = seed
+    for i in range(n) {
+        x = (x * 1103515245 + 12345) % 2147483648
+        out[i] = int(x / 65536) % 256
+    }
+    return out
+}
+
+fn repeat_text(word, times) {
+    var out = []
+    for k in range(times) {
+        for c in word { out = out + [ord(c)] }
+    }
+    return out
+}
+
+fn text_bytes(s) {
+    var out = []
+    for c in s { out = out + [ord(c)] }
+    return out
+}
+
+fn test_known_streams_are_inflated() {
+    // zlib: the raw deflate of "hello" at level 6 (a fixed-Huffman block)
+    mt.assert_equal(df.inflate([203, 72, 205, 201, 201, 7, 0]), text_bytes("hello"), "fixed block")
+    // a stored block
+    mt.assert_equal(df.inflate([1, 5, 0, 250, 255, 104, 101, 108, 108, 111]), text_bytes("hello"), "stored block")
+    mt.assert_equal(df.inflate([3, 0]), [], "the empty stream")
+}
+
+fn test_empty_and_tiny_inputs() {
+    mt.assert_equal(df.deflate([]), [3, 0], "deflate of nothing is one empty fixed block")
+    for n in range(40) {
+        let data = lcg_bytes(n, n + 1)
+        mt.assert_equal(df.inflate(df.deflate(data)), data, "length " + str(n))
+        mt.assert_equal(gz.gunzip(gz.gzip(data)), data, "gzip length " + str(n))
+    }
+}
+
+fn test_round_trips_text_runs_random_and_big() {
+    let text = repeat_text("the quick brown fox ", 500)
+    mt.assert_equal(df.inflate(df.deflate(text)), text, "text")
+    mt.assert_true(len(df.deflate(text)) < len(text) / 10, "text compresses at least ten times")
+    let zeros = [0] * 100000
+    mt.assert_equal(df.inflate(df.deflate(zeros)), zeros, "zeros")
+    mt.assert_true(len(df.deflate(zeros)) < 400, "a run of zeros is a few hundred bytes")
+    let noise = lcg_bytes(70000, 99)
+    mt.assert_equal(df.inflate(df.deflate(noise)), noise, "random bytes")
+    mt.assert_true(len(df.deflate(noise)) <= len(noise) + 20, "incompressible data costs a few bytes of framing")
+    var every = []
+    for k in range(3) { for b in range(256) { every = every + [b] } }
+    mt.assert_equal(df.inflate(df.deflate(every)), every, "all byte values (fixed Huffman codes above 143)")
+}
+
+fn test_every_effort_level_round_trips() {
+    var data = repeat_text("alpha beta gamma delta ", 300) + lcg_bytes(3000, 5) + repeat_text("alpha beta ", 400)
+    for chain in [0, 1, 2, 16, 48, 300] {
+        mt.assert_equal(df.inflate(df.deflate_level(data, chain)), data, "chain " + str(chain))
+    }
+}
+
+fn test_deterministic() {
+    let data = repeat_text("repeatable ", 700) + lcg_bytes(2000, 3)
+    mt.assert_equal(df.deflate(data), df.deflate(data), "deflate twice")
+    mt.assert_equal(gz.gzip(data), gz.gzip(data), "gzip twice")
+}
+
+fn test_gzip_header_trailer_and_members() {
+    let g = gz.gzip(text_bytes("abc"))
+    mt.assert_equal([g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9]], [31, 139, 8, 0, 0, 0, 0, 0, 0, 3], "deterministic header")
+    // CRC-32("abc") = 0x352441C2, size 3
+    let n = len(g)
+    mt.assert_equal([g[n - 8], g[n - 7], g[n - 6], g[n - 5], g[n - 4], g[n - 3], g[n - 2], g[n - 1]], [194, 65, 36, 53, 3, 0, 0, 0], "CRC-32 and length")
+    mt.assert_equal(gz.gunzip(g + gz.gzip(text_bytes("def"))), text_bytes("abcdef"), "two members are joined")
+    mt.assert_equal(gz.gunzip(g + [0, 0, 0, 0]), text_bytes("abc"), "zero padding after the last member")
+}
+
+fn test_damaged_streams_are_refused() {
+    mt.assert_raises_with(fn() => df.inflate([7]), "invalid block type")
+    mt.assert_raises_with(fn() => df.inflate([1, 5, 0, 251, 255, 104, 101, 108, 108, 111]), "does not match its complement")
+    mt.assert_raises_with(fn() => df.inflate([1, 5, 0, 250, 255, 104]), "unexpected end")
+    mt.assert_raises_with(fn() => df.inflate([203, 72, 205]), "unexpected end")
+    mt.assert_raises_with(fn() => df.inflate([3, 0, 0]), "after the end of the stream")
+    mt.assert_raises_with(fn() => df.inflate([]), "unexpected end")
+    let g = gz.gzip(text_bytes("some payload some payload"))
+    var bad = g + []
+    bad[len(bad) - 8] = (bad[len(bad) - 8] + 1) % 256
+    mt.assert_raises_with(fn() => gz.gunzip(bad), "CRC-32 mismatch")
+    var shortened = g + []
+    shortened[len(shortened) - 4] = 99
+    mt.assert_raises_with(fn() => gz.gunzip(shortened), "length mismatch")
+    mt.assert_raises_with(fn() => gz.gunzip([31, 140, 8]), "not in gzip format")
+    mt.assert_raises_with(fn() => gz.gunzip([]), "empty input")
+    mt.assert_raises_with(fn() => gz.gunzip([31, 139, 8, 224, 0, 0, 0, 0, 0, 3]), "reserved flag bits")
+    mt.assert_raises_with(fn() => gz.gunzip([31, 139, 9, 0, 0, 0, 0, 0, 0, 3]), "unknown compression method")
+}
+
+fn test_output_limit_stops_a_bomb() {
+    let big = df.deflate([0] * 200000)
+    mt.assert_true(len(big) < 400, "the bomb is small")
+    mt.assert_raises_with(fn() => df.inflate_at(big, 0, 1000), "larger than the limit")
+    mt.assert_equal(len(df.inflate_at(big, 0, 200000)[0]), 200000, "exactly the limit is allowed")
+    mt.assert_raises_with(fn() => gz.gunzip_limit(gz.gzip([0] * 5000), 100), "larger than the limit")
+}
+
+mt.test("test_known_streams_are_inflated", test_known_streams_are_inflated)
+mt.test("test_empty_and_tiny_inputs", test_empty_and_tiny_inputs)
+mt.test("test_round_trips_text_runs_random_and_big", test_round_trips_text_runs_random_and_big)
+mt.test("test_every_effort_level_round_trips", test_every_effort_level_round_trips)
+mt.test("test_deterministic", test_deterministic)
+mt.test("test_gzip_header_trailer_and_members", test_gzip_header_trailer_and_members)
+mt.test("test_damaged_streams_are_refused", test_damaged_streams_are_refused)
+mt.test("test_output_limit_stops_a_bomb", test_output_limit_stops_a_bomb)
+system.exit(mt.run())

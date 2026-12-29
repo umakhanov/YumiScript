@@ -1,0 +1,258 @@
+// telegram_echo: an echo bot, one native ELF, in one of two modes.
+//   LONG POLLING:  telegram_echo --api URL --token TOKEN [--poll-timeout S] [--max-updates N] [--tls-helper FILE] [--ca FILE]
+//   WEBHOOK:       telegram_echo --webhook-port N [--secret-token S] [--token TOKEN] [--max-updates N]
+//                  An HTTP server on the poll loop (many parallel deliveries, slow or silent senders dropped, keep-alive).  Telegram POSTs each Update as JSON to /webhook;
+//                  the bot ANSWERS INSIDE THE HTTP RESPONSE (the documented "reply to the webhook" form: {"method": "sendMessage", "chat_id": ..., "text": ...}), so no
+//                  outbound call is needed and no handler waits for the network.  --secret-token: the value given to setWebhook; a request without the matching
+//                  X-Telegram-Bot-Api-Secret-Token header gets 401 (compared without early exit).  Prints "PORT n" and "READY".  TLS is not done here: the real Telegram
+//                  needs HTTPS in front of this port (a reverse proxy); that deployment was NOT tested.
+//   BOTH IN ONE LOOP:  telegram_echo --api URL --token TOKEN --webhook-port N [--poll-timeout S] [--max-updates N] [--tls-helper FILE] [--ca FILE]
+//                  Long polling (getUpdates) AND the HTTP server (webhook, /health) run on the same poll loop; getUpdates and every sendMessage are non-blocking calls
+//                  (http.fetch: direct for localhost, through the yhp-tls child otherwise), so a slow Bot API stalls nobody.  Updates handled from polling are answered
+//                  with sendMessage; updates posted to /webhook are answered inside the HTTP response.  Errors: 401/404 end the program (status 1), network errors and
+//                  429 back off like the plain long-polling mode ("RETRY ..." lines); a failing sendMessage is logged ("ERROR ...") and does not stop anything.
+//   Plain long-polling mode (no --webhook-port) keeps its simple blocking calls.
+//   URL: base of the Bot API without a trailing slash (https://api.telegram.org for the real one, which needs --tls-helper; tests use http://127.0.0.1:PORT)
+//   --max-updates N: exit 0 after N updates were handled (for tests; default: run forever)
+// Behaviour: "/start" -> greeting, "/ping" -> "pong", any other text -> the same text back (cut at 4096 characters), a message without text -> a hint.
+// An update is confirmed (offset advanced) only after it was handled; a failing sendMessage is logged and does not stop the loop.
+// Fatal API errors (401 unauthorised, 404 unknown token) end the program with status 1; network errors and 429 are retried with a pause.
+// Stdout: "READY", then "UPDATE id" per handled update, "RETRY ..." and "ERROR ..." lines.
+import std.cli as cli
+import std.json as json
+import std.system as system
+import std.time as time
+import "../../../ecosystem/http/http.yus" as http
+import std.crypto as nc
+import "../../../ecosystem/telegram/telegram.yus" as tg
+
+var api = ""
+var token = ""
+var poll_timeout = 20
+var max_updates = 0
+var opts = {}
+var webhook_port = -1
+var secret_token = ""
+
+fn parse_args() {
+    let argv = cli.args()
+    var i = 0
+    while i < len(argv) {
+        let a = argv[i]
+        if i + 1 >= len(argv) {
+            print("telegram_echo: missing value for " + a)
+            system.exit(2)
+        }
+        let v = argv[i + 1]
+        if a == "--api" { api = v } else if a == "--token" { token = v } else if a == "--poll-timeout" { poll_timeout = int(v) } else if a == "--max-updates" { max_updates = int(v) } else if a == "--webhook-port" { webhook_port = int(v) } else if a == "--secret-token" { secret_token = v } else if a == "--tls-helper" { opts["tls_helper"] = v } else if a == "--ca" { opts["ca"] = v } else if a == "--transport" { opts["transport"] = v } else {
+            print("telegram_echo: unknown option " + a)
+            system.exit(2)
+        }
+        i = i + 2
+    }
+    if webhook_port < 0 and (api == "" or token == "") {
+        print("telegram_echo: --api and --token are required (or --webhook-port)")
+        system.exit(2)
+    }
+}
+parse_args()
+
+let bot = tg.new(api, token, opts)
+var handled = 0
+
+fn reply_text(message) {
+    if "text" not in message { return "I only understand text messages." }
+    let t = message["text"]
+    if t == "/start" or t.starts("/start ") { return "Hello! Send me any text and I will repeat it." }
+    if t == "/ping" { return "pong" }
+    if len(t) > 4096 { return t[:4096] }
+    if t == "" { return "(empty)" }
+    return t
+}
+
+fn handle(update) {
+    if "message" not in update { return null }
+    let m = update["message"]
+    if "chat" not in m or "id" not in m["chat"] { return null }
+    tg.send_message(bot, m["chat"]["id"], reply_text(m))
+    return null
+}
+
+fn pause(seconds) {
+    time.sleep(seconds)
+}
+
+// ---------------------------------------------------------------- webhook mode
+fn secret_ok(req) {
+    if secret_token == "" { return true }
+    if "x-telegram-bot-api-secret-token" not in req["headers"] { return false }
+    return nc.equal(req["headers"]["x-telegram-bot-api-secret-token"], secret_token)
+}
+
+fn webhook_route(req) {
+    if req["path"] == "/health" { return http.json_response(200, {"ok": true, "handled": handled}) }
+    if req["path"] != "/webhook" { return http.text(404, "not found\n") }
+    if req["method"] != "POST" { return http.response(405, {"Allow": "POST", "Content-Type": "text/plain"}, "method not allowed\n") }
+    if not secret_ok(req) { return http.json_response(401, {"ok": false, "error": "bad secret token"}) }
+    var update = null
+    try {
+        update = json.parse(http.body_text(req))
+        let m: map[any, any] = update
+        let id: int = update["update_id"]
+    } catch e {
+        return http.json_response(400, {"ok": false, "error": "not an Update"})
+    }
+    handled = handled + 1
+    print("UPDATE " + str(update["update_id"]))
+    if "message" not in update { return http.json_response(200, {}) }
+    let m = update["message"]
+    if "chat" not in m or "id" not in m["chat"] { return http.json_response(200, {}) }
+    return http.json_response(200, {"method": "sendMessage", "chat_id": m["chat"]["id"], "text": reply_text(m)})
+}
+
+var offset = 0
+var poll_inflight = false
+var next_poll_at = 0
+var failures = 0
+
+fn now_ms() {
+    return int(time.monotonic() * 1000)
+}
+
+fn start_poll(srv) {
+    var params = {"timeout": poll_timeout, "allowed_updates": ["message"]}
+    if offset > 0 { params["offset"] = offset }
+    tg.fetch(srv, bot, "getUpdates", params, (poll_timeout + 5) * 1000, "poll")
+    poll_inflight = true
+    return null
+}
+
+fn on_poll(srv, ev) {
+    poll_inflight = false
+    let r = tg.decode(ev)
+    if r["ok"] {
+        failures = 0
+        for u in r["result"] {
+            offset = u["update_id"] + 1
+            handled = handled + 1
+            print("UPDATE " + str(u["update_id"]))
+            if "message" in u {
+                let m = u["message"]
+                if "chat" in m and "id" in m["chat"] {
+                    tg.fetch(srv, bot, "sendMessage", {"chat_id": m["chat"]["id"], "text": reply_text(m)}, 15000, "send")
+                }
+            }
+        }
+        return null
+    }
+    let code = r["error_code"]
+    if code == 401 or code == 404 {
+        print("ERROR fatal " + r["error"])
+        system.exit(1)
+    }
+    failures = failures + 1
+    var wait = 0.2 * failures
+    if wait > 5 { wait = 5 }
+    if code == 429 {
+        wait = r["retry_after"]
+        if wait < 1 { wait = 1 }
+        if wait > 60 { wait = 60 }
+    }
+    print("RETRY " + r["error"])
+    next_poll_at = now_ms() + int(wait * 1000)
+    return null
+}
+
+fn on_send(ev) {
+    let r = tg.decode(ev)
+    if not r["ok"] { print("ERROR " + r["error"]) }
+    return null
+}
+
+fn run_webhook() {
+    var limits = http.default_limits()
+    limits["max_body"] = 65536
+    limits["timeout_ms"] = 5000
+    let srv = http.server_new("127.0.0.1", webhook_port, limits)
+    print("PORT " + str(srv["port"]))
+    print("READY")
+    let polling = api != ""
+    while max_updates == 0 or handled < max_updates {
+        var wait = 200
+        if polling and not poll_inflight {
+            wait = next_poll_at - now_ms()
+            if wait > 200 { wait = 200 }
+            if wait < 0 { wait = 0 }
+        }
+        let ev = http.next_event(srv, wait)
+        let t = ev["type"]
+        if t == "request" {
+            var resp = null
+            try {
+                resp = webhook_route(ev["req"])
+            } catch e {
+                resp = http.json_response(500, {"ok": false, "error": "internal error"})
+            }
+            http.reply(ev, resp)
+        } else if t == "fetch" {
+            if ev["tag"] == "poll" { on_poll(srv, ev) } else { on_send(ev) }
+        }
+        if polling and not poll_inflight and now_ms() >= next_poll_at and (max_updates == 0 or handled < max_updates) { start_poll(srv) }
+    }
+    // let the answers that are still on their way out (sendMessage calls, queued responses) finish, bounded
+    let until = now_ms() + 5000
+    while now_ms() < until and (http.job_count(srv) > 0 or http.pending_total(srv) > 0) {
+        let ev = http.next_event(srv, 50)
+        if ev["type"] == "fetch" and ev["tag"] == "send" { on_send(ev) }
+    }
+    var rounds = 0
+    while rounds < 5 {
+        http.pump(srv, 40)
+        rounds = rounds + 1
+    }
+    print("DONE " + str(handled))
+    return null
+}
+
+if webhook_port >= 0 {
+    run_webhook()
+    system.exit(0)
+}
+
+print("READY")
+while max_updates == 0 or handled < max_updates {
+    var updates = []
+    try {
+        updates = tg.get_updates(bot, offset, poll_timeout)
+        failures = 0
+    } catch e {
+        let code = tg.error_code(e)
+        if code == 401 or code == 404 {
+            print("ERROR fatal " + str(e))
+            system.exit(1)
+        }
+        failures = failures + 1
+        var wait = 0.2 * failures
+        if wait > 5 { wait = 5 }
+        if code == 429 {
+            wait = tg.retry_after(e)
+            if wait < 1 { wait = 1 }
+            if wait > 60 { wait = 60 }
+        }
+        print("RETRY " + str(e))
+        pause(wait)
+        continue
+    }
+    for u in updates {
+        try {
+            handle(u)
+        } catch e {
+            print("ERROR " + str(e))
+        }
+        offset = u["update_id"] + 1
+        handled = handled + 1
+        print("UPDATE " + str(u["update_id"]))
+        if max_updates > 0 and handled >= max_updates { break }
+    }
+}
+print("DONE " + str(handled))

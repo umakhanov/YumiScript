@@ -1,0 +1,855 @@
+// openapi: an API client in YumiScript from an OpenAPI 3.0 / 3.1 description (JSON) -- the work behind `yumiscript api generate SPEC -o client.yus`.
+//
+//   generate(spec, source) -> {"text": the program, "notes": [what the description has and the client does not], "operations": n}
+//   source: the name shown in the first comment.  The text still has to go through format.format_source, which also parses it.
+//
+// The program is ordinary YumiScript on std.api: one shape (std.api check) per schema of the description, `client(...)`, and one function per operation, named after operationId (else after
+// method and path) in snake_case, with the parameters as arguments: required ones first, optional ones with the default null.  Bodies are checked before they are sent, answers after they
+// arrived.  Names that YumiScript uses itself get a "_" at the end.
+//
+// Nothing is dropped silently.  What cannot be expressed is a note, printed by the command and written into the head of the program:
+//   * an operation that would be wrong without the unsupported part (a required cookie parameter, an unknown body type, a reference to another file, TRACE) is left out as a whole;
+//   * an optional parameter that std.api cannot send (cookies, deepObject and the delimited styles) is left out of its function;
+//   * parts of a type that shapes do not check (oneOf with several forms, recursion, several types at once) become "any" or "map".
+// Limits such as minimum, pattern and enum are comments: the server checks them.  Webhooks, callbacks and links have no place in a client and are named once each.
+import std.string as string
+import std.collections as collections
+import std.json as json
+
+// words with a meaning in the language, builtin functions, and the names the generated program uses itself
+let _TAKEN = ["let", "var", "fn", "if", "else", "while", "for", "in", "return", "true", "false", "null", "and", "or", "not", "break", "continue", "import", "as", "class", "extends", "implements", "interface", "abstract", "enum", "struct", "match", "case", "try", "catch", "finally", "throw", "self", "async", "await", "yield", "print", "input", "len", "range", "int", "float", "str", "bool", "list", "map", "set", "tuple", "any", "abs", "min", "max", "sum", "round", "append", "ord", "chr", "api", "c", "client", "body", "file", "files", "fields", "r"]
+let _METHODS = ["get", "put", "post", "delete", "options", "head", "patch", "trace"]
+let _KNOWN_ITEM = ["summary", "description", "parameters", "servers", "$ref"]
+
+fn _has(m, k) { return collections.contains(m, k) }
+
+fn _is_map(v) {
+    try {
+        let x: map[any, any] = v
+        return true
+    } catch problem { return false }
+}
+
+fn _is_list(v) {
+    try {
+        let x: list[any] = v
+        return true
+    } catch problem { return false }
+}
+
+fn _is_text(v) {
+    try {
+        let x: str = v
+        return true
+    } catch problem { return false }
+}
+
+fn _get(m, key, default) {
+    if _is_map(m) and _has(m, key) and m[key] != null { return m[key] }
+    return default
+}
+
+fn _put(m, key, value) {
+    var out = m
+    out[key] = value
+    return out
+}
+
+fn _in(items, x) {
+    for i in items { if i == x { return true } }
+    return false
+}
+
+fn _keys(m) {
+    var out = []
+    for pair in collections.items(m) { out = out + [pair[0]] }
+    return out
+}
+
+fn _quoted(text) { return json.encode(text) }
+
+// ---------------------------------------------------------------- names
+fn _upper(ch) { return string.upper(ch) == ch and string.lower(ch) != ch }
+fn _lower(ch) { return string.lower(ch) == ch and string.upper(ch) != ch }
+
+// "listPets", "GET /pets/{petId}", "X-Request-ID" -> list_pets, get_pets_pet_id, x_request_id
+fn snake(text) {
+    let cs = string.chars(text)
+    let out = collections.string_builder()
+    var gap = false
+    var any = false
+    var i = 0
+    while i < len(cs) {
+        let ch = cs[i]
+        if string.is_alnum(ch) {
+            var step = gap
+            if any and _upper(ch) and i > 0 {
+                let before = cs[i - 1]
+                if _lower(before) or string.is_digit(before) { step = true }
+                if _upper(before) and i + 1 < len(cs) and _lower(cs[i + 1]) { step = true }
+            }
+            if step and any { out.push("_") }
+            out.push(string.lower(ch))
+            gap = false
+            any = true
+        } else {
+            gap = true
+        }
+        i = i + 1
+    }
+    var name = out.to_string()
+    if name == "" { name = "unnamed" }
+    if string.is_digit(name[0]) { name = "n_" + name }
+    return name
+}
+
+fn _free(name) {
+    if _in(_TAKEN, name) { return name + "_" }
+    return name
+}
+
+// the same for the other generator (protogen.yus)
+fn free(name) { return _free(name) }
+
+fn _unique(name, used) {
+    if not _has(used, name) { return name }
+    var n = 2
+    while _has(used, name + "_" + str(n)) { n = n + 1 }
+    return name + "_" + str(n)
+}
+
+// one line of a description, for a comment
+fn _line(text, most = 160) {
+    var out = string.trim(string.split(string.trim(string.replace(str(text), "\r", "")), "\n")[0])
+    let kept = collections.string_builder()
+    for ch in out { if ord(ch) >= 32 { kept.push(ch) } }
+    out = kept.to_string()
+    if len(out) > most { out = string.slice(out, 0, most - 3) + "..." }
+    return out
+}
+
+// ---------------------------------------------------------------- the work, with its state
+// shapes: name of the schema -> name of its constant; state: "open" while it is being written (a schema that leads back to itself), "done" afterwards
+class _Maker(_spec, _notes, _note_seen, _lines, _const_of, _state, _const_used, version: str = "3.0") {
+    fn note(text) {
+        if not _has(self._note_seen, text) {
+            self._note_seen = _put(self._note_seen, text, true)
+            self._notes.push(text)
+        }
+        return null
+    }
+    fn notes() { return self._notes.to_list() }
+    fn shape_lines() { return self._lines.to_list() }
+
+    // the target of a local reference, null for one that leads elsewhere or nowhere
+    fn resolve(ref) {
+        if not _is_text(ref) or not string.starts_with(ref, "#/") { return null }
+        var at = self._spec
+        for piece in string.split(string.slice(ref, 2, len(ref)), "/") {
+            let key = string.replace(string.replace(string.replace(piece, "%7B", "{"), "~1", "/"), "~0", "~")
+            if not _is_map(at) or not _has(at, key) { return null }
+            at = at[key]
+        }
+        return at
+    }
+    // v itself or what its $ref names (chains too); null when that is not in this file
+    fn real(v) {
+        var at = v
+        var n = 0
+        while _is_map(at) and _has(at, "$ref") {
+            at = self.resolve(at["$ref"])
+            n = n + 1
+            if n > 50 { return null }
+        }
+        return at
+    }
+
+    // ---- shapes.  The result is YumiScript source: "\"str\"", "PET", "[PET]", "{...}"
+    fn shape(schema, place) {
+        if schema == true or schema == null { return "\"any\"" }
+        if not _is_map(schema) { return "\"any\"" }
+        if _has(schema, "$ref") { return self._named(schema["$ref"], place) }
+        let nullable = _get(schema, "nullable", false) == true
+        var type = _get(schema, "type", null)
+        var free = nullable
+        if _is_list(type) {
+            var rest = []
+            for t in type { if t == "null" { free = true } else { rest = rest + [t] } }
+            if len(rest) == 1 {
+                type = rest[0]
+            } else if len(rest) == 0 {
+                return "\"any\""
+            } else {
+                self.note(place + ": several types at once (" + string.join(", ", rest) + ") are not checked")
+                return "\"any\""
+            }
+        }
+        for word in ["oneOf", "anyOf"] {
+            if _has(schema, word) { return self._choice(schema[word], place, free) }
+        }
+        if _has(schema, "allOf") { return _nullable(self._all_of(schema, place), free) }
+        if type == "string" { return _nullable("\"str\"", free) }
+        if type == "integer" { return _nullable("\"int\"", free) }
+        if type == "number" { return _nullable("\"number\"", free) }
+        if type == "boolean" { return _nullable("\"bool\"", free) }
+        if type == "array" {
+            let items = self.shape(_get(schema, "items", null), place + "[]")
+            if items == "\"any\"" { return _nullable("\"list\"", free) }
+            return _nullable("[" + items + "]", free)
+        }
+        if type == "object" or _has(schema, "properties") {
+            let fields = _get(schema, "properties", {})
+            if len(fields) == 0 { return _nullable("\"map\"", free) }
+            return _nullable(self._object(fields, _get(schema, "required", []), place), free)
+        }
+        // values without a type: all of one kind say it themselves
+        if type == null and _has(schema, "const") { return _nullable(_shape_of_values([schema["const"]]), free) }
+        if type == null and _has(schema, "enum") { return _nullable(_shape_of_values(schema["enum"]), free) }
+        if type != null { self.note(place + ": the type " + str(type) + " is unknown") }
+        return "\"any\""
+    }
+    fn _object(fields, required, place) {
+        var parts = []
+        for pair in collections.items(fields) {
+            let name = pair[0]
+            let inner = pair[1]
+            if string.ends_with(name, "?") {
+                self.note(place + "." + name + ": a name that ends with ? cannot be checked")
+            } else {
+                // a field that is only read or only written is missing on the other way
+                let one_way = _get(inner, "readOnly", false) == true or _get(inner, "writeOnly", false) == true
+                var key = name
+                if not _in(required, name) or one_way { key = name + "?" }
+                parts = parts + [_quoted(key) + ": " + self.shape(inner, place + "." + name)]
+            }
+        }
+        if len(parts) == 0 { return "\"map\"" }
+        let flat = "{" + string.join(", ", parts) + "}"
+        if len(flat) <= 100 { return flat }
+        return "({\n" + string.join(",\n", parts) + "\n})"
+    }
+    fn _all_of(schema, place) {
+        // the fields of all parts together
+        var fields = {}
+        var required = []
+        for part in schema["allOf"] + [{"properties": _get(schema, "properties", {}), "required": _get(schema, "required", [])}] {
+            let flat = self._flat(part, 0)
+            if flat == null {
+                if len(schema["allOf"]) == 1 and len(_get(schema, "properties", {})) == 0 { return self.shape(schema["allOf"][0], place) }
+                self.note(place + ": allOf with a part that is no plain object is not checked")
+                return "\"any\""
+            }
+            for pair in collections.items(flat["fields"]) { fields[pair[0]] = pair[1] }
+            required = required + flat["required"]
+        }
+        // one reference with nothing beside it is that schema (the usual way to give a reference a description in 3.0)
+        if len(schema["allOf"]) == 1 and len(_get(schema, "properties", {})) == 0 { return self.shape(schema["allOf"][0], place) }
+        if len(fields) == 0 { return "\"map\"" }
+        return self._object(fields, required, place)
+    }
+    fn _flat(part, depth) {
+        let s = self.real(part)
+        if s == null or depth > 20 or _has(s, "oneOf") or _has(s, "anyOf") { return null }
+        var fields = _get(s, "properties", {})
+        var required = _get(s, "required", [])
+        if _has(s, "allOf") {
+            for inner in s["allOf"] {
+                let flat = self._flat(inner, depth + 1)
+                if flat == null { return null }
+                for pair in collections.items(flat["fields"]) { fields[pair[0]] = pair[1] }
+                required = required + flat["required"]
+            }
+        } else if _get(s, "type", "object") != "object" {
+            return null
+        }
+        return {"fields": fields, "required": required}
+    }
+    fn _choice(options, place, nullable) {
+        var rest = []
+        var free = nullable
+        for o in options { if _is_map(o) and _get(o, "type", "") == "null" { free = true } else { rest = rest + [o] } }
+        if len(rest) == 1 { return _nullable(self.shape(rest[0], place), free) }
+        var all = len(rest) > 0
+        for o in rest {
+            let s = self.real(o)
+            if s == null or not (_get(s, "type", "") == "object" or _has(s, "properties") or _has(s, "allOf")) { all = false }
+        }
+        self.note(place + ": one of several forms, which are not told apart")
+        if all { return _nullable("\"map\"", free) }
+        return "\"any\""
+    }
+    fn _named(ref, place) {
+        let target = self.resolve(ref)
+        if target == null {
+            self.note(place + ": the reference " + str(ref) + " is not in this file")
+            return "\"any\""
+        }
+        let parts = string.split(ref, "/")
+        let name = parts[len(parts) - 1]
+        if _has(self._state, ref) {
+            if self._state[ref] == "open" {
+                self.note("schema " + name + ": it contains itself; the inner values are checked as " + _loose(target))
+                return "\"" + _loose(target) + "\""
+            }
+            return self._const_of[ref]
+        }
+        self._state = _put(self._state, ref, "open")
+        let text = self.shape(target, name)
+        self._state = _put(self._state, ref, "done")
+        // a schema that is only a word needs no constant of its own
+        if string.starts_with(text, "\"") {
+            self._const_of = _put(self._const_of, ref, text)
+            return text
+        }
+        let made = _unique(string.upper(snake(name)), self._const_used)
+        self._const_used = _put(self._const_used, made, true)
+        self._const_of = _put(self._const_of, ref, made)
+        let about = _line(_get(target, "description", _get(target, "title", "")))
+        var head = ""
+        if about != "" { head = "// " + about + "\n" }
+        self._lines.push(head + "let " + made + " = " + text)
+        return made
+    }
+}
+
+fn _shape_of_values(values) {
+    var texts = 0
+    var free = false
+    for v in values {
+        if v == null { free = true }
+        if _is_text(v) { texts = texts + 1 }
+    }
+    var rest = len(values)
+    if free { rest = rest - 1 }
+    if texts > 0 and texts == rest { return _nullable("\"str\"", free) }
+    return "\"any\""
+}
+
+fn _loose(schema) {
+    if _get(schema, "type", "object") == "array" { return "list" }
+    return "map"
+}
+
+fn _nullable(text, free) {
+    if not free or text == "\"any\"" { return text }
+    if string.starts_with(text, "\"") { return string.slice(text, 0, len(text) - 1) + "?\"" }
+    return "[" + text + ", null]"
+}
+
+// ---------------------------------------------------------------- types of arguments and results
+fn _argument_type(maker, schema) {
+    let s = maker.real(schema)
+    let type = _get(s, "type", null)
+    if type == "string" { return "str" }
+    if type == "integer" { return "int" }
+    if type == "number" { return "int | float" }
+    if type == "boolean" { return "bool" }
+    if type == "array" { return "list[any]" }
+    if type == "object" { return "map[str, any]" }
+    return null
+}
+
+// the contract of a whole value (a body, an answer): "map[str, any]", "list[any]", "str" ...; null when it may be null or is not known
+fn _value_type(maker, schema, shape) {
+    if string.ends_with(shape, "?\"") or string.ends_with(shape, ", null]") { return null }
+    let known = {"\"str\"": "str", "\"int\"": "int", "\"number\"": "int | float", "\"bool\"": "bool", "\"list\"": "list[any]", "\"map\"": "map[str, any]", "\"any\"": null}
+    if _has(known, shape) { return known[shape] }
+    if string.starts_with(shape, "[") { return "list[any]" }
+    if string.starts_with(shape, "{") or string.starts_with(shape, "({") { return "map[str, any]" }
+    // the name of a constant: what its schema says
+    let s = maker.real(schema)
+    let type = _get(s, "type", null)
+    if _is_list(type) or _get(s, "nullable", false) == true { return null }
+    if type == "array" { return "list[any]" }
+    if type == "object" or _has(s, "properties") or _has(s, "allOf") { return "map[str, any]" }
+    return null
+}
+
+// the hints of a schema that a shape does not check
+fn _hints(maker, schema) {
+    let s = maker.real(schema)
+    var out = []
+    if _is_map(s) {
+        if _has(s, "enum") {
+            var words = []
+            for v in s["enum"] { if len(words) < 12 { words = words + [str(v)] } }
+            if len(s["enum"]) > 12 { words = words + ["..."] }
+            out = out + ["one of " + string.join(", ", words)]
+        }
+        for pair in [["minimum", ">= "], ["maximum", "<= "], ["minLength", "min length "], ["maxLength", "max length "], ["format", ""], ["default", "default "]] {
+            if _has(s, pair[0]) and s[pair[0]] != null { out = out + [pair[1] + _line(str(s[pair[0]]), 40)] }
+        }
+    }
+    return string.join(", ", out)
+}
+
+fn _media(name) { return string.lower(string.trim(string.split(name, ";")[0])) }
+fn _is_json(name) {
+    let m = _media(name)
+    return m == "application/json" or string.ends_with(m, "+json") or m == "*/*" or m == "application/*"
+}
+
+// ---------------------------------------------------------------- one operation
+// -> the source of the function, or null (with a note) when it is left out
+fn _operation(maker, method, path, item, op, used) {
+    let title = string.upper(method) + " " + path
+    var name = ""
+    if _has(op, "operationId") and _is_text(op["operationId"]) and op["operationId"] != "" {
+        name = snake(op["operationId"])
+    } else {
+        // the version segment says nothing: /v1/pets/{id} -> get_pets_id
+        var words = [method]
+        for piece in string.split(path, "/") {
+            if piece != "" and not (len(piece) < 4 and piece[0] == "v" and string.is_digit(piece[len(piece) - 1])) { words = words + [piece] }
+        }
+        name = snake(string.join("_", words))
+    }
+    name = _unique(_free(name), used)
+    if method == "trace" {
+        maker.note(title + ": left out, std.api does not send TRACE")
+        return null
+    }
+    if _has(op, "callbacks") { maker.note("callbacks are not part of a client (" + title + ")") }
+    if _has(op, "servers") or _has(item, "servers") { maker.note(title + ": it has a server of its own; the client uses the one of `client`") }
+
+    // ---- parameters: those of the path item, replaced by those of the operation
+    var params = []
+    for p in _get(item, "parameters", []) + _get(op, "parameters", []) {
+        let real = maker.real(p)
+        if real == null or not _has(real, "name") or not _has(real, "in") {
+            maker.note(title + ": left out, a parameter refers to something that is not in this file")
+            return null
+        }
+        var kept = []
+        for q in params { if not (q["name"] == real["name"] and q["in"] == real["in"]) { kept = kept + [q] } }
+        params = kept + [real]
+    }
+    var names = {}
+    var needed = []        // [declaration]
+    var optional = []
+    var about = []
+    var query = []
+    var headers = []
+    var route = path
+    var pieces = {}
+    for p in params {
+        let where = p["in"]
+        let required = where == "path" or _get(p, "required", false) == true
+        let schema = _get(p, "schema", null)
+        let style = _get(p, "style", "")
+        var refused = ""
+        if where == "cookie" { refused = "cookies are not supported" }
+        if where != "path" and where != "query" and where != "header" and where != "cookie" { refused = "its place " + str(where) + " is unknown" }
+        if schema == null and _has(p, "content") { refused = "its value has a media type of its own" }
+        if style == "spaceDelimited" or style == "pipeDelimited" or style == "matrix" or style == "label" { refused = "the style " + style + " is not supported" }
+        let kind = _get(maker.real(schema), "type", "")
+        let deep = style == "deepObject" and kind == "object" and where == "query"
+        if style == "deepObject" and not deep { refused = "the style deepObject is defined for objects in the query only" }
+        if refused == "" and kind == "object" and not deep { refused = "an object in a parameter is not supported" }
+        if refused != "" {
+            if required {
+                maker.note(title + ": left out, the required parameter " + p["name"] + ": " + refused)
+                return null
+            }
+            maker.note(title + ": the parameter " + p["name"] + " is left out: " + refused)
+        } else if where == "header" and _in(["accept", "content-type", "authorization"], string.lower(p["name"])) {
+            // OpenAPI says itself that these three are ignored as parameters
+        } else {
+            let argument = _unique(_free(snake(p["name"])), names)
+            names[argument] = true
+            let type = _argument_type(maker, schema)
+            var declared = argument
+            if required {
+                if type != null { declared = argument + ": " + type }
+                needed = needed + [declared]
+            } else {
+                if type != null { declared = argument + ": " + _with_null(type) }
+                optional = optional + [declared + " = null"]
+            }
+            var words = _line(_get(p, "description", ""))
+            let hints = _hints(maker, schema)
+            if hints != "" { if words == "" { words = hints } else { words = words + " (" + hints + ")" } }
+            if _get(p, "deprecated", false) == true { words = "deprecated. " + words }
+            if words != "" { about = about + ["//   " + argument + ": " + words] }
+            var value = argument
+            if kind == "array" and (where != "query" or _get(p, "explode", true) == false) { value = "api.joined(" + argument + ")" }
+            if where == "path" { pieces[p["name"]] = value }
+            if where == "query" { query = query + [_quoted(p["name"]) + ": " + value] }
+            if where == "header" { headers = headers + [_quoted(p["name"]) + ": " + value] }
+        }
+    }
+    // ---- the path as an expression: "/pets/" + api.segment(pet_id) + "/toys"
+    var parts = []
+    var text = ""
+    for piece in string.split(string.replace(route, "{", "\u0001{"), "\u0001") {
+        let close = string.split(piece, "}", 1)
+        if string.starts_with(piece, "{") and len(close) == 2 {
+            let key = string.slice(close[0], 1, len(close[0]))
+            if not _has(pieces, key) {
+                maker.note(title + ": left out, the path has {" + key + "} without a parameter")
+                return null
+            }
+            if text != "" { parts = parts + [_quoted(text)] }
+            parts = parts + ["api.segment(" + pieces[key] + ")"]
+            text = close[1]
+        } else {
+            text = text + piece
+        }
+    }
+    if text != "" or len(parts) == 0 { parts = parts + [_quoted(text)] }
+    let address = string.join(" + ", parts)
+
+    // ---- the body
+    var form = "none"
+    var lines = []
+    if _has(op, "requestBody") {
+        let request = maker.real(op["requestBody"])
+        if request == null {
+            maker.note(title + ": left out, its body refers to something that is not in this file")
+            return null
+        }
+        let required = _get(request, "required", false) == true
+        let content = _get(request, "content", {})
+        var chosen = null
+        for media in _keys(content) { if chosen == null and _is_json(media) { chosen = media } }
+        if chosen != null { form = "json" }
+        for pair in [["multipart/form-data", "multipart"], ["application/x-www-form-urlencoded", "form"]] {
+            for media in _keys(content) {
+                if chosen == null and _media(media) == pair[0] {
+                    chosen = media
+                    form = pair[1]
+                }
+            }
+        }
+        if chosen == null {
+            for media in _keys(content) {
+                let m = _media(media)
+                if chosen == null and not string.starts_with(m, "multipart/") {
+                    chosen = media
+                    form = "file"
+                }
+            }
+        }
+        if chosen == null {
+            maker.note(title + ": left out, no body type it takes is supported (" + string.join(", ", _keys(content)) + ")")
+            return null
+        }
+        if len(content) > 1 {
+            var others = []
+            for media in _keys(content) { if media != chosen { others = others + [media] } }
+            // the pair JSON and form is one body in two spellings, not a loss
+            if not (form == "json" and len(others) == 1 and _media(others[0]) == "application/x-www-form-urlencoded") { maker.note(title + ": the body is sent as " + chosen + " (also possible: " + string.join(", ", others) + ")") }
+        }
+        let schema = _get(content[chosen], "schema", null)
+        if form == "json" {
+            let shape = maker.shape(schema, title + " body")
+            var type = _value_type(maker, schema, shape)
+            if type == null { type = "any" }
+            let loose = _in(["\"any\"", "\"map\"", "\"list\""], shape)
+            if required { needed = needed + ["body: " + type] } else { optional = ["body: " + _with_null(type) + " = null"] + optional }
+            if not loose { if required { lines = lines + ["    api.check(body, " + shape + ")"] } else { lines = lines + ["    if body != null { api.check(body, " + shape + ") }"] } }
+        } else if form == "multipart" or form == "form" {
+            var plain = []
+            var binary = []
+            let real = maker.real(schema)
+            for pair in collections.items(_get(real, "properties", {})) {
+                var word = pair[0]
+                if not _in(_get(real, "required", []), pair[0]) { word = word + "?" }
+                if _is_file(maker, pair[1]) { binary = binary + [word] } else { plain = plain + [word] }
+            }
+            if form == "multipart" {
+                about = about + ["//   files: {field: path, or {\"path\" | \"data\", \"name\", \"mime\"}}; fields of files: " + _or_none(binary)]
+                needed = needed + ["files: map[str, any]"]
+            }
+            about = about + ["//   fields: {name: value}; names: " + _or_none(plain)]
+            if form == "form" { needed = needed + ["fields: map[str, any]"] } else { optional = ["fields: map[str, any]? = null"] + optional }
+        } else {
+            about = about + ["//   file: the path of the file to send, or {\"path\" | \"data\", \"name\", \"mime\": " + _quoted(_media(chosen)) + "}"]
+            needed = needed + ["file"]
+        }
+    }
+
+    // ---- the answer: the first good status
+    var result = "none"
+    var answer_schema = null
+    var shape = ""
+    var returns = "nothing"
+    let responses = _get(op, "responses", {})
+    var chosen_status = null
+    for code in _keys(responses) {
+        if chosen_status == null and len(str(code)) == 3 and string.starts_with(str(code), "2") { chosen_status = code }
+    }
+    if chosen_status == null and _has(responses, "default") { chosen_status = "default" }
+    if chosen_status != null {
+        let answer = maker.real(responses[chosen_status])
+        if answer == null {
+            maker.note(title + ": its answer refers to something that is not in this file; it is returned unchecked")
+            result = "json"
+            shape = "\"any\""
+        } else {
+            if _has(answer, "links") { maker.note("links are not part of a client (" + title + ")") }
+            let content = _get(answer, "content", {})
+            var media = null
+            for m in _keys(content) { if media == null and _is_json(m) { media = m } }
+            if media != null {
+                result = "json"
+                answer_schema = _get(content[media], "schema", null)
+                shape = maker.shape(answer_schema, title + " answer")
+                returns = "the checked answer"
+                if shape == "\"any\"" { returns = "the answer" }
+            } else if len(content) > 0 {
+                media = _keys(content)[0]
+                let m = _media(media)
+                if m == "text/event-stream" {
+                    result = "events"
+                    returns = "a stream of events: while s.next() { ... s.data }"
+                } else if string.starts_with(m, "text/") or m == "application/xml" or string.ends_with(m, "+xml") {
+                    result = "text"
+                    returns = "the text of the answer (" + m + ")"
+                } else {
+                    result = "file"
+                    returns = "the name of the written file (" + m + ")"
+                }
+            } else if chosen_status != "204" and chosen_status != "205" {
+                // a description without a content says nothing about the body: what comes is returned
+                result = "json"
+                shape = "\"any\""
+                returns = "the answer (not described)"
+            }
+            let words = _line(_get(answer, "description", ""), 100)
+            if words != "" and string.lower(words) != "ok" { returns = returns + ": " + words }
+        }
+    }
+    if result == "file" and method != "get" {
+        maker.note(title + ": left out, a file as the answer to " + string.upper(method) + " is not supported")
+        return null
+    }
+    if result == "events" and method != "get" {
+        maker.note(title + ": left out, events as the answer to " + string.upper(method) + " are not supported")
+        return null
+    }
+
+    // ---- the call
+    var q = "null"
+    var h = "null"
+    if len(query) > 0 { q = "api.given({" + string.join(", ", query) + "})" }
+    if len(headers) > 0 { h = "api.given({" + string.join(", ", headers) + "})" }
+    var call = ""
+    if result == "file" {
+        needed = needed + ["file: str"]
+        about = about + ["//   file: where the answer is written"]
+        call = "api.download(" + _arguments(["c", address, "file", q, h]) + ")"
+    } else if result == "events" {
+        call = "api.stream(" + _arguments(["c", address, q, h]) + ")"
+    } else if form == "multipart" {
+        call = "api.upload(" + _arguments(["c", address, "files", "fields", _unless(method, "post"), h, q]) + ")"
+    } else if form == "form" {
+        call = "api.send_form(" + _arguments(["c", address, "fields", _unless(method, "post"), h, q]) + ")"
+    } else if form == "file" {
+        call = "api.send_file(" + _arguments(["c", address, "file", _unless(method, "put"), h, q]) + ")"
+    } else if form == "json" {
+        if method == "post" or method == "put" or method == "patch" { call = "api." + method + "(" + _arguments(["c", address, "body", q, h]) + ")" } else { call = "api.request(" + _arguments(["c", _quoted(string.upper(method)), address, "body", q, h]) + ")" }
+    } else if method == "get" or method == "delete" {
+        call = "api." + method + "(" + _arguments(["c", address, q, h]) + ")"
+    } else if method == "post" or method == "put" or method == "patch" {
+        call = "api." + method + "(" + _arguments(["c", address, "null", q, h]) + ")"
+    } else {
+        call = "api.request(" + _arguments(["c", _quoted(string.upper(method)), address, "null", q, h]) + ")"
+        result = "headers"
+        returns = "the headers of the answer"
+    }
+    var kind = ""
+    if result == "json" {
+        if shape == "\"any\"" { lines = lines + ["    return api.must(" + call + ")"] } else { lines = lines + ["    return api.typed(" + call + ", " + shape + ")"] }
+        let type = _value_type(maker, answer_schema, shape)
+        if type != null { kind = " -> " + type }
+    } else if result == "none" {
+        lines = lines + ["    api.must(" + call + ")", "    return null"]
+    } else if result == "text" {
+        lines = lines + ["    let r = " + call, "    api.must(r)", "    return r[\"body\"]"]
+        kind = " -> str"
+    } else if result == "file" {
+        lines = lines + ["    api.must(" + call + ")", "    return file"]
+        kind = " -> str"
+    } else if result == "headers" {
+        lines = lines + ["    let r = " + call, "    api.must(r)", "    return r[\"headers\"]"]
+    } else {
+        lines = lines + ["    return " + call]
+    }
+    var summary = _line(_get(op, "summary", _get(op, "description", "")))
+    if summary == title or string.starts_with(summary, string.upper(method) + " /") { summary = "" }
+    var head = "// " + title
+    if summary != "" { head = head + ": " + summary }
+    if _get(op, "deprecated", false) == true { head = head + "  (deprecated)" }
+    let source = [head] + about + ["//   returns " + returns, "fn " + name + "(" + string.join(", ", ["c"] + needed + optional) + ")" + kind + " {"] + lines + ["}"]
+    return {"source": string.join("\n", source), "name": name}
+}
+
+fn _or_none(words) {
+    if len(words) == 0 { return "none named" }
+    return string.join(", ", words)
+}
+
+fn _unless(method, usual) {
+    if method == usual { return "null" }
+    return _quoted(string.upper(method))
+}
+
+fn _with_null(type) {
+    if type == "any" { return type }
+    if len(string.split(type, "|")) > 1 { return type + " | null" }
+    return type + "?"
+}
+
+// a field that carries a file: format binary (3.0) or a content media type / encoding (3.1), also a list of them
+fn _is_file(maker, schema) {
+    let s = maker.real(schema)
+    if not _is_map(s) { return false }
+    if _get(s, "type", "") == "array" { return _is_file(maker, _get(s, "items", {})) }
+    return _get(s, "format", "") == "binary" or _has(s, "contentMediaType") or (_has(s, "contentEncoding") and _get(s, "type", "string") == "string")
+}
+
+// the arguments of a call without the nulls at its end
+fn _arguments(items) {
+    var n = len(items)
+    while n > 0 and items[n - 1] == "null" { n = n - 1 }
+    var kept = []
+    var i = 0
+    while i < n {
+        kept = kept + [items[i]]
+        i = i + 1
+    }
+    return string.join(", ", kept)
+}
+
+// ---------------------------------------------------------------- the server and the sign-in
+fn _server(maker, spec) {
+    let servers = _get(spec, "servers", [])
+    if len(servers) == 0 { return "" }
+    var url = str(_get(servers[0], "url", ""))
+    for pair in collections.items(_get(servers[0], "variables", {})) { url = string.replace(url, "{" + pair[0] + "}", str(_get(pair[1], "default", ""))) }
+    if len(servers) > 1 {
+        var others = []
+        for s in servers { if s != servers[0] { others = others + [_line(_get(s, "url", ""), 100)] } }
+        if len(others) > 0 { maker.note("more servers are described: " + string.join(", ", others)) }
+    }
+    while len(url) > 0 and url[len(url) - 1] == "/" { url = string.slice(url, 0, len(url) - 1) }
+    return url
+}
+
+fn _sign_in(maker, spec) {
+    var out = []
+    for pair in collections.items(_get(_get(spec, "components", {}), "securitySchemes", {})) {
+        let s = maker.real(pair[1])
+        let type = _get(s, "type", "")
+        let scheme = string.lower(str(_get(s, "scheme", "")))
+        if type == "http" and scheme == "bearer" {
+            out = out + ["api.bearer(token)"]
+        } else if type == "http" and scheme == "basic" {
+            out = out + ["api.basic(user, password)"]
+        } else if type == "apiKey" and _get(s, "in", "") == "header" {
+            out = out + ["api.header(" + _quoted(_line(_get(s, "name", ""), 80)) + ", key)"]
+        } else if type == "oauth2" and _has(_get(s, "flows", {}), "clientCredentials") {
+            out = out + ["api.oauth2(" + _quoted(_line(_get(s["flows"]["clientCredentials"], "tokenUrl", ""), 200)) + ", id, secret)"]
+        } else if type == "oauth2" or type == "openIdConnect" {
+            out = out + ["api.bearer(token)"]
+            maker.note("sign-in " + pair[0] + ": the token of " + type + " has to be fetched by the program (api.bearer takes it)")
+        } else {
+            maker.note("sign-in " + pair[0] + ": " + type + " in " + str(_get(s, "in", scheme)) + " is not supported")
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- the whole program
+fn generate(spec, source) {
+    if not _is_map(spec) { throw "the description is not a JSON object" }
+    if _has(spec, "swagger") { throw "this is Swagger " + str(spec["swagger"]) + ": only OpenAPI 3.0 and 3.1 are supported (convert it first)" }
+    let version = str(_get(spec, "openapi", ""))
+    if not string.starts_with(version, "3.0") and not string.starts_with(version, "3.1") { throw "only OpenAPI 3.0 and 3.1 are supported, this says " + _quoted(version) }
+    let maker = _Maker(spec, collections.list_builder(), {}, collections.list_builder(), {}, {}, {"SERVER": true}, version)
+    let info = _get(spec, "info", {})
+    let url = _server(maker, spec)
+    let auth = _sign_in(maker, spec)
+    if _has(spec, "webhooks") { maker.note("webhooks are not part of a client") }
+    // functions in the order of the description, grouped by their first tag
+    var used = {}
+    var groups = {}
+    var count = 0
+    for pair in collections.items(_get(spec, "paths", {})) {
+        let path = pair[0]
+        let item = maker.real(pair[1])
+        if item == null {
+            maker.note(path + ": left out, it refers to something that is not in this file")
+        } else {
+            for entry in collections.items(item) {
+                if _in(_METHODS, entry[0]) {
+                    let made = _operation(maker, entry[0], path, item, entry[1], used)
+                    if made != null {
+                        used[made["name"]] = true
+                        count = count + 1
+                        var tag = ""
+                        if len(_get(entry[1], "tags", [])) > 0 { tag = _line(entry[1]["tags"][0], 80) }
+                        if not _has(groups, tag) { groups[tag] = [] }
+                        groups[tag] = groups[tag] + [made["source"]]
+                    }
+                } else if not _in(_KNOWN_ITEM, entry[0]) and not string.starts_with(entry[0], "x-") {
+                    maker.note(path + ": unknown entry " + entry[0])
+                }
+            }
+        }
+    }
+    if count == 0 { throw "the description has no operation this command can make a function of" + _why(maker.notes()) }
+
+    let out = collections.string_builder()
+    out.push("// Client of " + _line(_get(info, "title", "an API"), 100) + " " + _line(_get(info, "version", ""), 40) + ", made by `yumiscript api generate` from " + _line(source, 200) + " (OpenAPI " + version + ").\n")
+    out.push("// Do not edit: run the command again when the description changes.\n")
+    out.push("//\n//   import \"FILE.yus\" as service\n")
+    var example = "service.client("
+    if url == "" or string.starts_with(url, "/") { example = example + "\"https://HOST\"" }
+    if len(auth) > 0 {
+        if string.ends_with(example, "\"") { example = example + ", " }
+        example = example + "auth = " + auth[0]
+    }
+    out.push("//   let c = " + example + ")\n")
+    if len(auth) > 1 { out.push("//   other sign-ins: " + string.join("  ", auth) + "\n") }
+    out.push("// A bad status is thrown: \"std.api: HTTP 404 on GET /...\"; an answer that does not fit its description is thrown too: \"std.api.check: $.id: ...\".\n")
+    let notes = maker.notes()
+    if len(notes) > 0 {
+        out.push("//\n// In the description, but not here:\n")
+        for n in notes { out.push("//   * " + _line(n, 400) + "\n") }
+    }
+    out.push("import std.api as api\n\n")
+    var root = "server"
+    if url == "" {
+        out.push("fn client(server, auth = null, headers = null, timeout = 10, retries = 2) {\n")
+    } else if string.starts_with(url, "/") {
+        out.push("fn client(server, auth = null, headers = null, timeout = 10, retries = 2) {\n")
+        root = "server + " + _quoted(url)
+    } else {
+        out.push("let SERVER = " + _quoted(url) + "\n\nfn client(auth = null, server = SERVER, headers = null, timeout = 10, retries = 2) {\n")
+    }
+    out.push("    return api.client(" + root + ", headers, timeout, retries, auth = auth)\n}\n")
+    let shapes = maker.shape_lines()
+    if len(shapes) > 0 {
+        out.push("\n// ---------------------------------------------------------------- the values (a \"?\" after a name: may be missing; after a type: may be null)\n")
+        for line in shapes { out.push(line + "\n") }
+    }
+    for pair in collections.items(groups) {
+        var title = "calls"
+        if pair[0] != "" { title = pair[0] }
+        out.push("\n// ---------------------------------------------------------------- " + title + "\n")
+        var first = true
+        for text in pair[1] {
+            if not first { out.push("\n") }
+            first = false
+            out.push(text + "\n")
+        }
+    }
+    return {"text": out.to_string(), "notes": notes, "operations": count}
+}
+
+fn _why(notes) {
+    if len(notes) == 0 { return "" }
+    return ": " + notes[0]
+}

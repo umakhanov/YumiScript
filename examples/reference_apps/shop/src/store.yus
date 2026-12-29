@@ -1,0 +1,267 @@
+// YumiScript Market data access: catalogue, cart pricing, orders, payments.  Every function takes the database handle.
+// Rules that hold here, not in the handlers: the price of a line is always read from the database inside the transaction that places the order;
+// stock is taken with a conditional UPDATE (`stock >= qty`), so two buyers of the last item cannot both get it (a CHECK constraint backs this up);
+// an order leaves "pending" at most once (the UPDATE names the status it expects), and goods go back to the stock exactly when an order leaves a state that held them.
+import std.database as database
+import std.time as time
+import "rules.yus" as rules
+
+let PRODUCT_PAGE = 6
+let ORDER_PAGE = 10
+
+fn now() {
+    return int(time.unix())
+}
+
+fn like_escape(text) {
+    var t = text.replace("\\", "\\\\")
+    t = t.replace("%", "\\%")
+    return t.replace("_", "\\_")
+}
+
+// ---------------------------------------------------------------- catalogue
+fn categories(db) {
+    return database.query(db, "SELECT category, COUNT(*) AS n FROM products WHERE active = 1 GROUP BY category ORDER BY category", [])
+}
+
+// where clause and parameters of the public catalogue
+fn product_filter(category, q) {
+    var where = "active = 1"
+    var params = []
+    if category != "" {
+        where = where + " AND category = ?"
+        params = params + [category]
+    }
+    if q != "" {
+        where = where + " AND (name LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\')"
+        let pattern = "%" + like_escape(q) + "%"
+        params = params + [pattern, pattern, pattern]
+    }
+    return [where, params]
+}
+
+fn count_products(db, category, q) {
+    let f = product_filter(category, q)
+    return database.query(db, "SELECT COUNT(*) AS n FROM products WHERE " + f[0], f[1])[0]["n"]
+}
+
+fn order_clause(sort) {
+    if sort == "name" { return "name COLLATE NOCASE ASC, id ASC" }
+    if sort == "price_asc" { return "price_cents ASC, id ASC" }
+    if sort == "price_desc" { return "price_cents DESC, id ASC" }
+    return "id ASC"
+}
+
+fn list_products(db, category, q, sort, page) {
+    let f = product_filter(category, q)
+    let offset = (page - 1) * PRODUCT_PAGE
+    return database.query(db, "SELECT id, slug, name, category, summary, price_cents, stock, tone FROM products WHERE " + f[0] + " ORDER BY " + order_clause(sort) + " LIMIT ? OFFSET ?", f[1] + [PRODUCT_PAGE, offset])
+}
+
+fn featured(db) {
+    return database.query(db, "SELECT id, slug, name, category, summary, price_cents, stock, tone FROM products WHERE active = 1 AND stock > 0 ORDER BY id ASC LIMIT 4", [])
+}
+
+fn product_by_slug(db, slug) {
+    let rows = database.query(db, "SELECT id, slug, name, category, summary, description, price_cents, stock, tone FROM products WHERE slug = ? AND active = 1", [slug])
+    if len(rows) == 0 { return null }
+    return rows[0]
+}
+
+fn product_by_id(db, id) {
+    let rows = database.query(db, "SELECT id, slug, name, category, summary, description, price_cents, stock, tone, active FROM products WHERE id = ?", [id])
+    if len(rows) == 0 { return null }
+    return rows[0]
+}
+
+// ---------------------------------------------------------------- cart
+// cart: a map "product id" -> quantity, kept in the session.  The lines are priced from the database; a line whose product is gone or inactive is dropped,
+// a line that asks for more than the stock holds is marked (ok = false, left = what remains) and blocks the checkout until it is fixed.
+fn cart_lines(db, cart) {
+    var ids = []
+    for key in cart { ids = ids + [int(key)] }
+    var lines = []
+    var total = 0
+    var count = 0
+    var all_ok = true
+    for id in ids.sort() {
+        let p = product_by_id(db, id)
+        if p != null and p["active"] == 1 {
+            let qty = cart[str(id)]
+            let enough = qty <= p["stock"]
+            if not enough { all_ok = false }
+            lines = lines + [{"id": id, "slug": p["slug"], "name": p["name"], "unit_cents": p["price_cents"], "qty": qty, "line_cents": p["price_cents"] * qty, "ok": enough, "left": p["stock"], "tone": p["tone"]}]
+            total = total + p["price_cents"] * qty
+            count = count + qty
+        }
+    }
+    return {"lines": lines, "total": total, "count": count, "ok": all_ok, "empty": len(lines) == 0}
+}
+
+// ---------------------------------------------------------------- orders
+fn place(tx, customer, lines, ref, ts) {
+    var total = 0
+    var rows = []
+    for line in lines {
+        let took = database.execute(tx, "UPDATE products SET stock = stock - ? WHERE id = ? AND active = 1 AND stock >= ?", [line["qty"], line["id"], line["qty"]])
+        if took != 1 { throw "sold out: " + line["name"] }
+        let p = database.query(tx, "SELECT name, price_cents FROM products WHERE id = ?", [line["id"]])[0]
+        total = total + p["price_cents"] * line["qty"]
+        rows = rows + [{"product_id": line["id"], "name": p["name"], "unit_cents": p["price_cents"], "qty": line["qty"]}]
+    }
+    let order_id = database.insert(tx, "orders", {"ref": ref, "customer_name": customer["name"], "email": customer["email"], "address": customer["address"], "city": customer["city"],
+        "postcode": customer["postcode"], "total_cents": total, "status": "pending", "created_at": ts, "updated_at": ts})
+    for row in rows {
+        database.insert(tx, "order_items", {"order_id": order_id, "product_id": row["product_id"], "name": row["name"], "unit_cents": row["unit_cents"], "qty": row["qty"]})
+    }
+    return {"ok": true, "order_id": order_id, "total": total, "message": ""}
+}
+
+// takes the goods out of the stock and creates the pending order, all or nothing; {"ok": false, "message"} when something is sold out meanwhile
+fn create_order(db, customer, lines, ref) {
+    let ts = now()
+    try {
+        return database.atomic(db, fn(tx) => place(tx, customer, lines, ref, ts))
+    } catch problem {
+        let text = str(problem)
+        let parts = text.split("sold out: ")
+        if len(parts) > 1 { return {"ok": false, "order_id": 0, "total": 0, "message": parts[len(parts) - 1] + " is sold out or has too few left."} }
+        throw problem
+    }
+}
+
+fn order_by_ref(db, ref) {
+    let rows = database.query(db, "SELECT * FROM orders WHERE ref = ?", [ref])
+    if len(rows) == 0 { return null }
+    return rows[0]
+}
+
+fn order_by_id(db, id) {
+    let rows = database.query(db, "SELECT * FROM orders WHERE id = ?", [id])
+    if len(rows) == 0 { return null }
+    return rows[0]
+}
+
+fn order_items(db, order_id) {
+    return database.query(db, "SELECT product_id, name, unit_cents, qty, unit_cents * qty AS line_cents FROM order_items WHERE order_id = ? ORDER BY id", [order_id])
+}
+
+fn order_payments(db, order_id) {
+    return database.query(db, "SELECT outcome, last4, reference, amount_cents, created_at FROM payments WHERE order_id = ? ORDER BY id", [order_id])
+}
+
+fn record_payment(db, order_id, outcome, last4, reference, amount_cents) {
+    return database.insert(db, "payments", {"order_id": order_id, "outcome": outcome, "last4": last4, "reference": reference, "amount_cents": amount_cents, "created_at": now()})
+}
+
+// moves an order from `from` to `to` (inside a transaction): false when it is not in `from` any more; goods go back to the stock when the order stops holding them
+fn move(tx, order_id, from, to) {
+    let changed = database.execute(tx, "UPDATE orders SET status = ?, updated_at = ? WHERE id = ? AND status = ?", [to, now(), order_id, from])
+    if changed != 1 { return false }
+    if rules.restocks(from, to) {
+        for item in database.query(tx, "SELECT product_id, qty FROM order_items WHERE order_id = ?", [order_id]) {
+            database.execute(tx, "UPDATE products SET stock = stock + ? WHERE id = ?", [item["qty"], item["product_id"]])
+        }
+    }
+    return true
+}
+
+fn apply_event(tx, event, ts) {
+    let seen = database.query(tx, "SELECT 1 AS x FROM payment_events WHERE event_id = ?", [str(event["id"])])
+    if len(seen) > 0 { return "duplicate" }
+    let rows = database.query(tx, "SELECT id, status, total_cents FROM orders WHERE ref = ?", [str(event["order"])])
+    if len(rows) == 0 { return "unknown_order" }
+    let order = rows[0]
+    if str(event["amount"]) != str(order["total_cents"]) { return "amount_mismatch" }
+    database.insert(tx, "payment_events", {"event_id": str(event["id"]), "order_id": order["id"], "kind": event["type"], "received_at": ts})
+    if order["status"] != "pending" { return "ignored" }
+    var to = "failed"
+    if event["type"] == "payment.succeeded" { to = "paid" }
+    if move(tx, order["id"], "pending", to) { return "applied" }
+    return "ignored"
+}
+
+// applies a verified payment event once: "applied", "duplicate" (seen before), "unknown_order", "amount_mismatch" or "ignored" (the order is not pending)
+fn handle_event(db, event) {
+    let ts = now()
+    return database.atomic(db, fn(tx) => apply_event(tx, event, ts))
+}
+
+// the admin's change of status: "ok", "missing" or "illegal"
+fn set_status(db, order_id, to) {
+    return database.atomic(db, fn(tx) => set_status_tx(tx, order_id, to))
+}
+
+fn set_status_tx(tx, order_id, to) {
+    let rows = database.query(tx, "SELECT status FROM orders WHERE id = ?", [order_id])
+    if len(rows) == 0 { return "missing" }
+    let from = rows[0]["status"]
+    if not rules.admin_can_set(from, to) { return "illegal" }
+    if move(tx, order_id, from, to) { return "ok" }
+    return "illegal"
+}
+
+// cancels the pending orders created before `cutoff` (nobody paid for them) and gives their goods back; returns how many
+fn expire_pending(db, cutoff) {
+    let rows = database.query(db, "SELECT id FROM orders WHERE status = 'pending' AND created_at < ?", [cutoff])
+    var n = 0
+    for row in rows {
+        let ok = database.atomic(db, fn(tx) => move(tx, row["id"], "pending", "cancelled"))
+        if ok { n = n + 1 }
+    }
+    return n
+}
+
+fn status_filter(status) {
+    if status == "" { return ["1 = 1", []] }
+    return ["status = ?", [status]]
+}
+
+fn count_orders(db, status) {
+    let f = status_filter(status)
+    return database.query(db, "SELECT COUNT(*) AS n FROM orders WHERE " + f[0], f[1])[0]["n"]
+}
+
+fn list_orders(db, status, page) {
+    let f = status_filter(status)
+    return database.query(db, "SELECT id, ref, customer_name, email, total_cents, status, created_at, updated_at FROM orders WHERE " + f[0] + " ORDER BY id DESC LIMIT ? OFFSET ?", f[1] + [ORDER_PAGE, (page - 1) * ORDER_PAGE])
+}
+
+// {"pending": n, ..., "revenue": cents of paid and shipped orders}
+fn dashboard(db) {
+    var out = {"pending": 0, "paid": 0, "failed": 0, "shipped": 0, "cancelled": 0, "refunded": 0, "revenue": 0}
+    for row in database.query(db, "SELECT status, COUNT(*) AS n, SUM(total_cents) AS cents FROM orders GROUP BY status", []) {
+        out[row["status"]] = row["n"]
+        if row["status"] == "paid" or row["status"] == "shipped" { out["revenue"] = out["revenue"] + row["cents"] }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- admin: products
+fn all_products(db) {
+    return database.query(db, "SELECT id, slug, name, category, price_cents, stock, active FROM products ORDER BY id", [])
+}
+
+fn update_product(db, id, price_cents, stock, active) {
+    return database.execute(db, "UPDATE products SET price_cents = ?, stock = ?, active = ? WHERE id = ?", [price_cents, stock, active, id])
+}
+
+// creates a product; its slug comes from the name ("-2", "-3" ... when taken); returns the slug
+fn create_product(db, v) {
+    let base = rules.slugify(v["name"])
+    let n = database.query(db, "SELECT COUNT(*) AS n FROM products", [])[0]["n"]
+    var attempt = 1
+    while attempt < 30 {
+        var slug = base
+        if attempt > 1 { slug = base + "-" + str(attempt) }
+        try {
+            database.insert(db, "products", {"slug": slug, "name": v["name"], "category": v["category"], "summary": v["summary"], "description": v["description"], "price_cents": v["price_cents"],
+                "stock": v["stock"], "tone": n % 6 + 1, "active": 1, "created_at": now()})
+            return slug
+        } catch problem {
+            if "UNIQUE" not in str(problem) { throw problem }
+        }
+        attempt = attempt + 1
+    }
+    return null
+}

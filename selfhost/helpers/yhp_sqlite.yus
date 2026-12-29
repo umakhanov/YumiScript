@@ -1,0 +1,1056 @@
+// yhp-sqlite in YumiScript: the SQLite helper of the syslib mechanism (protocol YHP1-TSV, docs/SYSLIB_MECHANISM.md section 5), written over the UNMODIFIED
+// official `sqlite3` command line shell.  No C, no own SQL engine: this program only translates the line protocol into shell input and the shell's
+// `.mode quote` output back into protocol lines.  Built by yumic (`yumiscript dist`), needs the system program `sqlite3` (>= 3.35) at run time:
+// $YUMI_SQLITE (a path) first, then `sqlite3` in PATH.  A missing or too old sqlite3 is a named error answered to `open`:
+//   "sqlite3 program not found: install the sqlite3 package (version 3.35 or newer) or set YUMI_SQLITE".
+//
+// How a request becomes shell input (one request at a time, the shell process lives as long as the database is open):
+//   parameters are bound by the shell's own table temp.sqlite_parameters (`.parameter init`), written by one REPLACE statement (typed SQL literals, blobs as x'..')
+//   the SQL text (first line prefixed by a comment so that it can never be read as a dot command) with ";"
+//   exec: select changes(), last_insert_rowid(), '@@Z<nonce>'      query: .print @@Z<nonce>
+// stdout and stderr of the shell go into ONE pipe; the answer is everything up to @@Z.  Rows are read from `.mode quote` text (SQL literals).
+//
+// Differences from the C helper (listed in TESTING.md and reports/DEPENDENCIES_G_INDEPENDENCE.md):
+//   * error codes: the shell reports the PRIMARY result code (the extended code is rebuilt for constraint errors from the message and, for UNIQUE, from the table's
+//     primary key); errors raised while PREPARING a statement have no code in the shell text and are reported as 1;
+//   * a reading statement (SELECT, WITH, VALUES) that returns no rows still reports its column names (probe_names); a statement that returns rows
+//     without being one of those (PRAGMA, EXPLAIN, ... RETURNING) and returns none reports no names;
+//   * a text value with a NUL byte in a reading statement's result is carried as hex (wrap_query) and arrives whole; in other row-returning statements
+//     (PRAGMA, EXPLAIN, ... RETURNING) it still ends at its first NUL (the shell prints C strings); text parameters keep NUL bytes;
+//   * exec and query run the whole text given (the C helper prepared only its first statement); std.sqlite refuses a second statement before it gets here;
+//   * `changes` of a statement that is not INSERT/UPDATE/DELETE is whatever the connection had before (the C helper: the same, but a parameter request first
+//     writes its parameters into temp.sqlite_parameters, which also counts);  temp.sqlite_parameters is visible to the program's own SQL;
+//   * `script` stops at the first failing statement like sqlite3_exec (statements are cut by the rules of sqlite3_complete);
+//   * a line that is only "go" or "/" inside the SQL text is a statement terminator for the shell;
+//   * the SQLite version is the one of the system program, not the pinned amalgamation.
+import std.io as io
+import std.system as system
+import std.process as process
+import std.string as string
+import std.collections as collections
+import std.crypto as crypto
+import std.files as files
+import std.encoding as encoding
+import "../std/_sqlscan.yus" as sqlscan
+import "../errtext.yus" as et
+import "../host.yus" as host
+
+let MIN_MAJOR = 3
+let MIN_MINOR = 35
+let HEX = "0123456789abcdef"
+
+var shell = null          // the process handle of sqlite3, null when no database is open
+var nonce = ""
+var seq = 0
+var dirty = false         // the parameter table holds rows of an earlier request
+var qo = 0                // PRAGMA query_only: 0 off, 1 on, -1 must be asked
+var math = false          // the shell has the SQL math functions (atan2 tells -0.0 from 0.0)
+var problem = ""          // why sqlite3 cannot be used (named error), "" when it can
+var sqlite_version = "unavailable"
+
+// ---------------------------------------------------------------- protocol text
+fn escape(s) {
+    var t = string.replace(s, "\\", "\\\\")
+    t = string.replace(t, "\t", "\\t")
+    t = string.replace(t, "\n", "\\n")
+    t = string.replace(t, "\r", "\\r")
+    return string.replace(t, "\u0000", "\\0")
+}
+
+fn unescape_marks(s) {
+    let t = string.replace(string.replace(s, "\\t", "\t"), "\\n", "\n")
+    return string.replace(string.replace(t, "\\r", "\r"), "\\0", "\u0000")
+}
+
+fn unescape_text(s) {
+    if not ("\\" in s) { return s }
+    // a doubled sign is one sign, and it must not be taken for the beginning of another: a character that is not in the text stands for it meanwhile
+    for free in ["\u0001", "\u0002", "\u0003"] {
+        if not (free in s) { return string.replace(unescape_marks(string.replace(s, "\\\\", free)), free, "\\") }
+    }
+    let out = collections.list_builder()
+    for part in string.split(s, "\\\\") { out.push(unescape_marks(part)) }
+    return string.join("\\", out.to_list())
+}
+
+fn reply(text) { io.write(text + "\n") }
+
+fn fail(id, code, message) { reply(id + "\terr\t" + str(code) + "\t" + escape(message)) }
+
+// ---------------------------------------------------------------- the sqlite3 program
+fn program() {
+    let given = system.getenv("YUMI_SQLITE")
+    if given != null and given != "" { return given }
+    // PATH may be empty or absent (programs run with an empty environment): look in the usual places first, then leave it to PATH
+    return host.system_program("sqlite3")
+}
+
+// "3.46.1 2024-08-13 ..." -> [3, 46]; null when it does not look like a version
+fn parse_version(text) {
+    let first = string.split(string.trim(text, " \n\r"), " ")[0]
+    let parts = string.split(first, ".")
+    if len(parts) < 2 { return null }
+    try {
+        return [int(parts[0]), int(parts[1])]
+    } catch e {
+        return null
+    }
+}
+
+fn check_program() {
+    var result = null
+    try {
+        result = process.run([program(), "-version"], 10)
+    } catch e {
+        problem = "sqlite3 program not found: install the sqlite3 package (version " + str(MIN_MAJOR) + "." + str(MIN_MINOR) + " or newer) or set YUMI_SQLITE (" + et.plain(e) + ")"
+        return null
+    }
+    if result["code"] != 0 {
+        problem = "sqlite3 program does not run (exit " + str(result["code"]) + "): " + string.trim(result["stderr"], " \n")
+        return null
+    }
+    let v = parse_version(result["stdout"])
+    if v == null {
+        problem = "sqlite3 program gave an unknown version text: " + string.trim(result["stdout"], " \n")
+        return null
+    }
+    if v[0] < MIN_MAJOR or (v[0] == MIN_MAJOR and v[1] < MIN_MINOR) {
+        problem = "sqlite3 program is too old: " + str(v[0]) + "." + str(v[1]) + " (need " + str(MIN_MAJOR) + "." + str(MIN_MINOR) + " or newer)"
+        return null
+    }
+    sqlite_version = string.split(string.trim(result["stdout"], " \n\r"), " ")[0]
+    return null
+}
+
+// ---------------------------------------------------------------- sqlite3_complete (port of the state machine of SQLite's complete.c) and statement splitting
+// tokens: 0 ;  1 white space / comment  2 other  3 EXPLAIN  4 CREATE  5 TEMP  6 TRIGGER  7 END ; states: 0 invalid 1 start 2 normal 3 explain 4 create 5 trigger 6 semi 7 end
+let TRANS = [
+    [1, 0, 2, 3, 4, 2, 2, 2],
+    [1, 1, 2, 3, 4, 2, 2, 2],
+    [1, 2, 2, 2, 2, 2, 2, 2],
+    [1, 3, 3, 2, 4, 2, 2, 2],
+    [1, 4, 2, 2, 2, 4, 5, 2],
+    [6, 5, 5, 5, 5, 5, 5, 5],
+    [6, 6, 5, 5, 5, 5, 5, 7],
+    [1, 7, 5, 5, 5, 5, 5, 5]
+]
+
+fn is_id_char(c) { return sqlscan.is_word(c) or c == "$" or ord(c) >= 128 }
+
+fn keyword_token(word) {
+    let w = string.upper(word)
+    if w == "EXPLAIN" { return 3 }
+    if w == "CREATE" { return 4 }
+    if w == "TEMP" or w == "TEMPORARY" { return 5 }
+    if w == "TRIGGER" { return 6 }
+    if w == "END" { return 7 }
+    return 2
+}
+
+// the end offsets (exclusive, in code points) of the complete statements of `chars`, and the state at the end; "bad" is true for an unterminated quote or comment
+fn cut_statements(chars) {
+    let n = len(chars)
+    var cuts = []
+    var state = 1
+    var bad = false
+    var i = 0
+    while i < n {
+        let c = chars[i]
+        var token = 2
+        if c == ";" {
+            token = 0
+            i = i + 1
+        } else if sqlscan.is_space(c) {
+            token = 1
+            i = i + 1
+        } else if c == "/" and i + 1 < n and chars[i + 1] == "*" {
+            var j = i + 2
+            var closed = false
+            while j + 1 < n and not closed {
+                if chars[j] == "*" and chars[j + 1] == "/" { closed = true } else { j = j + 1 }
+            }
+            if not closed { bad = true; i = n } else { i = j + 2 }
+            token = 1
+        } else if c == "-" and i + 1 < n and chars[i + 1] == "-" {
+            var j = i + 2
+            while j < n and chars[j] != "\n" { j = j + 1 }
+            i = j
+            token = 1
+        } else if c == "[" {
+            var j = i + 1
+            while j < n and chars[j] != "]" { j = j + 1 }
+            if j >= n { bad = true; i = n } else { i = j + 1 }
+        } else if c == "'" or c == "\"" or c == "`" {
+            var j = i + 1
+            var closed = false
+            while j < n and not closed {
+                if chars[j] == c { closed = true } else { j = j + 1 }
+            }
+            if not closed { bad = true; i = n } else { i = j + 1 }
+        } else if is_id_char(c) {
+            var j = i
+            let word = collections.string_builder()
+            while j < n and is_id_char(chars[j]) {
+                word.push(chars[j])
+                j = j + 1
+            }
+            token = keyword_token(word.to_string())
+            i = j
+        } else {
+            i = i + 1
+        }
+        state = TRANS[state][token]
+        if token == 0 and state == 1 { cuts = cuts + [i] }
+    }
+    return {"cuts": cuts, "state": state, "bad": bad}
+}
+
+// is `sql` (with the ";" the helper appends) complete?  A statement that is not would swallow the protocol lines that follow it.
+fn complete_error(sql) {
+    let chars = string.chars(sql + "\n;")
+    let r = cut_statements(chars)
+    if r["bad"] { return "unrecognized token or incomplete input" }
+    if len(r["cuts"]) == 0 or r["state"] != 1 { return "incomplete input" }
+    return null
+}
+
+// ---------------------------------------------------------------- parameters
+let PAIRS = collections.list_builder()
+for a in HEX { for b in HEX { PAIRS.push(a + b) } }
+let PAIR = PAIRS.to_list()
+
+fn hex_of_text(s) {
+    let out = collections.string_builder()
+    // in pieces: the list of the bytes takes eight times the room of the text
+    for from in range(0, len(s), 100000) { for b in encoding.utf8(s[from:from + 100000]) { out.push(PAIR[b]) } }
+    return out.to_string()
+}
+
+// can the text stand between quotes in the input of the shell?  The end of a line can, too; but older shells look through the whole statement again at every line with a ";"
+let ODD = collections.list_builder()
+for k in range(32) { if k != 9 and k != 10 { ODD.push(chr(k)) } }
+ODD.push(chr(127))
+let ODDS = ODD.to_list()
+
+fn plain_text(s) {
+    if len(s) > 10000 and "\n" in s { return false }
+    for c in ODDS { if c in s { return false } }
+    return true
+}
+
+fn is_digits(s) {
+    if len(s) == 0 { return false }
+    for c in s {
+        if ord(c) < 48 or ord(c) > 57 { return false }
+    }
+    return true
+}
+
+// the SQL expression of one typed parameter value (n, i.., f.., t.., x..)
+fn expression(v) {
+    if string.starts_with(v, "x") { return ["x'", string.slice(v, 1, len(v)), "'"] }
+    if string.starts_with(v, "t") {
+        let text = string.slice(v, 1, len(v))
+        if plain_text(text) { return ["'", if "'" in text { string.replace(text, "'", "''") } else { text }, "'"] }
+        return ["CAST(x'", hex_of_text(text), "' AS TEXT)"]
+    }
+    return [number_or_null(v)]
+}
+
+fn number_or_null(v) {
+    let c = string.slice(v, 0, 1)
+    let rest = string.slice(v, 1, len(v))
+    if c == "n" { return "NULL" }
+    if c == "i" {
+        var digits = rest
+        if string.starts_with(digits, "-") { digits = string.slice(digits, 1, len(digits)) }
+        if not is_digits(digits) { throw "bad integer parameter" }
+        return rest
+    }
+    if c == "f" {
+        let low = string.lower(rest)
+        if low == "inf" or low == "+inf" or low == "infinity" { return "9e999" }
+        if low == "-inf" or low == "-infinity" { return "-9e999" }
+        if low == "nan" or low == "-nan" { return "NULL" }
+        var has_mark = false
+        for ch in rest {
+            if ch == "." or ch == "e" or ch == "E" { has_mark = true }
+        }
+        if not has_mark { return rest + ".0" }
+        return rest
+    }
+    throw "bad parameter"
+}
+
+// the key SQLite gave each parameter index of the statement ("?3", ":name", ...), by the numbering rules of sqlscan.scan; "?" + index for a plain "?"
+fn parameter_keys(sql) { return parameter_scan(sql)["keys"] }
+
+// keys as above plus the spans [start, end, index] of every parameter token (offsets in code points), for the rewrite of NUL-carrying text parameters
+fn parameter_scan(sql) {
+    let n = len(sql)
+    var keys = []
+    var spans = []
+    var k = 0
+    while k < n {
+        let blank = sqlscan.skip_blank(sql, k)
+        if blank != k {
+            k = blank
+        } else {
+            let c = sql[k]
+            if c == "'" or c == "\"" or c == "`" {
+                k = sqlscan.skip_quoted(sql, k, c)
+            } else if c == "[" {
+                k = k + 1
+                while k < n and sql[k] != "]" { k = k + 1 }
+                k = k + 1
+            } else if c == "?" {
+                var digits = ""
+                var j = k + 1
+                while j < n and ord(sql[j]) >= 48 and ord(sql[j]) <= 57 {
+                    digits = digits + sql[j]
+                    j = j + 1
+                }
+                if digits == "" {
+                    keys = keys + ["?" + str(len(keys) + 1)]
+                    spans = spans + [[k, j, len(keys) - 1]]
+                } else {
+                    let at = int(digits)
+                    if at >= 1 and at <= 32766 {
+                        while len(keys) < at { keys = keys + ["?" + str(len(keys) + 1)] }
+                        keys[at - 1] = "?" + str(at)
+                        spans = spans + [[k, j, at - 1]]
+                    }
+                }
+                k = j
+            } else if (c == ":" or c == "@" or c == "$") and k + 1 < n and sqlscan.is_word(sql[k + 1]) {
+                var j = k + 1
+                while j < n and sqlscan.is_var_char(sql[j]) { j = j + 1 }
+                let token = string.slice(sql, k, j)
+                var seen = false
+                for t in keys {
+                    if t == token { seen = true }
+                }
+                if not seen { keys = keys + [token] }
+                var at = 0
+                var idx = 0
+                for t in keys {
+                    if t == token { at = idx }
+                    idx = idx + 1
+                }
+                spans = spans + [[k, j, at]]
+                k = j
+            } else {
+                k = k + 1
+            }
+        }
+    }
+    return {"keys": keys, "spans": spans}
+}
+
+// `?` -> `CAST(? AS TEXT)` for the parameters in `which` (they travel as blobs: the shell binds text parameters as C strings and would cut them at a NUL)
+fn rewrite_sql(sql, spans, which) {
+    let out = collections.string_builder()
+    var from = 0
+    for sp in spans {
+        var wanted = false
+        for w in which {
+            if w == sp[2] { wanted = true }
+        }
+        if wanted {
+            out.push(string.slice(sql, from, sp[0]))
+            out.push("CAST(" + string.slice(sql, sp[0], sp[1]) + " AS TEXT)")
+            from = sp[1]
+        }
+    }
+    out.push(string.slice(sql, from, len(sql)))
+    return out.to_string()
+}
+
+fn quoted_arg(expr) {
+    return "\"" + string.replace(string.replace(expr, "\\", "\\\\"), "\"", "\\\"") + "\""
+}
+
+fn key_text(key) { return "'" + string.replace(key, "'", "''") + "'" }
+
+// ---------------------------------------------------------------- talking to the shell
+let BIG = 1000000
+
+fn send_lines(lines) {
+    var some = []
+    for l in lines {
+        // a value of megabytes is not copied once more
+        if len(l) > BIG {
+            process.write(shell, string.join("\n", some + [""]))
+            process.write(shell, l)
+            some = [""]
+        } else { some.add(l) }
+    }
+    process.write(shell, string.join("\n", some + [""]))
+}
+
+let LONGEST = 67108864             // the longest line std.process reads
+var too_long = false
+
+// the lines of the answer up to the closing marker; null when the shell ended.  A line that is too long is read and dropped: too_long
+fn read_until(marker, at_end = null) {
+    let lines = collections.list_builder()
+    while true {
+        var line = null
+        try { line = process.read_line(shell, 1, LONGEST) } catch trouble {
+            if not ("line too long" in str(trouble)) { return null }
+            too_long = true
+            continue
+        }
+        if line == null { return null }
+        if line == marker { break }
+        lines.push(line)
+        if at_end != null and string.ends_with(line, at_end) { break }
+    }
+    return lines.to_list()
+}
+
+fn lost(id) {
+    if shell != null {
+        try { process.kill(shell, 9) } catch e { }
+        try { process.close(shell) } catch e { }
+        try { process.wait(shell) } catch e { }
+    }
+    shell = null
+    fail(id, 1, "the sqlite3 process ended unexpectedly")
+    // nothing is open any more: the program starts a new helper for its next statement
+    system.exit(4)
+}
+
+fn string_lines(lines, from, to) { return if to <= from { [] } else { lines[from:to] } }
+
+// one round trip: "first" is what the statement answered (its error too), "second" the two lines with the numbers of changes when `counts`
+fn round_trip(sql, keys, values, counts) {
+    seq = seq + 1
+    let tag = nonce + str(seq)
+    let lines = []
+    var pre = []
+    let need_params = len(values) > 0
+    if need_params or dirty {
+        // writing the parameter table needs the connection to be writable
+        if qo == -1 {
+            send_lines(["pragma query_only;", ".print @@Q" + tag])
+            let got = read_until("@@Q" + tag)
+            if got == null { return null }
+            qo = 0
+            for l in got {
+                if l == "1" { qo = 1 }
+            }
+        }
+        if qo == 1 { pre = pre + ["pragma query_only=OFF;"] }
+        // the shell keeps its parameters in this table; one statement writes them all, where `.parameter set` prepares one for each and `.parameter clear` drops the table
+        if need_params { pre = pre + [".parameter init"] }
+        // what an earlier request left there must not be seen by a statement that got fewer values than it has places
+        if len(values) < len(keys) or not need_params { pre = pre + [if need_params { "DELETE FROM temp.sqlite_parameters;" } else { ".parameter clear" }] }
+        // the pieces are put together once: a value can have megabytes
+        var pieces = ["REPLACE INTO temp.sqlite_parameters(key,value) VALUES"]
+        for i, v in values { pieces = pieces + [if i > 0 { ",(" } else { "(" }, key_text(keys[i]), ","] + expression(v) + [")"] }
+        pieces.add(";")
+        if need_params { pre = pre + [string.join("", pieces)] }
+        if qo == 1 { pre = pre + ["pragma query_only=ON;"] }
+        dirty = need_params
+    }
+    // ";" goes on the SQL's own last line, so that the text SQLite keeps (CREATE statements in sqlite_master) has no line break added;
+    // when that line may hold a "--" comment the ";" stays on a line of its own
+    var last_line = sql
+    let breaks = string.split(sql, "\n")
+    if len(breaks) > 0 { last_line = breaks[len(breaks) - 1] }
+    // The shell writes out what it has after every line of its input, and every write wakes this program: so there are as few lines with an answer as can be.  After a change the numbers
+    // of changes come in one line with the mark of the end; what the statement itself said, an error too, stands before the two lines of that select.
+    let mark = "@@Z" + tag
+    var body = pre + ["/**/ " + sql + ";"]
+    if collections.contains(last_line, "--") { body = pre + ["/**/ " + sql, ";"] }
+    if counts {
+        send_lines(body + ["select changes(), last_insert_rowid(), '" + mark + "' as z;"])
+        let got = read_until(mark, ",'" + mark + "'")
+        if got == null { return null }
+        let n = len(got)
+        return {"first": string_lines(got, 0, n - 2), "second": string_lines(got, max(0, n - 2), n)}
+    }
+    send_lines(body + [".print " + mark])
+    let got = read_until(mark)
+    if got == null { return null }
+    return {"first": got, "second": []}
+}
+
+// ---------------------------------------------------------------- reading quote-mode output
+fn is_error_line(l) {
+    return string.starts_with(l, "Parse error") or string.starts_with(l, "Runtime error") or string.starts_with(l, "Error:")
+}
+
+// "Runtime error near line 7: UNIQUE constraint failed: t.id (19)" -> {"code": 19, "message": "..."}
+fn parse_error(line) {
+    var rest = line
+    var code = 1
+    var runtime = string.starts_with(line, "Runtime error")
+    let at = string.split(line, ": ", 1)
+    if len(at) == 2 { rest = at[1] }
+    if string.ends_with(rest, ")") {
+        let open = string.split(rest, " (")
+        if len(open) >= 2 {
+            let tailpart = open[len(open) - 1]
+            let digits = string.slice(tailpart, 0, len(tailpart) - 1)
+            if is_digits(digits) {
+                code = int(digits)
+                var keep = []
+                var i = 0
+                while i < len(open) - 1 {
+                    keep = keep + [open[i]]
+                    i = i + 1
+                }
+                rest = string.join(" (", keep)
+            }
+        }
+    }
+    // the shell's text for failing to open the file
+    if string.starts_with(rest, "unable to open database") and string.ends_with(rest, "unable to open database file") { rest = "unable to open database file" }
+    if rest == "unable to open database file" { code = 14 }
+    return {"code": code, "message": rest}
+}
+
+// the first error of the lines (text lines before the first row cannot be anything else); null when none.  Quoted values may span lines: only lines
+// that start outside a quote count.
+fn find_error(lines) {
+    var inside = false
+    for l in lines {
+        if not inside and is_error_line(l) { return parse_error(l) }
+        // a line that opens a text literal without closing it keeps the next lines inside the value
+        if len(string.split(l, "'")) % 2 == 0 { inside = not inside }
+    }
+    return null
+}
+
+fn constraint_code(message) {
+    if string.starts_with(message, "NOT NULL constraint failed") { return 1299 }
+    if string.starts_with(message, "CHECK constraint failed") { return 275 }
+    if string.starts_with(message, "FOREIGN KEY constraint failed") { return 787 }
+    if string.starts_with(message, "UNIQUE constraint failed") { return 2067 }
+    return 19
+}
+
+// a PRIMARY KEY violation has the text of a UNIQUE one: compare the named columns with the table's primary key
+fn refine_unique(message) {
+    let spec = string.slice(message, len("UNIQUE constraint failed: "), len(message))
+    if string.starts_with(spec, "index ") { return 2067 }
+    let cols = string.split(spec, ", ")
+    var table = ""
+    var names = []
+    for c in cols {
+        let at = string.split(c, ".", 1)
+        if len(at) != 2 { return 2067 }
+        table = at[0]
+        names = names + [at[1]]
+    }
+    let out = run_plain("select name from pragma_table_info('" + string.replace(table, "'", "''") + "') where pk > 0 order by pk;")
+    if out == null { return 2067 }
+    var pk = []
+    for l in out {
+        if string.starts_with(l, "'") and string.ends_with(l, "'") and len(l) >= 2 { pk = pk + [string.slice(l, 1, len(l) - 1)] }
+    }
+    if len(pk) != len(names) or len(pk) == 0 { return 2067 }
+    for nme in names {
+        var found = false
+        for p in pk {
+            if p == nme { found = true }
+        }
+        if not found { return 2067 }
+    }
+    return 1555
+}
+
+// a side query on the shell (no parameters, headers off): its output lines, or null
+fn run_plain(sql) {
+    seq = seq + 1
+    let tag = nonce + str(seq)
+    send_lines([".headers off", "/**/ " + sql, ".print @@Z" + tag])
+    let got = read_until("@@Z" + tag)
+    send_lines([".headers on"])
+    return got
+}
+
+fn extended(err) {
+    var code = err["code"]
+    if code == 19 {
+        if string.starts_with(err["message"], "UNIQUE constraint failed: ") and not string.starts_with(err["message"], "UNIQUE constraint failed: index") { code = refine_unique(err["message"]) } else { code = constraint_code(err["message"]) }
+    }
+    return code
+}
+
+// the text of the bytes in `h` (hex digits, either case); the shell prints text values as C strings, so a text value that holds a NUL byte is sent as hex
+fn text_of_hex(h) {
+    var bytes = []
+    var i = 0
+    let n = len(h)
+    while i + 1 < n {
+        let hi = ord(h[i])
+        let lo = ord(h[i + 1])
+        var a = hi - 48
+        if hi >= 97 { a = hi - 87 } else if hi >= 65 { a = hi - 55 }
+        var b = lo - 48
+        if lo >= 97 { b = lo - 87 } else if lo >= 65 { b = lo - 55 }
+        bytes = bytes + [a * 16 + b]
+        i = i + 2
+    }
+    var decoded = ""
+    try { decoded = encoding.text(bytes) } catch e { decoded = "" }
+    return decoded
+}
+
+// the body of a reading statement (SELECT, WITH, VALUES) without its ";" and trailing comments; null for anything else
+fn query_body(sql) {
+    let chars = string.chars(sql + "\n;")
+    let n = len(chars) - 2
+    let r = cut_statements(chars)
+    if r["bad"] or len(r["cuts"]) == 0 { return null }
+    var body = sql
+    let first = r["cuts"][0]
+    if first <= n {
+        body = string.slice(sql, 0, first - 1)
+        if sqlscan.skip_blank(sql, first) < n { return null }
+    }
+    var p = sqlscan.skip_blank(body, 0)
+    let word = collections.string_builder()
+    while p < len(body) and is_id_char(body[p]) {
+        word.push(body[p])
+        p = p + 1
+    }
+    let w = string.lower(word.to_string())
+    if w == "select" or w == "with" or w == "values" { return body }
+    return null
+}
+
+// the column names of a reading statement WITHOUT running it: the shell prints no header for an empty result, so a one-row join ("ON 0": the
+// statement itself is never stepped) makes it print one.  A subquery renames repeated names ("id", "id:1"); the repetition is undone.
+// {"lost": true} when the shell ended, {"names": null} when the statement does not prepare (the real run reports the error)
+fn probe_names(body, keys, bound) {
+    var got = null
+    try {
+        got = round_trip("select * from (select 1) left join (\n" + body + "\n) on 0", keys, bound, false)
+    } catch e {
+        return {"names": null, "lost": false}
+    }
+    if got == null { return {"lost": true, "names": null} }
+    if find_error(got["first"] + got["second"]) != null { return {"names": null, "lost": false} }
+    var clean = []
+    for l in got["first"] {
+        if not is_error_line(l) { clean = clean + [l] }
+    }
+    let recs = parse_records(clean)
+    if len(recs) < 1 or len(recs[0]) < 2 { return {"names": null, "lost": false} }
+    var names = []
+    var i = 1
+    while i < len(recs[0]) {
+        var name = unescape_text(string.slice(recs[0][i], 1, len(recs[0][i])))
+        let at = string.split(name, ":")
+        if len(at) >= 2 and is_digits(at[len(at) - 1]) {
+            var keep = []
+            var k = 0
+            while k < len(at) - 1 {
+                keep = keep + [at[k]]
+                k = k + 1
+            }
+            let base = string.join(":", keep)
+            var seen = false
+            for earlier in names {
+                if earlier == base { seen = true }
+            }
+            if seen { name = base }
+        }
+        names = names + [name]
+        i = i + 1
+    }
+    return {"names": names, "lost": false}
+}
+
+// the same statement with every text value that holds a NUL byte turned into "@@N<nonce><hex>", under the original column names
+fn wrap_query(body, names) {
+    let cte = "\"yhp_q" + nonce + "\""
+    var cols = []
+    var picks = []
+    var i = 0
+    while i < len(names) {
+        let c = "c" + str(i)
+        cols = cols + [c]
+        let alias = "\"" + string.replace(names[i], "\"", "\"\"") + "\""
+        var zero = ""
+        // the shell prints negative zero as 0.0
+        if math { zero = " when typeof(" + c + ") = 'real' and " + c + " = 0.0 and atan2(0.0, " + c + ") > 3 then '@@M" + nonce + "'" }
+        picks = picks + ["case when typeof(" + c + ") = 'text' and instr(cast(" + c + " as blob), x'00') > 0 then '@@N" + nonce + "' || hex(" + c + ")" + zero + " else " + c + " end as " + alias]
+        i = i + 1
+    }
+    return "with " + cte + "(" + string.join(",", cols) + ") as (\n" + body + "\n) select " + string.join(", ", picks) + " from " + cte
+}
+
+// what stands outside quotes in an answer
+fn bare(token) {
+    if token == "NULL" { return "n" }
+    if token == "Inf" { return "finf" }
+    if token == "-Inf" { return "f-inf" }
+    return (if "." in token or "e" in token or "E" in token { "f" } else { "i" }) + token
+}
+
+// parse `.mode quote` text: a list of records, each a list of typed YHP values (n, i.., f.., t.., x..).  The text is cut at its quotes: every second piece is a value
+// ('' inside a value gives an empty piece between two others), and a value of megabytes is never taken apart
+fn parse_records(lines) {
+    if len(lines) == 0 { return [] }
+    let parts = string.split(string.join("\n", lines), "'")
+    let records = collections.list_builder()
+    var fields = []
+    var value = null            // the value between quotes that has been read
+    var token = ""              // what stands before the next comma, or before the quote (X)
+    var k = 0
+    while k < len(parts) {
+        for i, line in string.split(parts[k], "\n") {
+            if i > 0 {
+                fields.add(value ?? bare(token))
+                records.push(fields)
+                fields = []
+                value = null
+                token = ""
+            }
+            for j, word in string.split(line, ",") {
+                if j > 0 {
+                    fields.add(value ?? bare(token))
+                    value = null
+                    token = ""
+                }
+                if word != "" { token = word }
+            }
+        }
+        k = k + 1
+        if k >= len(parts) { break }
+        var text = parts[k]
+        if k + 2 < len(parts) and parts[k + 1] == "" {
+            let whole = collections.string_builder()
+            whole.push(text)
+            while k + 2 < len(parts) and parts[k + 1] == "" {
+                k = k + 2
+                whole.push("'")
+                whole.push(parts[k])
+            }
+            text = whole.to_string()
+        }
+        if token == "X" { value = "x" + string.lower(text) } else if text == "@@M" + nonce { value = "f-0.0" } else {
+            if string.starts_with(text, "@@N" + nonce) { text = text_of_hex(string.slice(text, 3 + len(nonce), len(text))) }
+            value = "t" + escape(text)
+        }
+        k = k + 1
+    }
+    fields.add(value ?? bare(token))
+    records.push(fields)
+    return records.to_list()
+}
+
+// ---------------------------------------------------------------- verbs
+fn start_shell(id, path) {
+    if problem != "" {
+        fail(id, 14, problem)
+        return null
+    }
+    var target = path
+    if string.starts_with(target, "-") { target = "./" + target }
+    var h = null
+    try {
+        h = process.spawn([program(), "-batch", "-init", "/dev/null", target], {"stderr": "stdout", "die_with_parent": true})
+    } catch e {
+        fail(id, 14, "sqlite3 program could not be started: " + et.plain(e))
+        return null
+    }
+    shell = h
+    nonce = crypto.token_hex(8)
+    seq = 0
+    dirty = false
+    qo = 0
+    // ".explain off": the shell would otherwise switch EXPLAIN results to its column layout, which is not `.mode quote` text
+    send_lines([".mode quote", ".headers on", ".explain off"])
+    // opening is lazy in the shell: force it so that a bad path is answered to `open`
+    let got = round_trip("select 1;", [], [], false)
+    if got == null {
+        lost(id)
+        return null
+    }
+    let err = find_error(got["first"])
+    if err != null {
+        process.close_stdin(shell)
+        try { process.close(shell) } catch e { }
+        try { process.wait(shell) } catch e { }
+        shell = null
+        fail(id, extended(err), err["message"])
+        return null
+    }
+    // the SQL math functions are an option of the build: probe for them once
+    let m = round_trip("select atan2(0.0, -0.0) > 3;", [], [], false)
+    math = false
+    if m != null and find_error(m["first"]) == null {
+        for l in m["first"] {
+            if l == "1" { math = true }
+        }
+    }
+    reply(id + "\tok")
+    return null
+}
+
+// what is known of a statement from its text alone; a program asks with the same few texts again and again
+let KNOWN = 64
+let KNOWN_SIZE = 10000
+var known = {}
+
+fn about(sql) {
+    let old = known.get(sql)
+    if old != null { return old }
+    let made = {"bad": complete_error(sql), "scan": parameter_scan(sql), "body": query_body(sql), "only": len(string.split(string.lower(sql), "query_only")) > 1, "blank": sqlscan.skip_blank(sql, 0) >= len(sql)}
+    if len(sql) > KNOWN_SIZE { return made }
+    if len(known) >= KNOWN { known = {} }
+    known[sql] = made
+    return made
+}
+
+// exec / query / script text, parameters: the answer lines
+fn run_statement(id, verb, sql, values) {
+    if shell == null {
+        fail(id, 21, "no database open")
+        return null
+    }
+    let facts = about(sql)
+    if facts["blank"] {
+        if verb == "query" { reply(id + "\tok\t0") } else { reply(id + "\tok\t0\t0") }
+        return null
+    }
+    let bad = facts["bad"]
+    if bad != null {
+        fail(id, 1, bad)
+        return null
+    }
+    if facts["only"] { qo = -1 }
+    var keys = []
+    var text = sql
+    var bound = values
+    if len(values) > 0 {
+        let scanned = facts["scan"]
+        keys = scanned["keys"]
+        if len(values) > len(keys) {
+            fail(id, 25, "column index out of range")
+            return null
+        }
+        var which = []
+        var vi = 0
+        var fixed = []
+        while vi < len(values) {
+            let v = values[vi]
+            if string.starts_with(v, "t") and len(string.split(v, "\u0000")) > 1 {
+                fixed = fixed + ["x" + hex_of_text(string.slice(v, 1, len(v)))]
+                which = which + [vi]
+            } else {
+                fixed = fixed + [v]
+            }
+            vi = vi + 1
+        }
+        bound = fixed
+        if len(which) > 0 { text = rewrite_sql(sql, scanned["spans"], which) }
+    }
+    var got = null
+    var names = null
+    var body = null
+    if verb == "query" { body = if text == sql { facts["body"] } else { query_body(text) } }
+    if body != null {
+        let probed = probe_names(body, keys, bound)
+        if probed["lost"] {
+            lost(id)
+            return null
+        }
+        names = probed["names"]
+    }
+    try {
+        if names != null { got = round_trip(wrap_query(body, names), keys, bound, verb == "exec") } else { got = round_trip(text, keys, bound, verb == "exec") }
+        // a failure of the wrapped statement is reported from the statement as the program wrote it
+        if names != null and got != null and not too_long and find_error(got["first"] + got["second"]) != null { got = round_trip(text, keys, bound, verb == "exec") }
+    } catch e {
+        fail(id, 1, et.plain(e))
+        return null
+    }
+    if got == null {
+        lost(id)
+        return null
+    }
+    if too_long {
+        too_long = false
+        fail(id, 18, "a row of the answer is larger than 64 MB (a BLOB counts twice): ask for fewer columns, or for parts with substr()")
+        return null
+    }
+    let err = find_error(got["first"] + got["second"])
+    if verb == "query" {
+        // an error line is not a record: drop the lines that hold one
+        var clean = []
+        for l in got["first"] {
+            if not is_error_line(l) { clean = clean + [l] }
+        }
+        let recs = parse_records(clean)
+        if err != null {
+            fail(id, extended(err), err["message"])
+            return null
+        }
+        var out = collections.string_builder()
+        var rows = 0
+        if len(recs) > 0 {
+            var head = id + "\tcols"
+            for f in recs[0] { head = head + "\t" + string.slice(f, 1, len(f)) }
+            out.push(head + "\n")
+            var r = 1
+            while r < len(recs) {
+                out.push(id + "\trow")
+                for f in recs[r] {
+                    out.push("\t")
+                    if len(f) > BIG {
+                        io.write(out.to_string())
+                        io.write(f)
+                        out = collections.string_builder()
+                    } else { out.push(f) }
+                }
+                out.push("\n")
+                rows = rows + 1
+                r = r + 1
+            }
+        } else if names != null {
+            var head = id + "\tcols"
+            for nm in names { head = head + "\t" + escape(nm) }
+            out.push(head + "\n")
+        } else {
+            out.push(id + "\tcols\n")
+        }
+        out.push(id + "\tok\t" + str(rows) + "\n")
+        io.write(out.to_string())
+        return null
+    }
+    if err != null {
+        fail(id, extended(err), err["message"])
+        return null
+    }
+    let recs = parse_records(got["second"])
+    if len(recs) < 2 or len(recs[1]) < 2 {
+        fail(id, 1, "no answer to the changes query")
+        return null
+    }
+    reply(id + "\tok\t" + string.slice(recs[1][0], 1, len(recs[1][0])) + "\t" + string.slice(recs[1][1], 1, len(recs[1][1])))
+    return null
+}
+
+fn run_script(id, sql) {
+    if shell == null {
+        fail(id, 21, "no database open")
+        return null
+    }
+    let bad = complete_error(sql)
+    if bad != null and sqlscan.skip_blank(sql, 0) < len(sql) {
+        // a trailing statement without ";" is still run by sqlite3_exec: only unterminated quotes / comments are refused
+        let r = cut_statements(string.chars(sql))
+        if r["bad"] {
+            fail(id, 1, bad)
+            return null
+        }
+    }
+    let chars = string.chars(sql)
+    let r = cut_statements(chars)
+    var ends = r["cuts"]
+    if len(ends) == 0 or ends[len(ends) - 1] < len(chars) { ends = ends + [len(chars)] }
+    var from = 0
+    for e in ends {
+        let sb = collections.string_builder()
+        var q = from
+        while q < e {
+            sb.push(chars[q])
+            q = q + 1
+        }
+        let piece = sb.to_string()
+        from = e
+        if sqlscan.skip_blank(piece, 0) >= len(piece) { continue }
+        var got = null
+        try {
+            got = round_trip(piece, [], [], false)
+        } catch ex {
+            fail(id, 1, et.plain(ex))
+            return null
+        }
+        if got == null {
+            lost(id)
+            return null
+        }
+        let err = find_error(got["first"])
+        if err != null {
+            fail(id, extended(err), err["message"])
+            return null
+        }
+    }
+    reply(id + "\tok")
+    return null
+}
+
+fn end_shell() {
+    if shell == null { return null }
+    try { process.close_stdin(shell) } catch e { }
+    try { process.close(shell) } catch e { }
+    try { process.wait(shell) } catch e { }
+    shell = null
+}
+
+fn main() {
+    check_program()
+    var version = sqlite_version
+    reply("HELLO\tyhp-sqlite\tYHP1\tsqlite " + version + " (system sqlite3)")
+    while true {
+        var line = null
+        try {
+            line = io.read_line()
+        } catch e {
+            // the program has ended without closing: sqlite3 ends by itself then and leaves no -wal and -shm beside the database
+            end_shell()
+            return null
+        }
+        let f = string.split(line, "\t")
+        var fields = []
+        for x in f { fields = fields + [unescape_text(x)] }
+        if len(fields) < 2 {
+            fail("?", 1, "malformed request")
+            continue
+        }
+        let id = fields[0]
+        let verb = fields[1]
+        if verb == "open" {
+            if shell != null {
+                fail(id, 21, "database already open")
+            } else if len(fields) != 3 {
+                fail(id, 1, "open needs a path")
+            } else {
+                start_shell(id, fields[2])
+            }
+        } else if verb == "close" {
+            end_shell()
+            reply(id + "\tok")
+            return null
+        } else if shell == null {
+            fail(id, 21, "no database open")
+        } else if verb == "script" {
+            if len(fields) != 3 { fail(id, 1, "script needs SQL") } else { run_script(id, fields[2]) }
+        } else if verb == "exec" or verb == "query" {
+            if len(fields) < 3 {
+                fail(id, 1, "missing SQL")
+            } else {
+                var values = []
+                var i = 3
+                while i < len(fields) {
+                    values = values + [fields[i]]
+                    i = i + 1
+                }
+                run_statement(id, verb, fields[2], values)
+            }
+        } else {
+            fail(id, 1, "unknown verb")
+        }
+    }
+    return null
+}
+
+main()

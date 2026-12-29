@@ -1,0 +1,312 @@
+// The debugger for editors: the Debug Adapter Protocol on standard input and output, for one program.  `yumiscript debug --dap` starts it (VS Code does that by itself).
+// It starts `yumiscript debug PROGRAM` with YUMI_DEBUG_MACHINE=WORD and talks to its line debugger (selfhost/vm/yumiscript_vm.yus, selfhost/std/_debug.yus): a line of its output that begins with
+// 0x1e and the WORD is an answer, everything else is what the program prints.  The WORD is a new random one for every program: what a visitor sends to a site and the site prints is no answer.
+//
+// A program that `yumiscript run` builds natively (sites, windows) runs here too, but without stopping: the line debugger belongs to the virtual machine.
+import "../../selfhost/hints.yus" as hints
+import "../../selfhost/host.yus" as host
+
+let THREAD = 1
+
+var number = 0              // of the messages to the editor
+var launch = null           // the arguments of the request `launch`
+var ready = false           // configurationDone came
+var child = null
+var stopped = false
+var started = false         // the program has reached its first line
+var over = false
+var points = {}             // file -> [line]
+var given = {}              // what the line debugger knows: file -> [line]
+var waiting = []            // functions that get the next answers, in order
+var held = []               // bytes of the program's output that are no whole letter or answer yet
+let WORD = crypto.token_hex(16)
+let MARK = [30] + encoding.utf8(WORD)
+var hold = null             // the text of an expression that is being printed
+var places = []             // variablesReference - 1 -> [frame, name, step ...]
+
+fn send(what) {
+    number += 1
+    var message = what
+    message["seq"] = number
+    let body = json.encode(message)
+    io.write("Content-Length: " + str(len(encoding.utf8(body))) + "\r\n\r\n" + body)
+}
+
+fn event(name, body = {}) { send({"type": "event", "event": name, "body": body}) }
+fn answer(request, body = {}) { send({"type": "response", "request_seq": request["seq"], "command": request["command"], "success": true, "body": body}) }
+fn refuse(request, text) { send({"type": "response", "request_seq": request["seq"], "command": request["command"], "success": false, "message": hints.spoken(text), "body": {"error": {"id": 1, "format": hints.spoken(text), "showUser": true}}}) }
+fn show(text, category = "stdout") { if text != "" { event("output", {"category": category, "output": text}) } }
+
+fn tell(command) { process.write(child, command + "\n") }
+fn ask(command, then) {
+    waiting.add(then)
+    tell(command)
+}
+
+fn part(m, key, other = null) { return m.get(key, other) }
+
+// ---- breakpoints: a line without a command stands for the next one that has some
+fn real_line(file, line) {
+    var lines = []
+    try { lines = files.read_text(file).split("\n") } catch problem { return null }
+    var at = line
+    while at >= 1 and at <= len(lines) {
+        let text = lines[at - 1].trim()
+        if text != "" and not text.starts("//") and not text.starts("#") and text != "}" { return at }
+        at += 1
+    }
+    return null
+}
+
+fn give_points() {
+    for file, lines in given { for line in lines { if not points.get(file, []).has(line) { tell("delete " + file + ":" + str(line)) } } }
+    for file, lines in points { for line in lines { if not given.get(file, []).has(line) { tell("break " + file + ":" + str(line)) } } }
+    given = points
+}
+
+// ---- what comes from the program
+fn on_answer(message) {
+    if message.has("stop") {
+        stopped = true
+        places = []
+        give_points()
+        let first = not started
+        started = true
+        if first and part(launch, "stopOnEntry", false) != true and not points.get(message["stop"], []).has(message["line"]) {
+            go("continue")
+            return null
+        }
+        var reason = "step"
+        if points.get(message["stop"], []).has(message["line"]) { reason = "breakpoint" }
+        if first { reason = "entry" }
+        event("stopped", {"reason": reason, "threadId": THREAD, "allThreadsStopped": true})
+    } else if message.has("value") {
+        if message["value"] { hold = "" } else {
+            let said = hold
+            hold = null
+            let then = next_waiting()
+            then(said)
+        }
+    } else {
+        let then = next_waiting()
+        then(message)
+    }
+}
+
+fn next_waiting() {
+    let then = waiting[0]
+    waiting = waiting[1:]
+    return then
+}
+
+// what a program writes need not be text, and a piece of it can end inside a letter: that must not end the debugger
+fn letters(bytes) { try { return encoding.text(bytes) } catch { return bytes.map(fn(b) => if b < 128 { chr(b) } else { "?" }).join("") } }
+
+fn plain(bytes) {
+    let text = letters(bytes)
+    if hold != null { hold += text } else { show(text) }
+}
+
+// how many bytes at the end begin a letter that is not complete
+fn unfinished(bytes) {
+    for back in range(1, 4) {
+        if back <= len(bytes) {
+            let b = bytes[-back]
+            if b >= 192 {
+                let size = if b >= 240 { 4 } else { if b >= 224 { 3 } else { 2 } }
+                return if size > back { back } else { 0 }
+            }
+            if b < 128 { return 0 }
+        }
+    }
+    return 0
+}
+
+// where an answer begins
+fn answer_at(bytes) {
+    for i, b in bytes { if b == 30 and bytes[i:i + len(MARK)] == MARK { return i } }
+    return null
+}
+
+// how many bytes at the end may be the beginning of a mark
+fn begun(bytes) {
+    for size in range(min(len(MARK) - 1, len(bytes)), 0, -1) { if bytes[len(bytes) - size:] == MARK[:size] { return size } }
+    return 0
+}
+
+fn on_output(bytes) {
+    held = held + bytes
+    while true {
+        let mark = answer_at(held)
+        if mark == null {
+            let keep = max(unfinished(held), begun(held))
+            let whole = held[0:len(held) - keep]
+            held = held[len(held) - keep:]
+            if len(whole) > 0 { plain(whole) }
+            return null
+        }
+        if mark > 0 { plain(held[0:mark]) }
+        held = held[mark:]
+        let end = held.find(10)
+        if end == null { return null }
+        let line = encoding.text(held[len(MARK):end])
+        held = held[end + 1:]
+        on_answer(json.parse(line))
+    }
+}
+
+// ---- what the editor asks
+fn start(yumiscript) {
+    let program = host.path_in(part(launch, "program", ""))
+    if not files.exists(program) {
+        show("there is no such file: " + program + "\n", "stderr")
+        return finish(1)
+    }
+    child = process.spawn([yumiscript, "debug", program], {"stderr": "pipe", "die_with_parent": true, "cwd": host.path_in(part(launch, "cwd", path.parent(program))), "env_extra": {"YUMI_DEBUG_MACHINE": WORD, "YUMI_HINTS": "1"}})
+}
+
+fn finish(code) {
+    if over { return null }
+    over = true
+    event("exited", {"exitCode": code})
+    event("terminated")
+}
+
+fn go(command) {
+    stopped = false
+    tell(command)
+}
+
+fn frames(message) {
+    var out = []
+    for i, f in message["stack"] {
+        var one = {"id": i + 1, "name": if f["name"] == "<main>" { path.name(f["file"]) } else { f["name"] }, "line": f["line"], "column": 1}
+        if f["file"].starts("/") { one["source"] = {"name": path.name(f["file"]), "path": host.path_out(f["file"])} } else { one["presentationHint"] = "subtle" }
+        out.add(one)
+    }
+    return {"stackFrames": out, "totalFrames": len(out)}
+}
+
+fn variables(message, steps) {
+    var out = []
+    for v in message["vars"] {
+        // what the program declares as functions and classes is in the file itself; the list shows its values
+        if len(steps) == 1 and (v["kind"] == "function" or v["value"].starts("<class ") or v["value"] == "<module>") { continue }
+        var reference = 0
+        if v["inside"] > 0 {
+            places.add(steps + [v["step"]])
+            reference = len(places)
+        }
+        var one = {"name": v["name"], "value": v["value"], "type": v["kind"], "variablesReference": reference}
+        if len(steps) == 1 { one["evaluateName"] = v["name"] }
+        out.add(one)
+    }
+    return {"variables": out}
+}
+
+fn on_request(request, yumiscript) {
+    let what = request["command"]
+    let given_to = part(request, "arguments", {})
+    if what == "initialize" {
+        answer(request, {"supportsConfigurationDoneRequest": true, "supportsEvaluateForHovers": true, "supportsTerminateRequest": true})
+        event("initialized")
+    } else if what == "launch" {
+        launch = given_to
+        answer(request)
+        if ready { start(yumiscript) }
+    } else if what == "configurationDone" {
+        ready = true
+        answer(request)
+        if launch != null { start(yumiscript) }
+    } else if what == "setBreakpoints" {
+        let file = files.realpath(host.path_in(given_to["source"]["path"]))
+        var lines = []
+        var told = []
+        for one in part(given_to, "breakpoints", []) {
+            let line = real_line(file, one["line"])
+            if line == null { told.add({"verified": false, "line": one["line"]}) } else {
+                told.add({"verified": true, "line": line})
+                if not lines.has(line) { lines.add(line) }
+            }
+        }
+        points[file] = lines
+        if stopped { give_points() }
+        answer(request, {"breakpoints": told})
+    } else if what == "setExceptionBreakpoints" { answer(request, {"breakpoints": []}) } else if what == "threads" { answer(request, {"threads": [{"id": THREAD, "name": "program"}]}) } else if what == "disconnect" or what == "terminate" {
+        if child != null and not over { try { process.kill(child, 9) } catch problem { } }
+        answer(request)
+        if what == "disconnect" { system.exit(0) }
+    } else if what == "pause" { refuse(request, "a running program cannot be stopped in the middle. Set a breakpoint, or stop the program") } else if what == "evaluate" and not stopped and child != null and not over and part(given_to, "context") == "repl" {
+        // the program runs: a line for its input()
+        tell(given_to["expression"])
+        answer(request, {"result": "", "variablesReference": 0})
+    } else if not stopped or over { refuse(request, "the program is not stopped") } else if what == "continue" {
+        answer(request, {"allThreadsContinued": true})
+        go("continue")
+    } else if what == "next" or what == "stepIn" or what == "stepOut" {
+        answer(request)
+        go({"next": "next", "stepIn": "step", "stepOut": "out"}[what])
+    } else if what == "stackTrace" { ask("stack", fn(got) { answer(request, frames(got)) }) } else if what == "scopes" {
+        places.add([given_to["frameId"] - 1])
+        answer(request, {"scopes": [{"name": hints.spoken("Values"), "variablesReference": len(places), "expensive": false}]})
+    } else if what == "variables" {
+        let steps = places[given_to["variablesReference"] - 1]
+        let command = if len(steps) == 1 { "vars " + str(steps[0]) } else { "look " + json.encode(steps) }
+        ask(command, fn(got) { if got.has("error") { refuse(request, got["error"]) } else { answer(request, variables(got, steps)) } })
+    } else if what == "evaluate" {
+        ask("print " + given_to["expression"].replace("\n", " "), fn(said) {
+            let text = said.trim()
+            if part(given_to, "context") == "hover" and text.starts("unknown name: ") { refuse(request, text) } else { answer(request, {"result": text, "variablesReference": 0}) }
+        })
+    } else { refuse(request, "this is not possible here: " + what) }
+}
+
+// the messages of the editor, one line for each: a process of its own, because reading standard input would hold up everything else
+fn relay() {
+    var size = 0
+    while true {
+        var line = ""
+        try { line = io.read_line() } catch problem { return null }          // the editor has gone
+        let head = line.trim().lower()
+        if head.starts("content-length:") { size = int(head[15:]) }
+        if head == "" and size > 0 {
+            io.write(io.read_exact(size).replace("\n", " ") + "\n")
+            size = 0
+        }
+    }
+}
+
+// `reader`: the command that starts relay(), `yumiscript`: the command line
+fn serve(reader, yumiscript) {
+    let editor = process.spawn(reader, {"stdin": "inherit", "die_with_parent": true})
+    var asked = []
+    var open = true
+    while true {
+        var watched = [editor]
+        if child != null and not over { watched.add(child) }
+        net.poll(watched, 100)
+        let more = process.read_some(editor, 65536)
+        if more == null {
+            if child != null and not over { process.kill(child, 9) }
+            return null
+        }
+        asked = asked + more
+        while asked.has(10) {
+            let end = asked.find(10)
+            let request = json.parse(encoding.text(asked[0:end]))
+            asked = asked[end + 1:]
+            on_request(request, yumiscript)
+        }
+        if child != null and not over {
+            let wrong = process.read_some(child, 65536, 2)
+            if wrong != null { if len(wrong) > 0 { show(letters(wrong), "stderr") } }
+            let out = process.read_some(child, 65536)
+            if out != null { if len(out) > 0 { on_output(out) } }
+            if out == null and wrong == null {
+                stopped = false
+                if len(held) > 0 { plain(held) }
+                finish(process.wait(child))
+            }
+        }
+    }
+}

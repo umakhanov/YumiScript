@@ -1,0 +1,397 @@
+// Direct YumiScript port of the native-only methods of tests/test_native_system.py (G.3): the probes of examples/native/system built by the seed and checked with
+// real processes.  Where the Python test uses a host feature in the child, the documented system program that does the same is used: prlimit(1) for
+// setrlimit(RLIMIT_NOFILE), setpriv(1) for setgid/setuid 65534, strace(1) as in the Python test, /bin/sh + printf to put invalid UTF-8 bytes into argv and
+// the environment (std.process takes text), ln(1) for the symbolic links of prepare().  One YumiScript test per Python method, with the same name.
+// Run: testrun --yus tests/g2_programs/test_tools_native_system.yus
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.json as json
+import std.process as process
+import std.regex as regex
+import std.string as string
+import std.system as system
+import std.time as time
+
+let MIB8 = 8388608
+let SYS = {"PATH": "/usr/bin:/bin"}
+let ALLOWED = ["execve", "mmap", "open", "read", "write", "close", "stat", "rename", "unlink", "chmod", "getcwd", "getrandom", "exit", "exit_group", "arch_prctl", "munmap", "getrlimit"]
+
+fn probe(name) { return pl.build_program(tl.scratch(), "examples/native/system/" + name + ".yus", name, paths = "absolute") }
+
+fn system_program(name) {
+    let p = procs.exists_program(name)
+    if p == null { mt.skip(name + " is not installed (NOT MEASURED)") }
+    return p
+}
+
+// the files of prepare() that these methods read or write
+fn prepare(d) {
+    // the symbolic links of prepare() are made with ln(1); the snapshots read them with readlink(1)
+    tl.need_program("ln")
+    tl.need_program("readlink")
+    files.write_bytes(d + "/empty.txt", [])
+    files.write_text(d + "/small.txt", "hello\n日本語\n")
+    files.write_bytes(d + "/nonutf8.bin", [111, 107, 255, 254])
+    files.mkdir_p(d + "/sub")
+    files.write_text(d + "/sub/inner.txt", "inner")
+    for pair in [["loop", "loop"], ["link.txt", "small.txt"], ["dangling", "nowhere"]] {
+        let r = procs.run(["ln", "-s", pair[1], d + "/" + pair[0]], {"env": SYS})
+        mt.assert_equal(r["code"], 0, r["err"])
+    }
+}
+
+fn first_line(text) {
+    if text == "" { return "" }
+    return string.split(text, "\n")[0]
+}
+
+fn tmp_names(d) {
+    var out = []
+    for n in tl.names(d) {
+        if string.starts_with(n, "tmp") { out = out + [n] }
+    }
+    return out
+}
+
+fn test_partial_reads_from_a_slow_pipe() {
+    tl.need_file("/dev/stdin", "/dev/stdin (a link into /proc)")
+    let chunks = ["first ", "второй ", "", "", " end\n"]
+    var big = collections.list_builder()
+    for i in range(100000) { big.push(120) }
+    let xs = encoding.text(big.to_list())
+    let h = process.spawn([probe("files_probe"), "read_text", "/dev/stdin"], {"stdin": "pipe", "stdout": "pipe", "stderr": "pipe", "env": {}})
+    var all = ""
+    var i = 0
+    for c in chunks {
+        time.sleep(0.05)
+        var piece = c
+        if i == 3 { piece = xs }
+        if piece != "" { process.write(h, piece) }
+        all = all + piece
+        i = i + 1
+    }
+    process.close_stdin(h)
+    let r = tl.finish(h)
+    mt.assert_equal(r["out"], "TEXT " + all + "\n")
+    mt.assert_equal(r["code"], 0)
+    mt.assert_equal(r["err"], "")
+}
+
+fn test_large_write_is_complete() {
+    let d = tl.fresh("nsys_big_")
+    let b = collections.list_builder()
+    var i = 0
+    while i < MIB8 {
+        b.push((i * 7 + int(i / 256)) % 256)
+        i = i + 1
+    }
+    let payload = b.to_list()
+    files.write_bytes(d + "/in.bin", payload)
+    let done = procs.run([probe("transform_executable"), d + "/in.bin", d + "/out.bin", "copy"], {"env": {}, "timeout_ms": 120000})
+    mt.assert_equal(done["code"], 0, done["err"])
+    mt.assert_true(files.read_bytes(d + "/out.bin") == payload, "the copy has the bytes of the input")
+    mt.assert_equal(files.stat(d + "/out.bin")["mode"] % 512, 493)
+}
+
+fn test_no_descriptors_leak_on_any_path() {
+    let prlimit = system_program("prlimit")
+    let d = tl.fresh("nsys_fd_")
+    prepare(d)
+    over_the_limit(d + "/over.txt")      // refused by its size
+    let binary = probe("files_probe")
+    for path in ["sub", "nonutf8.bin", "missing", "over.txt", "small.txt/x"] {
+        let done = procs.run([prlimit, "--nofile=24:24", binary, "repeat_read_text", path, "300"], {"env": {}, "cwd": d, "timeout_ms": 120000})
+        mt.assert_equal(done["code"], 0, done["err"])
+        let words = string.split(first_line(done["out"]), " ")
+        mt.assert_equal([words[0], words[1]], ["FAILURES", "300"], done["out"])
+        mt.assert_equal(len(string.split(done["out"], "Too many open files")), 1, done["out"])
+    }
+    for path in ["sub", "nodir/x", "small.txt"] {
+        let done = procs.run([prlimit, "--nofile=24:24", binary, "repeat_write_text", path, "data", "300"], {"env": {}, "cwd": d, "timeout_ms": 120000})
+        mt.assert_equal(done["code"], 0, done["err"])
+        mt.assert_equal(len(string.split(done["out"], "Too many open files")), 1, done["out"])
+    }
+    mt.assert_equal(tmp_names(d), [])
+}
+
+// EACCES / EPERM: as root the binary runs as the user nobody (setpriv in the place of setuid in the child), otherwise as the current user
+fn test_permission_errors() {
+    tl.need_proc()
+    let d = tl.fresh("nsys_perm_")
+    let binary = probe("files_probe")
+    var prefix = []
+    let status = files.read_text("/proc/self/status")
+    var root_user = false
+    for line in string.split(status, "\n") {
+        if string.starts_with(line, "Uid:") { root_user = string.split(string.trim(string.slice(line, 4, len(line))), "\t")[1] == "0" }
+    }
+    if root_user {
+        prefix = [system_program("setpriv"), "--reuid=65534", "--regid=65534", "--clear-groups"]
+        files.chmod(tl.scratch(), 493)
+        files.chmod(tl.tools_dir(), 493)
+        files.chmod(d, 493)
+        files.chmod(binary, 493)
+    }
+    files.write_text(d + "/secret.txt", "s")
+    files.chmod(d + "/secret.txt", 0)
+    files.mkdir_p(d + "/ro")
+    files.chmod(d + "/ro", 365)
+    files.mkdir_p(d + "/locked")
+    files.write_text(d + "/locked/inside.txt", "i")
+    files.chmod(d + "/locked", 0)
+    var done = procs.run(prefix + [binary, "read_text", "secret.txt", "locked/inside.txt"], {"env": {}, "cwd": d, "timeout_ms": 60000})
+    mt.assert_equal(done["out"], "ERR " + pl.at("examples/native/system/files_probe.yus", 45, 27) + "std.files.read_text: [Errno 13] Permission denied: 'secret.txt'\nERR " + pl.at("examples/native/system/files_probe.yus", 45, 27) + "std.files.read_text: [Errno 13] Permission denied: 'locked/inside.txt'\n", done["err"])
+    done = procs.run(prefix + [binary, "write_text", "x", "ro/f", "locked/f"], {"env": {}, "cwd": d, "timeout_ms": 60000})
+    let shown = string.replace(regex.replace("tmp[a-z0-9_]{8}", "tmpXXXXXXXX", done["out"]), d, "<DIR>")
+    mt.assert_equal(shown, "ERR " + pl.at("examples/native/system/files_probe.yus", 79, 29) + "std.files.write_text: [Errno 13] Permission denied: '<DIR>/ro/tmpXXXXXXXX'\nERR " + pl.at("examples/native/system/files_probe.yus", 79, 29) + "std.files.write_text: [Errno 13] Permission denied: '<DIR>/locked/tmpXXXXXXXX'\n")
+    done = procs.run(prefix + [binary, "exists", "locked/inside.txt", "ro", "secret.txt"], {"env": {}, "cwd": d, "timeout_ms": 60000})
+    mt.assert_equal(done["out"], "ERR " + pl.at("examples/native/system/files_probe.yus", 125, 29) + "std.files.exists: [Errno 13] Permission denied: 'locked/inside.txt'\nEXISTS true\nEXISTS true\n")
+    done = procs.run(prefix + [binary, "make_executable", "/etc/passwd"], {"env": {}, "cwd": d, "timeout_ms": 60000})
+    mt.assert_equal(done["out"], "ERR " + pl.at("examples/native/system/files_probe.yus", 135, 29) + "std.files.make_executable: [Errno 1] Operation not permitted: '/etc/passwd'\n")
+    files.chmod(d + "/locked", 448)
+    files.chmod(d + "/ro", 448)
+    files.chmod(d + "/secret.txt", 384)
+}
+
+fn test_invalid_utf8_arguments_and_environment_become_replacement_characters() {
+    tl.need_file("/bin/sh", "a shell")
+    tl.need_program("printf")
+    let binary = pl.build_text(tl.scratch(), "invalid_utf8", "import std.cli as cli\nimport std.system as system\nfor a in cli.args() {\n    print(len(a), a)\n}\nprint(system.getenv(\"BAD\"))\n")
+    let script = "BAD=\"$(printf 'v\\300\\257\\200')\"; export BAD; exec \"$0\" \"$(printf '\\377\\376abc')\" \"$(printf '\\343\\201')\" ok \"$(printf '\\360\\237\\230x')\""
+    let done = procs.run(["/bin/sh", "-c", script, binary], {"env": {}, "raw": true, "timeout_ms": 60000})
+    mt.assert_equal(done["code"], 0, str(done["err"]))
+    mt.assert_equal(encoding.text(done["out_bytes"]), "5 ��abc\n1 �\n2 ok\n2 �x\nv���\n")
+}
+
+// strace -f -o LOG COMMAND: [result, rows (the pid column removed), call names]
+fn trace(command, cwd) {
+    let dir = tl.fresh("nsys_strace_")
+    let log = dir + "/log"
+    let done = procs.run([system_program("strace"), "-f", "-o", log] + command, {"env": {}, "cwd": cwd, "timeout_ms": 120000})
+    if done["code"] == 1 and len(string.split(done["err"], "ptrace")) > 1 { mt.fail("strace cannot trace here: " + done["err"]) }
+    var rows = []
+    var calls = []
+    for line in string.split(files.read_text(log), "\n") {
+        if line != "" {
+            let parts = string.split(line, " ", 1)
+            var row = line
+            if len(parts) == 2 and tl.is_number(parts[0]) { row = string.trim(parts[1]) }
+            rows = rows + [row]
+            if regex.matches("[a-z_0-9]+\\(.*", row) { calls = calls + [string.split(row, "(")[0]] }
+        }
+    }
+    return [done, rows, calls]
+}
+
+fn count(list, item) {
+    var n = 0
+    for x in list {
+        if x == item { n = n + 1 }
+    }
+    return n
+}
+
+fn check_allowed(calls) {
+    for c in collections.unique(calls) { mt.assert_in(c, ALLOWED, str(calls)) }
+}
+
+fn test_only_expected_system_calls_and_no_processes() {
+    let d = tl.fresh("nsys_sc_")
+    files.write_text(d + "/in.txt", "some text\nmore\n")
+    let t = trace([probe("transform_executable"), d + "/in.txt", d + "/out", "text"], d)
+    let done = t[0]
+    let rows = t[1]
+    let calls = t[2]
+    mt.assert_equal(done["code"], 0, done["err"])
+    check_allowed(calls)
+    mt.assert_equal(count(calls, "execve"), 1)
+    mt.assert_equal(count(calls, "getrlimit"), 1, str(calls))
+    for forbidden in ["clone", "clone3", "fork", "vfork", "socket", "connect", "ptrace", "kill", "mprotect", "execveat"] { mt.assert_equal(count(calls, forbidden), 0, forbidden) }
+    var failed_opens = 0
+    for r in rows {
+        if string.starts_with(r, "open(") and len(string.split(r, "= -1")) > 1 { failed_opens = failed_opens + 1 }
+    }
+    mt.assert_equal(count(calls, "open"), count(calls, "close") + failed_opens)
+    mt.assert_in("rename", calls)
+    mt.assert_in("chmod", calls)
+    mt.assert_in("getrandom", calls)
+    for r in rows {
+        if string.starts_with(r, "mmap(") { mt.assert_equal(len(string.split(r, "PROT_EXEC")), 1, "no executable mapping: " + r) }
+    }
+}
+
+fn test_failure_paths_close_what_they_open() {
+    let d = tl.fresh("nsys_sf_")
+    prepare(d)
+    let binary = probe("files_probe")
+    for args in [["read_text", "sub"], ["read_text", "nonutf8.bin"], ["write_text", "x", "sub"], ["write_text", "x", "nodir/x"], ["read_bytes", "missing"], ["make_executable", "sub"], ["exists", "small.txt/x"]] {
+        let t = trace([binary] + args, d)
+        mt.assert_equal(t[0]["code"], 0, t[0]["err"])
+        check_allowed(t[2])
+        var opened = 0
+        var bad_close = 0
+        for r in t[1] {
+            if string.starts_with(r, "open(") and len(regex.find("= -\\d+ E", r)) == 0 { opened = opened + 1 }
+            if string.starts_with(r, "close(") and len(regex.find("= -\\d+ E", r)) > 0 { bad_close = bad_close + 1 }
+        }
+        mt.assert_equal(opened, count(t[2], "close") - bad_close, str(args))
+    }
+    mt.assert_equal(tmp_names(d), [])
+}
+
+// ------------------------------------------------------------------------------------------------ the cases compared with the reference
+// The answers of the reference (`python3 yumiscript.py run PROBE -- ARGS`, CPython 3.13) for these cases were recorded ONCE by devtools/record_reference_outputs.py
+// (tests/manifests/reference_outputs/native_system.json: normalised stdout, exit status, first line of stderr, the directory afterwards); here the native probe
+// built by the YumiScript compiler runs on the same cases in a directory prepared like prepare() of the Python test, and everything is compared (pair() of the test).
+
+let REFERENCE = "tests/manifests/reference_outputs/native_system.json"
+
+// the whole prepare() of the Python test; the modes are those of Python's files under umask 022 (0644 files, 0755 directories)
+fn prepare_all(d) {
+    prepare(d)
+    for pair in [["sp ace.txt", "space"], ["new\nline.txt", "newline"], ["日本😀.txt", "unicode name"], ["it's.txt", "single quote"], ["dq\"it's.txt", "both quotes"], ["back\\slash.txt", "backslash"], ["executable.sh", "#!/bin/sh\n"], ["readonly.txt", "ro"]] {
+        files.write_text(d + "/" + pair[0], pair[1])
+    }
+    var all = []
+    for i in range(256) { all = all + [i] }
+    files.write_bytes(d + "/bytes.bin", all)
+    for name in ["empty.txt", "small.txt", "nonutf8.bin", "sub/inner.txt", "sp ace.txt", "new\nline.txt", "日本😀.txt", "it's.txt", "dq\"it's.txt", "back\\slash.txt", "bytes.bin"] { files.chmod(d + "/" + name, 420) }
+    files.chmod(d + "/sub", 493)
+    files.chmod(d + "/executable.sh", 493)
+    files.chmod(d + "/readonly.txt", 292)
+}
+
+// relative path -> [kind, mode, size, sha256] / [kind, mode] / ["link", target] (snapshot() of the recorder)
+fn snapshot(root) {
+    var out = {}
+    var todo = [""]
+    while len(todo) > 0 {
+        let rel = todo[0]
+        var rest = []
+        var i = 1
+        while i < len(todo) {
+            rest = rest + [todo[i]]
+            i = i + 1
+        }
+        todo = rest
+        var dir = root
+        if rel != "" { dir = root + "/" + rel }
+        for name in files.list_dir(dir) {
+            var r = name
+            if rel != "" { r = rel + "/" + name }
+            let p = root + "/" + r
+            let st = files.lstat(p)
+            if st["kind"] == "symlink" {
+                let done = procs.run(["readlink", "-n", p], {"env": SYS})
+                out[r] = ["link", done["out"]]
+            } else if st["kind"] == "dir" {
+                out[r] = ["dir", st["mode"]]
+                todo = todo + [r]
+            } else {
+                let data = files.read_bytes(p)
+                out[r] = ["file", st["mode"], len(data), crypto.sha256_bytes(data)]
+            }
+        }
+    }
+    return out
+}
+
+fn normalised(text, d, big) {
+    var t = string.replace(string.replace(text, files.realpath(pl.root()), "<ROOT>"), d, "<DIR>")
+    if big != "" { t = string.replace(t, big, "<BIG>") }
+    return regex.replace("tmp[a-z0-9_]{8}", "tmpXXXXXXXX", t)
+}
+
+// the reference cases of METHOD, run natively and compared one by one
+fn compare_with_reference(method, big = "") {
+    let data = json.parse(files.read_text(pl.root() + "/" + REFERENCE))
+    var n = 0
+    for c in data["cases"] {
+        if c["method"] == method {
+            n = n + 1
+            let d = tl.fresh("nsys_ref_")
+            if c["setup"] { prepare_all(d) }
+            var args = []
+            for a in c["args"] { args = args + [string.replace(a, "<BIG>", big)] }
+            let done = procs.run([probe(c["probe"])] + args, {"env": c["env"], "cwd": d, "timeout_ms": 120000})
+            let label = c["probe"] + " " + str(c["args"])
+            mt.assert_equal(normalised(done["out"], d, big), c["out"], label)
+            mt.assert_equal(done["code"], c["code"], label)
+            mt.assert_equal(first_line(normalised(done["err"], d, big)), c["err1"], label)
+            mt.assert_equal(snapshot(d), c["files"], label + ": directories differ")
+        }
+    }
+    mt.assert_true(n > 0, "no reference case for " + method)
+    return n
+}
+
+fn test_write_text_cases_match_the_reference() { mt.assert_equal(compare_with_reference("test_write_text_cases_match_the_reference"), 3) }
+
+fn test_write_bytes_cases_match_the_reference() { mt.assert_equal(compare_with_reference("test_write_bytes_cases_match_the_reference"), 2) }
+
+fn test_file_cli_and_environment_results_do_not_change_under_gc_stress() { mt.assert_equal(compare_with_reference("test_file_cli_and_environment_results_do_not_change_under_gc_stress"), 10) }
+
+// "a" * n as text, by doubling
+// a text file of one byte more than the 256 MiB that read_text reads; written in parts, because an isolated root has no program that makes a file with a hole
+fn over_the_limit(path) {
+    let part = repeated("a", MIB8)
+    files.write_text(path, "a")
+    for i in range(32) { files.append_text(path, part) }
+    mt.assert_equal(files.size(path), 32 * MIB8 + 1)
+}
+
+fn repeated(unit, n) {
+    var s = unit
+    while len(s) < n { s = s + s }
+    return string.slice(s, 0, n)
+}
+
+fn repeated_list(unit, n) {
+    var l = unit
+    while len(l) < n { l = l + l }
+    let b = collections.list_builder()
+    var i = 0
+    while i < n {
+        b.push(l[i])
+        i = i + 1
+    }
+    return b.to_list()
+}
+
+fn test_size_limit_of_8_mib() {
+    let big = tl.fresh("nsys_big_")
+    files.write_text(big + "/exact.txt", repeated("a", MIB8))
+    files.write_text(big + "/over.txt", repeated("a", MIB8 + 1))
+    var all = []
+    for i in range(256) { all = all + [i] }
+    files.write_bytes(big + "/exact.bin", repeated_list(all, MIB8))
+    files.write_bytes(big + "/over.bin", repeated_list([1], MIB8 + 1))
+    files.write_text(big + "/multibyte.txt", repeated("é", 4194304))
+    mt.assert_equal(files.size(big + "/multibyte.txt"), MIB8)
+    mt.assert_equal(compare_with_reference("test_size_limit_of_8_mib", big), 5)
+    let done = procs.run([probe("files_probe"), "size_text", big + "/over.txt"], {"env": {}, "timeout_ms": 120000})
+    mt.assert_equal(done["out"], "SIZE " + str(MIB8 + 1) + "\n")
+    over_the_limit(big + "/over256.txt")
+    let refused = procs.run([probe("files_probe"), "size_text", big + "/over256.txt"], {"env": {}, "timeout_ms": 120000})
+    files.remove(big + "/over256.txt")
+    mt.assert_equal(refused["out"], "ERR " + pl.at("examples/native/system/files_probe.yus", 63, 27) + "std.files.read_text: file exceeds 256 MiB; more with limit = BYTES\n")
+}
+
+mt.test("test_write_text_cases_match_the_reference", test_write_text_cases_match_the_reference)
+mt.test("test_write_bytes_cases_match_the_reference", test_write_bytes_cases_match_the_reference)
+mt.test("test_file_cli_and_environment_results_do_not_change_under_gc_stress", test_file_cli_and_environment_results_do_not_change_under_gc_stress)
+mt.test("test_size_limit_of_8_mib", test_size_limit_of_8_mib)
+mt.test("test_partial_reads_from_a_slow_pipe", test_partial_reads_from_a_slow_pipe)
+mt.test("test_large_write_is_complete", test_large_write_is_complete)
+mt.test("test_no_descriptors_leak_on_any_path", test_no_descriptors_leak_on_any_path)
+mt.test("test_permission_errors", test_permission_errors)
+mt.test("test_invalid_utf8_arguments_and_environment_become_replacement_characters", test_invalid_utf8_arguments_and_environment_become_replacement_characters)
+mt.test("test_only_expected_system_calls_and_no_processes", test_only_expected_system_calls_and_no_processes)
+mt.test("test_failure_paths_close_what_they_open", test_failure_paths_close_what_they_open)
+system.exit(mt.run())

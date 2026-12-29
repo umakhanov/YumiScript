@@ -1,0 +1,171 @@
+// THE RUNTIME AS CODE (docs/FAST_BUILD_RU.md): the functions of the runtime, compiled once, as one text inside the compiler (store_text.yus), and back.
+//
+// A store: {"by", "target", "globals": name -> slot, "count", "functions": [{"name", "params", "code", "jumps", "words", "texts", "calls", "ops"} ...]}, in the order of the runtime files.
+//   code   the bytes as base64, zeros where a reference goes         jumps  [[place, kind, name of a function or @routine] ...]
+//   words  [[place, kind, number or text] ...]  (kind 0: a text)     texts, calls  what prune_strings and prune saw before the optimizer
+//   ops    the kinds of its instructions
+// The text: a line "mark by target" with the lengths of the parts that follow | globals | texts (JSON) | names of routines | names of operations | functions, each with its parameters and the
+// length of its line | then a line for every function, which is looked at only when the program needs that function: its code and the numbers in JSON,
+// [[place, kind, function or -1 - routine, ...], [place, kind, number, ...], texts, calls, operations].  All of it is ASCII: a part is cut out without looking at what stands before it.
+import std.collections as collections
+import std.string as string
+import std.json as json
+
+let MARK = "store2"
+
+// the kinds of words, for all code generators: a text; the number of a global, in bytes; a place behind the globals; the table of the loader of C libraries; how many globals; the largest
+// heap; a place in front of the constants (Windows: the table of imports); the name of the processor and of the system; a function of the system by its name (macOS)
+let TEXT = 0
+let GLOBAL = 1
+let BEHIND = 2
+let LOADER = 3
+let COUNT = 4
+let HEAP = 5
+let FIXED = 6
+let PROCESSOR = 7
+let SYSTEM = 8
+let IMPORT = 9
+
+fn is_named(kind) { return kind == TEXT or kind == IMPORT }
+
+fn pack(store) {
+    let texts = collections.list_builder()
+    var text_number = {}
+    let routines = collections.list_builder()
+    var routine_number = {}
+    let ops = collections.list_builder()
+    var op_number = {}
+    var number = {}
+    for i, one in store["functions"] { number[one["name"]] = i }
+    let names = collections.string_builder()
+    let rows = collections.string_builder()
+    for nth, one in store["functions"] {
+        let jumps = collections.list_builder()
+        let words = collections.list_builder()
+        var called = {}
+        for jump in one["jumps"] {
+            var to = 0
+            if collections.contains(number, jump[2]) {
+                to = number[jump[2]]
+                called[jump[2]] = true
+            } else {
+                if not collections.contains(routine_number, jump[2]) {
+                    routine_number[jump[2]] = routines.len()
+                    routines.push(jump[2])
+                }
+                to = -1 - routine_number[jump[2]]
+            }
+            for part in [jump[0], jump[1], to] { jumps.push(part) }
+        }
+        for text in one["texts"] {
+            if not collections.contains(text_number, text) {
+                text_number[text] = texts.len()
+                texts.push(text)
+            }
+        }
+        for word in one["words"] {
+            if is_named(word[1]) and not collections.contains(text_number, word[2]) {
+                text_number[word[2]] = texts.len()
+                texts.push(word[2])
+            }
+            for part in [word[0], word[1], if is_named(word[1]) { text_number[word[2]] } else { word[2] }] { words.push(part) }
+        }
+        var said = []
+        for text in one["texts"] { said = said + [text_number[text]] }
+        for call in one["calls"] { if collections.contains(number, call) { called[call] = true } }
+        var calls = []
+        for call in called { calls = calls + [number[call]] }
+        var used = []
+        for op in one["ops"] {
+            if not collections.contains(op_number, op) {
+                op_number[op] = ops.len()
+                ops.push(op)
+            }
+            used = used + [op_number[op]]
+        }
+        let row = one["code"] + " " + string.replace(json.encode([jumps.to_list(), words.to_list(), said, calls, used]), " ", "", -1) + "\n"
+        rows.push(row)
+        names.push((if nth > 0 { " " } else { "" }) + string.slice(one["name"], 2, len(one["name"])) + " " + str(one["params"]) + " " + str(len(row)))
+    }
+    var globals = []
+    for name in store["globals"] {
+        if store["globals"][name] != len(globals) { throw "native: internal error: the globals of the runtime are not numbered one after another" }
+        globals = globals + [name]
+    }
+    let parts = [string.join(" ", globals), ascii(json.encode(texts.to_list())), string.join(" ", routines.to_list()), string.join(" ", ops.to_list()), names.to_string()]
+    var sizes = ""
+    for part in parts { sizes = sizes + " " + str(len(part)) }
+    return MARK + " " + store["by"] + " " + store["target"] + sizes + "\n" + string.join("\n", parts) + "\n" + rows.to_string()
+}
+
+// every character that is not ASCII as \uXXXX, for JSON
+fn ascii(text) {
+    let out = collections.string_builder()
+    for c in text {
+        let n = ord(c)
+        if n < 128 { out.push(c) } else if n < 65536 { out.push(escaped(n)) } else { out.push(escaped(55296 + (n - 65536) div 1024) + escaped(56320 + (n - 65536) % 1024)) }
+    }
+    return out.to_string()
+}
+
+fn escaped(n) {
+    var hex = ""
+    var left = n
+    for k in range(4) {
+        hex = "0123456789abcdef"[left % 16] + hex
+        left = left div 16
+    }
+    return "\\u" + hex
+}
+
+// was this text made by the compiler `by`, for this target?  (asked before anything of it is read)
+fn fits(text, by, target) {
+    if by == "" { return false }
+    return string.starts_with(text, MARK + " " + by + " " + target + " ")
+}
+
+fn unpack(text) {
+    let first = string.split(string.slice(text, 0, 300), "\n", 1)[0]
+    let mark = string.split(first, " ")
+    var at = len(first) + 1
+    var parts = []
+    for size in mark[3:] {
+        parts = parts + [string.slice(text, at, at + int(size))]
+        at = at + int(size) + 1
+    }
+    var globals = {}
+    let slots = string.split(parts[0], " ")
+    for i, name in slots { globals[name] = i }
+    let words = string.split(parts[4], " ")
+    let names = collections.list_builder()
+    let places = collections.list_builder()
+    var fns = {}
+    var i = 0
+    while i < len(words) {
+        let name = words[i]
+        fns[name] = int(words[i + 1])
+        names.push("f_" + name)
+        places.push(at)
+        at = at + int(words[i + 2])
+        i = i + 3
+    }
+    places.push(at)
+    return {"by": mark[1], "target": mark[2], "globals": globals, "count": len(slots), "fns": fns, "names": names.to_list(), "texts": json.parse(parts[1]), "routines": string.split(parts[2], " "),
+            "ops": string.split(parts[3], " "), "text": text, "places": places.to_list()}
+}
+
+// function number i of an unpacked store
+fn function_of(store, i) {
+    let row = string.split(string.slice(store["text"], store["places"][i], store["places"][i + 1] - 1), " ", 1)
+    let given = json.parse(row[1])
+    let calls = collections.list_builder()
+    for n in given[3] { calls.push(store["names"][n]) }
+    let texts = collections.list_builder()
+    for n in given[2] { texts.push(store["texts"][n]) }
+    let ops = collections.list_builder()
+    for n in given[4] { ops.push(store["ops"][n]) }
+    return {"name": store["names"][i], "code": row[0], "jumps": given[0], "words": given[1], "texts": texts.to_list(), "calls": calls.to_list(), "ops": ops.to_list()}
+}
+
+// where a jump goes: number n of its row
+fn target_of(store, n) { return if n < 0 { store["routines"][-1 - n] } else { store["names"][n] } }

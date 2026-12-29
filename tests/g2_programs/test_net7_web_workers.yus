@@ -1,0 +1,180 @@
+// tests/test_native_web_workers.py::WorkersCase.test_two_workers_share_sessions_guards_and_limits without Python (G.3): the program of the Python method (sessions, login guard, rate limits of std.web) is built by
+// the YumiScript compiler and run as TWO native workers of one group (YUMI_WORKERS=2, YUMI_WORKER_INDEX 0 / 1, one YUMI_SHARED_DIR, worker 1 gets YUMI_FORCE_PORT of worker 0, SO_REUSEPORT); the 43 requests of
+// the Python script (cookie jar: last Set-Cookie wins, Max-Age=0 clears it; stash / restore / forget steps) must get, for every one, the answer of the group of two REFERENCE workers recorded ONCE by
+// devtools/record_workers.py into tests/manifests/web_workers_replies.json (status, sorted headers with the session id written SID, body with PORT / RID / worker "W").  Both workers must have served requests
+// and a 429 must occur (the Python method's own assertions).
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "cliruns_lib.yus" as cl
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.json as json
+import std.net as net
+import std.process as process
+import std.string as string
+import std.system as system
+import std.time as time
+
+fn now_ms() { return int(time.monotonic() * 1000) }
+fn has(text, part) { return len(string.split(text, part)) > 1 }
+
+fn in_set(c, alphabet) { return len(string.split(alphabet, c)) > 1 }
+
+// replace what follows each MARKER: the run of characters of ALPHABET (at least MIN of them) becomes REPLACEMENT
+fn mask_after(text, marker, alphabet, min, replacement) {
+    let parts = string.split(text, marker)
+    if len(parts) == 1 { return text }
+    var out = parts[0]
+    var k = 1
+    while k < len(parts) {
+        var n = 0
+        while n < len(parts[k]) and in_set(string.slice(parts[k], n, n + 1), alphabet) { n = n + 1 }
+        if n >= min { out = out + marker + replacement + string.slice(parts[k], n, len(parts[k])) } else { out = out + marker + parts[k] }
+        k = k + 1
+    }
+    return out
+}
+
+fn read_all(sock) {
+    var raw = []
+    let began = now_ms()
+    var open = true
+    while open and now_ms() - began < 15000 {
+        net.poll([sock], 200)
+        let chunk = net.read_some(sock, 1048576)
+        if chunk == null { open = false } else if len(chunk) > 0 { raw = raw + chunk }
+    }
+    mt.assert_true(not open, "the server closed the connection")
+    return raw
+}
+
+// [answer, [raw Set-Cookie values]] of one request
+fn ask(port, method, path, headers, body) {
+    var head = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + str(port) + "\r\nConnection: close\r\n"
+    for entry in collections.items(headers) { head = head + entry[0] + ": " + entry[1] + "\r\n" }
+    var data = ""
+    if body != null {
+        data = body
+        head = head + "Content-Length: " + str(len(encoding.utf8(body))) + "\r\n"
+    }
+    let sock = net.connect("127.0.0.1", port, 10)
+    net.send(sock, encoding.utf8(head + "\r\n" + data))
+    let raw = read_all(sock)
+    net.close(sock)
+    var at = 0
+    while at + 3 < len(raw) and not (raw[at] == 13 and raw[at + 1] == 10 and raw[at + 2] == 13 and raw[at + 3] == 10) { at = at + 1 }
+    mt.assert_true(at + 3 < len(raw), "end of the head")
+    var top = []
+    var i = 0
+    while i < at {
+        top = top + [raw[i]]
+        i = i + 1
+    }
+    var payload = []
+    i = at + 4
+    while i < len(raw) {
+        payload = payload + [raw[i]]
+        i = i + 1
+    }
+    let lines = string.split(encoding.text(top), "\r\n")
+    var shown = []
+    var cookies = []
+    var k = 1
+    while k < len(lines) {
+        let colon = string.split(lines[k], ":")
+        let name = string.lower(string.trim(colon[0]))
+        let value = string.trim(string.slice(lines[k], len(colon[0]) + 1, len(lines[k])))
+        if name == "set-cookie" { cookies = cookies + [value] }
+        if not collections.contains(["date", "server", "connection", "x-request-id", "keep-alive"], name) {
+            shown = shown + [[name, mask_after(value, "yumiscript_sid=", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-", 8, "SID")]]
+        }
+        k = k + 1
+    }
+    var text = encoding.text(payload)
+    var worker = ""
+    let wp = string.split(text, "\"worker\": \"")
+    if len(wp) > 1 { worker = string.split(wp[1], "\"")[0] }
+    text = mask_after(text, "\"request_id\": \"", "0123456789abcdef", 12, "RID")
+    text = string.replace(text, str(port), "PORT", -1)
+    text = mask_after(text, "\"worker\": \"", "0123456789-", 1, "W")
+    return [[int(string.split(lines[0], " ")[1]), collections.sorted(shown), text], cookies, worker]
+}
+
+fn launch(bin, shared, index, force, d) {
+    var env = {"PATH": "/nonexistent", "LANG": "C.UTF-8", "YUMI_HELPER_DIR": cl.tools(), "YUMI_WORKERS": "2", "YUMI_WORKER_INDEX": str(index), "YUMI_SHARED_DIR": shared}
+    if force != null { env["YUMI_FORCE_PORT"] = str(force) }
+    let proc = process.spawn([bin], {"stdin": "null", "stdout": "pipe", "stderr": "pipe", "env": env, "cwd": pl.root(), "die_with_parent": true})
+    var out = ""
+    let begin = now_ms()
+    while not has(out, "\n") {
+        if now_ms() - begin > 60000 { mt.fail("worker " + str(index) + " printed no address: " + out) }
+        let chunk = process.read_some(proc, 65536, 1)
+        if chunk == null { mt.fail("worker " + str(index) + " ended: " + out) }
+        if len(chunk) > 0 { out = out + encoding.text(chunk) } else { time.sleep(0.02) }
+    }
+    let parts = string.split(string.trim(string.split(out, "\n")[0]), ":")
+    return [proc, int(parts[len(parts) - 1])]
+}
+
+fn stop(proc) {
+    try { process.kill(proc, 15) } catch e { }
+    try { process.wait(proc) } catch e { }
+}
+
+fn test_two_workers_share_sessions_guards_and_limits() {
+    // the shared state of the workers is one SQLite file in YUMI_SHARED_DIR (std.web, through the helper and the system program sqlite3)
+    pl.need_sqlite3()
+    let rec = json.parse(files.read_text(pl.root() + "/tests/manifests/web_workers_replies.json"))
+    mt.assert_equal(rec["schema"], 1)
+    let d = pl.scratch("net7workers")
+    let bin = pl.build_text(d, "workers_app", rec["program"])
+    let shared = d + "/shared"
+    files.mkdir_p(shared)
+    procs.run(["chmod", "700", shared], {})
+    let first = launch(bin, shared, 0, null, d)
+    var second = null
+    var got = []
+    var served = []
+    var failed = ""
+    try {
+        second = launch(bin, shared, 1, first[1], d)
+        mt.assert_equal(second[1], first[1])
+        var jar = null
+        var old = null
+        for step in rec["steps"] {
+            if step[0] == "forget" { jar = null } else if step[0] == "stash" { old = jar } else if step[0] == "restore" { jar = old } else {
+                var merged = {}
+                for entry in collections.items(step[2]) { merged[entry[0]] = entry[1] }
+                if jar != null and not collections.contains(merged, "Cookie") { merged["Cookie"] = jar }
+                let r = ask(first[1], step[0], step[1], merged, step[3])
+                for c in r[1] {
+                    let pair = string.split(c, ";")[0]
+                    let eq = string.split(pair, "=")
+                    if has(c, "Max-Age=0") { jar = null } else { jar = pair }
+                }
+                got = got + [r[0]]
+                if r[2] != "" and not collections.contains(served, r[2]) { served = served + [r[2]] }
+            }
+        }
+    } catch e {
+        failed = str(e)
+    }
+    stop(first[0])
+    if second != null { stop(second[0]) }
+    mt.assert_equal(failed, "")
+    mt.assert_equal(len(got), len(rec["replies"]))
+    var i = 0
+    var statuses = []
+    while i < len(got) {
+        mt.assert_equal(got[i], rec["replies"][i], "step " + str(i) + " " + str(got[i][0]))
+        statuses = statuses + [got[i][0]]
+        i = i + 1
+    }
+    mt.assert_equal(collections.sorted(served), ["0", "1"], "both workers must have served requests")
+    mt.assert_true(collections.contains(statuses, 429), "a 429 occurs")
+}
+
+mt.test("test_two_workers_share_sessions_guards_and_limits", test_two_workers_share_sessions_guards_and_limits)
+system.exit(mt.run())

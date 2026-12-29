@@ -1,0 +1,406 @@
+// Dynamic tests of std.process, std.process.run and std.net written in YumiScript (no Python): the probes of experiments/syslib/probes (programs written in YumiScript) are built with the
+// same compiler and started as children with an EMPTY environment, the way tests/test_native_process.py starts them; the operating system is the oracle (descriptors, zombies and
+// the ELF header are read from /proc and from the file), the peers of the sockets are written here in YumiScript over raw std.net (no Python urllib / http.server, no http_min.yus).
+// Covers what the Python methods of test_native_process.ProcessTests / RunDifferentialTests / NetTests check: a static ELF without a dynamic loader, the text of every failure, exec
+// format errors, an inherited standard output, a bounded handle table, no descriptor leak, no zombies, std.process.run results and errors, a timeout that kills and reaps,
+// a loopback round trip, three quarters of a mebibyte through a connection, a request that waits in the backlog, the native HTTP server and client against a peer written here,
+// the failure texts of std.net, sockets that children do not inherit.   The tools a probe needs (/bin/sh, /bin/cat, /bin/true, /bin/ls, ...) are named by the tests; a machine
+// without them gets a SKIP (NOT MEASURED), never a pass.   Nothing compares a speed.   Run: testrun --yus tests/g2_programs
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "../../selfhost/build/procstat.yus" as ps
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.net as net
+import std.process as process
+import std.string as string
+import std.system as system
+import std.time as time
+
+var DIR = ""
+
+fn dir() {
+    if DIR == "" { DIR = pl.scratch("syslib-dynamic") }
+    return DIR
+}
+
+fn probe(name) { return pl.build_program(dir(), "experiments/syslib/probes/" + name + ".yus", "syslib_" + name, paths = "absolute") }
+
+fn need(paths) {
+    if not pl.have_all(paths) { mt.skip("needs " + string.join(" ", paths) + " (NOT MEASURED)") }
+}
+
+// the probe with an empty environment, like the Python test (`env={}`)
+fn out_of(name, args) {
+    let r = procs.run([probe(name)] + args, {"env": {}, "timeout_ms": 120000})
+    mt.assert_false(r["timed_out"], name + " " + string.join(" ", args) + " timed out")
+    return r
+}
+
+// the same under a descriptor limit (ulimit -n N) through /bin/sh; null when the limit cannot be set (hard limit lower, no sh)
+fn out_with_limit(name, limit, args) {
+    let r = procs.run(["/bin/sh", "-c", "ulimit -n " + str(limit) + " || exit 99; exec \"$0\" \"$@\"", probe(name)] + args, {"env": {}, "timeout_ms": 120000})
+    if r["code"] == 99 { return null }
+    return r
+}
+
+fn now_ms() { return int(time.monotonic() * 1000) }
+
+fn test_the_probe_is_a_static_elf_without_a_dynamic_loader() {
+    pl.assert_static_elf(probe("proc_probe"))
+}
+
+// ------------------------------------------------------------------ std.process
+fn test_every_failure_of_std_process_is_an_error_text_with_the_reason() {
+    need(["/bin/true", "/bin/cat", "/bin/echo", "/bin/printf"])
+    let expected = [
+        "missing ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 9, 26) + "std.process.spawn: [Errno 2] No such file or directory",
+        "dir ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 9, 26) + "std.process.spawn: [Errno 13] Permission denied",
+        "notexec ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 9, 26) + "std.process.spawn: [Errno 13] Permission denied",
+        "path-miss ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 9, 26) + "std.process.spawn: [Errno 2] No such file or directory",
+        "empty ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 9, 26) + "std.process.spawn: argv must be a nonempty list of text",
+        "not-list ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 9, 26) + "std.process.spawn: argv must be a nonempty list of text",
+        "not-text ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 9, 26) + "std.process.spawn: argv must be a nonempty list of text",
+        "nul ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 9, 26) + "std.process.spawn: embedded null byte in argv",
+        "bad-option ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 9, 26) + "std.process.spawn: unknown option 'nope'",
+        "bad-mode ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 9, 26) + "std.process.spawn: option 'stdout' must be \"pipe\", \"null\" or \"inherit\"",
+        "bad-mode2 ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 9, 26) + "std.process.spawn: option 'stdin' must be \"pipe\", \"null\" or \"inherit\"",
+        "bad-cwd ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 9, 26) + "std.process.spawn: [Errno 2] No such file or directory",
+        "bad-env ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 9, 26) + "std.process.spawn: environment names cannot contain '='",
+        "bad-env2 ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 9, 26) + "std.process.spawn: environment names and values must be text",
+        "options-type ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 9, 26) + "std.process.spawn: options must be a map",
+        "bad-handle ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 10, 25) + "std.process.wait: invalid or closed handle",
+        "bad-handle-type ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 10, 25) + "std.process.wait: invalid or closed handle",
+        "wait-twice ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 10, 25) + "std.process.wait: invalid or closed handle",
+        "read-after-wait ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 11, 25) + "std.process.read_line: invalid or closed handle",
+        "read-null-stdout ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 11, 25) + "std.process.read_line: that stream is not a pipe or is already closed",
+        "write-closed ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 13, 26) + "std.process.write: stdin is not a pipe or is already closed",
+        "write-null-stdin ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 13, 26) + "std.process.write: stdin is not a pipe or is already closed",
+        "bad-stream ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 12, 26) + "std.process.read_line: stream must be 1 (stdout) or 2 (stderr)",
+        "bad-bytes ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 14, 30) + "std.process.write: bytes must be integers in 0..255",
+        "bad-data ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 15, 31) + "std.process.write: data must be text or a list of bytes",
+        "bad-timeout ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 19, 28) + "std.process.wait: timeout must be a non-negative integer (milliseconds) or null",
+        "kill-signal ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 16, 25) + "std.process.kill: signal must be an integer in 0..64",
+        "exact-eof ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 17, 26) + "std.process.read_exact: unexpected end of stream after 3 of 10 bytes"
+    ]
+    let r = out_of("proc_probe", ["failures"])
+    mt.assert_equal(r["out"], string.join("\n", expected) + "\n")
+}
+
+fn test_an_exec_format_error_and_a_file_in_the_place_of_a_directory() {
+    need(["/bin/true"])
+    let script = dir() + "/noshebang"
+    files.write_text(script, "this is not a program\n")
+    files.make_executable(script)
+    mt.assert_equal(out_of("proc_probe", ["spawn_error", script])["out"], "ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 339, 17) + "std.process.spawn: [Errno 8] Exec format error\n")
+    let plain = dir() + "/plainfile"
+    files.write_text(plain, "x")
+    mt.assert_equal(out_of("proc_probe", ["spawn_error", plain + "/inside"])["out"], "ERR " + pl.at("experiments/syslib/probes/proc_probe.yus", 339, 17) + "std.process.spawn: [Errno 20] Not a directory\n")
+    mt.assert_equal(out_of("proc_probe", ["spawn_error", "/bin/true"])["out"], "started 0\n")
+}
+
+fn test_an_inherited_standard_output_is_our_standard_output() {
+    need(["/bin/echo"])
+    // the probe starts `echo from child` with the output it inherited: the text arrives through the pipe that is OUR end of the probe's output
+    let r = out_of("proc_probe", ["inherit_stdout"])
+    mt.assert_equal(r["out"], "from child\n0\n")
+}
+
+fn test_the_handle_table_is_bounded_and_recovers() {
+    need(["/bin/sh", "/bin/true"])
+    // the table has 8192 slots (raised from 1024 in 0.7.0-dev.1, H4) and every child needs two descriptors: the host default (1024) is far too small, the test raises the limit of the probe only
+    let r = out_with_limit("proc_probe", 16640, ["many_handles"])
+    if r == null { mt.skip("the hard descriptor limit is below 16640 (NOT MEASURED)") }
+    mt.assert_equal(r["out"], "stopped at 8192 " + pl.at("experiments/syslib/probes/proc_probe.yus", 301, 24) + "std.process.spawn: too many open handles\n0\n")
+}
+
+fn test_spawning_leaks_no_descriptor() {
+    need(["/bin/sh", "/bin/true", "/bin/ls"])
+    let r = out_of("proc_probe", ["fd_leak"])
+    let words = string.split(string.trim(r["out"]), " ")
+    mt.assert_equal(len(words), 3, r["out"])
+    mt.assert_equal(words[0], "fds")
+    mt.assert_equal(words[1], words[2], "descriptors before and after")
+    // the same program under a limit far below the number of calls it makes: a leak would end in EMFILE
+    let limited = out_with_limit("proc_probe", 24, ["fd_leak"])
+    if limited == null { mt.skip("the descriptor limit cannot be set; the first part passed, the limited run is NOT MEASURED") }
+    mt.assert_equal(limited["code"], 0, limited["out"] + limited["err"])
+}
+
+fn test_failed_and_finished_spawns_leave_no_zombies() {
+    need(["/bin/true", "/bin/cat"])
+    if not pl.have_proc() { mt.skip("/proc is not mounted: the children cannot be listed (NOT MEASURED)") }
+    let p = process.spawn([probe("proc_probe"), "linger"], {"env": {}, "stdin": "pipe", "stdout": "pipe"})
+    mt.assert_equal(process.read_line(p), "READY")
+    let kids = ps.scan_children(process.pid(p))
+    // five failed spawns and five finished children came before READY: only the cat that the probe waits for is alive, and it is not a zombie
+    mt.assert_equal(len(kids), 1, "children of the probe: " + str(kids))
+    mt.assert_equal(ps.read_stat(kids[0])["state"] != "Z", true, "the child is a zombie")
+    mt.assert_equal(string.trim(files.read_text("/proc/" + str(kids[0]) + "/comm")), "cat")
+    process.write(p, "go\n")
+    process.close_stdin(p)
+    mt.assert_equal(process.read_line(p), "go")
+    mt.assert_equal(process.read_line(p), "0")
+    mt.assert_equal(process.wait(p, 20000), 0)
+}
+
+// ------------------------------------------------------------------ std.process.run
+fn run_case(args, timeout) {
+    if timeout == null { return process.run(args) }
+    return process.run(args, timeout)
+}
+
+fn test_run_returns_code_stdout_and_stderr_of_real_programs() {
+    need(["/bin/echo", "/bin/false", "/bin/sh", "/usr/bin/printf", "/bin/true", "/bin/cat", "/usr/bin/head"])
+    let a = process.run(["/bin/echo", "hi"])
+    mt.assert_equal(a, {"code": 0, "stdout": "hi\n", "stderr": ""})
+    mt.assert_equal(process.run(["/bin/false"]), {"code": 1, "stdout": "", "stderr": ""})
+    mt.assert_equal(process.run(["/bin/sh", "-c", "echo out; echo err >&2; exit 3"]), {"code": 3, "stdout": "out\n", "stderr": "err\n"})
+    mt.assert_equal(process.run(["/bin/sh", "-c", "kill -9 $$"])["code"], -9)
+    mt.assert_equal(process.run(["/usr/bin/printf", "é中\\n"])["stdout"], "é中\n")
+    // the program name is looked up in PATH of this process
+    mt.assert_equal(process.run(["echo", "x"])["stdout"], "x\n")
+    // an integer timeout, a float one that is not a whole number of seconds, and the largest allowed
+    mt.assert_equal(process.run(["/bin/echo", "five"], 5)["stdout"], "five\n")
+    mt.assert_equal(process.run(["/bin/echo", "float"], 3.0)["stdout"], "float\n")
+    mt.assert_equal(process.run(["/bin/echo", "half"], 0.5)["stdout"], "half\n")
+    mt.assert_equal(process.run(["/bin/true"], 120)["code"], 0)
+    // no standard input: cat ends at once; 200000 bytes on EACH stream arrive whole (NUL bytes are text characters here)
+    mt.assert_equal(process.run(["/bin/cat"]), {"code": 0, "stdout": "", "stderr": ""})
+    let z = process.run(["/bin/sh", "-c", "head -c 200000 /dev/zero >&2; head -c 200000 /dev/zero"])
+    mt.assert_equal(z["code"], 0)
+    mt.assert_equal(len(z["stdout"]), 200000)
+    mt.assert_equal(len(z["stderr"]), 200000)
+    mt.assert_equal(z["stdout"][199999], "\u0000")
+}
+
+fn test_run_refuses_what_is_not_a_program_and_what_is_not_text() {
+    need(["/bin/true", "/usr/bin/printf", "/usr/bin/head"])
+    mt.assert_raises_with(fn() => process.run(["/nonexistent/program"]), "FileNotFoundError")
+    mt.assert_raises_with(fn() => process.run(["/"]), "PermissionError")
+    mt.assert_raises_with(fn() => process.run(["/etc/passwd"]), "PermissionError")
+    mt.assert_raises_with(fn() => process.run([]), "ValueError")
+    // invalid UTF-8 on standard output is an error, not a replacement character
+    mt.assert_raises_with(fn() => process.run(["/usr/bin/printf", "\\377"]), "UnicodeDecodeError")
+    mt.assert_raises_with(fn() => process.run(["/usr/bin/printf", "ok\\377"]), "UnicodeDecodeError")
+    // an output over the limit (8 MiB) is refused, not cut
+    mt.assert_raises_with(fn() => process.run(["/usr/bin/head", "-c", "9000000", "/dev/zero"]), "ValueError")
+    // the timeout is a number of seconds in 0 < t <= 120
+    for bad in [0, -1, 121, 120.5, true, "5", null] {
+        mt.assert_raises_with(fn() => process.run(["/bin/true"], bad), "ValueError")
+    }
+}
+
+fn my_pid() {
+    let path = files.realpath("/proc/self")
+    return int(string.slice(path, 6, len(path)))
+}
+
+fn test_a_timeout_kills_and_reaps_the_child() {
+    need(["/bin/sleep"])
+    if not pl.have_proc() { mt.skip("/proc is not mounted: the children cannot be listed (NOT MEASURED)") }
+    let before = len(ps.scan_children(my_pid()))
+    let start = now_ms()
+    mt.assert_raises_with(fn() => process.run(["/bin/sleep", "20"], 1), "TimeoutExpired")
+    mt.assert_true(now_ms() - start < 15000, "the 20 s sleep was waited for")
+    // reaped: neither a running process nor a zombie is left below this process
+    mt.assert_equal(len(ps.scan_children(my_pid())), before, "a child of the timed-out run is still there")
+}
+
+// ------------------------------------------------------------------ std.net
+fn test_a_loopback_round_trip_and_the_end_of_the_stream() {
+    need(["/bin/sh"])
+    let expected = [
+        "port-ok true",
+        "server got ping é",
+        "server got second line",
+        "client got bytes [112, 111, 110, 103]",
+        "client eof []",
+        "client eof line null",
+        "server after peer close null",
+        "closed-handle ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 10, 26) + "std.net.close: invalid or closed handle"
+    ]
+    let r = out_of("net_probe", ["loopback"])
+    mt.assert_equal(r["out"], string.join("\n", expected) + "\n")
+}
+
+fn test_three_quarters_of_a_mebibyte_go_through_a_connection() {
+    need(["/bin/sh"])
+    mt.assert_equal(out_of("net_probe", ["big"])["out"], "echoed 786432\n")
+}
+
+fn test_a_request_waits_in_the_backlog_until_the_server_accepts() {
+    need(["/bin/sh"])
+    mt.assert_equal(out_of("net_probe", ["http_self"])["out"], "HTTP/1.1 200 OK\r\n")
+}
+
+fn chomp(line) {
+    if line != null and len(line) > 0 and line[len(line) - 1] == "\r" { return string.slice(line, 0, len(line) - 1) }
+    return line
+}
+
+// a request or a response head: the first line and the headers (lower-case names) up to the blank line
+fn read_head(c) {
+    let first = chomp(net.read_line(c))
+    var headers = {}
+    while true {
+        let line = chomp(net.read_line(c))
+        if line == null or line == "" { break }
+        let at = string.split(line, ":", 1)
+        headers[string.lower(at[0])] = string.trim(at[1])
+    }
+    return {"first": first, "headers": headers}
+}
+
+fn body_of(c, headers) {
+    if collections.contains(headers, "content-length") { return net.read_exact(c, int(headers["content-length"])) }
+    return ""
+}
+
+// one request to a server that sends Connection: close; the answer is {"status": N, "headers": {...}, "body": text}
+fn fetch(port, method, path, body) {
+    let c = net.connect("127.0.0.1", port, 5000)
+    net.set_timeout(c, 30000)
+    var request = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+    var payload = ""
+    if body != null {
+        payload = body
+        request = request + "Content-Length: " + str(len(encoding.utf8(body))) + "\r\n"
+    }
+    net.send(c, request + "\r\n" + payload)
+    let head = read_head(c)
+    let answer = {"status": int(string.split(head["first"], " ")[1]), "headers": head["headers"], "body": body_of(c, head["headers"])}
+    net.close(c)
+    return answer
+}
+
+fn test_the_native_http_server_answers_a_client_written_here() {
+    need(["/bin/sh"])
+    let p = process.spawn([probe("net_probe"), "http_server", "3"], {"env": {}, "stdin": "null"})
+    let port = int(string.split(process.read_line(p), " ")[1])
+    let a = fetch(port, "GET", "/hello", null)
+    mt.assert_equal(a["status"], 200)
+    mt.assert_equal(a["headers"]["content-type"], "text/plain; charset=utf-8")
+    mt.assert_equal(a["body"], "hello GET é")
+    let b = fetch(port, "POST", "/echo", "payload é中")
+    mt.assert_equal(b["status"], 200)
+    mt.assert_equal(b["body"], "payload é中")
+    let c = fetch(port, "GET", "/missing", null)
+    mt.assert_equal(c["status"], 404)
+    mt.assert_equal(c["body"], "no such path")
+    mt.assert_equal(process.read_line(p), "served")
+    mt.assert_equal(process.wait(p, 20000), 0)
+}
+
+fn serve_one(l) {
+    let c = net.accept(l)
+    net.set_timeout(c, 30000)
+    let head = read_head(c)
+    let words = string.split(head["first"], " ")
+    var status = "404 Not Found"
+    var text = "no such path"
+    if words[0] == "GET" and words[1] == "/hello" {
+        status = "200 OK"
+        text = "hello GET é"
+    } else if words[0] == "POST" {
+        status = "200 OK"
+        text = body_of(c, head["headers"])
+    }
+    let data = "HTTP/1.1 " + status + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " + str(len(encoding.utf8(text))) + "\r\nConnection: close\r\n\r\n" + text
+    net.send(c, data)
+    net.close(c)
+}
+
+fn test_the_native_http_client_talks_to_a_server_written_here() {
+    need(["/bin/sh"])
+    let l = net.listen("127.0.0.1", 0)
+    net.set_timeout(l, 30000)
+    let p = process.spawn([probe("net_probe"), "http_client", str(net.local_port(l))], {"env": {}, "stdin": "null"})
+    serve_one(l)
+    serve_one(l)
+    serve_one(l)
+    net.close(l)
+    var lines = []
+    while true {
+        let line = process.read_line(p)
+        if line == null { break }
+        lines = lines + [line]
+    }
+    mt.assert_equal(lines, ["200 hello GET é text/plain; charset=utf-8", "200 payload é中", "404 no such path"])
+    mt.assert_equal(process.wait(p, 20000), 0)
+}
+
+fn test_every_failure_of_std_net_is_an_error_text_with_the_reason() {
+    need(["/bin/sh"])
+    let l = net.listen("127.0.0.1", 0)
+    let closed_port = net.local_port(l)
+    net.close(l)
+    let expected = [
+        "refused ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 8, 28) + "std.net.connect: [Errno 111] Connection refused",
+        "name ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 8, 28) + "std.net.connect: host must be an IPv4 address (dotted) or localhost; names are not resolved",
+        "bad-ip ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 8, 28) + "std.net.connect: host must be an IPv4 address (dotted) or localhost; names are not resolved",
+        "bad-ip2 ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 8, 28) + "std.net.connect: host must be an IPv4 address (dotted) or localhost; names are not resolved",
+        "bad-ip3 ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 8, 28) + "std.net.connect: host must be an IPv4 address (dotted) or localhost; names are not resolved",
+        "bad-ip4 ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 8, 28) + "std.net.connect: host must be an IPv4 address (dotted) or localhost; names are not resolved",
+        "bad-port ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 8, 28) + "std.net.connect: port must be an integer in 0..65535",
+        "bad-port2 ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 8, 28) + "std.net.connect: port must be an integer in 0..65535",
+        "bad-host ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 8, 28) + "std.net.connect: host must be text",
+        "bad-handle ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 11, 25) + "std.net.send: invalid or closed handle",
+        "bad-handle2 ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 12, 25) + "std.net.read_line: invalid or closed handle",
+        "in-use ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 9, 27) + "std.net.listen: [Errno 98] Address already in use",
+        "accept-timeout ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 14, 27) + "std.net.accept: timed out",
+        "read-timeout ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 12, 25) + "std.net.read_line: timed out",
+        "bad-timeout ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 15, 28) + "std.net.set_timeout: timeout must be an integer in 0..3600000 (milliseconds)",
+        "bytes-zero ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 16, 27) + "std.net.read_bytes: byte count must be an integer in 1..67108864",
+        "short-exact ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 13, 26) + "std.net.read_exact: unexpected end of stream after 3 of 10 bytes",
+        "use-after-close ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 11, 25) + "std.net.send: invalid or closed handle",
+        "wrong-kind ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 14, 27) + "std.net.accept: invalid or closed handle",
+        "listener-as-conn ERR " + pl.at("experiments/syslib/probes/net_probe.yus", 11, 25) + "std.net.send: invalid or closed handle",
+        "send-error-has-errno " + pl.at("experiments/syslib/probes/net_probe.yus", 197, 13) + "std.net.send: [Errno 32] Broken pipe",
+        "peer-gone failed true"
+    ]
+    let r = out_of("net_probe", ["failures", str(closed_port)])
+    mt.assert_equal(r["code"], 0, r["err"])
+    // a connection reset may replace the broken pipe depending on the timing of the peer's close: both are errno texts
+    mt.assert_equal(string.replace(r["out"], "[Errno 104] Connection reset by peer", "[Errno 32] Broken pipe"), string.join("\n", expected) + "\n")
+}
+
+fn test_connections_leak_no_descriptor() {
+    need(["/bin/sh", "/bin/ls"])
+    let r = out_of("net_probe", ["fd_leak"])
+    let words = string.split(string.trim(r["out"]), " ")
+    mt.assert_equal(len(words), 3, r["out"])
+    mt.assert_equal(words[0], "fds")
+    mt.assert_equal(words[1], words[2], "descriptors before and after 300 connections and 50 refusals")
+    let limited = out_with_limit("net_probe", 24, ["fd_leak"])
+    if limited == null { mt.skip("the descriptor limit cannot be set; the first part passed, the limited run is NOT MEASURED") }
+    mt.assert_equal(limited["code"], 0, limited["out"] + limited["err"])
+}
+
+fn test_a_child_does_not_inherit_the_sockets_of_its_parent() {
+    need(["/bin/ls"])
+    // stdin /dev/null, stdout pipe, stderr and ls's own directory descriptor: a leaked listener would make it 5
+    mt.assert_equal(out_of("net_probe", ["not_inherited"])["out"], "child fds 4\n")
+}
+
+mt.test("test_the_probe_is_a_static_elf_without_a_dynamic_loader", test_the_probe_is_a_static_elf_without_a_dynamic_loader)
+mt.test("test_every_failure_of_std_process_is_an_error_text_with_the_reason", test_every_failure_of_std_process_is_an_error_text_with_the_reason)
+mt.test("test_an_exec_format_error_and_a_file_in_the_place_of_a_directory", test_an_exec_format_error_and_a_file_in_the_place_of_a_directory)
+mt.test("test_an_inherited_standard_output_is_our_standard_output", test_an_inherited_standard_output_is_our_standard_output)
+mt.test("test_the_handle_table_is_bounded_and_recovers", test_the_handle_table_is_bounded_and_recovers)
+mt.test("test_spawning_leaks_no_descriptor", test_spawning_leaks_no_descriptor)
+mt.test("test_failed_and_finished_spawns_leave_no_zombies", test_failed_and_finished_spawns_leave_no_zombies)
+mt.test("test_run_returns_code_stdout_and_stderr_of_real_programs", test_run_returns_code_stdout_and_stderr_of_real_programs)
+mt.test("test_run_refuses_what_is_not_a_program_and_what_is_not_text", test_run_refuses_what_is_not_a_program_and_what_is_not_text)
+mt.test("test_a_timeout_kills_and_reaps_the_child", test_a_timeout_kills_and_reaps_the_child)
+mt.test("test_a_loopback_round_trip_and_the_end_of_the_stream", test_a_loopback_round_trip_and_the_end_of_the_stream)
+mt.test("test_three_quarters_of_a_mebibyte_go_through_a_connection", test_three_quarters_of_a_mebibyte_go_through_a_connection)
+mt.test("test_a_request_waits_in_the_backlog_until_the_server_accepts", test_a_request_waits_in_the_backlog_until_the_server_accepts)
+mt.test("test_the_native_http_server_answers_a_client_written_here", test_the_native_http_server_answers_a_client_written_here)
+mt.test("test_the_native_http_client_talks_to_a_server_written_here", test_the_native_http_client_talks_to_a_server_written_here)
+mt.test("test_every_failure_of_std_net_is_an_error_text_with_the_reason", test_every_failure_of_std_net_is_an_error_text_with_the_reason)
+mt.test("test_connections_leak_no_descriptor", test_connections_leak_no_descriptor)
+mt.test("test_a_child_does_not_inherit_the_sockets_of_its_parent", test_a_child_does_not_inherit_the_sockets_of_its_parent)
+system.exit(mt.run())

@@ -1,0 +1,390 @@
+// Native counterparts of the six remaining methods of tests/test_resources.py.  The Python module installs a `sitecustomize` hook that records every ResourceWarning (an unclosed
+// file or socket found when the object is collected); a native program has no such warning, the resource is the OPERATING SYSTEM's: a file descriptor or a child process that is
+// still there.  So the oracle here is /proc (the descriptors of a process and its children, read like ps / lsof do), never a recorded answer:
+//  - test_the_hook_really_sees_a_leak_in_a_child_process: the detector itself.  A child program that keeps a listening socket is seen by the detector (a socket descriptor), a child that
+//    closed it is not (the same program with net.close); the assertion fails when the detector is blind.
+//  - test_web_servers_dev_and_production_leak_nothing: the fixture session app (tests/fixtures/sessionapp) run by the native `yumiscript run` in dev mode and in production mode (2 workers):
+//    login with rotation, /me, /kick, /logout and a 404; the descriptors of the server and its workers after the traffic are not more than before, and stopping it leaves no process.
+//  - test_telegram_sim_run_and_the_bot_leak_nothing: `yumiscript telegram-sim s.json --run --redeliver` on the telegram template exits 0, the descriptors of the tree stay bounded while it
+//    runs, and no process of the tree is left.
+//  - test_a_bot_stopped_with_sigterm_leaks_nothing: the telegram template bot against the native simulator; after its first answer a SIGTERM stops it within 20 s, no process of its tree
+//    is left, the simulator has no connection of it open.
+//  - test_auth_store_files_are_closed: 300 rounds of login guard attempts, session login / kick / logout (the native auth tables are the helper's database): the descriptors and the
+//    child processes of the server do not grow.
+//  - test_the_telegram_client_and_the_simulator_close_every_socket_and_file: the native std.telegram bot (database, 429 / dropped connection / 502 answers) against the native simulator: the
+//    descriptors of THIS process after the bot ran are those before.
+// NOT MEASURED (a SKIP with the reason, never a pass): no /proc, no tools / compiler.   Run: testrun --yus tests/g2_programs/test_net4_resources_ports.yus
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.files as files
+import std.http as http
+import std.json as json
+import std.net as net
+import std.process as process
+import std.string as string
+import std.system as system
+import std.telegram as tg
+import std.time as time
+
+let TOKEN = "123456:TEST_TOKEN_NOT_REAL"
+let SYS = {"PATH": "/usr/bin:/bin"}
+
+fn need() {
+    if not files.exists("/proc/self/fd") { mt.skip("needs /proc: NOT MEASURED") }
+    tl.tools(["yumiscript", "yumic", "yumiscript-vm", "yumiscript-ypm", "yumiscript-sim", "yhp-sqlite"])
+}
+
+fn children_of(pid) {
+    try {
+        let text = files.read_text("/proc/" + str(pid) + "/task/" + str(pid) + "/children")
+        var out = []
+        for part in string.split(string.trim(text), " ") { if tl.is_number(part) { out = out + [int(part)] } }
+        return out
+    } catch e {
+        return []
+    }
+}
+
+fn tree(pid) {
+    var found = [pid]
+    var at = 0
+    while at < len(found) {
+        found = found + children_of(found[at])
+        at = at + 1
+    }
+    return found
+}
+
+fn fds_of(pid) {
+    var n = 0
+    for p in tree(pid) {
+        try { n = n + len(files.list_dir("/proc/" + str(p) + "/fd")) } catch e { }
+    }
+    return n
+}
+
+// the socket descriptors of one process (the detector of the leak: what lsof / ps would show)
+fn sockets_of(pid) {
+    // shell built-ins only (no ls / grep): `test -S` follows /proc/PID/fd/N to the open file and is true for a socket
+    let r = procs.run(["/bin/sh", "-c", "n=0; for f in /proc/" + str(pid) + "/fd/*; do [ -S \"$f\" ] && n=$((n+1)); done; echo $n"], {"env": SYS})
+    return int(string.trim(r["out"]))
+}
+
+fn alive(pid) {
+    if not files.exists("/proc/" + str(pid)) { return false }
+    try {
+        let stat = files.read_text("/proc/" + str(pid) + "/stat")
+        let parts = string.split(stat, ") ")
+        return string.slice(parts[len(parts) - 1], 0, 1) != "Z"
+    } catch e { return false }
+}
+
+fn any_alive(pids) {
+    for p in pids { if alive(p) { return true } }
+    return false
+}
+
+fn free_port() {
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    net.close(l)
+    return port
+}
+
+// the descriptors of this process with what they point to (ls -l /proc/PID/fd, the pid of the ls itself is not listed: its own table is another one)
+fn own_fd_table() {
+    let pid = tl.own_pid()
+    let r = procs.run(["/bin/sh", "-c", "ls -l /proc/" + str(pid) + "/fd 2>/dev/null | tail -n +2 | awk '{print $9, $10, $11}'"], {"env": SYS})
+    return r["out"]
+}
+
+fn stop(h) {
+    try { process.kill(h, 15) } catch e { }
+    try { process.wait(h, 25000) } catch e { try { process.kill(h, 9) } catch e2 { } }
+}
+
+// ---------------------------------------------------------------------------------------------------------------- the detector
+
+let HOLD = "import std.net as net\nimport std.time as time\nlet l = net.listen(\"127.0.0.1\", 0)\nCLOSE\nprint(\"up\")\ntime.sleep(30)\n"
+
+fn holder(name, closing) {
+    var text = string.replace(HOLD, "CLOSE", "", -1)
+    if closing { text = string.replace(HOLD, "CLOSE", "net.close(l)", -1) }
+    let binary = pl.build_text(tl.fresh("hold"), name, text)
+    let h = tl.start([binary], SYS, "", false)
+    let first = process.read_line(h, 1)
+    if first == null or string.trim(first) != "up" {
+        stop(h)
+        mt.fail("the child did not start: " + str(first))
+    }
+    let pid = process.pid(h)
+    let n = sockets_of(pid)
+    stop(h)
+    return n
+}
+
+fn test_the_hook_really_sees_a_leak_in_a_child_process() {
+    need()
+    mt.assert_equal(holder("net4_leaks", false), 1, "the detector sees the leaked listening socket of the child")
+    mt.assert_equal(holder("net4_clean", true), 0, "and no socket of the child that closed it")
+}
+
+// ---------------------------------------------------------------------------------------------------------------- the web servers
+
+fn start_app(mode, workers) {
+    let d = tl.fresh("resapp")
+    files.write_text(d + "/app.yus", files.read_text(pl.root() + "/tests/fixtures/sessionapp/app.yus"))
+    var env = tl.environment(d)
+    env["MODE"] = mode
+    env["YUMI_HELPER_DIR"] = tl.tools_dir()
+    var argv = [tl.tools_dir() + "/yumiscript", "run", "app.yus"]
+    if workers > 1 { argv = argv + ["--workers", str(workers)] }
+    let h = tl.start(argv, env, d, false)
+    let first = process.read_line(h, 1)
+    if first == null or not string.starts_with(string.trim(first), "http://") {
+        try { process.kill(h, 9) } catch e { }
+        mt.fail("the server printed no URL: " + str(first))
+    }
+    return {"h": h, "pid": process.pid(h), "url": string.trim(first)}
+}
+
+fn sid_of(r) {
+    var c = ""
+    for k in r["headers"] { if string.lower(k) == "set-cookie" { c = r["headers"][k] } }
+    return string.split(string.split(c, "yumiscript_sid=")[1], ";")[0]
+}
+
+fn post(url, path, body, sid = null) {
+    var headers = {"Content-Type": "application/json"}
+    if sid != null { headers["Cookie"] = "yumiscript_sid=" + sid }
+    return http.request("POST", url + path, json.encode(body), headers, 10)
+}
+
+fn get(url, path, sid = null) {
+    var headers = {}
+    if sid != null { headers["Cookie"] = "yumiscript_sid=" + sid }
+    return http.request("GET", url + path, null, headers, 10)
+}
+
+fn traffic(url, rounds) {
+    var i = 0
+    while i < rounds {
+        let login = post(url, "/login", {"user": 7, "rotate": true})
+        mt.assert_equal(login["status"], 200)
+        let sid = sid_of(login)
+        mt.assert_equal(get(url, "/me", sid)["status"], 200)
+        mt.assert_equal(post(url, "/kick", {"user": 7})["status"], 200)
+        post(url, "/logout", {}, sid)
+        mt.assert_equal(get(url, "/does-not-exist")["status"], 404)
+        i = i + 1
+    }
+}
+
+fn no_growth(s, rounds) {
+    traffic(s["url"], 5)
+    time.sleep(1.0)
+    let before = fds_of(s["pid"])
+    let kids = len(tree(s["pid"]))
+    traffic(s["url"], rounds)
+    time.sleep(1.0)
+    let after = fds_of(s["pid"])
+    mt.assert_true(after <= before, "descriptors of the server tree: " + str(before) + " before, " + str(after) + " after " + str(rounds) + " rounds")
+    mt.assert_equal(len(tree(s["pid"])), kids, "processes of the server tree")
+}
+
+fn test_web_servers_dev_and_production_leak_nothing() {
+    need()
+    for spec in [["dev", 1], ["production", 2]] {
+        let s = start_app(spec[0], spec[1])
+        let pids = tree(s["pid"])
+        try { no_growth(s, 40) } catch e {
+            stop(s["h"])
+            throw e
+        }
+        stop(s["h"])
+        time.sleep(0.5)
+        mt.assert_true(not any_alive(pids), spec[0] + ": no process of the server tree is left")
+    }
+}
+
+fn test_auth_store_files_are_closed() {
+    need()
+    let s = start_app("dev", 1)
+    var i = 0
+    try {
+        traffic(s["url"], 5)
+        time.sleep(1.0)
+        let before = fds_of(s["pid"])
+        let kids = len(tree(s["pid"]))
+        while i < 300 {
+            post(s["url"], "/attempt", {"key": "k" + str(i % 5)})
+            if i % 10 == 0 { traffic(s["url"], 1) }
+            i = i + 1
+        }
+        time.sleep(1.0)
+        mt.assert_true(fds_of(s["pid"]) <= before, "descriptors: " + str(before) + " before, " + str(fds_of(s["pid"])) + " after")
+        mt.assert_equal(len(tree(s["pid"])), kids, "child processes (the database helper)")
+    } catch e {
+        stop(s["h"])
+        throw e
+    }
+    stop(s["h"])
+}
+
+// ---------------------------------------------------------------------------------------------------------------- telegram
+
+fn call(url, path, body) {
+    var verb = "POST"
+    var text = null
+    if body == null { verb = "GET" } else { text = json.encode(body) }
+    try {
+        let r = http.request(verb, url + path, text, {"Content-Type": "application/json"}, 10)
+        var parsed = r["body"]
+        try { parsed = json.parse(r["body"]) } catch e { parsed = r["body"] }
+        return [r["status"], parsed]
+    } catch e {
+        return ["drop", str(e)]
+    }
+}
+
+fn start_sim(updates, failures) {
+    let sim = tl.tool("yumiscript-sim")
+    let dir = tl.fresh("resim")
+    let port = free_port()
+    var scenario = {"updates": updates}
+    if failures != null { scenario["failures"] = failures }
+    files.write_text(dir + "/scenario.json", json.encode(scenario))
+    let h = tl.start([sim, "telegram-sim", dir + "/scenario.json", "--port", str(port)], SYS, dir, true)
+    let url = "http://127.0.0.1:" + str(port)
+    var up = false
+    var tries = 0
+    while not up and tries < 200 {
+        if call(url, "/_sim/history", null)[0] == 200 { up = true } else { time.sleep(0.05) }
+        tries = tries + 1
+    }
+    if not up {
+        process.kill(h, 9)
+        mt.fail("yumiscript-sim did not answer on " + url)
+    }
+    return {"h": h, "url": url, "dir": dir}
+}
+
+fn sent_count(s) {
+    var n = 0
+    for c in call(s["url"], "/_sim/history", null)[1]["calls"] { if c["method"] == "sendMessage" { n = n + 1 } }
+    return n
+}
+
+fn msg(update_id, chat, text) {
+    return {"update_id": update_id, "message": {"message_id": update_id, "chat": {"id": chat, "type": "private"}, "from": {"id": chat}, "text": text}}
+}
+
+fn bot_project(prefix) {
+    let d = tl.fresh(prefix)
+    var env = tl.environment(d + "/tmp")
+    files.mkdir_p(d + "/tmp")
+    env["YUMI_HELPER_DIR"] = tl.tools_dir()
+    env["YUMI_TEMPLATES"] = pl.root() + "/yumiscript_core/templates"
+    let r = tl.run([tl.tools_dir() + "/yumiscript", "init", "bot", "--template", "telegram"], env, d, 120000)
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+    return [d + "/bot", env]
+}
+
+fn test_telegram_sim_run_and_the_bot_leak_nothing() {
+    need()
+    let p = bot_project("resrun")
+    files.write_text(p[0] + "/s.json", "[{\"text\": \"/start\", \"chat\": 5}, {\"callback\": \"name\", \"chat\": 5}, {\"text\": \"\\u0410\\u043d\\u044f\", \"chat\": 5}]")
+    let h = tl.start(["/bin/sh", "-c", "exec \"$0\" \"$@\" > run.log 2>&1", tl.tools_dir() + "/yumiscript", "telegram-sim", "s.json", "--run", "--redeliver"], p[1], p[0], true)
+    let pid = process.pid(h)
+    var seen = [pid]
+    var peak = fds_of(pid)
+    var code = null
+    var rounds = 0
+    while code == null and rounds < 6000 {
+        try { code = process.wait(h, 20) } catch e {
+            for q in tree(pid) { if not collections.contains(seen, q) { seen = seen + [q] } }
+            let n = fds_of(pid)
+            if n > peak { peak = n }
+        }
+        rounds = rounds + 1
+    }
+    if code == null { stop(h); mt.fail("the simulator run did not end in 150 s") }
+    mt.assert_equal(code, 0, files.read_text(p[0] + "/run.log"))
+    let log = files.read_text(p[0] + "/run.log")
+    mt.assert_in("PASS  idempotency: redelivered updates produce no new replies", log)
+    mt.assert_in("bot -> sendMessage chat=5", log)
+    mt.assert_true(peak >= 3 and peak < 64, "descriptors of the tree while it ran: peak " + str(peak))
+    time.sleep(0.3)
+    var left = []
+    for q in seen { if alive(q) { left = left + [q] } }
+    mt.assert_equal(left, [], "processes of the tree left after the run")
+}
+
+fn test_a_bot_stopped_with_sigterm_leaks_nothing() {
+    need()
+    let p = bot_project("resbot")
+    let s = start_sim([msg(1, 5, "/start")], null)
+    var env = p[1]
+    env["TELEGRAM_BOT_TOKEN"] = TOKEN
+    env["TELEGRAM_API_URL"] = s["url"]
+    env["YUMI_DB"] = s["dir"] + "/b.sqlite"
+    let h = tl.start([tl.tools_dir() + "/yumiscript", "run"], env, p[0], true)
+    let pid = process.pid(h)
+    var waited = 0
+    while sent_count(s) == 0 and waited < 400 {
+        time.sleep(0.05)
+        waited = waited + 1
+    }
+    let answered = sent_count(s)
+    let pids = tree(pid)
+    try { process.kill(h, 15) } catch e { }
+    var ended = false
+    try { process.wait(h, 20000); ended = true } catch e { }
+    try { process.kill(s["h"], 15) } catch e { }
+    try { process.wait(s["h"]) } catch e { }
+    if not ended { try { process.kill(h, 9) } catch e { } }
+    mt.assert_true(answered >= 1, "the bot answered /start before it was stopped")
+    mt.assert_true(ended, "the bot stopped within 20 s of SIGTERM")
+    time.sleep(0.3)
+    mt.assert_true(not any_alive(pids), "no process of the bot's tree is left")
+}
+
+fn test_the_telegram_client_and_the_simulator_close_every_socket_and_file() {
+    need()
+    let d = tl.fresh("resclient")
+    let s = start_sim([msg(1, 5, "/start")], {"sendMessage": [429, "drop", 502]})
+    let before = len(files.list_dir("/proc/self/fd"))
+    let table_before = own_fd_table()
+    var seen = []
+    var failed = null
+    try {
+        let b = tg.bot(TOKEN, s["url"], d + "/b.sqlite")
+        tg.limits(b, 0, 3, 0)
+        fn start(c) {
+            seen = seen + [1]
+            try { tg.send(b, 5, "hi") } catch e { failed = str(e) }
+        }
+        tg.command(b, "start", start)
+        tg.run(b, 0, 1)
+    } catch e {
+        try { process.kill(s["h"], 15) } catch e2 { }
+        throw e
+    }
+    let after = len(files.list_dir("/proc/self/fd"))
+    let table_after = own_fd_table()
+    try { process.kill(s["h"], 15) } catch e { }
+    try { process.wait(s["h"]) } catch e { }
+    mt.assert_equal(seen, [1], "the /start handler ran once")
+    mt.assert_true(after <= before, "descriptors of this process: " + str(before) + " before the bot, " + str(after) + " after\n" + table_before + "\n----\n" + table_after)
+}
+
+mt.test("test_the_hook_really_sees_a_leak_in_a_child_process", test_the_hook_really_sees_a_leak_in_a_child_process)
+mt.test("test_web_servers_dev_and_production_leak_nothing", test_web_servers_dev_and_production_leak_nothing)
+mt.test("test_telegram_sim_run_and_the_bot_leak_nothing", test_telegram_sim_run_and_the_bot_leak_nothing)
+mt.test("test_a_bot_stopped_with_sigterm_leaks_nothing", test_a_bot_stopped_with_sigterm_leaks_nothing)
+mt.test("test_auth_store_files_are_closed", test_auth_store_files_are_closed)
+mt.test("test_the_telegram_client_and_the_simulator_close_every_socket_and_file", test_the_telegram_client_and_the_simulator_close_every_socket_and_file)
+system.exit(mt.run())

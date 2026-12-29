@@ -1,0 +1,464 @@
+// ecosystem/websocket/sse_client: a Server-Sent Events CLIENT (text/event-stream) in YumiScript over std.net.
+//
+//   import "ecosystem/websocket/sse_client.yus" as sse
+//   let s = sse.connect("http://127.0.0.1:8080/events", {"Authorization": "Bearer x"}, 10)     # headers and timeout (seconds) are optional
+//   let ev = sse.receive(s, 5)       # waits up to 5 seconds
+//   # ev is {"type": "event", "event": name ("message" when none was given), "data": text, "id": text or null, "retry": integer or null}
+//   #   | {"type": "end"}       the server finished the stream (or closed the connection)
+//   #   | {"type": "timeout"}   nothing arrived in time
+//   sse.last_id(s)                   # the last event id seen (for a reconnect with the Last-Event-ID header)
+//   sse.close(s)
+//
+// Parsing follows the WHATWG EventSource rules: lines end with LF, CR or CRLF; a line starting with ":" is a comment; "field: value" with ONE leading space removed from the
+// value; fields event, data (several lines are joined with LF), id (ignored when it contains NUL), retry (digits only); an empty line dispatches the event (nothing is
+// dispatched when there was no data line); a UTF-8 byte-order mark at the start is skipped.  Transfer: chunked answers are decoded, other bodies are read to the end.
+//
+// Limits of this version (explicit): only http:// to `localhost` or a dotted IPv4 address (https:// and names need the yhp-tls helper, refused with a message), the answer
+// must be 200 with a text/event-stream content type (other statuses are thrown with the status line; redirects are not followed), a line longer than 1 MiB is an error,
+// no automatic reconnect (the caller reconnects with last_id).
+import std.string as string
+import std.collections as collections
+import std.net as net
+import "../../selfhost/std/_py.yus" as py
+
+let _MAX_LINE = 1048576
+
+fn _fail(name, text) {
+    throw "std.sse." + name + ": " + text
+}
+
+fn _find(s, needle) {
+    let n = len(needle)
+    var i = 0
+    while i + n <= len(s) {
+        if string.slice(s, i, i + n) == needle { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+fn _digits(s) {
+    if len(s) == 0 { return false }
+    for c in s {
+        if ord(c) < 48 or ord(c) > 57 { return false }
+    }
+    return true
+}
+
+fn _is_ipv4(s) {
+    let parts = string.split(s, ".")
+    if len(parts) != 4 { return false }
+    for p in parts {
+        if not _digits(p) or len(p) > 3 or int(p) > 255 { return false }
+    }
+    return true
+}
+
+fn _slice_bytes(bytes, from, to) {
+    let out = collections.list_builder()
+    var i = from
+    while i < to {
+        out.push(bytes[i])
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+fn _ascii(bytes) {
+    let out = collections.string_builder()
+    for b in bytes { out.push(chr(b)) }
+    return out.to_string()
+}
+
+fn _bytes_of(s) {
+    let out = collections.list_builder()
+    for c in s { out.push(ord(c)) }
+    return out.to_list()
+}
+
+// strict UTF-8 -> text; null when the bytes are not valid UTF-8
+fn _utf8(bytes) {
+    let out = collections.string_builder()
+    var i = 0
+    let n = len(bytes)
+    while i < n {
+        let b = bytes[i]
+        var need = 0
+        var cp = 0
+        var low = 128
+        if b < 128 {
+            cp = b
+        } else if b >= 194 and b <= 223 {
+            need = 1
+            cp = b - 192
+            low = 128
+        } else if b >= 224 and b <= 239 {
+            need = 2
+            cp = b - 224
+            low = 2048
+        } else if b >= 240 and b <= 244 {
+            need = 3
+            cp = b - 240
+            low = 65536
+        } else {
+            return null
+        }
+        if need > 0 and i + need >= n { return null }
+        var k = 1
+        while k <= need {
+            let c = bytes[i + k]
+            if c < 128 or c > 191 { return null }
+            cp = cp * 64 + (c - 128)
+            k = k + 1
+        }
+        if need > 0 and (cp < low or cp > 1114111 or (cp >= 55296 and cp <= 57343)) { return null }
+        out.push(chr(cp))
+        i = i + need + 1
+    }
+    return out.to_string()
+}
+
+// state: [handle, timeout ms, unread bytes (list), position, chunked (bool), chunk bytes left (-1 = at a chunk header), body ended (bool), pending line bytes (list builder),
+//         last id, data lines (list builder of text), event name, retry, first (bool: BOM not yet checked), dead (bool), skip LF after CR (bool), have data (bool),
+//         events found but not yet returned (list), characters in the data lines]
+fn _new(h, ms, buf, chunked) {
+    let st = collections.list_builder()
+    st.push(h)
+    st.push(ms)
+    st.push(buf)
+    st.push(0)
+    st.push(chunked)
+    st.push(0 - 1)
+    st.push(false)
+    st.push(collections.list_builder())
+    st.push(null)
+    st.push(collections.list_builder())
+    st.push("")
+    st.push(null)
+    st.push(true)
+    st.push(false)
+    st.push(false)
+    st.push(false)
+    st.push([])
+    st.push(0)
+    return st
+}
+
+fn _drop(st) {
+    if st.get(13) { return null }
+    st.set(13, true)
+    try { net.close(st.get(0)) } catch problem { }
+    return null
+}
+
+// one read from the socket; the bytes, [] at the end of the stream, null on timeout
+fn _pull(st, ms) {
+    net.set_timeout(st.get(0), ms)
+    try {
+        return net.read_bytes(st.get(0), 65536)
+    } catch problem {
+        if _find(str(problem), "timed out") >= 0 { return null }
+        throw problem
+    }
+}
+
+fn _more(st, ms) {
+    // appends what arrived to the unread bytes: 1 = got something, 0 = end of the stream, 2 = timeout
+    let chunk = _pull(st, ms)
+    if chunk == null { return 2 }
+    if len(chunk) == 0 { return 0 }
+    st.set(2, _slice_bytes(st.get(2), st.get(3), len(st.get(2))) + chunk)
+    st.set(3, 0)
+    return 1
+}
+
+fn _hexval(b) {
+    if b >= 48 and b <= 57 { return b - 48 }
+    if b >= 97 and b <= 102 { return b - 87 }
+    if b >= 65 and b <= 70 { return b - 55 }
+    return 0 - 1
+}
+
+// the next bytes of the BODY (after chunk framing): a list (possibly empty = nothing yet is not possible: it blocks), [] never; returns {"data": bytes} | {"end": true} | {"timeout": true}
+fn _body(st, ms) {
+    while true {
+        let buf = st.get(2)
+        let pos = st.get(3)
+        if not st.get(4) {
+            if pos < len(buf) {
+                st.set(3, len(buf))
+                return {"data": _slice_bytes(buf, pos, len(buf))}
+            }
+            let r = _more(st, ms)
+            if r == 0 { return {"end": true} }
+            if r == 2 { return {"timeout": true} }
+        } else if st.get(5) < 0 {
+            // a chunk header: hex size [; extensions] CRLF
+            var e = pos
+            while e + 1 < len(buf) and not (buf[e] == 13 and buf[e + 1] == 10) { e = e + 1 }
+            if e + 1 >= len(buf) {
+                if len(buf) - pos > 1024 { _fail("receive", "a chunk header is too long") }
+                let r = _more(st, ms)
+                if r == 0 { return {"end": true} }
+                if r == 2 { return {"timeout": true} }
+            } else {
+                var size = 0
+                var i = pos
+                var any = false
+                while i < e and buf[i] != 59 {
+                    let d = _hexval(buf[i])
+                    if d < 0 { _fail("receive", "bad chunk size") }
+                    size = size * 16 + d
+                    any = true
+                    if size > 1099511627776 { _fail("receive", "bad chunk size") }
+                    i = i + 1
+                }
+                if not any { _fail("receive", "bad chunk size") }
+                st.set(3, e + 2)
+                st.set(5, size)
+                if size == 0 { return {"end": true} }
+            }
+        } else {
+            let left = st.get(5)
+            let avail = len(buf) - pos
+            if avail == 0 {
+                let r = _more(st, ms)
+                if r == 0 { return {"end": true} }
+                if r == 2 { return {"timeout": true} }
+            } else {
+                var take = avail
+                if take > left { take = left }
+                st.set(3, pos + take)
+                st.set(5, left - take)
+                if left - take == 0 {
+                    // the CRLF after the chunk data
+                    var need = 2
+                    while len(st.get(2)) - st.get(3) < need {
+                        let r = _more(st, ms)
+                        if r != 1 { return {"end": true} }
+                    }
+                    st.set(3, st.get(3) + 2)
+                    st.set(5, 0 - 1)
+                }
+                return {"data": _slice_bytes(buf, pos, pos + take)}
+            }
+        }
+    }
+}
+
+fn _dispatch(st) {
+    // an empty line: the event, or null when there was no data line
+    let had = st.get(15)
+    let lines = st.get(9).to_list()
+    let name = st.get(10)
+    st.set(9, collections.list_builder())
+    st.set(10, "")
+    st.set(15, false)
+    st.set(17, 0)
+    if not had { return null }
+    var shown = name
+    if name == "" { shown = "message" }
+    return {"type": "event", "event": shown, "data": string.join("\n", lines), "id": st.get(8), "retry": st.get(11)}
+}
+
+fn _field(st, text) {
+    // one complete line (no terminator): returns an event or null
+    if text == "" { return _dispatch(st) }
+    if text[0] == ":" { return null }
+    var name = text
+    var value = ""
+    let colon = _find(text, ":")
+    if colon >= 0 {
+        name = string.slice(text, 0, colon)
+        value = string.slice(text, colon + 1, len(text))
+        if len(value) > 0 and value[0] == " " { value = string.slice(value, 1, len(value)) }
+    }
+    if name == "data" {
+        st.set(17, st.get(17) + len(value) + 1)
+        if st.get(17) > _MAX_LINE * 8 { _fail("receive", "an event is longer than 8 MiB") }
+        st.get(9).push(value)
+        st.set(15, true)
+    } else if name == "event" {
+        st.set(10, value)
+    } else if name == "id" {
+        if _find(value, "\u0000") < 0 { st.set(8, value) }
+    } else if name == "retry" {
+        if _digits(value) and len(value) < 16 { st.set(11, int(value)) }
+    }
+    return null
+}
+
+// feed body bytes into the line splitter; returns the first event completed, the rest of the bytes stays pending
+fn _feed(st, data) {
+    let events = collections.list_builder()
+    let line = st.get(7)
+    for b in data {
+        var skip = false
+        if st.get(14) {
+            st.set(14, false)
+            if b == 10 { skip = true }
+        }
+        if skip {
+            // the LF of a CRLF pair
+        } else if b == 13 or b == 10 {
+            if b == 13 { st.set(14, true) }
+            let text = _utf8(line.to_list())
+            line.clear()
+            if text == null { _fail("receive", "the stream is not valid UTF-8") }
+            let ev = _field(st, text)
+            if ev != null { events.push(ev) }
+        } else {
+            line.push(b)
+            if line.len() > _MAX_LINE { _fail("receive", "a line is longer than 1 MiB") }
+        }
+    }
+    return events.to_list()
+}
+
+// connect(url, headers = null, timeout = 10) -> stream
+fn connect(url, headers = null, timeout = 10) {
+    if not py.is_str(url) { _fail("connect", "url must be text") }
+    if string.starts_with(url, "https://") { _fail("connect", "https:// needs the yhp-tls helper, which this client does not use yet (only http:// to localhost or an IPv4 address)") }
+    if not string.starts_with(url, "http://") { _fail("connect", "the url must start with http://") }
+    if not py.is_real(timeout) or py.is_bool(timeout) or timeout <= 0 or timeout > 3600 { _fail("connect", "timeout must be a number of seconds in (0, 3600]") }
+    let ms = int(timeout * 1000)
+    let rest = string.slice(url, 7, len(url))
+    var cut = len(rest)
+    var i = 0
+    while i < len(rest) {
+        if rest[i] == "/" or rest[i] == "?" or rest[i] == "#" {
+            cut = i
+            i = len(rest)
+        }
+        i = i + 1
+    }
+    let authority = string.slice(rest, 0, cut)
+    var target = string.slice(rest, cut, len(rest))
+    let hash = _find(target, "#")
+    if hash >= 0 { target = string.slice(target, 0, hash) }
+    if target == "" or target[0] == "?" { target = "/" + target }
+    var host = authority
+    var port = 80
+    let colon = _find(authority, ":")
+    if colon >= 0 {
+        host = string.slice(authority, 0, colon)
+        let digits = string.slice(authority, colon + 1, len(authority))
+        if not _digits(digits) or len(digits) > 5 or int(digits) < 1 or int(digits) > 65535 { _fail("connect", "bad port in the url") }
+        port = int(digits)
+    }
+    host = string.lower(host)
+    if host == "" { _fail("connect", "the url has no host") }
+    if host != "localhost" and not _is_ipv4(host) { _fail("connect", "host names need the yhp-tls helper, which this client does not use yet (use localhost or an IPv4 address)") }
+    for c in target {
+        if ord(c) <= 32 or ord(c) >= 127 { _fail("connect", "the request target has a character that must be percent-encoded") }
+    }
+    var extra = ""
+    if headers != null {
+        if not py.is_map(headers) { _fail("connect", "headers must be a map of text") }
+        for pair in collections.items(headers) {
+            let k = pair[0]
+            let v = pair[1]
+            if not py.is_str(k) or not py.is_str(v) or k == "" or _find(k, ":") >= 0 { _fail("connect", "headers must be a map of text") }
+            for c in k + v {
+                if ord(c) < 32 or ord(c) >= 127 { _fail("connect", "headers must be printable ASCII") }
+            }
+            let low = string.lower(k)
+            if low == "host" or low == "accept" or low == "connection" or low == "cache-control" { _fail("connect", "the header " + k + " is set by the client") }
+            extra = extra + k + ": " + v + "\r\n"
+        }
+    }
+    let h = net.connect(host, port, ms)
+    let st = _new(h, ms, [], false)
+    try {
+        net.set_timeout(h, ms)
+        net.send(h, _bytes_of("GET " + target + " HTTP/1.1\r\nHost: " + authority + "\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n" + extra + "\r\n"))
+        var data = []
+        var end = 0 - 1
+        while end < 0 {
+            let chunk = _pull(st, ms)
+            if chunk == null { _fail("connect", "timed out waiting for the answer") }
+            if len(chunk) == 0 { _fail("connect", "the server closed the connection before the answer was complete") }
+            data = data + chunk
+            if len(data) > 65536 { _fail("connect", "the answer head is too long") }
+            var k = 0
+            while k + 3 < len(data) and end < 0 {
+                if data[k] == 13 and data[k + 1] == 10 and data[k + 2] == 13 and data[k + 3] == 10 { end = k }
+                k = k + 1
+            }
+        }
+        let lines = string.split(_ascii(_slice_bytes(data, 0, end)), "\r\n")
+        let status = string.split(lines[0], " ")
+        if len(status) < 2 or not string.starts_with(status[0], "HTTP/") { _fail("connect", "the answer is not HTTP: " + lines[0]) }
+        if status[1] != "200" { _fail("connect", "the server answered: " + lines[0]) }
+        var ctype = ""
+        var chunked = false
+        var n = 1
+        while n < len(lines) {
+            let c = _find(lines[n], ":")
+            if c > 0 {
+                let name = string.lower(string.slice(lines[n], 0, c))
+                let value = string.lower(string.trim(string.slice(lines[n], c + 1, len(lines[n]))))
+                if name == "content-type" { ctype = value }
+                if name == "transfer-encoding" and _find(value, "chunked") >= 0 { chunked = true }
+            }
+            n = n + 1
+        }
+        if not string.starts_with(ctype, "text/event-stream") { _fail("connect", "the content type is not text/event-stream: " + ctype) }
+        st.set(2, _slice_bytes(data, end + 4, len(data)))
+        st.set(4, chunked)
+    } catch problem {
+        _drop(st)
+        throw problem
+    }
+    return st
+}
+
+// receive(stream, timeout = 10) -> event (see the top of the file)
+fn receive(st, timeout = 10) {
+    if not py.is_real(timeout) or py.is_bool(timeout) or timeout <= 0 or timeout > 3600 { _fail("receive", "timeout must be a number of seconds in (0, 3600]") }
+    let ms = int(timeout * 1000)
+    while true {
+        if len(st.get(16)) > 0 {
+            let queue = st.get(16)
+            st.set(16, _slice_list(queue, 1, len(queue)))
+            return queue[0]
+        }
+        if st.get(13) { return {"type": "end"} }
+        let part = _body(st, ms)
+        if collections.contains(part, "timeout") { return {"type": "timeout"} }
+        if collections.contains(part, "end") {
+            _drop(st)
+            return {"type": "end"}
+        }
+        var data = part["data"]
+        if st.get(12) {
+            st.set(12, false)
+            if len(data) >= 3 and data[0] == 239 and data[1] == 187 and data[2] == 191 { data = _slice_bytes(data, 3, len(data)) }
+        }
+        let found = _feed(st, data)
+        if len(found) > 0 { st.set(16, found) }
+    }
+}
+
+fn _slice_list(items, from, to) {
+    let out = collections.list_builder()
+    var i = from
+    while i < to {
+        out.push(items[i])
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+fn last_id(st) {
+    return st.get(8)
+}
+
+fn is_open(st) {
+    return not st.get(13)
+}
+
+fn close(st) {
+    _drop(st)
+    return null
+}

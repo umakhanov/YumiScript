@@ -1,0 +1,216 @@
+// Dynamic tests of std.time and of time limits written in YumiScript (no recording, no Python, no shell).  Covers what tests/test_native_time.py checks with the Python clock:
+// unix() is the host clock (the clock that stamps a file the test writes: mtime of a file written before and after the reading), monotonic() never goes back and its difference
+// follows /proc/uptime (when /proc is mounted), sleep() waits AT LEAST the time, the error texts of sleep, a timeout of procs.run kills the sleeping child, a program that
+// finishes before its timeout is not killed, wait(handle, ms) returns null on a timeout.  The sleeping children are the helper program proc_probe.yus (probe_lib.yus).
+// Nothing compares a speed: only lower bounds (a sleep cannot be shorter than asked) and large ceilings (a 30 s sleep is not waited for).   Run: testrun --yus tests/g2_programs
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import std.files as files
+import std.process as process
+import std.string as string
+import std.system as system
+import std.time as time
+
+var DIR = ""
+
+fn dir() {
+    if DIR == "" { DIR = pl.scratch("time-dynamic") }
+    return DIR
+}
+
+fn P() { return pl.probe(dir()) }
+
+// the host clock as the file system sees it: the mtime (seconds) of a file that is written right now
+fn host_unix() {
+    let path = dir() + "/stamp"
+    files.write_text(path, "x")
+    return float(files.stat(path)["mtime_ns"]) / 1000000000.0
+}
+
+fn host_uptime() {
+    let text = files.read_text("/proc/uptime")
+    return float(string.split(string.trim(text), " ")[0])
+}
+
+fn quiet() { return {"stdin": "null", "stdout": "null", "stderr": "null"} }
+
+fn test_unix_is_the_host_clock() {
+    let before = host_unix()
+    let u = time.unix()
+    let after = host_unix()
+    // the file clock of the kernel is coarse (a few milliseconds): half a second of slack on each side
+    mt.assert_true(u >= before - 0.5, "unix() is before the host clock read earlier")
+    mt.assert_true(u <= after + 0.5, "unix() is after the host clock read later")
+    mt.assert_true(u > 1600000000.0)
+    mt.assert_true(u < 40000000000.0)
+}
+
+fn test_monotonic_never_goes_back() {
+    var last = time.monotonic()
+    mt.assert_true(last > 0.0)
+    var i = 0
+    while i < 20000 {
+        let now = time.monotonic()
+        mt.assert_true(now >= last, "monotonic() went back")
+        last = now
+        i = i + 1
+    }
+    var u = time.unix()
+    var j = 0
+    while j < 2000 {
+        let v = time.unix()
+        mt.assert_true(v >= u - 0.5, "unix() jumped back by more than half a second")
+        u = v
+        j = j + 1
+    }
+}
+
+fn test_the_monotonic_difference_follows_the_host_uptime() {
+    if not files.exists("/proc/uptime") { mt.skip("/proc/uptime is not there: the host clock cannot be read (NOT MEASURED)") }
+    let up0 = host_uptime()
+    let m0 = time.monotonic()
+    time.sleep(0.4)
+    let m1 = time.monotonic()
+    let up1 = host_uptime()
+    let mine = m1 - m0
+    let host = up1 - up0
+    mt.assert_true(mine >= 0.4 - 0.001, "sleep(0.4) lasted " + str(mine))
+    // /proc/uptime has a resolution of 10 ms
+    mt.assert_true(host >= mine - 0.05, "the host saw less time (" + str(host) + ") than monotonic() (" + str(mine) + ")")
+    mt.assert_true(host - mine < 20.0, "the host saw far more time than monotonic()")
+}
+
+fn test_sleep_waits_at_least_the_time_in_every_step() {
+    let start = time.monotonic()
+    var i = 0
+    while i < 10 {
+        let t0 = time.monotonic()
+        time.sleep(0.03)
+        mt.assert_true(time.monotonic() - t0 >= 0.03 - 0.001, "a sleep of 30 ms was shorter")
+        i = i + 1
+    }
+    mt.assert_true(time.monotonic() - start >= 0.3 - 0.001)
+    // zero and tiny sleeps return null at once
+    mt.assert_null(time.sleep(0))
+    mt.assert_null(time.sleep(0.0))
+    mt.assert_null(time.sleep(0.001))
+}
+
+fn test_sleep_errors_are_named() {
+    let want = "std.time.sleep: sleep seconds must be between 0 and 86400"
+    mt.assert_raises_with(fn() => time.sleep(-1), want)
+    mt.assert_raises_with(fn() => time.sleep(86401), want)
+    mt.assert_raises_with(fn() => time.sleep(86400.00001), want)
+    mt.assert_raises_with(fn() => time.sleep(-0.5), want)
+    mt.assert_raises_with(fn() => time.sleep(float("nan")), want)
+    mt.assert_raises_with(fn() => time.sleep(float("inf")), want)
+    mt.assert_raises_with(fn() => time.sleep(true), want)
+    mt.assert_raises_with(fn() => time.sleep("x"), want)
+    mt.assert_raises_with(fn() => time.sleep(null), want)
+}
+
+fn test_a_timeout_kills_a_sleeping_child_and_does_not_wait_for_it() {
+    let r = procs.run([P(), "sleep", "30"], {"timeout_ms": 300})
+    mt.assert_true(r["timed_out"])
+    mt.assert_equal(r["code"], -9)
+    mt.assert_true(r["ms"] >= 300 - 5, "the timeout fired early: " + str(r["ms"]) + " ms")
+    mt.assert_true(r["ms"] < 20000, "the 30 s sleep was waited for: " + str(r["ms"]) + " ms")
+}
+
+fn test_a_program_that_finishes_before_its_timeout_is_not_killed() {
+    let r = procs.run([P(), "sleep", "0.25", "0", "ok"], {"timeout_ms": 120000})
+    mt.assert_false(r["timed_out"])
+    mt.assert_equal(r["code"], 0)
+    mt.assert_equal(r["out"], "ok\n")
+    mt.assert_true(r["ms"] >= 250 - 5, "the child finished before its sleep: " + str(r["ms"]) + " ms")
+}
+
+fn test_wait_with_a_timeout_is_null_until_the_child_ends() {
+    let p = process.spawn([P(), "sleep", "0.3", "4"], quiet())
+    let t0 = time.monotonic()
+    mt.assert_null(process.wait(p, 50))
+    mt.assert_true(time.monotonic() - t0 >= 0.05 - 0.005, "wait(50) returned before 50 ms")
+    mt.assert_equal(process.wait(p, 60000), 4)
+    mt.assert_true(time.monotonic() - t0 >= 0.3 - 0.01, "the child ended before its 0.3 s sleep")
+}
+
+fn test_several_sleepers_are_independent() {
+    // three children with different sleeps: the two short ones end with their own codes, the long one is still there and is killed
+    let a = process.spawn([P(), "sleep", "0.1", "1"], quiet())
+    let b = process.spawn([P(), "sleep", "30", "2"], quiet())
+    let c = process.spawn([P(), "sleep", "0.2", "3"], quiet())
+    mt.assert_equal(process.wait(a, 60000), 1)
+    mt.assert_equal(process.wait(c, 60000), 3)
+    mt.assert_null(process.poll(b))
+    process.kill(b, 9)
+    mt.assert_equal(process.wait(b, 60000), -9)
+}
+
+// test_native_time.test_the_whole_second_branch_prints_like_a_float: a clock printed by a native program reads back to the same text (a whole number of seconds prints "N.0",
+// the other branch the shortest repr); the program is built here from text, run several times, and the text of unix() and monotonic() is read back by float()
+fn test_the_text_of_a_clock_reads_back_to_the_same_text() {
+    let exe = pl.build_text(dir(), "time_repr", "import std.time as time\nprint(time.monotonic())\nprint(time.unix())\nprint(time.monotonic() - time.monotonic())\n")
+    var i = 0
+    while i < 12 {
+        let r = procs.run([exe], {"timeout_ms": 60000})
+        mt.assert_equal(r["code"], 0)
+        let lines = string.split(string.trim(r["out"]), "\n")
+        mt.assert_equal(len(lines), 3)
+        for line in lines { mt.assert_equal(str(float(line)), line, "the text of a clock does not read back: " + line) }
+        i = i + 1
+    }
+    // the whole-second branch itself, in this process
+    mt.assert_equal(str(float("3.0")), "3.0")
+    mt.assert_equal(str(float("0.0")), "0.0")
+    mt.assert_equal(str(float("1796792100.8485239")), "1796792100.8485239")
+}
+
+// test_native_time.test_only_programs_that_use_time_carry_it: a program that does not import std.time is smaller than one that does and uses it; the second one works
+fn test_only_programs_that_use_time_carry_it() {
+    let plain = pl.build_text(dir(), "time_plain", "print(\"hello\")\n")
+    let used = pl.build_text(dir(), "time_used", "import std.time as time\nprint(time.monotonic() > 0.0)\n")
+    let small = files.stat(plain)["size"]
+    let big = files.stat(used)["size"]
+    mt.assert_true(small < big, "the program without std.time (" + str(small) + " bytes) is not smaller than the one with it (" + str(big) + ")")
+    let r = procs.run([used], {"timeout_ms": 60000})
+    mt.assert_equal(r["code"], 0)
+    mt.assert_equal(r["out"], "true\n")
+    let h = procs.run([plain], {"timeout_ms": 60000})
+    mt.assert_equal(h["out"], "hello\n")
+}
+
+// test_native_time.test_values_are_the_host_clock for a NATIVE program: the two numbers it prints lie between the host clock read before and after the run (the file clock, the
+// uptime clock), the same bounds as the in-process test above but for the executable the compiler makes
+fn test_a_native_program_prints_the_host_clock() {
+    let exe = pl.build_text(dir(), "time_clock", "import std.time as time\nprint(time.unix())\nprint(time.monotonic())\n")
+    let before = host_unix()
+    let r = procs.run([exe], {"timeout_ms": 60000})
+    let after = host_unix()
+    mt.assert_equal(r["code"], 0)
+    let lines = string.split(string.trim(r["out"]), "\n")
+    let u = float(lines[0])
+    let m = float(lines[1])
+    mt.assert_true(u >= before - 0.5, "unix() of the native program is before the host clock read earlier")
+    mt.assert_true(u <= after + 0.5, "unix() of the native program is after the host clock read later")
+    if files.exists("/proc/uptime") {
+        mt.assert_true(m <= host_uptime() + 0.5 and m > 0.0, "monotonic() of the native program is past the host uptime")
+    }
+    mt.assert_true(m > 0.0)
+}
+
+mt.test("test_unix_is_the_host_clock", test_unix_is_the_host_clock)
+mt.test("test_monotonic_never_goes_back", test_monotonic_never_goes_back)
+mt.test("test_the_monotonic_difference_follows_the_host_uptime", test_the_monotonic_difference_follows_the_host_uptime)
+mt.test("test_sleep_waits_at_least_the_time_in_every_step", test_sleep_waits_at_least_the_time_in_every_step)
+mt.test("test_sleep_errors_are_named", test_sleep_errors_are_named)
+mt.test("test_a_timeout_kills_a_sleeping_child_and_does_not_wait_for_it", test_a_timeout_kills_a_sleeping_child_and_does_not_wait_for_it)
+mt.test("test_a_program_that_finishes_before_its_timeout_is_not_killed", test_a_program_that_finishes_before_its_timeout_is_not_killed)
+mt.test("test_wait_with_a_timeout_is_null_until_the_child_ends", test_wait_with_a_timeout_is_null_until_the_child_ends)
+mt.test("test_several_sleepers_are_independent", test_several_sleepers_are_independent)
+mt.test("test_the_text_of_a_clock_reads_back_to_the_same_text", test_the_text_of_a_clock_reads_back_to_the_same_text)
+mt.test("test_only_programs_that_use_time_carry_it", test_only_programs_that_use_time_carry_it)
+mt.test("test_a_native_program_prints_the_host_clock", test_a_native_program_prints_the_host_clock)
+let code = mt.run()
+if DIR != "" { pl.finish(DIR) }
+system.exit(code)

@@ -1,0 +1,87 @@
+// Companies that buy.  A customer with orders is archived, never deleted.
+import std.database as database
+import "../data/db.yus" as db
+import "../core/problems.yus" as problems
+import "../core/days.yus" as days
+import "../core/paging.yus" as paging
+import "../people/audit.yus" as audit
+
+let PRICE_LISTS = ["standard", "partner", "retail"]
+
+let FIELDS = ["name", "email", "phone", "address", "tax_number", "price_list", "credit_limit", "pay_days"]
+
+fn read(f) -> map[str, any] {
+    return {
+        "name": f.text("name", 1, 120),
+        "email": f.email("email"),
+        "phone": f.matches("phone", "[0-9 +()-]{5,30}", "digits, spaces, + ( ) - only", false),
+        "address": f.text("address", 0, 300),
+        "tax_number": f.matches("tax_number", "[A-Za-z0-9 .-]{4,30}", "4 to 30 letters and digits", false),
+        "price_list": f.one_of("price_list", PRICE_LISTS, "standard"),
+        "credit_limit": f.money("credit_limit", 0, 0),
+        "pay_days": f.whole("pay_days", 0, 180, 14)
+    }
+}
+
+fn blank() -> map[str, any] {
+    return {"name": "", "email": "", "phone": "", "address": "", "tax_number": "", "price_list": "standard", "credit_limit": 0, "pay_days": 14}
+}
+
+fn by_id(id: int) { return problems.need(db.get("customers", {"id": id}), "customer") }
+
+fn create(actor, values) -> int {
+    return db.together(fn() {
+        var row = values
+        row["created"] = days.today()
+        row["owner_id"] = if actor == null { null } else { actor["id"] }
+        let id = db.insert("customers", row)
+        audit.note(actor, "created", "customer", id, values["name"])
+        return id
+    })
+}
+
+// which fields two versions of a row disagree about, for the log
+fn differences(before, after) -> str {
+    var said = []
+    for name, value in after {
+        if before.get(name) != value { said.add(f"$name: ${before.get(name)} -> $value") }
+    }
+    return said.join("; ")
+}
+
+fn change(actor, id: int, values) {
+    let before = by_id(id)
+    let said = differences(before, values)
+    if said == "" { return }
+    db.together(fn() {
+        db.update("customers", values, {"id": id})
+        audit.note(actor, "changed", "customer", id, said)
+    })
+}
+
+fn archive(actor, id: int, away: bool) {
+    by_id(id)
+    let open = db.count("orders", {"customer_id": id, "status": database.any_of(["draft", "confirmed"])})
+    if away and open > 0 { problems.refused(f"$open orders of this customer are still open") }
+    db.update("customers", {"archived": if away { 1 } else { 0 }}, {"id": id})
+    audit.note(actor, if away { "archived" } else { "brought back" }, "customer", id)
+}
+
+fn search(words: str, archived: bool, number: int, size: int = 20) {
+    let where = " FROM customers c WHERE archived = ? AND (c.name LIKE ? ESCAPE '\\' OR c.email LIKE ? ESCAPE '\\' OR c.tax_number LIKE ? ESCAPE '\\')"
+    let like = db.like(words)
+    let params = [if archived { 1 } else { 0 }, like, like, like]
+    let owed = "(SELECT COALESCE(SUM(i.total), 0) FROM invoices i WHERE i.customer_id = c.id) - (SELECT COALESCE(SUM(p.amount), 0) FROM payments p JOIN invoices i ON i.id = p.invoice_id WHERE i.customer_id = c.id)"
+    return paging.page(number, size,
+        fn() => db.value("SELECT COUNT(*)" + where, params),
+        fn(limit, offset) => db.query("SELECT c.*, " + owed + " AS owed" + where + " ORDER BY c.name LIMIT ? OFFSET ?", params + [limit, offset]))
+}
+
+// what the customer still has to pay, in cents; below zero is a credit
+fn owes(id: int) -> int {
+    let billed = db.value("SELECT COALESCE(SUM(total), 0) FROM invoices WHERE customer_id = ?", [id])
+    let paid = db.value("SELECT COALESCE(SUM(p.amount), 0) FROM payments p JOIN invoices i ON i.id = p.invoice_id WHERE i.customer_id = ?", [id])
+    return billed - paid
+}
+
+fn names() -> list[any] { return db.query("SELECT id, name FROM customers WHERE archived = 0 ORDER BY name LIMIT 1000") }

@@ -1,0 +1,250 @@
+// std.sqlite in YumiScript for native programs: execute, query, transaction (same names, argument checks and error texts as the reference,
+// yumiscript_core/stdlib_io.py), written over the SQLite helper process of the syslib mechanism (docs/SYSLIB_MECHANISM.md): the client
+// ecosystem/sqlite/sqlite.yus travels in the bundle as "_sqlite_client.yus" and is reused, not copied.  Each call starts the helper
+// (yhp-sqlite: $YUMI_HELPER_DIR, next to the executable, ./helpers), runs its statements and ends it.
+//
+// Differences from the reference (all explicit errors, never a wrong answer):
+//   * `backup(path, destination)` is a LOGICAL copy made by `VACUUM INTO` (the helper has no backup verb): same rows, schema and user_version, same refusals
+//     (destination exists, source missing / not a database, a failed copy removes the destination, mode 0600), but not page for page (the file is compacted), the
+//     destination is created by an exists check plus a write (not O_EXCL), a path argument that is not a str has the Python 3.13 text, and an empty source path says
+//     "unable to open database file" (the reference: "disk I/O error").
+//   * named parameters (a map instead of a list) are refused: "named parameters are not supported by the native std.sqlite".
+//   * a list parameter (blob) is refused like the reference ("Error binding parameter N: type 'list' is not supported").
+//   * the order of two simultaneous errors can differ (a second statement after `;` is reported before a syntax error of the first).
+//   * a connection waits up to 5 s for a lock held by another one (PRAGMA busy_timeout, the 5.0 s default of Python's sqlite3) instead of failing with "database is locked".
+//   * the helper binds at most 61 parameters and text up to its first NUL.
+import std.string as string
+import std.files as files
+import std.collections as collections
+import "_py.yus" as py
+import std._dec as dec
+import "_sqlite_client.yus" as client
+import "_sqlscan.yus" as sqlscan
+
+fn _fail(name, detail) {
+    py.fail("sqlite." + name, detail)
+}
+
+// "sqlite error 1: no such table: t" -> "no such table: t"; helper discovery texts lose their "sqlite: " prefix
+fn _detail(problem) {
+    var text = str(problem)
+    if not py.is_str(problem) { return text }
+    let prefix = "sqlite error "
+    if string.starts_with(text, prefix) {
+        let rest = string.slice(text, len(prefix), len(text))
+        let at = string.split(rest, ": ", 1)
+        if len(at) == 2 { return at[1] }
+    }
+    if string.starts_with(text, "sqlite: ") { return string.slice(text, 8, len(text)) }
+    return text
+}
+
+fn _check_sql(sql, params) {
+    if not py.is_str(sql) or not (py.is_list(params) or py.is_map(params)) {
+        return "expected SQL text and a list or map of parameters"
+    }
+    return null
+}
+
+fn _check_path(name, path) {
+    if not py.is_str(path) { _fail(name, "expected str, bytes or os.PathLike object, not " + py.type_name(path)) }
+}
+
+// the checks the reference gets from the sqlite3 module when a statement is prepared and bound
+fn _check_statement(name, sql, params) {
+    let bad = _check_sql(sql, params)
+    if bad != null { _fail(name, bad) }
+    let shape = sqlscan.scan(sql)
+    if py.is_map(params) {
+        // named parameters (:name): the reference (yumiscript_core/stdlib_io.py, sqlite3) looks each one up in the map; _ordered gives them in statement order
+        _ordered(name, shape, params)
+        return null
+    }
+    if shape["extra"] { _fail(name, "You can only execute one statement at a time.") }
+    if not shape["named"] and shape["vars"] != len(params) {
+        _fail(name, "Incorrect number of bindings supplied. The current statement uses " + str(shape["vars"]) + ", and there are " + str(len(params)) + " supplied.")
+    }
+    var i = 1
+    for p in params {
+        // a decimal value is bound as its exact text (yumiscript_core/db.py param_value), like std.database
+        var fine = p == null or py.is_str(p) or py.is_float(p) or py.is_bool(p) or dec.is(p)
+        if py.is_int(p) {
+            fine = p <= 9223372036854775807 and p >= -9223372036854775808
+            if not fine { _fail(name, "Python int too large to convert to SQLite INTEGER") }
+        }
+        if not fine {
+            var kind = py.type_name(p)
+            if kind == "object" { kind = "Function" }
+            _fail(name, "Error binding parameter " + str(i) + ": type '" + kind + "' is not supported")
+        }
+        i = i + 1
+    }
+}
+
+// the statements the reference's authorizer refuses inside execute / transaction
+fn _is_denied(sql) {
+    let w = sqlscan.first_word(sql)
+    return w == "BEGIN" or w == "COMMIT" or w == "END" or w == "ROLLBACK" or w == "SAVEPOINT" or w == "RELEASE" or w == "ATTACH" or w == "DETACH"
+}
+
+// the sqlite3 module sets rowcount for INSERT, UPDATE, DELETE and REPLACE statements only; -1 for everything else
+fn _is_dml(sql) {
+    let w = sqlscan.first_word(sql)
+    return w == "INSERT" or w == "UPDATE" or w == "DELETE" or w == "REPLACE"
+}
+
+fn _open(name, path) {
+    try {
+        let db = client.open(path)
+        // like Python's sqlite3 (timeout=5.0): a writer that finds the file locked by another connection waits up to 5 s instead of failing at once
+        // (requests served as green threads of one program each have their own connection, and many of them write at the same time)
+        client.query(db, "PRAGMA busy_timeout=5000", [])
+        return db
+    } catch problem {
+        _fail(name, _detail(problem))
+    }
+}
+
+fn _finish(db) {
+    try {
+        client.close(db)
+    } catch problem {
+        return null
+    }
+    return null
+}
+
+fn _batch(name, path, statements) {
+    _check_path(name, path)
+    let db = _open(name, path)
+    var counts = []
+    try {
+        client.begin(db)
+        for statement in statements {
+            if not py.is_list(statement) or len(statement) != 2 { _fail(name, "expected [SQL, parameters]") }
+            let sql = statement[0]
+            var params = statement[1]
+            _check_statement(name, sql, params)
+            if py.is_map(params) { params = _ordered(name, sqlscan.scan(sql), params) }
+            _check_statement(name, sql, params)
+            if _is_denied(sql) { _fail(name, "not authorized") }
+            let done = client.exec(db, sql, params)
+            if _is_dml(sql) { counts = counts + [done["changes"]] } else { counts = counts + [-1] }
+        }
+        client.commit(db)
+    } catch problem {
+        try { client.rollback(db) } catch ignored { }
+        _finish(db)
+        if py.is_str(problem) and string.starts_with(problem, "std.sqlite.") { throw problem }
+        _fail(name, _detail(problem))
+    }
+    _finish(db)
+    return counts
+}
+
+fn transaction(path, statements) {
+    if not py.is_list(statements) { _fail("transaction", "expected [[SQL, parameters], ...]") }
+    return _batch("transaction", path, statements)
+}
+
+fn execute(path, sql, params = null) {
+    var given = params
+    if params == null { given = [] }
+    return _batch("execute", path, [[sql, given]])[0]
+}
+
+fn query(path, sql, params = null) {
+    _check_path("query", path)
+    let db = _open("query", path)
+    var rows = []
+    try {
+        client.exec(db, "PRAGMA query_only=ON", [])
+        var given = params
+        if params == null { given = [] }
+        _check_statement("query", sql, given)
+        if py.is_map(given) { given = _ordered("query", sqlscan.scan(sql), given) }
+        _check_statement("query", sql, given)
+        let result = client.query(db, sql, given)
+        let names = result["columns"]
+        var seen = {}
+        for n in names {
+            if py.has(seen, n) { _fail("query", "duplicate SQL column names; use aliases") }
+            seen[n] = true
+        }
+        for row in result["rows"] {
+            var item = {}
+            var i = 0
+            while i < len(names) {
+                item[names[i]] = row[i]
+                i = i + 1
+            }
+            rows = rows + [item]
+        }
+    } catch problem {
+        _finish(db)
+        if py.is_str(problem) and string.starts_with(problem, "std.sqlite.") { throw problem }
+        _fail("query", _detail(problem))
+    }
+    _finish(db)
+    return rows
+}
+
+fn _path_arg(name, v) {
+    if not py.is_str(v) { _fail(name, "argument should be a str or an os.PathLike object where __fspath__ returns a str, not '" + py.type_name(v) + "'") }
+}
+
+fn _parent_of(path) {
+    let at = string.split(path, "/")
+    if len(at) < 2 { return "." }
+    var parts = []
+    var i = 0
+    while i < len(at) - 1 {
+        parts = parts + [at[i]]
+        i = i + 1
+    }
+    var out = string.join("/", parts)
+    if out == "" { out = "/" }
+    return out
+}
+
+fn _vacuum_literal(path) {
+    return "'" + string.replace(path, "'", "''") + "'"
+}
+
+fn backup(path, destination) {
+    _path_arg("backup", path)
+    _path_arg("backup", destination)
+    if files.exists(destination) { _fail("backup", "[Errno 17] File exists: '" + destination + "'") }
+    if not files.exists(_parent_of(destination)) { _fail("backup", "[Errno 2] No such file or directory: '" + destination + "'") }
+    files.write_text(destination, "")
+    files.chmod(destination, 384)
+    var db = null
+    try {
+        if path == "" or not files.exists(path) { throw "unable to open database file" }
+        db = client.open(path)
+        client.exec(db, "VACUUM INTO " + _vacuum_literal(destination), [])
+    } catch problem {
+        if db != null { _finish(db) }
+        files.remove(destination)
+        if py.is_str(problem) and string.starts_with(problem, "std.sqlite.") { throw problem }
+        _fail("backup", _detail(problem))
+    }
+    _finish(db)
+    return null
+}
+
+// the values of a map of named parameters in the order of the statement's parameters (sqlite3: "You did not supply a value for binding parameter :NAME.")
+fn _ordered(name, shape, given) {
+    var lookup = {}
+    for pair in collections.items(given) { lookup[str(pair[0])] = pair[1] }
+    var out = []
+    var i = 0
+    while i < shape["vars"] {
+        let key = shape["names"][i]
+        if key == null { _fail(name, "Binding " + str(i + 1) + " has no name, but you supplied a dictionary (which has only names).") }
+        if not py.has(lookup, key) { _fail(name, "You did not supply a value for binding parameter :" + key + ".") }
+        out = out + [lookup[key]]
+        i = i + 1
+    }
+    return out
+}

@@ -1,0 +1,79 @@
+// What the server does by itself: reminders for late invoices, a word about low stock, a copy of the database, and letters.
+import std.files as files
+import std.path as path
+import "../data/db.yus" as db
+import "../core/days.yus" as days
+import "../core/money.yus" as money
+import "../reports/debts.yus" as debts
+import "../stock/stock.yus" as stock
+import "../people/audit.yus" as audit
+import "jobs.yus" as jobs
+import "mail.yus" as mail
+
+let KEEP_COPIES = 14
+let _REMIND_AFTER = [3, 14, 30]          // days after the due day: the first, the second and the last reminder
+
+fn _letter(row, late: int) -> str {
+    return [
+        f"Dear ${row["customer"]},",
+        "",
+        f"our invoice ${row["number"]} of ${days.show(row["day"])} was due on ${days.show(row["due"])}, $late days ago.",
+        f"Still open: ${money.show(row["total"] - row["paid"])} ${db.setting("currency", "EUR")}.",
+        "",
+        "If you have paid in the last days, please ignore this letter.",
+        "",
+        db.setting("company", "Your company")
+    ].join("\n")
+}
+
+// every invoice gets each reminder once
+fn remind(day: str) -> str {
+    var written = 0
+    for row in debts.late(day) {
+        let late = days.late(row["due"], day)
+        let step = row["reminders"]
+        if step >= len(_REMIND_AFTER) or late < _REMIND_AFTER[step] { continue }
+        let done = db.together(fn() {
+            db.update("invoices", {"reminders": step + 1}, {"id": row["id"]})
+            audit.note(null, f"reminder ${step + 1}", "invoice", row["id"])
+            return mail.write(row["email"], f"Reminder: invoice ${row["number"]}", _letter(row, late))
+        })
+        if done { written += 1 }
+    }
+    return f"$written reminders"
+}
+
+fn low_stock() -> str {
+    let rows = stock.to_order()
+    let to = db.setting("stock_email")
+    if len(rows) == 0 or to == "" { return f"${len(rows)} products are low" }
+    mail.write(to, f"${len(rows)} products are low", rows.map(fn(p) => f"${p["sku"]} ${p["name"]}: ${p["on_hand"] - p["reserved"]} free, order ${p["suggest"]}").join("\n"))
+    return f"${len(rows)} products are low, a letter was written"
+}
+
+fn copy_database(day: str) -> str {
+    let folder = path.join(path.parent(db.file()), "copies")
+    if not files.exists(folder) { files.mkdir(folder) }
+    let to = path.join(folder, day + ".sqlite")
+    if files.exists(to) { files.remove(to) }
+    db.backup(to)
+    let old = files.walk(folder, ".sqlite").sort(reverse = true)[KEEP_COPIES:]
+    for file in old { files.remove(file) }
+    return path.name(to)
+}
+
+// the work of one day: written into the line once for every day
+fn plan(day: str) {
+    if db.setting("planned") == day { return }
+    db.together(fn() {
+        for name in ["remind", "low stock", "copy", "mail"] { jobs.add_once(name, {"day": day}) }
+        db.set_setting("planned", day)
+    })
+}
+
+fn register() {
+    jobs.handler("remind", fn(data) => remind(data.get("day", days.today())))
+    jobs.handler("low stock", fn(data) => low_stock())
+    jobs.handler("copy", fn(data) => copy_database(data.get("day", days.today())))
+    jobs.handler("mail", fn(data) => mail.send_all())
+}

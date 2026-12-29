@@ -1,0 +1,168 @@
+// The same in Telegram: the account, the credits and the chats of the site (main.yus), one database.  Pictures and films are made by the site; the bot brings them when they are ready
+import std.telegram as telegram
+import std.system as system
+import std.tasks as tasks
+import std.time as time
+import std.files as files
+import std.crypto as crypto
+import std.io as io
+import "store.yus" as store
+import "brains.yus" as brains
+
+let DATA = system.getenv("DATA_DIR", "data")
+let FILES = DATA + "/files"
+store.open(system.getenv("DATABASE_URL", DATA + "/pleiada.sqlite"))
+let bot = telegram.bot()
+// a long answer of one person must not hold up the others
+telegram.limits(bot, workers = 16)
+
+// what a stop in the middle has left
+files.mkdir(FILES)
+for name in files.list(FILES) { if name.starts("in-") { files.remove(FILES + "/" + name) } }
+
+let HELP = "Пишите вопрос или пришлите фото, и модель ответит.\n\n/picture описание: картинка\n/film описание: видео\n/model: выбрать модель\n/new: новый разговор\n/balance: кредиты\n/buy: пополнить"
+
+let STALE = "Код не подошёл: он живёт десять минут, и привязать можно только Telegram, у которого здесь ещё нет счёта. Возьмите новый код на сайте."
+
+fn me(ctx) { return store.known("telegram", ctx["user"], ctx["sender"].get("first_name", "Гость")) }
+fn button(text, data) { return {"text": text, "callback_data": data} }
+fn balance(user) { return "На счету " + str(store.user(user)["credits"]) + " кр." }
+fn few(ctx) { telegram.reply(ctx, "Кредиты закончились. Пополнить: /buy") }
+
+fn start(ctx) {
+    let word = ctx["args"].join(" ").trim()
+    if word.starts("buy_") { return bill(ctx, word[4:]) }
+    if word != "" {
+        // anybody can send such a link: the credits that are bought here later would go to his account, so nothing happens before a yes
+        let owner = store.link_owner(word)
+        if owner == null { return telegram.reply(ctx, STALE) }
+        return telegram.reply(ctx, "Привязать этот Telegram к счёту «" + owner + "»?\n\nПокупки и чаты здесь будут принадлежать этому счёту. Соглашайтесь, только если код получили вы сами на сайте.", telegram.inline([[button("Да, это мой счёт", "link " + word)], [button("Нет", "nolink")]]))
+    }
+    telegram.reply(ctx, "Это «Плеяда»: все умы в одном окне. " + balance(me(ctx)) + "\n\n" + HELP)
+}
+
+// ---- talking
+// a photo with or without words: the largest of the sizes that Telegram keeps
+fn look(ctx) {
+    let user = me(ctx)
+    // opening a picture costs the server much more than sending it costs the sender
+    if store.user(user)["credits"] < brains.model(store.user(user)["model"])["cost"] { return few(ctx) }
+    let got = FILES + "/in-" + crypto.token_hex(12)
+    var kept = ""
+    try {
+        telegram.fetch(bot, ctx["message"]["photo"].last()["file_id"], got, 10000000)
+        kept = brains.keep_picture(got, FILES)
+    } catch problem { io.write_err("photo: " + str(problem) + "\n") } finally { if files.exists(got) { files.remove(got) } }
+    if kept == "" { return telegram.reply(ctx, "Эту картинку не получилось открыть. Пришлите другую.") }
+    store.uploaded(user, kept, "photo.jpg")
+    let words = (ctx["message"].get("caption", "") ?? "").trim()
+    say(ctx, user, if words == "" { "Что на картинке?" } else { words }, [kept])
+}
+fn ask(ctx) { say(ctx, me(ctx), ctx["text"], []) }
+fn say(ctx, user, body, pictures) {
+    let last = store.chats(user).get(0)
+    let model = store.user(user)["model"]
+    let made = store.ask(user, if last == null or store.user(user)["fresh"] == 1 { 0 } else { last["id"] }, body, model, brains.model(model)["cost"], "tg:" + str(ctx["update"]["update_id"]), pictures)
+    if made == null or made["again"] { for name in store.unused(user, pictures) { files.remove(FILES + "/" + name) } }
+    if made == null { return few(ctx) }
+    // the same message once more (Telegram repeats what was not confirmed)
+    if made["again"] { return null }
+    let place = telegram.reply(ctx, brains.model(model)["name"] + " думает…")
+    var told = time.unix()
+    brains.finish(made["chat"], made["answer"], model, FILES, fn(text) {
+        // Telegram allows about one change in a second
+        if time.unix() - told > 1.5 and len(text) < 4000 {
+            told = time.unix()
+            change(ctx, place, text + " ▍")
+        }
+    })
+    let whole = store.message(user, made["answer"])["body"]
+    change(ctx, place, whole[:4000])
+    var from = 4000
+    while from < len(whole) {
+        telegram.reply(ctx, whole[from:from + 4000])
+        from = from + 4000
+    }
+}
+fn change(ctx, place, text) {
+    try { telegram.call(bot, "editMessageText", {"chat_id": ctx["chat"], "message_id": place["message_id"], "text": text}) } catch problem { io.write_err("edit: " + str(problem) + "\n") }
+}
+fn models(ctx) { telegram.reply(ctx, "Кто отвечает?", telegram.inline(brains.MODELS.map(fn(one) => [button(one["name"] + ": " + one["about"].lower() + ", " + str(one["cost"]) + " кр.", "model " + one["id"])]))) }
+
+// ---- pictures and films
+fn make(ctx, kind) {
+    let words = ctx["args"].join(" ").trim()
+    if len(words) < 3 { return telegram.reply(ctx, "Напишите после команды, что должно получиться: /" + ctx["command"] + " маяк на краю света") }
+    if store.order_work(me(ctx), kind, words[:1000], brains.COST[kind], "tg:" + str(ctx["update"]["update_id"])) == null { return few(ctx) }
+    telegram.reply(ctx, if kind == "film" { "Снимаю. Это займёт пару минут, я пришлю." } else { "Рисую." })
+}
+fn bring() {
+    for one in store.to_tell() {
+        // first written down, then said: nobody gets it twice
+        if store.told(one["id"]) {
+            let path = FILES + "/" + one["file"]
+            if one["state"] == "failed" { telegram.send(bot, one["telegram"], "Не получилось: «" + one["prompt"][:200] + "». Кредиты вернулись.") } else { telegram.upload(bot, one["telegram"], if one["kind"] == "picture" { "photo" } else if path.ends(".mp4") { "video" } else { "document" }, path, one["prompt"][:900]) }
+        }
+    }
+}
+
+// ---- Telegram Stars
+fn shop(ctx) { telegram.reply(ctx, balance(me(ctx)), telegram.inline(brains.PACKS.map(fn(one) => [button(str(one["credits"]) + " кредитов: " + str(one["stars"]) + " звёзд", "buy " + one["id"])]))) }
+fn bill(ctx, id) {
+    let one = brains.pack(id)
+    if one != null { telegram.sell(ctx, str(one["credits"]) + " кредитов", one["stars"], "credits:" + str(me(ctx)) + ":" + id, text = "Не сгорают. Общие для сайта и Telegram") }
+}
+// before the money: is this still what we sell, at this price?
+fn check(order) {
+    let words = order["order"].split(":")
+    let one = if len(words) == 3 { brains.pack(words[2]) } else { null }
+    return if one != null and one["stars"] == order["stars"] { true } else { "Цена изменилась. Откройте /buy ещё раз" }
+}
+// after it: once for every payment, in the same step in which the payment is written down
+fn paid(payment) {
+    let words = payment["order"].split(":")
+    let one = brains.pack(words[2])
+    store.bought(int(words[1]), one["credits"], payment["stars"], payment["id"])
+    return "Спасибо! +" + str(one["credits"]) + " кредитов."
+}
+
+fn pressed(ctx) {
+    let words = ctx["data"].split(" ")
+    match words[0] {
+        case "model" {
+            if brains.is_model(words[1]) {
+                store.choose(me(ctx), words[1])
+                telegram.edit(ctx, "Отвечает " + brains.model(words[1])["name"] + ".")
+            }
+        }
+        case "buy" { bill(ctx, words[1]) }
+        case "link" { telegram.edit(ctx, if store.link(words[1], ctx["user"]) { "Готово: это теперь ваш счёт с сайта. " + balance(me(ctx)) + "\n\n" + HELP } else { STALE }) }
+        case "nolink" { telegram.edit(ctx, "Хорошо, ничего не изменилось.") }
+    }
+    telegram.answer(ctx)
+}
+
+let alone = telegram.is_private
+telegram.command(bot, "start", start, alone)
+telegram.command(bot, "help", fn(ctx) => telegram.reply(ctx, HELP), alone)
+telegram.command(bot, "model", models, alone)
+telegram.command(bot, "picture", fn(ctx) => make(ctx, "picture"), alone)
+telegram.command(bot, "film", fn(ctx) => make(ctx, "film"), alone)
+telegram.command(bot, "balance", fn(ctx) => telegram.reply(ctx, balance(me(ctx))), alone)
+telegram.command(bot, "buy", shop, alone)
+telegram.command(bot, "new", fn(ctx) {
+    store.begin_new(me(ctx))
+    telegram.reply(ctx, "Начнём сначала. О чём поговорим?")
+}, alone)
+telegram.callback(bot, null, pressed)
+telegram.text(bot, ask, alone)
+telegram.message(bot, look, telegram.all_of([alone, telegram.has("photo")]))
+telegram.on_order(bot, check)
+telegram.on_paid(bot, store.base(), paid)
+telegram.on_refund(bot, fn(payment) {
+    store.taken_back(int(payment["order"].split(":")[1]), brains.pack(payment["order"].split(":")[2])["credits"], payment["id"])
+    return "Звёзды вернулись."
+})
+telegram.pay_support(bot, "По вопросам оплаты напишите сюда же, что случилось и когда: владелец увидит платёж и вернёт звёзды.")
+tasks.every(1, bring, immediately = true)
+telegram.run(bot)

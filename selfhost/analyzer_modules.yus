@@ -1,0 +1,149 @@
+// Imported-module reading for the analyzer (selfhost/analyzer.yus), written in YumiScript.
+//
+// The reference is Analysis.read_exports in yumiscript_core/tooling.py. For `import "x.yus" as m` or `import pkg.x as m` it finds
+// the file, reads it (at most 1 MiB, UTF-8), parses it and returns its public top-level declarations; any problem becomes the
+// text of an E210 issue ("could not check import: ..."). The analyzer asks for it with exports_for(kind, spec) and gets
+//   - null when no module path is active (analysis of a bare string), or
+//   - a map name -> {"name", "annotation", "function", "exports": null}, or
+//   - throws {"reason": text} for E210.
+//
+// (The text of the null-byte error is the one CPython 3.13 gives; older versions say "embedded null byte".)
+// What cannot be told apart from the standard library of the Rust runtime: symlinks, FIFOs/devices named *.yus (the
+// reference resolves symlinks and rejects non-regular files). A file that is not valid UTF-8 would stop the runtime, so the bytes
+// are validated here first and the error text of Python's decoder is rebuilt (position and reason).
+import "lexer.yus" as lexer
+import "parser.yus" as parser
+import "analyzer_packages.yus" as packages
+import "analyzer_text.yus" as text
+import std.collections as collections
+import std.string as string
+import std.path as paths
+import std.files as files
+import std.encoding as encoding
+import "errtext.yus" as et
+
+let LIMIT = 1048576
+let CACHE_LIMIT = 128
+
+var module_path = null
+var cache = {}
+var cached = 0
+// path -> the tree of a file that was read; kept from one analysis to the next only when many files are looked at in one go
+var trees = {}
+var keeping = false
+
+fn keep() { keeping = true }
+fn remember(path, tree) { trees[paths.normalize(path)] = tree }
+
+fn tree_of(path) {
+    if collections.contains(trees, path) { return trees[path] }
+    let source = read_module(path)
+    try {
+        trees[path] = parser.parse(lexer.lex(source))
+    } catch problem {
+        reason(path + ":" + str(problem["line"]) + ":" + str(problem["col"]) + ": " + problem["detail"])
+    }
+    return trees[path]
+}
+
+// start a new analysis: `path` is the absolute path of the analysed file, or null to read no imports
+fn reset(path) {
+    module_path = path
+    if path != null { module_path = paths.normalize(path) }
+    cache = {}
+    cached = 0
+    if not keeping { trees = {} }
+}
+
+fn active() { return module_path != null }
+
+fn reason(message) {
+    throw {"reason": message}
+}
+
+// the text of the rejected path check in the reference: a relative .yus path without drive, root or backslash
+fn is_relative_source(spec) {
+    let suffix = paths.suffix(spec)
+    if suffix != ".yus" { return false }
+    if string.starts_with(spec, "/") or string.starts_with(spec, "\\") { return false }
+    if len(spec) >= 2 and string.slice(spec, 1, 2) == ":" { return false }
+    if collections.contains(string.chars(spec), "\\") { return false }
+    return true
+}
+
+// the text of a file for the analysis: at most 1 MiB, valid UTF-8; problems are E210 reasons
+fn read_module(path) {
+    if not files.exists(path) { reason("imported source is not a regular file") }
+    var data = []
+    try {
+        data = files.read_bytes(path)
+    } catch problem {
+        let message = et.plain(problem)
+        // a directory is not a source file (the text is the operating system's, whichever runtime reads it)
+        if len(string.split(message, "Is a directory")) > 1 {
+            reason("imported source is not a regular file")
+        }
+        if string.ends_with(message, "file exceeds 8 MiB") {
+            reason("imported source exceeds analysis limit")
+        }
+        // an operating-system error such as [Errno 13] Permission denied: 'PATH' (the text after the function name)
+        let parts = string.split(message, "std.files.read_bytes: ")
+        reason(parts[len(parts) - 1])
+    }
+    if len(data) > LIMIT { reason("imported source exceeds analysis limit") }
+    let problem = text.utf8_problem(data)
+    if problem != null { reason(problem) }
+    return encoding.text(data)
+}
+
+// the public top-level declarations of a parsed module (names without a leading underscore)
+fn export_table(tree) {
+    var exports = {}
+    for n in tree {
+        let k = n["node"]
+        if k == "declare" or k == "fn" or k == "fn_defaults" or k == "record" or k == "enum" or k == "import" or k == "std_import" or k == "pkg_import" {
+            var name = n["args"][0]
+            if k == "record" or k == "import" or k == "std_import" or k == "pkg_import" { name = n["args"][1] }
+            if not string.starts_with(name, "_") {
+                var annotation = null
+                if k == "declare" { annotation = n["args"][3] }
+                var function = null
+                if k == "fn" or k == "fn_defaults" { function = n }
+                exports[name] = {"name": name, "annotation": annotation, "function": function, "exports": null}
+            }
+        }
+    }
+    return exports
+}
+
+fn exports_for(kind, spec) {
+    if module_path == null { return null }
+    var path = ""
+    if kind == "pkg_import" {
+        // a package import needs the project folders above the file: without an absolute path they cannot be walked
+        if not string.starts_with(module_path, "/") { return null }
+        path = packages.package_entry(paths.parent(module_path), spec)
+    } else {
+        if not is_relative_source(spec) { reason("expected a relative .yus path") }
+        path = paths.normalize(paths.join(paths.parent(module_path), spec))
+    }
+    if collections.contains(string.chars(path), "\x00") { reason("lstat: embedded null character in path") }
+    if collections.contains(cache, path) { return cache[path] }
+    if cached >= CACHE_LIMIT { reason("module analysis limit exceeded") }
+    let exports = export_table(tree_of(path))
+    cache[path] = exports
+    cached = cached + 1
+    return exports
+}
+
+// the file that an import of the file `from` reads, or null when the import is not one of a file
+fn path_of(from, kind, spec) {
+    try {
+        if kind == "pkg_import" {
+            if not string.starts_with(from, "/") { return null }
+            return packages.package_entry(paths.parent(from), spec)
+        }
+        if not is_relative_source(spec) { return null }
+        return paths.normalize(paths.join(paths.parent(from), spec))
+    } catch problem { return null }
+}

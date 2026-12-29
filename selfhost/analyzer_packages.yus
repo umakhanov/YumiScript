@@ -1,0 +1,473 @@
+// `import pkg.NAME as alias` for the analyzer: yumiscript_core/ypm.py package_entry written in YumiScript.
+//
+// package_entry(directory, name) finds the project (the nearest folder with yumiscript.toml), checks the lock file against the
+// manifest, checks that `name` is a dependency of the importing project or installed package, and returns the path of the
+// package's entry file. Every failure throws {"reason": text} with the reference's message (E210 "could not check import: ...").
+//
+// Not reproduced: symlink checks (the runtime's std.files cannot tell a symlink from its target) and non-UTF-8 manifests
+// are treated by the same rules as in analyzer_modules.yus.
+import "values.yus" as values
+import "analyzer_text.yus" as text
+import std.collections as collections
+import std.string as string
+import std.path as paths
+import std.files as files
+import std.json as json
+import std.crypto as crypto
+import std.encoding as encoding
+import "errtext.yus" as et
+
+let MAX_MANIFEST = 65536
+let MAX_LOCK = 262144
+let MAX_PACKAGES = 100
+let RESERVED = {"aux": true, "con": true, "prn": true, "nul": true, "com1": true, "com2": true, "com3": true, "com4": true, "com5": true, "com6": true, "com7": true, "com8": true, "com9": true, "lpt1": true, "lpt2": true, "lpt3": true, "lpt4": true, "lpt5": true, "lpt6": true, "lpt7": true, "lpt8": true, "lpt9": true}
+
+fn fail(message) {
+    throw {"reason": message}
+}
+
+fn require(condition, message) {
+    if not condition { fail(message) }
+}
+
+// The path without trailing slashes and "." parts (pathlib's reading of `file/` and `file/.`): the runtimes normalise them away in `exists`,
+// so a path that names a file must not keep a trailing "/" that would make the name empty
+fn clean_path(path) {
+    var p = path
+    var more = true
+    while more {
+        more = false
+        if len(p) > 1 and string.ends_with(p, "/") {
+            p = string.slice(p, 0, len(p) - 1)
+            more = true
+        } else if string.ends_with(p, "/.") {
+            p = string.slice(p, 0, len(p) - 2)
+            if p == "" { p = "/" }
+            more = true
+        }
+    }
+    return p
+}
+
+// pathlib's is_dir (yumiscript_core.fsprobe): True for a directory, also through a symbolic link, also one that cannot be entered or listed.
+// A directory is recognised by listing it: `files.list_dir` follows links and fails with "Not a directory" for anything else (a file, a link to a
+// file), and a permission error on a path that exists can only come from a directory.  A link loop is not a directory (pathlib ignores ELOOP).
+// The Python reference and the Rust VM have no `files.list_dir` (a native name; the bootstrap seed knows it, `files.list` it does not): there the
+// probe PATH/../NAME is used, which is wrong for a link to a directory elsewhere and for a directory that cannot be entered.
+fn is_dir(path) {
+    let p = clean_path(path)
+    if not files.exists(p) { return false }
+    try {
+        files.list_dir(p)
+        return true
+    } catch problem {
+        let message = et.plain(problem)
+        if has_text(message, "unknown public module member") { return is_dir_by_parent(p) }
+        if has_text(message, "Not a directory") or has_text(message, "Too many levels of symbolic links") { return false }
+        if has_text(message, "Permission denied") { return true }
+        throw {"reason": "cannot probe " + path + ": " + message}
+    }
+}
+
+fn has_text(text, part) {
+    return len(string.split(text, part)) > 1
+}
+
+fn is_dir_by_parent(p) {
+    let name = paths.name(p)
+    if name == "" or name == "." or name == ".." { return true }
+    return files.exists(p + "/../" + name)
+}
+
+// (a path with a trailing "/" or "/." names a file only if it is not one: os.stat("file/") is ENOTDIR, so such a path is never a file)
+fn is_file(path) {
+    if clean_path(path) != path { return false }
+    return files.exists(path) and not is_dir(path)
+}
+
+// character classes
+fn is_lower(c) { return ord(c) >= 97 and ord(c) <= 122 }
+fn is_digit(c) { return ord(c) >= 48 and ord(c) <= 57 }
+fn is_upper(c) { return ord(c) >= 65 and ord(c) <= 90 }
+
+// NAME = [a-z][a-z0-9_]{0,62}, not a reserved device name
+fn safe_name(name) {
+    var ok = values.is_str(name)
+    if ok {
+        let chars = string.chars(name)
+        ok = len(chars) >= 1 and len(chars) <= 63 and is_lower(chars[0])
+        var i = 1
+        while ok and i < len(chars) {
+            if not (is_lower(chars[i]) or is_digit(chars[i]) or chars[i] == "_") { ok = false }
+            i = i + 1
+        }
+        if ok and collections.contains(RESERVED, name) { ok = false }
+    }
+    require(ok, "invalid package name: " + text.py_repr(name))
+    return name
+}
+
+// all characters of `chars` between a and b (exclusive b) are digits
+fn digits_only(chars, a, b) {
+    if a >= b { return false }
+    var i = a
+    while i < b {
+        if not is_digit(chars[i]) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// VERSION = MAJOR.MINOR.PATCH, each (0|[1-9][0-9]{0,8}); returns the three numbers
+fn version(value) {
+    var parts = null
+    if values.is_str(value) {
+        let pieces = string.split(value, ".")
+        if len(pieces) == 3 {
+            var ok = true
+            let numbers = collections.list_builder()
+            for piece in pieces {
+                let chars = string.chars(piece)
+                if not digits_only(chars, 0, len(chars)) or len(chars) > 9 or (len(chars) > 1 and chars[0] == "0") { ok = false }
+                if ok { numbers.push(int(piece)) }
+            }
+            if ok { parts = numbers.take() }
+        }
+    }
+    require(parts != null, "expected MAJOR.MINOR.PATCH, got " + text.py_repr(value))
+    return parts
+}
+
+// PART = [A-Za-z0-9_][A-Za-z0-9_.-]{0,95}
+fn is_part(part) {
+    let chars = string.chars(part)
+    if len(chars) < 1 or len(chars) > 96 { return false }
+    let first = chars[0]
+    if not (is_lower(first) or is_upper(first) or is_digit(first) or first == "_") { return false }
+    for c in chars {
+        if not (is_lower(c) or is_upper(c) or is_digit(c) or c == "_" or c == "." or c == "-") { return false }
+    }
+    return true
+}
+
+fn source_name(name) {
+    require(values.is_str(name) and len(name) <= 480, "invalid source filename")
+    let parts = string.split(name, "/")
+    var ok = len(parts) >= 2 and len(parts) <= 16 and parts[0] == "src" and string.ends_with(name, ".yus")
+    if ok {
+        for part in parts {
+            if not is_part(part) or string.ends_with(part, ".") { ok = false }
+            if ok and collections.contains(RESERVED, string.lower(string.split(part, ".")[0])) { ok = false }
+        }
+    }
+    require(ok, "invalid package source path: " + text.py_repr(name))
+    return name
+}
+
+// the checks matches(spec, "0.0.0") makes about a dependency spec
+fn spec_ok(value) {
+    require(values.is_str(value) and len(value) > 0 and len(value) < 4096, "invalid dependency spec")
+    if string.starts_with(value, "path:") {
+        var plain = len(value) > 5
+        for c in string.chars(value) {
+            if ord(c) < 32 { plain = false }
+        }
+        require(plain, "invalid local path")
+    } else if value == "*" {
+        return
+    } else if string.starts_with(value, "^") {
+        version(string.slice(value, 1, len(value)))
+    } else {
+        version(value)
+    }
+}
+
+fn is_dict(v) { return values.is_map(v) }
+
+fn normalize(package, deps) {
+    var shape = is_dict(package) and len(package) == 3
+    if shape {
+        shape = collections.contains(package, "name") and collections.contains(package, "entry") and collections.contains(package, "version")
+    }
+    require(shape, "expected package name, version and entry")
+    safe_name(package["name"])
+    version(package["version"])
+    source_name(package["entry"])
+    require(is_dict(deps) and len(deps) <= MAX_PACKAGES, "invalid dependencies")
+    for entry in collections.items(deps) {
+        safe_name(entry[0])
+        spec_ok(entry[1])
+    }
+    return {"package": package, "dependencies": deps}
+}
+
+// ---- reading files (ypm.read_bytes: regular file, size limit) --------------------------------------------------------------------
+fn read_limited(path, limit) {
+    require(is_file(path), "expected regular file: " + path)
+    var data = []
+    try {
+        data = files.read_bytes(path)
+    } catch problem {
+        let message = et.plain(problem)
+        if string.ends_with(message, "file exceeds 8 MiB") { fail("file too large: " + path) }
+        let parts = string.split(message, "std.files.read_bytes: ")
+        fail(parts[len(parts) - 1])
+    }
+    require(len(data) <= limit, "file too large: " + path)
+    return data
+}
+
+fn decode_text(data) {
+    let problem = text.utf8_problem(data)
+    if problem != null { fail(problem) }
+    return encoding.text(data)
+}
+
+// json.loads: the runtime's std.json.parse reports Python's JSONDecodeError text after its own name
+fn json_loads(document) {
+    try {
+        return json.parse(document)
+    } catch problem {
+        let parts = string.split(et.plain(problem), "std.json.parse: ")
+        fail(parts[len(parts) - 1])
+    }
+}
+
+// ---- yumiscript.toml (the two-table subset of ypm.parse_manifest) ---------------------------------------------------------------------
+fn is_key_start(c) { return is_lower(c) or is_upper(c) or c == "_" }
+
+fn skip_space(chars, i) {
+    var j = i
+    while j < len(chars) and text.is_space(ord(chars[j])) { j = j + 1 }
+    return j
+}
+
+// the rest of a line after a value: optional spaces, then nothing or a # comment
+fn only_comment(chars, i) {
+    let j = skip_space(chars, i)
+    return j >= len(chars) or chars[j] == "#"
+}
+
+// parse `key = "value"` or `key = 'value'` exactly like ypm.ASSIGN; returns [key, raw] or null
+fn parse_assignment(line) {
+    let chars = string.chars(line)
+    let n = len(chars)
+    if n == 0 or not is_key_start(chars[0]) { return null }
+    var i = 1
+    while i < n and (is_key_start(chars[i]) or is_digit(chars[i])) { i = i + 1 }
+    let key = string.slice(line, 0, i)
+    i = skip_space(chars, i)
+    if i >= n or chars[i] != "=" { return null }
+    i = skip_space(chars, i + 1)
+    if i >= n { return null }
+    let start = i
+    if chars[i] == "\"" {
+        i = i + 1
+        while i < n and chars[i] != "\"" {
+            if chars[i] == "\\" {
+                if i + 1 >= n { return null }
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+        }
+        if i >= n { return null }
+    } else if chars[i] == "'" {
+        i = i + 1
+        while i < n and chars[i] != "'" { i = i + 1 }
+        if i >= n { return null }
+    } else {
+        return null
+    }
+    i = i + 1
+    if not only_comment(chars, i) { return null }
+    return [key, string.slice(line, start, i)]
+}
+
+// [package], [dependencies] or [deploy] followed by optional spaces and a comment: the section name, else null
+fn parse_header(line) {
+    for name in ["package", "dependencies", "deploy"] {
+        let head = "[" + name + "]"
+        if string.starts_with(line, head) {
+            if only_comment(string.chars(line), len(head)) { return name }
+        }
+    }
+    return null
+}
+
+fn parse_manifest(data) {
+    let lines = text.py_splitlines(decode_text(data))
+    var section = null
+    var result = {}
+    var number = 1
+    for raw_line in lines {
+        let line = text.py_strip(raw_line)
+        if len(line) > 0 and not string.starts_with(line, "#") {
+            let header = parse_header(line)
+            if header != null {
+                require(not collections.contains(result, header), "duplicate section on line " + str(number))
+                section = header
+                result[header] = {}
+            } else {
+                let assign = parse_assignment(line)
+                require(section != null and assign != null, "unsupported manifest syntax on line " + str(number))
+                let key = assign[0]
+                let raw = assign[1]
+                require(not collections.contains(result[section], key), "duplicate key on line " + str(number))
+                var value = ""
+                if string.starts_with(raw, "\"") {
+                    value = json_loads(raw)
+                } else {
+                    value = string.slice(raw, 1, len(raw) - 1)
+                }
+                var table = result[section]
+                table[key] = value
+                result[section] = table
+            }
+        }
+        number = number + 1
+    }
+    var package = null
+    if collections.contains(result, "package") { package = result["package"] }
+    var deps = {}
+    if collections.contains(result, "dependencies") { deps = result["dependencies"] }
+    return normalize(package, deps)
+}
+
+// ---- canonical JSON of the manifest (ypm.packed) and its digest ------------------------------------------------------------------
+fn json_string(value) {
+    let out = collections.string_builder()
+    out.push("\"")
+    for c in string.chars(value) {
+        let o = ord(c)
+        if c == "\"" {
+            out.push("\\\"")
+        } else if c == "\\" {
+            out.push("\\\\")
+        } else if c == "\n" {
+            out.push("\\n")
+        } else if c == "\r" {
+            out.push("\\r")
+        } else if c == "\t" {
+            out.push("\\t")
+        } else if o == 8 {
+            out.push("\\b")
+        } else if o == 12 {
+            out.push("\\f")
+        } else if o < 32 {
+            out.push("\\u00" + text.hex2(o))
+        } else {
+            out.push(c)
+        }
+    }
+    out.push("\"")
+    return out.take()
+}
+
+fn keys_of(m) {
+    let out = collections.list_builder()
+    for entry in collections.items(m) { out.push(entry[0]) }
+    return out.take()
+}
+
+// json.dumps(table, sort_keys=True, separators=(",", ":"), ensure_ascii=False) of a map with text values
+fn packed_table(table) {
+    let parts = collections.list_builder()
+    for key in collections.sorted(keys_of(table)) {
+        parts.push(json_string(key) + ":" + json_string(table[key]))
+    }
+    return "{" + string.join(",", parts.take()) + "}"
+}
+
+fn manifest_digest(info) {
+    let document = "{\"dependencies\":" + packed_table(info["dependencies"]) + ",\"package\":" + packed_table(info["package"]) + "}"
+    return crypto.sha256(document)
+}
+
+// ---- yumiscript.lock ------------------------------------------------------------------------------------------------------------------
+fn is_digest(value) {
+    if not values.is_str(value) or len(value) != 64 { return false }
+    for c in string.chars(value) {
+        if not (is_digit(c) or (ord(c) >= 97 and ord(c) <= 102)) { return false }
+    }
+    return true
+}
+
+fn checked_lock(data) {
+    var ok = is_dict(data) and collections.contains(data, "format") and collections.contains(data, "manifest")
+    if ok {
+        let format = data["format"]
+        ok = (format == true or (not values.is_bool(format) and (values.is_int(format) or values.is_float(format)) and format == 1)) and is_digest(data["manifest"])
+    }
+    require(ok, "invalid lock file")
+    var entries = null
+    if collections.contains(data, "packages") { entries = data["packages"] }
+    require(is_dict(entries) and len(entries) <= MAX_PACKAGES, "invalid package list")
+    for entry in collections.items(entries) {
+        let row = entry[1]
+        safe_name(entry[0])
+        require(is_dict(row) and collections.contains(row, "sha256") and is_digest(row["sha256"]), "invalid package digest")
+        var row_version = null
+        if collections.contains(row, "version") { row_version = row["version"] }
+        version(row_version)
+        var row_entry = null
+        if collections.contains(row, "entry") { row_entry = row["entry"] }
+        source_name(row_entry)
+        var deps_ok = collections.contains(row, "deps") and values.is_list(row["deps"])
+        if deps_ok {
+            for d in row["deps"] {
+                if not (values.is_str(d) and collections.contains(entries, d)) { deps_ok = false }
+            }
+        }
+        require(deps_ok, "invalid dependencies")
+    }
+    return data
+}
+
+// ---- package_entry ------------------------------------------------------------------------------------------------------------------
+fn root_of(directory) {
+    var current = directory
+    var more = true
+    while more {
+        if is_file(paths.join(current, "yumiscript.toml")) { return current }
+        let up = paths.parent(current)
+        if up == current or up == "" { more = false } else { current = up }
+    }
+    fail("yumiscript.toml not found")
+}
+
+// `directory` must be absolute and normalized (analyzer_modules.yus only calls this for absolute module paths); returns the path of the entry file of package `name`
+fn package_entry(directory, name) {
+    safe_name(name)
+    let project = root_of(directory)
+    let state = paths.join(project, ".yumiscript")
+    require(is_dir(state), "packages not installed")
+    let lock = checked_lock(json_loads(decode_text(read_limited(paths.join(project, "yumiscript.lock"), MAX_LOCK))))
+    let info = parse_manifest(read_limited(paths.join(project, "yumiscript.toml"), MAX_MANIFEST))
+    require(manifest_digest(info) == lock["manifest"], "manifest changed; run update")
+    let packages = lock["packages"]
+    let store = paths.join(state, "packages")
+    require(is_dir(store), "packages not installed")
+    var allowed = info["dependencies"]
+    if directory == store or string.starts_with(directory, store + "/") {
+        let relative = string.slice(directory, len(store), len(directory))
+        var first = null
+        for piece in string.split(relative, "/") {
+            if piece != "" and first == null { first = piece }
+        }
+        require(first != null, "invalid package caller")
+        var owner = null
+        for entry in collections.items(packages) {
+            if owner == null and entry[1]["sha256"] == first { owner = entry[1] }
+        }
+        require(owner != null, "unknown package caller")
+        allowed = owner["deps"]
+    }
+    require(collections.contains(allowed, name) and collections.contains(packages, name), "undeclared dependency: " + name)
+    let row = packages[name]
+    let folder = paths.join(store, row["sha256"])
+    var path = folder
+    for part in string.split(source_name(row["entry"]), "/") { path = paths.join(path, part) }
+    require(is_file(path), "entry missing: " + path)
+    return path
+}

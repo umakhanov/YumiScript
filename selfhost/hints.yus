@@ -1,0 +1,2002 @@
+// hints: extra help lines for the error messages that a beginner meets (H9).
+//
+// The messages themselves are compared with the Python reference and with recordings by many tests, so they are never changed.  A hint is a line
+// that follows the message:  "  Hint: ...".  Hints are written only when a person reads them: standard error is a terminal, or YUMI_HINTS=1
+// (YUMI_HINTS=0 turns them off).  A pipe, a file or a test harness gets exactly the text it always got.
+//
+//   enabled()                          true when hints are wanted
+//   extra(message, file, line, col)    "" or "\n  Hint: ..." (one or two lines) for the error `message` at FILE:LINE:COL (message without code and position)
+//   extra_in(message, lines, line, col)  the same for the lines of an open document, whether hints are wanted or not (the language server)
+//   notes_in(lines)                    [line, column, text] for every line of a program that runs and does something else than it seems to: a `//` that looks like a division, a value that
+//                                      is forgotten ... (more of them: notes.yus).  One source for `yumiscript run`, `check`, `lint`, `build`, `test` and the language server
+//   slash_notes(file)                  the same as lines of text for a terminal; [] when no hints are wanted
+//   together(general, more)           the two hints of one error for its reader: the general one that programs know, and the exact one of extra()
+//   note(text)                         "note: ..."; hints and notes are Russian when hints_ru.yus finds that the person reads Russian (YUMI_LANG=ru|en, else the system)
+//   command_hint(command, commands)    the hint line for an unknown `yumiscript COMMAND` ("" when there is none)
+//   vm_lacks_member(text)              true when `text` (the standard error of the bytecode VM) says "unknown public module member: NAME" for a name that the standard library has
+//                                      in programs built natively (std.crypto.pbkdf2_hmac_sha256 and others): the VM is the smaller implementation, not the language
+import "values.yus" as syntax
+import std.collections as collections
+import std.files as files
+import std.path as path
+import std.string as string
+import std.regex as regex
+import std.system as system
+import "analyzer_std.yus" as stdnames
+import "hints_ru.yus" as russian
+import "lexer.yus" as lexer
+import "parser.yus" as parser
+import "notes.yus" as more_notes
+import "values.yus" as values
+import "hints_foreign.yus" as foreign
+import "hints_general.yus" as general_advice
+
+let BUILTINS = ["print", "input", "len", "range", "int", "float", "str", "abs", "min", "max", "sum", "round", "append", "ord", "chr", "true", "false", "null"]
+let KEYWORDS = ["let", "var", "fn", "if", "else", "for", "while", "return", "break", "continue", "import", "as", "class", "struct", "enum", "match", "case", "try", "catch", "finally", "throw", "in", "and", "or", "not", "self"]
+let FOREIGN = {"None": "null", "nil": "null", "NULL": "null", "undefined": "null", "True": "true", "False": "false", "TRUE": "true", "FALSE": "false", "this": "self", "const": "let", "def": "fn", "func": "fn", "function": "fn", "elif": "else if", "elsif": "else if", "elseif": "else if", "echo": "print", "println": "print", "console": "print"}
+
+// the words of other languages for the methods of texts, lists and maps (docs/yep/YEP-0014-methods-of-values.md)
+let METHOD_WORDS = {"each": "for x in xs { ... }", "for_each": "for x in xs { ... }", "append": "xs.add(x)", "push": "xs.add(x)", "push_back": "xs.add(x)", "extend": "xs += other", "pop": "xs.remove(-1) for the last item, xs.remove(0) for the first", "length": "len(xs)", "size": "len(xs)", "len": "len(xs)", "count": "len(xs), or len(xs.keep(fn(x) => x == y))",
+    "contains": "xs.has(x), or x in xs", "includes": "xs.has(x), or x in xs", "indexOf": "xs.find(x)", "index": "xs.find(x)", "startswith": "s.starts(x)", "startsWith": "s.starts(x)", "starts_with": "s.starts(x)", "endswith": "s.ends(x)", "endsWith": "s.ends(x)", "ends_with": "s.ends(x)",
+    "strip": "s.trim()", "toUpperCase": "s.upper()", "toLowerCase": "s.lower()", "toString": "str(x)", "sorted": "xs.sort()", "reversed": "xs.reverse()", "filter": "xs.keep(fn(x) => x > 0)", "where": "xs.keep(fn(x) => x > 0)", "select": "xs.map(fn(x) => x * 2)",
+    "splitlines": "s.lines()", "delete": "m.remove(key)", "del": "m.remove(key)", "discard": "m.remove(key)", "slice": "xs[from:to]", "substring": "s[from:to]", "format": "a text with values: f\"total ${x:.2f}\"", "forEach": "for x in xs { ... }", "has_key": "key in m", "containsKey": "key in m", "hasOwnProperty": "key in m", "key_exists": "key in m", "set": "m[key] = value", "put": "m[key] = value", "clear": "xs = [], or m = {}",
+    "to_int": "int(s): a text that is no number stops the program, so try { ... } catch", "toInt": "int(s): a text that is no number stops the program, so try { ... } catch", "to_i": "int(s): a text that is no number stops the program, so try { ... } catch",
+    "to_float": "float(s): a text that is no number stops the program, so try { ... } catch", "toFloat": "float(s): a text that is no number stops the program, so try { ... } catch", "to_string": "str(x)", "to_s": "str(x)"}
+
+// the names that other languages give to functions of the ready modules
+let MEMBER_WORDS = {"random.randint": "random.integer(1, 6): both ends are possible", "random.choices": "random.sample(xs, 2)", "random.randrange": "random.integer(1, 6): both ends are possible", "random.random": "random.real()", "random.uniform": "random.real(), a number from 0 to 1", "time.now": "datetime.now()", "time.time": "time.unix()", "time.today": "datetime.today()", "datetime.time": "datetime.now()", "json.loads": "json.parse(text)", "json.dumps": "json.encode(value)", "json.stringify": "json.encode(value)", "files.read": "files.read_text(name)", "files.write": "files.write_text(name, text)", "files.open": "files.read_text(name) or files.write_text(name, text)"}
+
+fn is_terminal(fd) {
+    try {
+        // macOS has no /proc: a terminal is a device there (so is /dev/null, where nobody reads it)
+        if system.platform() == "Darwin" { return files.stat("/dev/fd/" + str(fd))["kind"] == "other" }
+        let target = files.realpath("/proc/self/fd/" + str(fd))
+        return string.starts_with(target, "/dev/pts/") or string.starts_with(target, "/dev/tty") or target == "/dev/console"
+    } catch e {
+        return false
+    }
+}
+
+fn enabled() {
+    let wish = system.getenv("YUMI_HINTS", "")
+    if wish == "0" { return false }
+    if wish == "1" { return true }
+    return is_terminal(2)
+}
+
+// ---- small text tools ---------------------------------------------------------------------------------------------------------
+
+fn is_word_char(c) {
+    let n = ord(c)
+    return (n >= 48 and n <= 57) or (n >= 65 and n <= 90) or n == 95 or (n >= 97 and n <= 122) or n > 127
+}
+
+fn is_word_start(c) {
+    let n = ord(c)
+    return (n >= 65 and n <= 90) or n == 95 or (n >= 97 and n <= 122) or n > 127
+}
+
+// the identifiers of one source line outside strings and comments: a list of [name, column] (column from 1)
+fn words_of(text) {
+    var out = []
+    let chars = string.chars(text)
+    let n = len(chars)
+    var i = 0
+    var in_string = false
+    while i < n {
+        let c = chars[i]
+        if in_string {
+            if c == "\\" { i = i + 1 } else if c == "\"" { in_string = false }
+            i = i + 1
+        } else if c == "\"" {
+            in_string = true
+            i = i + 1
+        } else if c == "#" or (c == "/" and i + 1 < n and chars[i + 1] == "/") {
+            return out
+        } else if is_word_start(c) {
+            var j = i
+            var name = ""
+            while j < n and is_word_char(chars[j]) {
+                name = name + chars[j]
+                j = j + 1
+            }
+            out = append(out, [name, i + 1])
+            i = j
+        } else if c >= "0" and c <= "9" {
+            var j = i
+            while j < n and (is_word_char(chars[j]) or chars[j] == ".") { j = j + 1 }
+            i = j
+        } else {
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn distance(a, b) {
+    let x = string.chars(a)
+    let y = string.chars(b)
+    var previous = []
+    var j = 0
+    while j <= len(y) {
+        previous = append(previous, j)
+        j = j + 1
+    }
+    var before_previous = previous
+    var i = 1
+    while i <= len(x) {
+        var row = [i]
+        j = 1
+        while j <= len(y) {
+            var cost = 1
+            if x[i - 1] == y[j - 1] { cost = 0 }
+            var best = previous[j - 1] + cost
+            if previous[j] + 1 < best { best = previous[j] + 1 }
+            if row[j - 1] + 1 < best { best = row[j - 1] + 1 }
+            if i > 1 and j > 1 and x[i - 1] == y[j - 2] and x[i - 2] == y[j - 1] and before_previous[j - 2] + 1 < best { best = before_previous[j - 2] + 1 }
+            row = append(row, best)
+            j = j + 1
+        }
+        before_previous = previous
+        previous = row
+        i = i + 1
+    }
+    return previous[len(y)]
+}
+
+// the nearest of `candidates` to `name` when it is near enough to be a slip of the keyboard, else null
+fn nearest(name, candidates) {
+    for c in candidates { if c != name and string.lower(name) == string.lower(c) { return c } }
+    var limit = 1
+    if len(name) >= 6 { limit = 2 }
+    if len(name) < 3 { return null }
+    var best = null
+    var best_d = 99
+    for c in candidates {
+        if c == name or len(c) < 2 { continue }
+        var d = distance(name, c)
+        if string.lower(name) == string.lower(c) { d = 0 }
+        if d <= limit and d < best_d {
+            best = c
+            best_d = d
+        }
+    }
+    return best
+}
+
+fn read_lines(file) {
+    if file == "" or not string.ends_with(file, ".yus") { return [] }
+    try {
+        if files.size(file) > 1048576 { return [] }
+        return string.split(files.read_text(file), "\n")
+    } catch e {
+        return []
+    }
+}
+
+fn word_at(text, col) {
+    let chars = string.chars(text)
+    var i = col - 1
+    if i < 0 or i >= len(chars) { return "" }
+    var name = ""
+    while i < len(chars) and is_word_char(chars[i]) {
+        name = name + chars[i]
+        i = i + 1
+    }
+    return name
+}
+
+// the names the file declares: {name: first line}; plus the names of std modules: {name: MODULE}, of `import std.NAME as ALIAS`, of `import std.NAME`, and of
+// modules that are used without an import (docs/yep/YEP-0013-imports.md)
+fn scan_file(lines) {
+    var declared = {}
+    var aliases = {}
+    var used = {}
+    var number = 0
+    for text in lines {
+        number = number + 1
+        let words = words_of(text)
+        var k = 0
+        while k < len(words) {
+            let w = words[k][0]
+            if collections.contains(stdnames.STD_MODULES, w) {
+                let after = words[k][1] - 1 + len(w)
+                if after < len(text) and text[after] == "." and (words[k][1] < 2 or text[words[k][1] - 2] != ".") { used[w] = true }
+            }
+            if (w == "let" or w == "var" or w == "fn" or w == "class" or w == "struct" or w == "enum" or w == "interface" or w == "catch" or w == "as") and k + 1 < len(words) {
+                let name = words[k + 1][0]
+                if not collections.contains(declared, name) { declared[name] = number }
+                if w == "fn" or w == "class" or w == "struct" {
+                    // the parameters: the first word of every part between the first "(" and the next ")"
+                    if collections.contains(text, "(") {
+                        let after = string.split(text, "(", 1)[1]
+                        for part in string.split(string.split(after, ")", 1)[0], ",") {
+                            let pw = words_of(string.trim(part, " "))
+                            if len(pw) > 0 and not collections.contains(declared, pw[0][0]) { declared[pw[0][0]] = number }
+                        }
+                    }
+                }
+            }
+            if w == "for" {
+                var m = k + 1
+                while m < len(words) and words[m][0] != "in" {
+                    if not collections.contains(declared, words[m][0]) { declared[words[m][0]] = number }
+                    m = m + 1
+                }
+            }
+            k = k + 1
+        }
+        let trimmed = string.trim(text, " \t\r")
+        if string.starts_with(trimmed, "import std.") {
+            for part in string.split(string.slice(trimmed, 7, len(trimmed)), ",") {
+                let piece = string.trim(part, " \t")
+                if string.starts_with(piece, "std.") {
+                    let parts = string.split(string.slice(piece, 4, len(piece)), " ")
+                    if len(parts) >= 3 and parts[1] == "as" { aliases[parts[2]] = parts[0] } else { aliases[parts[0]] = parts[0] }
+                }
+            }
+        }
+    }
+    for name in used {
+        if not collections.contains(declared, name) and not collections.contains(aliases, name) { aliases[name] = name }
+    }
+    return {"declared": declared, "aliases": aliases}
+}
+
+fn std_member_names(module) {
+    var out = []
+    if collections.contains(stdnames.STD_MEMBERS, module) {
+        for m in stdnames.STD_MEMBERS[module] {
+            if not collections.contains(stdnames.STD_MODULES, m) and m != "py" and m != "native" and not string.starts_with(m, "_") { out = append(out, m) }
+        }
+    }
+    return out
+}
+
+// does the text after an opening bracket hold a second argument?  (a call that goes on in the next line counts as one)
+fn more_than_one(text) {
+    var depth = 0
+    for c in text {
+        if c == "(" or c == "[" or c == "{" { depth = depth + 1 }
+        if c == ")" or c == "]" or c == "}" {
+            if depth == 0 { return false }
+            depth = depth - 1
+        }
+        if c == "," and depth == 0 { return true }
+    }
+    return true
+}
+
+// the modules of the library that the program (this file or one it imports) uses
+fn modules_of(file, seen = []) {
+    var found = {}
+    if collections.contains(seen, file) or len(seen) > 500 { return found }
+    let lines = read_lines(file)
+    let aliases = scan_file(lines)["aliases"]
+    for alias in aliases { found[aliases[alias]] = true }
+    for text in lines { if string.starts_with(text, "import \"") { found = found + modules_of(path.join(path.parent(file), string.split(text, "\"")[1]), seen + [file]) } }
+    return found
+}
+
+// does the program (this file or one it imports) use a function that only a native build has, although `yumiscript run` knows its module?  (std.files.walk of _more_files.yus ...)
+// `modules`: the modules of the library that the virtual machine has, when that is asked too (`yumiscript debug`: it must be known before the first stop)
+fn needs_native(file, seen = [], modules = null) {
+    if collections.contains(seen, file) or len(seen) > 500 { return false }
+    let lines = read_lines(file)
+    let aliases = scan_file(lines)["aliases"]
+    var wanted = []
+    for alias in aliases {
+        if modules != null { if not collections.contains(modules, aliases[alias]) and collections.contains(stdnames.STD_MODULES, aliases[alias]) { return true } }
+        if collections.contains(stdnames.STD_MORE, aliases[alias]) {
+            for name in stdnames.STD_MORE[aliases[alias]] { wanted = append(wanted, alias + "." + name) }
+        }
+    }
+    for text in lines {
+        for use in wanted {
+            if string.ends_with(use, "*") {
+                let plain = string.slice(use, 0, len(use) - 1) + "("
+                if collections.contains(text, plain) and more_than_one(string.split(text, plain, 1)[1]) { return true }
+            } else if collections.contains(text, use) { return true }
+        }
+        if string.starts_with(text, "import \"") {
+            let parts = string.split(file, "/")
+            var folder = ""
+            var i = 0
+            while i < len(parts) - 1 {
+                folder = folder + parts[i] + "/"
+                i = i + 1
+            }
+            if needs_native(folder + string.split(text, "\"")[1], seen + [file], modules) { return true }
+        }
+    }
+    return false
+}
+
+fn hint(text) {
+    if russian.wanted() { return "\n  Подсказка: " + russian.translate(text) }
+    return "\n  Hint: " + text
+}
+
+// a folder where files are named: what to write instead (for a person)
+fn folder_advice(command, problem) {
+    if not enabled() or not problem.has("Is a directory") { return "" }
+    if command == "fmt" { return hint("files are named here: yumiscript fmt src/*.yus") }
+    return hint("files are named here: src/*.yus. The whole project is checked by `yumiscript check` alone")
+}
+
+fn line_of(text) {
+    let out = hint(text)
+    return string.slice(out, 3, len(out))
+}
+
+fn in_russian() { return russian.wanted() }
+
+// a text of notes_in for a person, in the own language
+fn spoken(text) {
+    if russian.wanted() { return russian.translate(text) }
+    return text
+}
+
+// behind `yumiscript deploy`
+fn started_with(folder) { return note("it is started with yumiscript run --release " + folder) }
+
+fn note(text) {
+    if russian.wanted() { return "замечание: " + russian.translate(text) }
+    return "note: " + text
+}
+
+// GENERAL is the line that every reader of an error gets, a person or a program ("\n  Hint: check the matching ..."), EXTRA the answer of extra() about the same error: a person
+// reads the exact one alone, and a general one in the own language
+fn together(general, more) {
+    if not enabled() { return general + more }
+    if more != "" { return more }
+    let start = "\n  Hint: "
+    if string.starts_with(general, start) { return hint(string.slice(general, len(start), len(general))) }
+    return general
+}
+
+fn first_word(text) {
+    let trimmed = string.trim(text, " \t")
+    let w = words_of(trimmed)
+    if len(w) > 0 and w[0][1] == 1 { return w[0][0] }
+    return ""
+}
+
+// "x = 5" (and not "x == 5") at the start of the line
+fn is_assignment_to(text, name) {
+    let t = string.trim(text, " \t")
+    if not string.starts_with(t, name) { return false }
+    let rest = string.trim(string.slice(t, len(name), len(t)), " \t")
+    if not string.starts_with(rest, "=") { return false }
+    return not string.starts_with(rest, "==")
+}
+
+// ---- the rules ----------------------------------------------------------------------------------------------------------------
+
+fn name_hint(name, lines, line, scan) {
+    if name == "enumerate" and not collections.contains(scan["declared"], name) { return hint("a loop with two names counts by itself: for i, x in xs { ... } (i is the number from 0, x the item).") }
+    if collections.contains(FOREIGN, name) {
+        let right = FOREIGN[name]
+        if name == "function" or name == "def" or name == "func" { return hint("functions are written `fn`: fn add(a, b) { return a + b }") }
+        if name == "elif" or name == "elsif" or name == "elseif" { return hint("write `else if`: } else if x == 2 {") }
+        if name == "echo" or name == "println" or name == "console" { return hint("to show a value write print(value)") }
+        return hint("YumiScript spells it `" + right + "`.")
+    }
+    if collections.contains(stdnames.STD_MODULES, name) and not string.starts_with(name, "_") and not collections.contains(scan["declared"], name) {
+        return hint("`" + name + "` is a standard module. Add `import std." + name + " as " + name + "` at the top of the file.")
+    }
+    if collections.contains(scan["declared"], name) and scan["declared"][name] > line {
+        return hint("`" + name + "` is declared later (line " + str(scan["declared"][name]) + "). A name must be declared above its first use: move that line up.")
+    }
+    var candidates = []
+    for k in scan["declared"] { candidates = append(candidates, k) }
+    for k in scan["aliases"] { candidates = append(candidates, k) }
+    candidates = candidates + BUILTINS
+    let near = nearest(name, candidates)
+    if near != null { return hint("did you mean `" + near + "`?") }
+    if has(lines[line - 1], name + "(") and collections.contains(METHOD_WORDS, name) { return hint("in YumiScript this is written with a dot: " + METHOD_WORDS[name]) }
+    if has(lines[line - 1], name + "(") and module_with(name) != "" { return hint("`" + name + "` belongs to the ready module " + module_with(name) + ": write " + module_with(name) + "." + name + "(...)") }
+    if not is_assignment_to(lines[line - 1], name) { return hint("YumiScript does not know `" + name + "`. If it is a text, put it in quotes: \"" + name + "\". If it is a name for a value, make it above this line: let " + name + " = ...") }
+    if is_assignment_to(lines[line - 1], name) {
+        return hint("`" + name + "` was never declared. Declare it first: `let " + name + " = ...` (a value that stays) or `var " + name + " = ...` (a value that you change later).")
+    }
+    return ""
+}
+
+// ---- the mistakes of the first weeks (tests/beginner/mistakes.txt) ---------------------------------------------------------------
+// Every text here says in plain words what is wrong and what to write, with the names of the program itself where that is possible.
+
+let TYPE_WORDS = ["int", "string", "str", "bool", "boolean", "float", "double", "char", "String", "number", "auto", "dynamic", "decimal", "long"]
+let CONSTANT_WORDS = ["const", "val", "final", "my", "local", "dim"]
+
+// the words of the language as somebody would say them in Russian
+let RUSSIAN_WORDS = {"если": "if", "иначе": "else", "пока": "while", "для": "for", "функция": "fn", "вернуть": "return", "верни": "return", "печать": "print", "напечатать": "print", "вывести": "print", "вывод": "print", "ввод": "input", "класс": "class", "пусть": "let", "перем": "var", "переменная": "var", "истина": "true", "ложь": "false", "пусто": "null", "прервать": "break", "стоп": "break", "и": "and", "или": "or", "не": "not", "повторять": "while", "цикл": "for", "каждый": "for", "импорт": "import", "попробовать": "try", "выбор": "match", "конец": "}"}
+// what is a function around the value here and a word behind a dot elsewhere
+let AROUND = {"round": "round(NAME, 1)", "toFixed": "round(NAME, 1)", "abs": "abs(NAME)", "str": "str(NAME)", "toString": "str(NAME)", "int": "int(NAME)", "float": "float(NAME)"}
+
+fn has(text, part) { return collections.contains(text, part) }
+
+// "xs.add(x)" with the name that stands before the dot at COL: "fruit.add(x)"
+fn with_name(advice, text, col) {
+    let before = words_of(string.slice(text, 0, col - 1))
+    if col < 2 or col > len(text) or text[col - 1] != "." or len(before) == 0 or not string.ends_with(string.slice(text, 0, col - 1), before[len(before) - 1][0]) { return advice }
+    let name = before[len(before) - 1][0]
+    var out = advice
+    for pair in [["xs.", name + "."], ["(xs", "(" + name], ["s.", name + "."], ["m.", name + "."], ["xs[", name + "["], ["s[", name + "["], ["m[", name + "["], ["xs ", name + " "], ["m ", name + " "], ["in xs", "in " + name]] {
+        // only the first letter of a word: "m." and not the end of "them."
+        if string.starts_with(out, pair[0]) { out = pair[1] + string.slice(out, len(pair[0]), len(out)) } else if len(pair[0]) > 2 and not string.starts_with(name, "x") { out = string.replace(out, pair[0], pair[1]) }
+    }
+    return out
+}
+
+// what stands behind the word `case`
+fn rest_of_case(text) { return string.trim(string.slice(string.trim(text), 4, len(string.trim(text)))) }
+
+// the brackets that are open before LINE:COL: a list of [character, line, column]
+fn open_brackets(lines, line, col) {
+    var stack = []
+    var number = 0
+    for text in lines {
+        number = number + 1
+        if number > line { break }
+        let chars = string.chars(text)
+        var i = 0
+        var quote = ""
+        while i < len(chars) and (number < line or i < col - 1) {
+            let c = chars[i]
+            if quote != "" {
+                if c == "\\" { i = i + 1 } else if c == quote { quote = "" }
+            } else if c == "\"" or c == "'" { quote = c } else if c == "#" or (c == "/" and i + 1 < len(chars) and chars[i + 1] == "/") { break } else if c == "(" or c == "[" or c == "{" { stack = append(stack, [c, number, i + 1]) } else if (c == ")" or c == "]" or c == "}") and len(stack) > 0 {
+                stack = first_n(stack, len(stack) - 1)
+            }
+            i = i + 1
+        }
+    }
+    return stack
+}
+
+fn indent_of(text) {
+    var n = 0
+    for c in text {
+        if c != " " and c != "\t" { return n }
+        n = n + 1
+    }
+    return n
+}
+
+// the last bracket that is open before LINE:COL and is not closed there
+fn unclosed(lines, line, col) {
+    let stack = open_brackets(lines, line, col)
+    if len(stack) == 0 { return null }
+    return stack[len(stack) - 1]
+}
+
+// the class around LINE that has the field `name`
+fn field_of_class(name, lines, line) {
+    for open in open_brackets(lines, line, 1) {
+        let head = lines[open[1] - 1]
+        if open[0] == "{" and first_word(head) == "class" and has(head, "(") {
+            for part in string.split(string.split(string.split(head, "(", 1)[1], ")", 1)[0], ",") {
+                let w = words_of(string.trim(part, " "))
+                if len(w) > 0 and w[0][0] == name { return true }
+            }
+        }
+    }
+    return false
+}
+
+// Russian letters that look like English ones
+let LOOKALIKES = {"а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y", "х": "x", "і": "i", "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H", "О": "O", "Р": "P", "С": "C", "Т": "T", "Х": "X"}
+fn in_english(name) {
+    var out = ""
+    for c in string.chars(name) { if collections.contains(LOOKALIKES, c) { out = out + LOOKALIKES[c] } else { out = out + c } }
+    return out
+}
+
+fn after_word(text, word) { return string.trim(string.split(text, word, 1)[1], " \t") }
+
+// what a name without a declaration is; "" when the rules of name_hint know more
+let TYPES_ELSEWHERE = {"string": "str", "String": "str", "text": "str", "integer": "int", "Integer": "int", "number": "int", "double": "float", "Double": "float", "boolean": "bool", "Boolean": "bool", "array": "list", "Array": "list", "List": "list", "dict": "map", "object": "map", "Map": "map", "None": "null", "nil": "null"}
+
+// the names that `enum NAME { ... }` of this file has
+fn _enum_members(lines, name) {
+    var out = []
+    var inside = false
+    for text in lines {
+        var part = string.split(text, "//")[0]
+        let w = words_of(part)
+        if first_word(text) == "enum" and len(w) > 1 and w[1][0] == name and has(part, "{") {
+            inside = true
+            part = string.split(part, "{", 1)[1]
+        }
+        if inside {
+            for one in words_of(string.split(part, "}")[0]) { out = append(out, one[0]) }
+            if has(part, "}") { return out }
+        }
+    }
+    return []
+}
+
+// what the match around this line asks for
+fn _matched(lines, line) {
+    var k = line - 1
+    while k >= 0 {
+        let w = words_of(lines[k])
+        if first_word(lines[k]) == "match" and len(w) > 1 { return w[1][0] }
+        k = k - 1
+    }
+    return "n"
+}
+
+// is `let name` or `var name` a value of the class around this line?
+fn own_field(name, lines, line) {
+    for open in open_brackets(lines, line, 1) {
+        if open[0] == "{" and first_word(lines[open[1] - 1]) == "class" {
+            var k = open[1]
+            while k < len(lines) and indent_of(lines[k]) > indent_of(lines[open[1] - 1]) {
+                let w = words_of(lines[k])
+                if (first_word(lines[k]) == "var" or first_word(lines[k]) == "let") and len(w) > 1 and w[1][0] == name and len(open_brackets(lines, k + 1, 1)) == len(open_brackets(lines, open[1], open[2])) + 1 { return true }
+                k = k + 1
+            }
+        }
+    }
+    return false
+}
+
+// ---- the mistakes of tests/beginner/mistakes_6.txt and what is like them
+let SIGNS = {"–": "-", "—": "-", "−": "-", "×": "*", "·": "*", "÷": "/", "≤": "<=", "≥": ">=", "≠": "!=", "«": "\"", "»": "\"", "„": "\""}
+
+// the last word that a letter at the end of `text` belongs to, and "" when something else ends it
+fn _ends_with_word(text) {
+    let w = words_of(text)
+    if len(w) == 0 { return "" }
+    return if string.ends_with(text, w[len(w) - 1][0]) { w[len(w) - 1][0] } else { "" }
+}
+
+fn _digit(text, at) { return at >= 0 and at < len(text) and is_number(text[at]) and text[at] != "." }
+
+// what stands between the last [ and the end of `text`
+fn _in_brackets(text) {
+    let parts = string.split(text, "[")
+    return string.trim(parts[len(parts) - 1], " ")
+}
+
+fn _last_sign(text) { return if text == "" { "" } else { text[len(text) - 1] } }
+
+// the number of the last line above LINE that has more in it than a remark, 0 when there is none
+fn _line_above(lines, line) {
+    var k = line - 1
+    while k > 0 {
+        if string.trim(string.split(lines[k - 1], "//", 1)[0]) != "" { return k }
+        k = k - 1
+    }
+    return 0
+}
+
+// web.get(app, "hello", "Hi"): what a page wants
+fn _page(code, text) {
+    if has(code, "expected a function") or has(code, "expected an absolute URL path") {
+        let page = regex.groups("web\\.(\\w+)\\((\\w+),\\s*\"([^\"]*)\"(?:,\\s*(f?\"[^\"]*\"))?", text)
+        if len(page) > 0 {
+            let address = page[0][2]
+            if has(code, "expected a function") and page[0][3] != null and page[0][3] != "" { return "here a function is wanted that gives the text, not the text itself: web." + page[0][0] + "(" + page[0][1] + ", \"" + address + "\", fn() => " + page[0][3] + ")" }
+            if has(code, "URL path") and not string.starts_with(address, "/") { return "the address of a page begins with the sign /: \"/" + address + "\"" }
+            if has(code, "URL path") { return "what stands behind ? or # is no part of the address of a page. A function gets ?page=2 by the name: fn(page) => ..." }
+        }
+    }
+    return ""
+}
+
+fn more_syntax(code, lines, line, col) {
+    let text = lines[line - 1]
+    let page = _page(code, text)
+    if page != "" { return page }
+    if has(text, "${") and (string.starts_with(code, "unexpected character") or string.starts_with(code, "unterminated") or string.starts_with(code, "missing } after")) {
+        for part in string.split(text, "${")[1:] { if has(string.split(part, "}")[0], "\\\"") { return "between ${ and } quotes are written as everywhere else, without \\: f\"${user[\"name\"]}\"" } }
+    }
+    // the reason stands in another line
+    let above = _line_above(lines, line)
+    if above > 0 and string.trim(string.slice(text, 0, col - 1)) == "" and (string.starts_with(code, "expected ]") or string.starts_with(code, "expected }, got") or string.starts_with(code, "expected )")) {
+        let open = unclosed(lines, line, col)
+        let end = string.trim(string.split(lines[above - 1], "//", 1)[0])
+        if open != null and open[1] < above and indent_of(text) > indent_of(lines[open[1] - 1]) and not has(",([{", end[len(end) - 1]) and not (open[0] == "{" and first_word(lines[open[1] - 1]) != "let" and first_word(lines[open[1] - 1]) != "var" and not has(end, ":")) {
+            return "a comma is missing at the end of line " + str(above) + ": the things in brackets are separated by commas, also when every one has a line of its own."
+        }
+    }
+    if (string.starts_with(code, "expected )") or string.starts_with(code, "expected ]")) and string.starts_with(string.slice(text, col - 1, len(text)), "{") {
+        let open = unclosed(lines, line, col)
+        if open != null and open[1] == line and open[0] != "{" { return "a " + open[0] + " is still open before the {. Close it first: " + string.trim(string.slice(text, 0, col - 1)) + (if open[0] == "(" { ")" } else { "]" }) + " {" }
+    }
+    if string.starts_with(code, "expected {, got NL") {
+        var next = line
+        while next < len(lines) and string.trim(lines[next]) == "" { next = next + 1 }
+        if next < len(lines) and string.starts_with(string.trim(lines[next]), "{") { return "the { stands in line " + str(next + 1) + ", but it belongs to the end of line " + str(line) + ": " + string.trim(text) + " {" }
+    }
+    if col > 2 and (string.starts_with(string.slice(text, col - 1, len(text)), "'") or string.starts_with(string.slice(text, col - 1, len(text)), "\"")) and text[col - 2] == text[col - 1] { return "the text ended at the quote before this place. For quotes inside a text use the other ones outside: \"it's\", 'She said \"hi\"'." }
+    if string.ends_with(code, "expected a function") and has(text, "(") { return "give the function itself, without brackets: home and not home(). With brackets it is called at once, and only its answer arrives here." }
+    let lead = first_word(text)
+    let before = string.slice(text, 0, col - 1)
+    let rest = string.trim(string.slice(text, col - 1, len(text)), "\r")
+    let here = word_at(text, col)
+    if string.starts_with(code, "unexpected character") and rest != "" and collections.contains(SIGNS, rest[0]) {
+        let right = SIGNS[rest[0]]
+        if right == "\"" { return "this quote comes from a word processor. A text stands in straight quotes: \"like this\"" }
+        return "the sign " + rest[0] + " is not on the keyboard and YumiScript does not know it. Write " + right
+    }
+    // let colors = "red", "blue"
+    if (lead == "let" or lead == "var") and string.starts_with(code, "expected newline") and string.starts_with(rest, ",") and has(before, "=") and (len(string.split(rest, ",")) > 2 or not is_number(string.trim(rest, ", "))) {
+        let sides = string.split(text, "=", 1)
+        return "several values go into a list, in the brackets [ ]: " + string.trim(sides[0]) + " = [" + string.trim(sides[1]) + "]"
+    }
+    // 12:30, 24.12.2026, ann@mail.com without quotes
+    if _digit(text, col - 2) and string.starts_with(rest, ":") and _digit(rest, 1) and not has(before, "[") { return "a time of day is written as a text: \"12:30\"" }
+    if _digit(text, col - 2) and string.starts_with(rest, ".") and _digit(rest, 1) { return "a date is written as a text: \"24.12.2026\". To count with days there is the module datetime." }
+    if string.starts_with(rest, "@") and _ends_with_word(before) != "" and len(rest) > 1 and is_word_char(rest[1]) { return "an address of mail is a text and stands in quotes: \"" + _ends_with_word(before) + string.split(string.split(rest, ")")[0], " ")[0] + "\"" }
+    // 2x and 2(a + b)
+    if here != "" and _digit(text, col - 2) and (string.starts_with(code, "expected newline") or string.starts_with(code, "expected )") or string.starts_with(code, "expected ]")) and collections.contains(scan_file(lines)["declared"], here) { return "between a number and a name the sign * is missing: 2 * " + here }
+    if (lead == "let" or lead == "var") and string.starts_with(code, "expected newline") and string.starts_with(rest, "=") and not string.starts_with(rest, "==") { return "one line gives a value to one name. Write two lines: let a = 5, and below it let b = a" }
+    if (lead == "let" or lead == "var" or lead == "fn") and (string.starts_with(code, "expected =, got [") or string.starts_with(code, "expected ), got [")) { return "a list of whole numbers is called list[int], a list of texts list[str]." }
+    if string.starts_with(code, "expected ID, got (") and _ends_with_word(string.trim(before, " ")) == "catch" { return "the name of the error stands behind `catch` without brackets: catch e { ... }" }
+    if lead == "fn" and string.starts_with(code, "expected ID, got *") { return "a function takes as many values as it has names. For any number of them let it take one list: fn total(numbers) { ... }, called total([1, 2, 3])" }
+    if lead == "fn" and string.starts_with(code, "expected ), got ID") {
+        let kind = here_before(text, col)
+        if collections.contains(TYPE_WORDS, kind) or collections.contains(TYPES_ELSEWHERE, kind) { return "the kind of a value stands behind its name, with a colon: " + here + ": " + (if collections.contains(TYPES_ELSEWHERE, kind) { TYPES_ELSEWHERE[kind] } else { kind }) }
+    }
+    if string.starts_with(code, "expected ), got :") and _ends_with_word(before) != "" and not collections.contains(KEYWORDS, lead) { return "a value that is given by its name has the sign = and not a colon: " + _ends_with_word(before) + " = ..." }
+    if string.starts_with(code, "expected ], got ,") and has(before, "[") and _ends_with_word(string.slice(before, 0, len(before) - len(_in_brackets(before)) - 1)) != "" {
+        let name = _ends_with_word(string.slice(before, 0, len(before) - len(_in_brackets(before)) - 1))
+        return "every place has brackets of its own: " + name + "[" + _in_brackets(before) + "][" + string.trim(string.split(string.slice(rest, 1, len(rest)), "]")[0], " ") + "]. A part of a list is written " + name + "[1:3]"
+    }
+    if string.starts_with(rest, ".") and string.ends_with(before, ".") and lead != "case" {
+        if has(before, "[") { return "a part of a list or a text is written with a colon: xs[1:3]. It ends before place 3." }
+        return "the numbers from 1 to 5 one after the other: for i in range(1, 6) { ... }. The right number is not included."
+    }
+    if (string.starts_with(rest, "::") or string.starts_with(rest, ":") and string.ends_with(before, ":")) and has(before, "[") { return "a part has two ends and no step: xs[1:3]. Turned round a list is xs.reverse()" }
+    if lead == "class" and string.starts_with(rest, ":") and len(words_of(rest)) > 0 { return "the class that it is made from stands behind `extends`: " + string.trim(before, " ") + " extends " + words_of(rest)[0][0] + " { ... }" }
+    if lead == "import" and string.starts_with(code, "expected as") and has(before, "\"") {
+        let file = string.split(before, "\"")[1]
+        let short = string.replace(path.name(file), ".yus", "")
+        return "a file is imported with its whole name and a word for it: import \"" + string.replace(file, ".yus", "") + ".yus\" as " + short
+    }
+    if string.starts_with(code, "expected {, got ID") and collections.contains(RUSSIAN_WORDS, string.lower(here)) { return "the words of the language are English. `" + here + "` is `" + RUSSIAN_WORDS[string.lower(here)] + "`." }
+    if string.starts_with(code, "required parameter after default parameter") {
+        return "a name that has a value of its own may be left out in a call, so it stands last: fn greet(name, greeting = \"Hello\")"
+    }
+    return ""
+}
+
+// what kind of value `name` got where it was made: "list", "map", "tuple", "text", "number" or ""
+fn _kind_of(name, lines) {
+    let kept = first_value(name, scan_file(lines), lines)
+    if kept == "" { return "" }
+    if kept[0] == "[" { return "list" }
+    if kept[0] == "{" { return "map" }
+    if kept[0] == "(" { return "tuple" }
+    if kept[0] == "\"" or string.starts_with(kept, "f\"") or string.starts_with(kept, "input(") { return "text" }
+    return if is_number(kept) { "number" } else { "" }
+}
+
+// the first name in the brackets that open at or behind COL
+fn _first_inside(text, col) {
+    let parts = string.split(string.slice(text, col - 1, len(text)), "(", 1)
+    if len(parts) < 2 { return "" }
+    let w = words_of(parts[1])
+    return if len(w) > 0 { w[0][0] } else { "" }
+}
+
+fn more_value(code, lines, line, col) {
+    let text = lines[line - 1]
+    if code == "string index out of range" { return "the text is shorter than that. Its letters are counted from 0, the last one is [-1]. Ask first: if len(name) > 5 { ... }" }
+    if has(code, ": missing argument ") or has(code, " expects ") and has(code, " argument") {
+        let name = string.split(string.split(code, ":")[0], " ")[0]
+        for module in stdnames.STD_MODULES {
+            if has(text, module + "." + name + "(") and not has(text, "web.") {
+                let call = general_advice.call_of(module, name)
+                if call != "" { return "it is called like this: " + call }
+            }
+        }
+    }
+    let from = string.slice(text, max(col - 1, 0), len(text))
+    if string.starts_with(code, "can only concatenate str (not \"int\")") or string.starts_with(code, "can only concatenate str (not \"float\")") {
+        // age + 1, user["age"] + 1: the number was meant to be counted with
+        let sides = regex.groups("^([^\\W\\d]\\w*(?:\\[[^\\]]*\\]|\\.\\w+)*)\\s*\\+\\s*(\\d+(?:\\.\\d+)?)", from)
+        if len(sides) > 0 { return "`" + sides[0][0] + "` is a text, also when it looks like a number: input always gives a text, and so do quotes in a file. To count: int(" + sides[0][0] + ") + " + sides[0][1] + ". To join: " + sides[0][0] + " + str(" + sides[0][1] + ")" }
+    }
+    if code == "value is not callable" {
+        let field = regex.groups("^([^\\W\\d]\\w*)\\.(\\w+)\\s*\\(", from)
+        if len(field) > 0 { return "`" + field[0][1] + "` holds a value and is no function, so no brackets stand behind it: " + field[0][0] + "." + field[0][1] }
+    }
+    if has(code, "'NoneType' object is not subscriptable") {
+        // let city = user.get("city") found nothing
+        let name = word_at(text, col)
+        let scan = scan_file(lines)
+        let kept = if name == "" { "" } else { first_value(name, scan, lines) }
+        if regex.has("^\\w+\\.get\\(\"[^\"]*\"\\)$", kept) { return "`" + name + "` is null, \"nothing\": " + kept + " in line " + str(scan["declared"][name]) + " did not find such a key. Ask first: if " + name + " != null { ... }" }
+    }
+    let broken = regex.groups("^std\\.json\\.load:\\s(.+?):\\s([A-Z][^:]*(?::\\s[a-z][^:]*)?):\\sline\\s(\\d+)\\scolumn\\s(\\d+)", code)
+    if len(broken) > 0 {
+        if has(broken[0][1], "trailing comma") { return "the mistake is in the file " + broken[0][0] + ", line " + broken[0][2] + ", sign " + broken[0][3] + ": a comma too many. After the last thing, before } or ], stands none." }
+        if has(broken[0][1], "double quotes") { return "the mistake is in the file " + broken[0][0] + ", line " + broken[0][2] + ", sign " + broken[0][3] + ": the names stand in double quotes, \"name\": and not name: or 'name':" }
+        if has(broken[0][1], "',' delimiter") { return "the mistake is in the file " + broken[0][0] + ", line " + broken[0][2] + ", sign " + broken[0][3] + ": a comma is missing before this place." }
+        if has(broken[0][1], "':' delimiter") { return "the mistake is in the file " + broken[0][0] + ", line " + broken[0][2] + ", sign " + broken[0][3] + ": between the name and its value stands a colon: \"age\": 12" }
+        if has(broken[0][1], "Expecting value") { return "the mistake is in the file " + broken[0][0] + ", line " + broken[0][2] + ", sign " + broken[0][3] + ": a value is missing here, or it is none that JSON knows: a text in double quotes, a number, true, false, null, [ ] or { }." }
+        if has(broken[0][1], "Unterminated string") { return "the mistake is in the file " + broken[0][0] + ", line " + broken[0][2] + ", sign " + broken[0][3] + ": a text begins here and its second quote is missing." }
+        if has(broken[0][1], "Extra data") { return "the mistake is in the file " + broken[0][0] + ", line " + broken[0][2] + ", sign " + broken[0][3] + ": the data ended before this place. A file of JSON holds one thing: several go into a list [ ]." }
+    }
+    if string.starts_with(code, "can only concatenate str (not \"list\")") or string.starts_with(code, "can only concatenate str (not \"dict\")") {
+        var name = "xs"
+        for w in words_of(text) { if _kind_of(w[0], lines) == "list" or _kind_of(w[0], lines) == "map" { name = w[0] } }
+        if has(code, "dict") { return "`+` joins text with text only, and here comes a map. A text of it is str(" + name + ")" }
+        return "`+` joins text with text only, and here comes a list. A text of it is " + name + ".join(\", \"), or str(" + name + ")"
+    }
+    if string.starts_with(code, "can only concatenate list") { return "to a list only a list can be added with +. One more thing: xs.add(x), or xs + [x]" }
+    if string.starts_with(code, "'float' object cannot be interpreted as an integer") and has(text, "range(") { return "range counts in whole numbers. Count whole ones and divide inside: for i in range(10) { let x = i / 10 }" }
+    if string.starts_with(code, "'str' object cannot be interpreted as an integer") and has(text, "range(") {
+        var name = _first_inside(text, (text.find("range(") ?? 0) + 1)
+        for w in words_of(text) { if _kind_of(w[0], lines) == "text" { name = w[0] } }
+        return "what stands in range is a text, also when it looks like a number. Make a number of it: range(int(" + (if name == "" { "answer" } else { name }) + "))"
+    }
+    if string.starts_with(code, "'NoneType' object cannot be interpreted as an integer") and has(text, "range(") { return "what stands in range is null, which means \"nothing\": never set, not found, or a function without return." }
+    if string.ends_with(code, "() iterable argument is empty") {
+        let what = string.split(code, "(")[0]
+        let name = _first_inside(text, col)
+        let asked = "if len(" + (if name == "" { "xs" } else { name }) + ") > 0 { ... }"
+        if what == "min" { return "an empty list has no smallest value. Ask first: " + asked }
+        return "an empty list has no largest value. Ask first: " + asked
+    }
+    if has(code, "' not supported between instances of '") and has(code, "'str'") and has(text, "sort") { return "the list has numbers and texts together, and they have no common order. Make one kind of them first: xs.map(fn(x) => int(x)).sort()" }
+    if string.starts_with(code, "unhashable type: ") {
+        if has(code, "'list'") { return "a list cannot name a pair of a map or stand in a set, because it can change. Round brackets can: (1, 2)" }
+        return "a map cannot name a pair of a map or stand in a set, because it can change. Take a text or a number from it."
+    }
+    if has(code, " object of type ") or string.starts_with(code, "object of type ") {
+        if has(code, "'int'") or has(code, "'float'") {
+            let name = _first_inside(text, col)
+            return "a number has no length. How many digits it has: len(str(" + (if name == "" { "n" } else { name }) + "))"
+        }
+        if has(code, "'NoneType'") { return "what stands in len is null, which means \"nothing\": never set, not found, or a function without return. Ask first: if xs != null { ... }" }
+    }
+    if string.starts_with(code, "required parameter after default parameter") { return more_syntax(code, lines, line, col) }
+    if has(code, ": unknown argument ") {
+        let name = string.split(code, ":")[0]
+        let given = string.split(code, "unknown argument ")[1]
+        for one in lines {
+            let w = words_of(one)
+            if len(w) > 1 and (w[0][0] == "fn" or w[0][0] == "class" or w[0][0] == "struct") and w[1][0] == name and has(one, "(") {
+                var takes = []
+                for part in string.split(string.split(string.split(one, "(", 1)[1], ")", 1)[0], ",") { if len(words_of(part)) > 0 { takes = append(takes, words_of(part)[0][0]) } }
+                let near = nearest(given, takes)
+                if near != null { return "did you mean `" + near + "`?" }
+                if len(takes) == 0 { return "`" + name + "` takes nothing: " + name + "()" }
+                return "`" + name + "` has no `" + given + "`. It takes: " + string.join(", ", takes)
+            }
+        }
+    }
+    if has(code, " names, but the value has ") {
+        let here = string.split(code, " ")[0]
+        let there = string.split(string.split(code, " names, but the value has ")[1], " ")[0]
+        return "on the left stand " + here + " names, on the right " + there + " values. Every value needs a name; what is not wanted can be called _. Only the first two: let a, b = xs[0:2]"
+    }
+    if code == "index assignment requires list or map" {
+        let kind = _kind_of(word_at(text, col), lines)
+        if kind == "tuple" { return "values in round brackets stay as they are. For values that change write [ ]: var " + word_at(text, col) + " = [1, 2]" }
+        if kind == "number" { return "`" + word_at(text, col) + "` is a number and has no places. A list begins empty with [ ], a map with { }." }
+    }
+    if code == "value is not callable" and (_digit(text, col - 1) or text[col - 1] == "(") and (_digit(text, col - 1) or _digit(text, col - 2)) { return "between a number and a bracket the sign * is missing: 2 * (3 + 4)" }
+    if has(code, "No such file or directory") and has(text, "\\") { return "in a text the sign \\ has a meaning of its own: \\n is a new line, \\t a tab. Between folders write / instead, or two of them: \\\\" }
+    if string.starts_with(code, "std.json.parse: ") {
+        if has(code, "line 1 column 1") and (has(text, ".json\"") or has(text, ".txt\"")) { return "here a text is wanted that is JSON itself, and not the name of a file. The file: json.load(\"data.json\")" }
+        if has(code, "double quotes") and has(text, "'") { return "JSON knows double quotes only. Write the text in single ones outside: '{\"name\": \"Ann\"}'" }
+        return "this text is no JSON. Look at it with print. If it comes from somebody else, expect mistakes: try { ... } catch e { ... }"
+    }
+    if string.starts_with(code, "std.json.load: ") and has(code, "Expecting") { return "the file is no JSON: texts need double quotes, and after the last thing stands no comma." }
+    if string.starts_with(code, "std.files.") and string.ends_with(code, "expected text") {
+        let w = words_of(string.split(text, ",", 1)[len(string.split(text, ",", 1)) - 1])
+        let name = if len(w) > 0 { w[0][0] } else { "value" }
+        return "only a text can be written into a file. Make one: str(" + name + "). A list or a map: json.save(\"data.json\", " + name + ")"
+    }
+    if has(code, ": missing argument handler") and has(text, "web.") { return "the site itself comes first, then the address, then the function: web.get(app, \"/\", home)" }
+    return ""
+}
+
+fn more_name(name, lines, line, col, scan) {
+    let text = lines[line - 1]
+    // an action of the class around this line
+    for open in open_brackets(lines, line, 1) {
+        if open[0] == "{" and first_word(lines[open[1] - 1]) == "class" and string.starts_with(string.slice(text, col - 1 + len(name), len(text)), "(") {
+            var k = open[1]
+            while k < len(lines) and (string.trim(lines[k]) == "" or indent_of(lines[k]) > indent_of(lines[open[1] - 1])) {
+                let w = words_of(lines[k])
+                if len(w) > 1 and w[0][0] == "fn" and w[1][0] == name { return "`" + name + "` is an action of the object. Inside a class it is called with `self`: self." + name + "()" }
+                k = k + 1
+            }
+        }
+    }
+    for owner in scan["declared"] {
+        if owner != name and has(_enum_members(lines, owner), name) { return "`" + name + "` belongs to " + owner + ". Write " + owner + "." + name }
+    }
+    return ""
+}
+
+fn beginner_name(name, lines, line, col, scan) {
+    let text = lines[line - 1]
+    let known = more_name(name, lines, line, col, scan)
+    if known != "" { return known }
+    let english = in_english(name)
+    if english != name and (collections.contains(BUILTINS, english) or collections.contains(KEYWORDS, english) or collections.contains(scan["declared"], english)) {
+        return "this word has a Russian letter that looks like an English one. Type it again with the English keyboard: `" + english + "`."
+    }
+    for known in scan["declared"] { if known != name and in_english(known) == english { return "this word has letters of two keyboards, a Russian and an English one that look alike. Type it again: `" + known + "`." } }
+    if collections.contains(RUSSIAN_WORDS, string.lower(name)) { return "the words of the language are English. `" + name + "` is `" + RUSSIAN_WORDS[string.lower(name)] + "`." }
+    if first_word(text) == "case" {
+        if name == "_" { return "what fits no case goes behind the last one: else { ... }" }
+        if string.starts_with(rest_of_case(text), "[") or string.starts_with(rest_of_case(text), "(") { return "a case compares with ready values and gives no names to the parts of a list. Ask for the length and take the parts by their place: if len(xs) == 2 { let a, b = xs }" }
+        if has(text, " if ") { return "a case makes no new name. Ask for the kind of the value and use the name behind `match`: match n { case int if n > 2 { ... } }" }
+    }
+    if name == "open" { return "a file is read in one go: files.read_text(\"notes.txt\"), and written with files.write_text(\"notes.txt\", text)." }
+    if own_field(name, lines, line) { return "`" + name + "` belongs to the object. Inside a class it is written with `self`: self." + name }
+    if name == "pass" { return "YumiScript needs no word for \"do nothing\": leave the braces empty, { }." }
+    if (name == "Console" or name == "System") and has(text, "rite") or (name == "cout" and has(text, "<<")) or name == "printf" or name == "puts" { return "to show a value write print(value)." }
+    if field_of_class(name, lines, line) { return "`" + name + "` belongs to the object. Inside a class it is written with `self`: self." + name }
+    let next = string.trim(string.slice(text, col - 1 + len(name), len(text)), " ")
+    let before = string.trim(string.slice(text, 0, col - 1), " ")
+    if string.starts_with(next, ":") and (string.ends_with(before, "{") or string.ends_with(before, ",")) { return "the name of a pair in a map is a text, so it stands in quotes: {\"" + name + "\": ...}" }
+    let above = line_above(lines, line)
+    if above != "" and collections.contains(["%", "+", "-", "*", "/"], above[len(above) - 1]) {
+        if string.ends_with(above, "%") { return "the line above ends with %, which is the remainder of a division, so YumiScript reads on into this line. Twenty percent of a price is price * 20 / 100." }
+        return "the line above ends with `" + above[len(above) - 1] + "`, so YumiScript reads on into this line. Something is missing there."
+    }
+    if collections.contains(scan["declared"], name) and scan["declared"][name] < line and len(open_brackets(lines, scan["declared"][name] + 1, 1)) > 0 {
+        let where = scan["declared"][name]
+        if first_word(lines[where - 1]) == "for" { return "`" + name + "` belongs to the loop of line " + str(where) + " and is gone after its }. To keep a value, make a `var` above the loop and set it inside." }
+        return "`" + name + "` was made inside the braces { } around line " + str(where) + " and is gone after the }. Make it above them: `var " + name + " = ...`, and inside write `" + name + " = ...` without let."
+    }
+    return ""
+}
+
+fn line_above(lines, line) {
+    var k = line - 2
+    while k >= 0 {
+        let t = string.trim(string.split(lines[k], "//", 1)[0], " \t\r")
+        if t != "" { return t }
+        k = k - 1
+    }
+    return ""
+}
+
+// the ready module that has a function with this name, "" when there is none
+fn module_with(name) {
+    for module in ["math", "random", "files", "time", "json", "system", "datetime", "http", "path"] {
+        if collections.contains(std_member_names(module), name) { return module }
+    }
+    return ""
+}
+
+fn first_letter_big(word) { return len(word) > 1 and string.lower(word) != word and string.slice(word, 1, len(word)) == string.lower(string.slice(word, 1, len(word))) }
+
+// a line that the parser does not understand; "" when the older rules know more
+// the word that ends before this column
+fn here_before(text, col) {
+    let words = words_of(string.slice(text, 0, col - 1))
+    return if len(words) == 0 { "" } else { words[len(words) - 1][0] }
+}
+
+fn beginner_syntax(code, lines, line, col) {
+    let more = more_syntax(code, lines, line, col)
+    if more != "" { return more }
+    let text = lines[line - 1]
+    let t = string.trim(text, " \t\r")
+    let lead = first_word(text)
+    let words = words_of(t)
+    let here = word_at(text, col)
+    let rest = string.slice(text, col - 1, len(text))
+    var second = ""
+    if len(words) > 1 { second = words[1][0] }
+    if col > 1 and string.starts_with(code, "expected newline") and collections.contains(RUSSIAN_WORDS, string.lower(lead)) { return "the words of the language are English. `" + lead + "` is `" + RUSSIAN_WORDS[string.lower(lead)] + "`." }
+    if string.starts_with(code, "unexpected character '^'") { return "a power is written with two stars: 5 ** 2 is 25. (For the bits of numbers: math.bit_xor(a, b))" }
+    if (string.starts_with(code, "unexpected character '$'") or string.starts_with(code, "unexpected character '€'") or string.starts_with(code, "unexpected character '₽'")) and not has(string.slice(text, 0, col - 1), "\"") { return "a number is written alone, without a sign of money: 100. The sign belongs into the text that you show: print(\"100 $\")" }
+    if string.starts_with(code, "unexpected character '\"'") and col > 1 and is_word_char(text[col - 2]) and len(string.split(text, "\"")) == 2 {
+        let start = string.split(string.slice(text, 0, col - 1), "(")
+        return "a text has a quote on both sides, and the first one is missing: \"" + string.trim(start[len(start) - 1], " ") + "\""
+    }
+    if string.starts_with(code, "expected newline") and col > 2 and is_number(string.slice(text, col - 1, col)) and text[col - 2] == " " and is_number(string.slice(text, col - 3, col - 2)) { return "a number is written without spaces: 1000000" }
+    if string.starts_with(code, "expected newline") and string.starts_with(rest, "{") and lead != "" and string.starts_with(string.slice(t, len(lead), len(t)), "(") and not collections.contains(KEYWORDS, lead) { return "a function begins with the word `fn`: fn " + string.trim(string.slice(text, 0, col - 1), " \t") + " { ... }" }
+    if string.starts_with(code, "expected expression, got else") and lead == "else" { return "before `else` the } is missing that closes the part above: } else { ... }" }
+    if string.starts_with(code, "expected {") and here == "do" { return "the word `do` is not needed. What repeats stands between { and }: " + string.trim(string.slice(text, 0, col - 1), " \t") + " { ... }" }
+    if string.starts_with(code, "expected {, got not") { return "not equal is written !=" }
+    if string.starts_with(rest, ";") and (string.starts_with(code, "expected )") or string.starts_with(code, "expected ]")) { return "between the things in brackets stands a comma and not a semicolon: (a, b)" }
+    if string.starts_with(code, "expected )") and has(code, "got ID") and col > 2 and text[col - 2] == " " {
+        let before = words_of(string.slice(text, 0, col - 1))
+        if len(before) > 0 and collections.contains(scan_file(lines)["declared"], before[len(before) - 1][0] + "_" + here) { return "a name is one word, and the line in it is part of it: " + before[len(before) - 1][0] + "_" + here }
+    }
+    for pair in [["expected ], got )", "[", "]", ")"], ["expected ], got }", "[", "]", "}"], ["expected ), got ]", "(", ")", "]"], ["expected ), got }", "(", ")", "}"], ["expected }, got )", "{", "}", ")"], ["expected }, got ]", "{", "}", "]"]] {
+        let open = unclosed(lines, line, col)
+        if string.starts_with(code, pair[0]) and open != null and open[0] == pair[1] and open[1] == line { return "what " + pair[1] + " opens is closed by " + pair[2] + " and not by " + pair[3] + "." }
+    }
+    if collections.contains(TYPE_WORDS, lead) and second != "" { return "in YumiScript the kind of a value is not written before its name. Write `let " + second + " = ...`, or `var " + second + " = ...` when it will change." }
+    if collections.contains(CONSTANT_WORDS, lead) and second != "" { return "a value that stays is made with `let`: let " + second + " = ..., a value that changes with `var`." }
+    if lead == "enum" and string.starts_with(rest, "=") and here_before(text, col) != "" { return "a member of an enum is only a name. Its name as a text: " + second + "." + here_before(text, col) + ".name" }
+    if lead == "switch" { return "choosing from several values is called match: match " + second + " { case 1 { ... } case 2 { ... } else { ... } }" }
+    if lead == "del" { return "to take something out of a list or a map write " + second + ".remove(0): this takes the first one, " + second + ".remove(-1) the last. (In a map: the name of the pair.)" }
+    if lead == "global" or lead == "nonlocal" { return "this line is not needed: a function may change a `var` that stands above it. Delete the line." }
+    if lead == "from" and has(t, "import") {
+        let part = string.trim(string.split(string.split(t, "import", 1)[1], ",")[0], " ")
+        return "ready modules need no import. Delete this line and write the name of the module before the dot: " + second + "." + part + "(...)"
+    }
+    if lead == "import" {
+        if collections.contains(stdnames.STD_MODULES, second) { return "ready modules need no import. Delete this line and use " + second + " at once: " + second + ".name(...). (With an import it is `import std." + second + "`.)" }
+        return "a file is imported by its name in quotes, import \"" + second + ".yus\" as " + second + ", a module of YumiScript as import std.NAME."
+    }
+    if lead == "with" { return "YumiScript opens and closes files by itself: let text = files.read_text(\"note.txt\"), and files.write_text(\"note.txt\", text)." }
+    if lead == "raise" { return "an error of your own is made with throw: throw \"what is wrong\"" }
+    if has(code, "expected catch or finally") { return "after `try { ... }` comes `catch`, with a name for the error: } catch problem { ... }" }
+    if lead == "class" and string.starts_with(rest, ":") { return "a class has braces, and its values stand in brackets behind the name: class " + second + "(name) { ... }" }
+    let subject = if lead == "case" { _matched(lines, line) } else { "n" }
+    if string.starts_with(code, "expected fn, got ID") and string.starts_with(string.trim(string.slice(t, len(lead), len(t)), " "), "=") { return "a value that every object of the class has begins with let or var: var lives = 9. An action begins with fn: fn say() { print(self.name) }" }
+    if lead == "enum" and string.starts_with(code, "expected ID, got STRING") { return "the names in an enum have no quotes: enum Color { Red, Blue }" }
+    if (lead == "case" or lead == "else") and string.starts_with(rest, "=>") { return "what a case does stands between { and }: case 1, 2 { ... }" }
+    if lead == "case" and string.starts_with(code, "expected expression, got") and has("<>=", string.slice(rest, 0, 1)) { return "a comparison in a case stands behind `if`: case int if " + subject + " > 10 { ... }" }
+    if lead == "case" and string.starts_with(rest, "..") or lead == "case" and string.starts_with(rest, ".") and has(t, "..") { return "from one number to another is a question behind `if`: case int if 1 <= " + subject + " <= 5 { ... }" }
+    if string.starts_with(code, "expected }, got ID") and has(["default", "otherwise", "_"], here) and has(string.join("\n", lines), "match ") { return "what fits no case goes behind the last one: else { ... }" }
+    if (lead == "if" or lead == "while") and string.starts_with(code, "expected {, got ?") { return "behind a question of `if` stands no question mark. Is there something at all? " + lead + " " + second + " != null { ... }" }
+    if string.starts_with(rest, "/*") { return "a comment begins with // on every line; there is no /* */" }
+    if string.starts_with(code, "unexpected character") and string.starts_with(rest, "'") and len(string.split(text, "'")) > 3 { return "the ' inside of the text closes it. Put the whole text into double quotes: \"It's fine\"" }
+    if string.starts_with(code, "expected newline") and string.starts_with(rest, "}") and unclosed(lines, line, col) == null { return "there is one } too many: each } closes one {. Delete this one, or look above for a { that is missing." }
+    if string.starts_with(code, "expected }") {
+        for i, one in lines { if has(["end", "done", "fi", "endif", "end;"], string.trim(one, " \t\r")) { return "there is no word `" + string.trim(one, " \t\r;") + "` in YumiScript: a } closes what { has opened. Write } in line " + str(i + 1) + "." } }
+    }
+    if string.starts_with(code, "expected fn, got") { return "inside a class stand only actions, written with `fn` and without self: fn say() { print(self.name) }. The values of an object stand behind the name of the class: class Dog(name) { ... }" }
+    if (lead == "public" or lead == "private" or lead == "static" or lead == "export" or lead == "async" or lead == "void") and second != "" { return "the word `" + lead + "` is not needed. A function begins with fn, a class with class: leave `" + lead + "` out." }
+    if lead == "print" and not string.starts_with(after_word(t, "print"), "(") { return "what print shows stands in brackets: print(" + string.trim(after_word(t, "print"), "; ") + ")" }
+    if string.starts_with(code, "expected expression, got") and (rest != "" and has("<>=!", rest[0])) and (string.ends_with(string.trim(string.slice(text, 0, col - 1), " "), " and") or string.ends_with(string.trim(string.slice(text, 0, col - 1), " "), " or")) {
+        return "on both sides of `and` and `or` stands a whole comparison, with the name again: x > 3 and x < 10"
+    }
+    if string.starts_with(code, "expected ID, got NUMBER") and col > 1 and text[col - 2] == "." { return "an item of a list is read with its place in brackets: xs[0] is the first one." }
+    if (lead == "let" or lead == "var") and string.starts_with(code, "expected =, got ==") { return "one = gives a value, two == compare: " + lead + " " + second + " = ..." }
+    if col > 1 and string.slice(text, col - 2, col - 1) == "\"" and has(code, "got ID") and lead != "let" or (has(code, "got ID") and col > 1 and string.slice(text, col - 2, col - 1) == "\"" and len(string.split(text, "\"")) > 4) {
+        return "the text ended at the quote before this place. For quotes inside a text use single ones outside: 'She said \"hi\"'."
+    }
+    for number in range(line) { if has(lines[number], "else if {") { return "in line " + str(number + 1) + " the condition is missing: `else { ... }` for all other cases, or `else if x > 5 { ... }`." } }
+    if lead == "fn" and string.starts_with(code, "expected {, got =>") { return "a function with a name has braces and return: " + string.trim(string.slice(text, 0, col - 1), " \t") + " { return " + string.trim(string.slice(rest, 2, len(rest)), " ") + " }. The arrow belongs to a short function without a name: fn(x) => x * 2" }
+    if string.starts_with(code, "expected {, got NL") and string.ends_with(string.trim(text, " \t\r"), "else") { return "the { stands in the same line as `else`: } else { ... }" }
+    if lead == "fn" and string.starts_with(code, "expected (, got") { return "brackets stand behind the name of a function, also when it takes nothing: fn " + second + "() { ... }" }
+    if lead == "foreach" { return "YumiScript has only `for`: for " + second + " in xs { ... }" }
+    if lead == "for" and here == "of" { return "the word between the name and the list is `in`: for " + second + " in xs { ... }" }
+    if here == "is" and (lead == "if" or lead == "while") { return "whether two values are equal is asked with ==: if x == 10 { ... }" }
+    if lead == "for" and string.starts_with(code, "expected in, got") and string.starts_with(rest, "=") { return "to count write: for " + second + " in range(0, 3) { ... }. It gives 0, 1, 2: the right number is not included." }
+    if lead == "do" or lead == "repeat" or lead == "loop" { return "to repeat write while true { ... }, and leave it with break: if done { break }" }
+    if has(t, "lambda ") { return "a short function is written fn(x) => x * 2: the names in brackets, then the arrow." }
+    if lead == "for" and string.starts_with(after_word(t, "for"), "(") { return "`for` in YumiScript walks through things: for i in range(3) { ... } gives 0, 1, 2; for name in names { ... } gives every name." }
+    if has(t, "[") and has(t, " for ") and has(t, " in ") and lead != "for" and here == "for" { return "a new list is made from an old one with map: xs.map(fn(n) => n * n). To leave some out: xs.keep(fn(n) => n > 1)." }
+    if has(t, " new ") and (here != "" and has(string.slice(text, 0, col - 1), "new")) { return "the word `new` is not needed. An object is made with the name of its class: " + here + "(...)" }
+    if here == "if" and has(rest, "else") { return "the condition comes first, then the two values in braces: if age < 18 { \"half\" } else { \"full\" }" }
+    if string.starts_with(rest, "[") and string.ends_with(string.slice(text, 0, col - 1), "?.") { return "the bracket stands right behind the ?, without a dot: ages?[\"Ann\"]" }
+    if string.starts_with(rest, "?:") { return "another value for null is written with two question marks: value ?? 2" }
+    if has(t, "??=") and lead != "" { return "write the name twice: " + lead + " = " + lead + " ?? 5" }
+    if string.starts_with(rest, "? .") or string.starts_with(rest, "? ?") or string.starts_with(rest, "? [") { return "the two signs stand together: user?.name, ages?[\"Ann\"], value ?? 0" }
+    if string.starts_with(rest, "?") { return "there is no ? : in YumiScript. Write if age < 18 { \"half\" } else { \"full\" }: an `if` can give a value." }
+    if lead == "case" and (string.starts_with(rest, "|") or here == "or") { return "several values in one case are written with a comma: case 1, 2 { ... }" }
+    if lead == "case" and string.starts_with(code, "expected {") and (here == "when" or here == "and") { return "a condition in a case begins with `if`: case int if n > 2 { ... }" }
+    if string.starts_with(code, "expected expression, got") and has(t, "{") and (string.starts_with(rest, "**") or string.starts_with(rest, "...")) { return "two maps are joined with +: a + b. For a name that both have, the right one wins." }
+    if string.starts_with(rest, "|") and col > 1 {
+        let left = words_of(string.slice(text, 0, col - 1))
+        if len(left) > 0 { if string.starts_with(first_value(left[len(left) - 1][0], scan_file(lines), lines), "{") { return "two maps are joined with +: a + b. For a name that both have, the right one wins." } }
+    }
+    if string.starts_with(rest, "|") { return "`or` is written as the word: a or b" }
+    if has(t, "===") { return "two signs are enough: == is equal, != is not equal." }
+    if has(t, "<>") { return "not equal is written !=" }
+    if has(t, "=>") and (lead == "if" or lead == "while") { return "\"greater or equal\" is written >= , \"less or equal\" <= : first the arrow, then the =." }
+    if string.starts_with(rest, ":") and string.starts_with(code, "expected {") {
+        return "YumiScript has no colon here. The lines that belong together stand between { and }: " + string.trim(string.slice(text, 0, col - 1), " \t") + " { ... }"
+    }
+    if string.starts_with(code, "expected {") and here == "then" { return "YumiScript has no `then` and no `end`. What shall happen stands between { and }: if age > 5 { ... }" }
+    if string.starts_with(code, "expected {") and has(string.slice(text, 0, col - 1), "else") and not has(string.slice(text, 0, col - 1), "else if") { return "`else` alone means \"in all other cases\". With another condition write `else if`: } else if " + string.trim(rest, " ") }
+    if string.starts_with(code, "expected {") and (lead == "if" or lead == "while" or lead == "for" or has(t, "else if ")) and not has(t, "{") { return "what shall happen stands between { and }, also when it is one line: if age > 5 { print(\"yes\") }" }
+    if first_letter_big(lead) and collections.contains(KEYWORDS, string.lower(lead)) { return "YumiScript distinguishes big and small letters. Write `" + string.lower(lead) + "` with a small one." }
+    if lead == "let" or lead == "var" {
+        if string.starts_with(code, "expected =, got ID") { return "a name is one word. Join the words with a line: " + second + "_" + here }
+        if string.starts_with(code, "expected =, got -") and len(words) > 2 { return "a minus means \"take away\", so it cannot stand in a name. Use the low line: " + second + "_" + words[2][0] }
+        if string.starts_with(code, "expected ID, got NUMBER") { return "a name begins with a letter, digits may follow: name2, second." }
+        if string.starts_with(code, "expected ID, got ") and collections.contains(KEYWORDS, here) { return "`" + here + "` is a word of the language itself and cannot be a name. Take another one, for example my_" + here + "." }
+        if string.starts_with(rest, ",") and string.starts_with(code, "expected newline") { return "a number is written with a point, not with a comma: 3.50. (Two names for two values: let a, b = 1, 2)" }
+    }
+    if string.starts_with(code, "expected expression, got }") { return "there is one } too many: each } closes one {. Delete this one, or look above for a { that is missing." }
+    if string.starts_with(code, "expected :, got") { return "between a name and its value in a map stands a colon: {\"Ann\": 112}" }
+    if string.starts_with(code, "expected }") and not has(code, ", got") {
+        let open = unclosed(lines, line, col)
+        if open != null {
+            // the first line below that stands as far left as the line with the { is where the } was forgotten, if the program is indented
+            let head = lines[open[1] - 1]
+            var k = open[1]
+            while k < len(lines) {
+                if string.trim(lines[k], " \t\r") != "" and indent_of(lines[k]) <= indent_of(head) { return "the { of line " + str(open[1]) + " is never closed. A } is missing, probably before line " + str(k + 1) + "." }
+                k = k + 1
+            }
+            return "the { of line " + str(open[1]) + " is never closed: add a } where its part ends."
+        }
+    }
+    if string.starts_with(code, "expected }, got") and not has(string.slice(text, 0, col - 1), "${") {
+        let open = unclosed(lines, line, col)
+        if open != null and open[1] < line and not has("\"'0123456789", string.slice(string.trim(text, " \t"), 0, 1)) and not string.starts_with(rest, ":") {
+            return "the { of line " + str(open[1]) + " is never closed. Add } after its last pair, probably at the end of line " + str(line - 1) + "."
+        }
+    }
+    if string.starts_with(code, "expected )") or string.starts_with(code, "expected ]") {
+        let open = unclosed(lines, line, col)
+        if open != null and not has(text, "//") {
+            var close = ")"
+            if open[0] == "[" { close = "]" }
+            if open[1] < line { return "the " + open[0] + " of line " + str(open[1]) + " is never closed. Add " + close + " at the end of what belongs into it, probably at the end of line " + str(line - 1) + "." }
+            if has(code, "got STRING") or has(code, "got FSTRING") or has(code, "got NUMBER") or has(code, "got ID") { return "a comma is missing here: several things in brackets are separated by commas, " + open[0] + "a, b" + close + "." }
+        }
+    }
+    return ""
+}
+
+// ---- errors while the program runs
+fn beginner_value(code, lines, line, col) {
+    let more = more_value(code, lines, line, col)
+    if more != "" { return more }
+    let text = lines[line - 1]
+    if string.starts_with(code, "self is implicit") and has(text, "__init__") {
+        var k = line - 1
+        while k > 0 and first_word(lines[k - 1]) != "class" { k = k - 1 }
+        let head = if k > 0 { words_of(lines[k - 1]) } else { [] }
+        let takes = string.trim(string.split(string.split(text, "self", 1)[1], ")", 1)[0], ", ")
+        if len(head) > 1 { return "no __init__ is needed: the fields stand behind the name of the class, class " + head[1][0] + "(" + takes + ") { ... }, and self.name is there by itself." }
+    }
+    if string.starts_with(code, "self is implicit") { return "self is there by itself inside of a class. Leave it out of the brackets: fn hello() { print(self.name) }" }
+    if string.starts_with(code, "assignment requires") and has(text, "?[") { return "?[ ] only reads. To store write it without the ?: ages[\"Ann\"] = 5" }
+    if string.starts_with(code, "assignment requires") and has(text, "?.") { return "nothing can be stored behind ?. Ask first: if user != null { user.name = \"Bob\" }" }
+    if string.starts_with(code, "'EnumType' object is not subscriptable") {
+        let members = _enum_members(lines, word_at(text, col))
+        let example = if len(members) > 0 { members[0] } else { "Red" }
+        return "a member of an enum is written with its name: " + word_at(text, col) + "." + example + ". All of them one after the other: for x in " + word_at(text, col) + " { ... }"
+    }
+    if string.starts_with(code, "unknown enum member: ") {
+        let given = string.slice(code, 21, len(code))
+        let before = words_of(string.slice(text, 0, col - 1))
+        if len(before) > 0 {
+            let members = _enum_members(lines, before[len(before) - 1][0])
+            let near = nearest(given, members)
+            if near != null { return "did you mean `" + near + "`?" }
+            if len(members) > 0 { return "this enum has: " + string.join(", ", first_n(members, 14)) + "." }
+        }
+    }
+    if string.starts_with(code, "unknown type: ") {
+        let given = string.slice(code, 14, len(code))
+        if given == "not" { return "`not` stands in front of the whole question: if not (x is int) { ... }" }
+        if collections.contains(TYPES_ELSEWHERE, given) { return "in YumiScript this kind of value is called `" + TYPES_ELSEWHERE[given] + "`." }
+        if collections.contains(scan_file(lines)["declared"], given) and first_word(lines[scan_file(lines)["declared"][given] - 1]) != "class" { return "`is` asks for the kind of a value: x is int. Whether two values are the same is asked with ==" }
+        let near = nearest(given, ["int", "float", "str", "bool", "list", "map", "set", "tuple"] + scan_file(lines)["declared"].keys())
+        if near != null { return "did you mean `" + near + "`?" }
+    }
+    if has(code, "incompatible value of type ") and has(code, " expects ") {
+        let got = string.split(code, "incompatible value of type ")[1]
+        let name = string.split(code, " expects ")[0]
+        let wants = string.split(string.split(code, " expects ")[1], ",")[0]
+        if got == "str" and (wants == "int" or wants == "float") { return "`" + name + "` has to be a number, and here comes a text (it stands in quotes). Write the number without quotes, or make one of the text: " + wants + "(...)" }
+        if got == "int" and wants == "str" or got == "float" and wants == "str" { return "`" + name + "` has to be a text, and here comes a number. Make a text of it: str(...)" }
+        if got == "NoneType" { return "`" + name + "` got null, which means \"nothing\": never set, not found, or a function without return. If that may happen, write a ? behind the type: " + wants + "?" }
+    }
+    if string.starts_with(code, "unsupported operand type(s) for +: 'dict'") or string.starts_with(code, "unsupported operand type(s) for +: ") and has(code, "and 'dict'") { return "to a map only a map can be added: + {\"bread\": 2}. One pair alone: shop[\"bread\"] = 2" }
+    if string.starts_with(code, "split needs a text, not int") { return "first comes the text that stands between the parts, then how often to split: split(\" \", 1)" }
+    if string.starts_with(code, "field cannot be assigned: ") {
+        let name = string.slice(code, 26, len(code))
+        for one in lines {
+            let w = words_of(one)
+            if first_word(one) == "let" and len(w) > 1 and w[1][0] == name and indent_of(one) > 0 { return "`" + name + "` is made with let in the class, so it stays as it is. If it shall change, write `var " + name + "` there." }
+            if first_word(one) == "struct" and has(one, name) { return "a struct stays as it was made. If its values shall change, begin it with class instead of struct, or make a new one." }
+        }
+    }
+    if string.starts_with(code, "private member: ") { return "a name that begins with _ belongs to the class alone. Read it with an action of the class, or take the _ away." }
+    if string.ends_with(code, ": too many constructor arguments") {
+        let name = string.split(code, ":")[0]
+        for one in lines { if first_word(one) == "class" and len(words_of(one)) > 1 and words_of(one)[1][0] == name { if not has(one, "(") or has(one, "()") { return "the values that an object is made of stand in brackets behind the name of its class: class " + name + "(name) { ... }. No action is needed for that." } } }
+    }
+    if string.starts_with(code, "remove needs the position of an item") {
+        let before = words_of(string.slice(text, 0, col - 1))
+        let list = if len(before) > 0 { before[len(before) - 1][0] } else { word_at(text, col) }
+        return "remove takes the place of an item and not the item itself. Look for the place first: " + list + ".remove(" + list + ".find(\"tea\"))"
+    }
+    if string.ends_with(code, " is immutable; declare with var to reassign") or string.ends_with(code, " is immutable") {
+        let name = string.split(code, " ")[0]
+        let scan = scan_file(lines)
+        if collections.contains(scan["declared"], name) and scan["declared"][name] < line and not has(text, ".add(") and not has(text, ".insert(") and not has(text, ".remove(") {
+            let word = first_word(lines[scan["declared"][name] - 1])
+            if word == "let" { return "`let` in line " + str(scan["declared"][name]) + " means that " + name + " stays as it is. If it shall change, write `var " + name + "` there." }
+            if word == "fn" { return name + " is what the function was given, and that stays. Make a `var` of your own inside: var result = " + name }
+        }
+        return ""
+    }
+    if string.ends_with(code, " already declared in this scope") {
+        let name = string.split(code, " ")[0]
+        let scan = scan_file(lines)
+        if collections.contains(scan["declared"], name) and scan["declared"][name] < line {
+            let first = scan["declared"][name]
+            return "`" + name + "` is there already, since line " + str(first) + ". For a new value leave out the `let`: " + name + " = ... (and line " + str(first) + " must say `var`). For a second thing pick another name."
+        }
+    }
+    if has(code, ": missing argument ") or has(code, " expects at most ") {
+        let name = string.split(string.split(code, ":")[0], " ")[0]
+        for k in range(len(lines)) {
+            let w = words_of(lines[k])
+            if len(w) > 1 and (w[0][0] == "fn" or w[0][0] == "class") and w[1][0] == name and has(lines[k], "(") {
+                let asks = string.trim(string.split(string.split(lines[k], "(", 1)[1], ")", 1)[0], " ")
+                if has(code, "missing") { return "the values must match the `" + w[0][0] + "` line: " + name + "(" + asks + ") in line " + str(k + 1) + ". Here " + string.split(code, "missing argument ")[1] + " has none." }
+                if asks == "" { return "`" + name + "` takes nothing: write " + name + "(), see line " + str(k + 1) + "." }
+                return "here are more values than `" + name + "` takes. It is made for " + name + "(" + asks + "), see line " + str(k + 1) + "."
+            }
+        }
+        if has(code, "missing argument ") { return "`" + name + "` needs a value in its brackets: " + name + "(" + string.split(code, "missing argument ")[1] + ")" }
+        return ""
+    }
+    if string.starts_with(code, "input expected at most 1") { return "input takes only the question. To get a number put int around it: int(input(\"How old are you? \"))" }
+    if string.starts_with(code, "list indices must be integers") { return "the place in a list is a number, and here stands something else. Make a number of a text with int: xs[int(answer)]" }
+    if string.starts_with(code, "can't multiply sequence by non-int") { return "a text or a list is repeated by a whole number: \"-\" * 10. Two texts cannot be multiplied: make numbers of them first with int(text)." }
+    if string.starts_with(code, "unknown member: ") {
+        let given = string.slice(code, 16, len(code))
+        if given in ["href", "src", "id", "class", "alt", "value", "get_text", "innerText", "textContent", "attrs", "string"] and has(string.join("\n", lines), "html.parse(") {
+            return if given in ["get_text", "innerText", "textContent", "string"] { "the words of a part of a page: part.text()" } else { "what stands inside of a tag is asked by its name: part.attributes[\"" + given + "\"]" }
+        }
+        var names = []
+        for l in lines {
+            let w = words_of(l)
+            if len(w) > 1 and w[0][0] == "fn" and indent_of(l) > 0 { names = append(names, w[1][0]) }
+            if len(w) > 1 and w[0][0] == "class" { for field in w { if field[0] != "class" and field[0] != w[1][0] { names = append(names, field[0]) } } }
+        }
+        let near = nearest(given, names)
+        if near != null { return "did you mean `" + near + "`?" }
+        if len(names) > 0 { return "this object has nothing called `" + given + "`. In this file objects have: " + string.join(", ", first_n(names, 12)) + "." }
+    }
+    if string.starts_with(code, "sort: unknown argument ") or string.starts_with(code, "sort expects") { return "what to sort by is named key, and the largest first is reverse: people.sort(key = fn(p) => p[\"age\"], reverse = true)" }
+    if string.starts_with(code, "expected a web app or route group") { return "the site itself comes first, then the address, then the function: web.get(app, \"/\", home)" }
+    if string.starts_with(code, "std.html.parse: expected text") and has(text, "api.") { return "api.get gives a map, and the text of the page lies in it: html.parse(answer[\"body\"])" }
+    if string.starts_with(code, "expected a web app") { return "the site itself comes first in the brackets: let app = web.app(), then web.run(app, 8000)" }
+    if code == "return outside a function" { return "`return` hands back the answer of a function, so it stands inside fn ... { }. To show a value write print(value); to end the program write system.exit(0)." }
+    if code == "loop control outside a loop" { return "`break` and `continue` work only inside the { } of a `for` or a `while`." }
+    if has(code, "call frame limit exceeded") or has(code, "recursion depth exceeded") { return "a function calls itself again and again, and nothing stops it. Begin it with the case that has an answer at once: if n == 0 { return 0 }" }
+    if has(code, "stopped with Ctrl+C") and (has(text, "sleep(") or has(text, "input(") or has(text, "read_line(")) { return "" }
+    if has(code, "stopped with Ctrl+C") { return "if it was to end by itself, it repeats without an end here. Look at the `while`: something inside must change its condition, like n -= 1, or leave it with break. (A long calculation that does end: yumiscript build FILE, then start the program.)" }
+    if has(code, "instruction limit exceeded") { return "the program made more steps than --max-steps allows. Give it more, or leave the option out." }
+    if code == "division by zero" { return "nothing can be divided by 0, and the right side is 0 here. Ask first: if n != 0 { ... }" }
+    if has(code, "'Function'") { return "one side is a function and not its answer: the brackets are missing. input() asks, input alone is only the name." }
+    if string.starts_with(code, "unsupported operand type(s) for") and has(code, "'str' and 'str'") {
+        if has(code, "for %") { return "a value stands in a text with a dollar sign: f\"Hello, $name\", f\"${price * 2}\"" }
+        if has(code, "for -") and (regex.has("\"\\d{4}-\\d\\d-\\d\\d", text) or has(text, "datetime.") or has(text, "date") or has(text, "day")) { return "days are texts, and the days between two of them are counted by datetime.days(from, to)" }
+        return "on both sides stands a text, also when it looks like a number. Make numbers of them first: int(a) - int(b), with a point float(a)" }
+    if string.starts_with(code, "unsupported operand type(s) for +: 'int' and 'str'") and has(text, "sum(") { return "sum adds numbers, and here are texts. Texts of a list are joined with xs.join(\", \"), numbers are made of them with xs.map(int)" }
+    if string.starts_with(code, "unsupported operand type(s)") and has(code, "'str'") {
+        for w in words_of(text) { if string.ends_with(first_value(w[0], scan_file(lines), lines), "%\"") { return "`" + w[0] + "` is a text because of its quotes. Keep the percent as a number, let " + w[0] + " = 10, and count: price * " + w[0] + " / 100" } }
+    }
+    if string.starts_with(code, "unsupported operand type(s)") and has(code, "'str'") and not has(code, "NoneType") { return "one side is a number and the other a text. int(text) makes a number of a text (float(text) with a point), str(number) a text of a number." }
+    if has(code, "' not supported between instances of '") {
+        if has(code, "'str'") { return "a text and a number cannot be compared. Make a number of the text first: int(answer) > 5. What input() gives is always a text." }
+        return "these two kinds of values have no order, so < and > do not work with them."
+    }
+    if string.starts_with(code, "invalid literal for int()") {
+        let given = string.split(code, "'")
+        if len(given) > 1 and has(given[1], ".") { return "int reads whole numbers only. A number with a point is read by float: float(\"3.5\")." }
+        return "the text is not a number. int reads it only when the text consists of digits, like \"12\". If a person typed it, expect mistakes: try { ... } catch problem { print(\"write a number\") }"
+    }
+    if string.starts_with(code, "could not convert string to float") { return "float makes a number of a text only when it looks like 12 or 3.5 (with a point, not a comma). If a person typed it, expect mistakes: try { ... } catch problem { ... }" }
+    if code == "list assignment index out of range" { return "the list has no such place yet, so nothing can be put there. To make it longer write " + word_at(text, col) + ".add(value)." }
+    if has(code, "object cannot be interpreted as an integer") and not code.starts("std.") { return "range wants a number: range(3), or range(len(xs)). To walk through the things of a list no range is needed: for x in xs { ... }" }
+    if code == "index assignment requires list or map" { return "a letter inside a text cannot be changed. Make a new text: name = \"A\" + name[1:]. (In a list, xs[0] = value works.)" }
+    if has(code, "file exceeds ") { return "a file this big is read line by line: for line in files.lines(name) { ... }. When the whole text is needed: files.read_text(name, limit = 1000000000)" }
+    if has(code, "No such file or directory") { return "there is no such file. Its place is counted from the folder where you started the program. Check the name, or ask first: if files.exists(name) { ... }" }
+    if code == "value is not callable" {
+        let name = word_at(text, col)
+        let scan = scan_file(lines)
+        if name != "" and regex.has("^(?:\\[|\\{)", first_value(name, scan, lines)) { return "one thing of a list or a map stands in square brackets: " + name + "[0], ages[\"Ann\"]. Round ones call a function" }
+        if name != "" and collections.contains(scan["declared"], name) and first_word(lines[scan["declared"][name] - 1]) != "fn" { return "only a function can be called with brackets (). `" + name + "` is a value: it was made in line " + str(scan["declared"][name]) + ". Did you mean another name?" }
+    }
+    if has(code, " has no '") {
+        let before = words_of(string.slice(text, 0, col - 1))
+        if len(before) > 0 and not has(text, "for ") {
+            let name = before[len(before) - 1][0]
+            let asked = word_at(text, col + 1)
+            if string.starts_with(code, "a set ") and (asked == "add" or asked == "update" or asked == "union") { return "a set is made anew, not changed: s = collections.set_union(s, @{value})" }
+            if string.starts_with(code, "a set ") and (asked == "remove" or asked == "discard" or asked == "difference") { return "a set is made anew, not changed: s = s - @{value}" }
+            if string.starts_with(code, "a set ") and (asked == "has" or asked == "contains") { return "whether a value is in the set: value in " + name }
+            if collections.contains(AROUND, asked) { return "here the function stands around the value: " + string.replace(AROUND[asked], "NAME", name) }
+            if string.starts_with(code, "null ") and has(text, "??") { return "the question mark stands in front of the dot too: " + name + "?." + asked + " ?? ..." }
+            if string.starts_with(code, "null ") { return "ask first whether there is a value: if " + name + " != null { ... }" }
+            return "only objects, modules, texts, lists and maps have something behind a dot. `" + name + "` has nothing there. Look at it with print(" + name + "): null means \"nothing\" (never set, not found, or a function without return)."
+        }
+    }
+    if has(code, " expects ") and has(code, " argument") and has(code, ", got ") {
+        let name = string.split(code, " expects ")[0]
+        if name == "join" { return "join wants to know what stands between the items: join(\", \")" }
+        let known = regex.groups("^std\\.(\\w+)\\.(\\w+)$", name)
+        if len(known) > 0 {
+            let call = general_advice.call_of(known[0][0], known[0][1])
+            if call != "" { return "it is called like this: " + call }
+        }
+        let wants = string.split(string.split(code, " expects ", 1)[1], " argument")[0]
+        return "`" + name + "` takes " + wants + " in its brackets, here are " + string.split(code, ", got ")[1] + "."
+    }
+    if has(code, "NoneType") {
+        // a call of a function of this file that gives nothing back
+        for w in words_of(text) {
+            let body = function_body(w[0], lines)
+            if body != null and not has(body, "return") { return "`" + w[0] + "` gives nothing back (null), so nothing can be counted with it. Hand the answer back with return: fn " + w[0] + "(...) { return ... }" }
+        }
+        if has(code, "'NoneType' object is not subscriptable") { return "what stands before [ ] is null, which means \"nothing\". If that may happen, write a ? before the bracket: data?[\"user\"]?[\"name\"] ?? \"guest\"" }
+        return "one side is null, which means \"nothing\": never set, not found in a map, or a function without return. Look at both sides with print."
+    }
+    return ""
+}
+
+// the text between the braces of `fn name(...) { ... }` of this file, or null
+fn function_body(name, lines) {
+    var k = 0
+    while k < len(lines) {
+        let w = words_of(lines[k])
+        if len(w) > 1 and w[0][0] == "fn" and w[1][0] == name {
+            var out = lines[k]
+            // all of it in one line: fn more() { n += 1 }
+            if len(string.split(out, "{")) > 1 and len(string.split(out, "{")) == len(string.split(out, "}")) { return out }
+            let edge = indent_of(lines[k])
+            var j = k + 1
+            while j < len(lines) and not (string.trim(lines[j], " \t\r") == "}" and indent_of(lines[j]) <= edge) {
+                out = out + "\n" + lines[j]
+                j = j + 1
+            }
+            return out
+        }
+        k = k + 1
+    }
+    return null
+}
+
+// ---- lines that do something else than they seem to: they are no errors, the program runs.  Notes for them
+let _NEW_VALUE = ["sort", "reverse", "map", "keep", "trim", "upper", "lower", "replace", "split", "lines", "join", "first", "last", "find", "has", "starts", "ends", "get", "keys", "values", "items"]
+// a whole number that is written out, else null
+fn _whole(node) {
+    if node["node"] == "literal" and values.is_int(node["args"][0]) { return node["args"][0] }
+    if node["node"] == "unary" and node["args"][0] == "-" and _whole(node["args"][1]) != null { return 0 - _whole(node["args"][1]) }
+    return null
+}
+
+// the functions at the outside of a program: {name: [the names it takes, those that have to be given]}
+fn _takes(node) {
+    let given = if len(node["args"]) > 4 or node["node"] == "lambda" { node["args"][len(node["args"]) - 1] } else { {} }
+    let names = if node["node"] == "lambda" { node["args"][0].keys() } else { node["args"][1].keys() }
+    return [names, names.keep(fn(name) => not (_is_map(given) and name in given))]
+}
+fn _functions(tree, before = "") {
+    var out = {}
+    for node in tree { if (node["node"] == "fn" or node["node"] == "fn_defaults") and _is_map(node["args"][1]) { out[before + node["args"][0]] = _takes(node) } }
+    return out
+}
+
+// web.get(app, "/user/:id", fn(name) => ...): nobody asks for :id, and what is asked for never comes, so every visitor gets a 422.  known: the functions that stand there with their name
+fn _routes(tree, known, written = true) {
+    var notes = []
+    let work = collections.list_builder()
+    work.push(tree)
+    while work.len() > 0 {
+        let x = work.pop()
+        if _is_list(x) { for item in x { work.push(item) } } else if syntax.is_node(x) {
+            let a = x["args"]
+            work.push(a)
+            if x["node"] != "call" or not syntax.is_node(a[0]) or a[0]["node"] != "member" or not syntax.is_node(a[0]["args"][0]) or a[0]["args"][0]["node"] != "name" or a[0]["args"][0]["args"][0] != "web" { continue }
+            let verb = a[0]["args"][1]
+            if not has(["get", "post", "put", "patch", "delete"], verb) or not _is_list(a[1]) or len(a[1]) < 3 or not syntax.is_node(a[1][1]) or a[1][1]["node"] != "literal" or not _is_text(a[1][1]["args"][0]) or not syntax.is_node(a[1][2]) { continue }
+            let to = a[1][2]
+            var takes = null
+            if to["node"] == "lambda" and written { takes = _takes(to) }
+            if to["node"] == "name" { takes = known.get(to["args"][0]) }
+            if to["node"] == "member" and to["args"][0]["node"] == "name" { takes = known.get(to["args"][0]["args"][0] + "." + to["args"][1]) }
+            if takes == null or "req" in takes[0] { continue }
+            let parts = string.split(a[1][1]["args"][0], "/").keep(fn(part) => string.starts_with(part, ":")).map(fn(part) => part[1:])
+            let left = parts.keep(fn(name) => not (name in takes[0]))
+            let asked = takes[1].keep(fn(name) => not (name in parts))
+            if len(left) == 0 or len(asked) == 0 { continue }
+            // a form brings values of its own, an address has only its parts
+            let right = if verb == "get" or verb == "delete" { parts + takes[0].keep(fn(name) => not (name in parts) and not (name in takes[1])) } else { parts + takes[0].keep(fn(name) => not (name in parts)) }
+            notes.add([x["line"], x["col"], "in the address stands :" + left[0] + ", but the function does not ask for it, it asks for " + asked[0] + ". A visitor would get the error 422. The names have to be the same: fn(" + string.join(", ", right) + ")"])
+        } else if _is_map(x) { for key in x { work.push(x[key]) } }
+    }
+    return notes
+}
+
+// the same for functions of other files, and for the files that the program imports: [file, line, column, text]
+fn _routes_of_files(file, deeper, seen = []) {
+    var out = []
+    if file in seen or len(seen) > 500 { return out }
+    var tree = []
+    try { tree = parser.parse(lexer.lex(files.read_text(file))) } catch problem { return out }
+    var known = {}
+    if len(seen) > 0 { known = _functions(tree) }
+    for node in tree {
+        if node["node"] != "import" { continue }
+        let other = path.join(path.parent(file), node["args"][0])
+        try { known = known + _functions(parser.parse(lexer.lex(files.read_text(other))), node["args"][1] + ".") } catch problem { continue }
+        if deeper { out = out + _routes_of_files(other, true, seen + [file]) }
+    }
+    return _routes(tree, known, len(seen) > 0).map(fn(one) => [file] + one) + out
+}
+
+fn quiet_notes(lines) {
+    var notes = []
+    var tree = []
+    try { tree = parser.parse(lexer.lex(string.join("\n", lines))) } catch problem { return notes }
+    let scan = scan_file(lines)
+    fn add(node, what) { notes = append(notes, [node["line"], node["col"], what]) }
+    let work = collections.list_builder()       // a stack: a copy of the list for every step would take seconds for a long program
+    work.push(tree)
+    while work.len() > 0 {
+        let x = work.pop()
+        if _is_list(x) {
+            for item in x { work.push(item) }
+        } else if _is_map(x) {
+            if syntax.is_node(x) {
+                let a = x["args"]
+                if x["node"] == "binary" and (a[0] == "or" or a[0] == "and") and _is_map(a[1]) and a[1]["node"] == "binary" and (a[1]["args"][0] == "==" or a[1]["args"][0] == "!=") and _is_map(a[2]) and a[2]["node"] == "literal" and not values.is_bool(a[2]["args"][0]) and a[2]["args"][0] != null {
+                    let asked = a[1]["args"][1]
+                    if asked["node"] == "name" { add(x, "on both sides of `" + a[0] + "` stands a whole question, with the name again: " + asked["args"][0] + " " + a[1]["args"][0] + " 1 " + a[0] + " " + asked["args"][0] + " " + a[1]["args"][0] + " 2. A single value there counts as true.") }
+                }
+                if (x["node"] == "assign" or x["node"] == "declare") and _is_map(a[1]) and a[1]["node"] == "change" {
+                    let call = a[1]["args"][1]
+                    if _is_map(call) and call["node"] == "call" and call["args"][0]["node"] == "member" and (call["args"][0]["args"][1] == "add" or call["args"][0]["args"][1] == "insert") and call["args"][0]["args"][0]["node"] == "name" {
+                        let name = call["args"][0]["args"][0]["args"][0]
+                        add(x, "`" + call["args"][0]["args"][1] + "` changes " + name + " itself and gives nothing back. Write only " + name + "." + call["args"][0]["args"][1] + "(...), without `" + a[0] + " =`.")
+                    }
+                }
+                if x["node"] == "binary" and (a[0] == "==" or a[0] == "!=") {
+                    for pair in [[a[1], a[2]], [a[2], a[1]]] {
+                        let side = pair[0]
+                        var other = ""
+                        if syntax.is_node(pair[1]) and pair[1]["node"] == "name" { other = first_value(pair[1]["args"][0], scan, lines) }
+                        if (other == "true" or other == "false") and syntax.is_node(side) and side["node"] == "literal" and _is_text(side["args"][0]) and (side["args"][0] == "true" or side["args"][0] == "false") { add(x, "\"" + side["args"][0] + "\" in quotes is a text. The answer of a comparison is " + side["args"][0] + " without quotes, and `if ok { ... }` is enough.") } }
+                }
+                if x["node"] == "binary" and (a[0] == "==" or a[0] == "!=") {
+                    for pair in [[a[1], a[2]], [a[2], a[1]]] {
+                        if syntax.is_node(pair[0]) and pair[0]["node"] == "name" and syntax.is_node(pair[1]) and pair[1]["node"] == "literal" and _is_text(pair[1]["args"][0]) {
+                            let kept = first_value(pair[0]["args"][0], scan, lines)
+                            let owner = string.split(kept + ".", ".")[0]
+                            if len(_enum_members(lines, owner)) > 0 and has(kept, owner + ".") { add(x, "a member of an enum is never equal to a text. Compare with " + owner + "." + _enum_members(lines, owner)[0] + ", or take its name: " + pair[0]["args"][0] + ".name == \"" + pair[1]["args"][0] + "\"") }
+                        }
+                    }
+                }
+                if x["node"] == "binary" and (a[0] == "==" or a[0] == "!=") {
+                    // let age = input("...") ... if age == 18
+                    for pair in [[a[1], a[2]], [a[2], a[1]]] {
+                        if syntax.is_node(pair[0]) and pair[0]["node"] == "name" and syntax.is_node(pair[1]) and pair[1]["node"] == "literal" and values.is_int(pair[1]["args"][0]) {
+                            let kept = first_value(pair[0]["args"][0], scan, lines)
+                            let name = pair[0]["args"][0]
+                            if (string.starts_with(kept, "input(") or len(kept) > 2 and kept[0] == "\"" and is_number(string.trim(kept, "\""))) and not regex.has("(?m)^\\s*" + name + "\\s*=[^=]", string.join("\n", lines)) { add(x, "`" + name + "` is a text, also when it looks like a number, and a text is never equal to a number. Compare int(" + name + ") " + a[0] + " " + str(pair[1]["args"][0])) }
+                        }
+                    }
+                }
+                if x["node"] == "binary" and a[0] == "*" and syntax.is_node(a[1]) and a[1]["node"] == "name" and syntax.is_node(a[2]) and a[2]["node"] == "literal" and values.is_int(a[2]["args"][0]) {
+                    let kept = first_value(a[1]["args"][0], scan, lines)
+                    if len(kept) > 2 and kept[0] == "\"" and is_number(string.trim(kept, "\"")) { add(x, if has(kept, ".") { "`" + a[1]["args"][0] + "` is a text because of its quotes, so * repeats it. To count with it: float(" + a[1]["args"][0] + ") * " + str(a[2]["args"][0]) } else { "`" + a[1]["args"][0] + "` is a text because of its quotes, so * repeats it. To count with it: int(" + a[1]["args"][0] + ") * " + str(a[2]["args"][0]) }) }
+                }
+                if x["node"] == "match" {
+                    for arm in a[1] {
+                        let first = if arm[0]["node"] == "cases" { arm[0]["args"][0] } else { [arm[0]] }
+                        for one in first { if one["node"] == "binary" and one["args"][0] == "or" { add(one, "several values in one case are written with a comma: case 1, 2 { ... }") } }
+                    }
+                }
+                if x["node"] == "declare" and _is_map(a[1]) and a[1]["node"] == "binary" and collections.contains(scan["declared"], a[0]) {
+                    let old = scan["declared"][a[0]]
+                    let part = a[1]["args"][1]
+                    if old < x["line"] and first_word(lines[old - 1]) == "var" and indent_of(lines[old - 1]) < indent_of(lines[x["line"] - 1]) and syntax.is_node(part) and part["node"] == "name" and part["args"][0] == a[0] { add(x, "this makes a second `" + a[0] + "`, which is gone after the }. To change the one of line " + str(old) + " leave out the word " + first_word(lines[x["line"] - 1]) + ": " + a[0] + " = ...") }
+                }
+                if x["node"] == "call" and a[0]["node"] == "name" and a[0]["args"][0] == "range" and len(a[1]) == 2 and not collections.contains(scan["declared"], "range") and not has(lines[x["line"] - 1], "//") {
+                    let from = _whole(a[1][0])
+                    let to = _whole(a[1][1])
+                    if from != null and to != null and from > to { add(x, "range counts up, so from " + str(from) + " to " + str(to) + " there is nothing and the loop never begins. To count down: range(" + str(from) + ", " + str(to) + ", -1)") }
+                }
+                if x["node"] == "call" and a[0]["node"] == "member" and a[0]["args"][0]["node"] == "name" and a[0]["args"][0]["args"][0] == "web" and has(["get", "post", "put", "delete", "patch"], a[0]["args"][1]) and len(a[1]) > 1 and a[1][1]["node"] == "literal" and _is_text(a[1][1]["args"][0]) {
+                    let address = a[1][1]["args"][0]
+                    for pair in [["/{", "}"], ["/<", ">"]] {
+                        if has(address, pair[0]) {
+                            let part = string.split(string.split(address, pair[0], 1)[1], pair[1])[0]
+                            let name = string.split(part, ":")[len(string.split(part, ":")) - 1]
+                            add(x, "the part of an address that changes begins with a colon: " + string.replace(address, string.slice(pair[0], 1, 2) + part + pair[1], ":" + name))
+                        }
+                    }
+                }
+                if x["node"] == "call" and a[0]["node"] == "member" and a[0]["args"][0]["node"] == "name" and a[0]["args"][0]["args"][0] == "ui" and a[0]["args"][1] in ["button", "main_button", "back_button", "tap", "every", "after", "shortcut"] and len(a[1]) > 1 {
+                    // ui.button("More", more()): the press gets null
+                    let press = a[1][1]
+                    if syntax.is_node(press) and press["node"] == "call" and press["args"][0]["node"] == "name" {
+                        let name = press["args"][0]["args"][0]
+                        let body = function_body(name, lines)
+                        if body != null and not has(body, "return") and not has(body, "=>") { add(press, "with the brackets `" + name + "()` works at once, again and again, and the button gets only its answer, which is nothing. Give the function itself: " + name) }
+                    }
+                }
+                if x["node"] == "expr" { _quiet_statement(x, a[0], scan, lines, add) }
+                if x["node"] == "literal" and _is_text(a[0]) and has(a[0], "{") and not has(a[0], "$") and has(lines[x["line"] - 1], "print(") {
+                    for name in scan["declared"] { if has(a[0], "{" + name + "}") { add(x, "`{" + name + "}` stays as it is in this text. Put an f before the quotes and a dollar before the name: f\"... $" + name + "\"") } }
+                }
+                if x["node"] == "literal" and _is_text(a[0]) and has(a[0], "$") and not _is_other_language(a[0]) {
+                    if has(a[0], "${") { for name in scan["declared"] { if has(a[0], "${" + name) and not is_word_char(string.slice(string.split(a[0], "${" + name, 1)[1] + " ", 0, 1)) { add(x, "`${" + name + "...}` stays as it is in this text. Put an f before the quotes and it becomes the value: f\"... ${" + name + "}\"") } } }
+                    for w in words_of(string.replace(string.replace(a[0], "\"", " "), "'", " ")) { if has(a[0], "$" + w[0]) and (a[0] != "$" + w[0] or has(lines[x["line"] - 1], "print(")) and collections.contains(scan["declared"], w[0]) { add(x, "`$" + w[0] + "` stays as it is in this text. Put an f before the quotes and it becomes the value: f\"... $" + w[0] + "\"") } }
+                }
+                work.push(a)
+            } else { for key in x { work.push(x[key]) } }
+        }
+    }
+    var number = 0
+    for text in lines {
+        number = number + 1
+        let t = string.trim(text, " \t")
+        let lead = first_word(text)
+        if lead != "" and string.starts_with(string.trim(string.slice(t, len(lead), len(t)), " "), "=+ ") { notes = append(notes, [number, indent_of(text) + 1, "`=+` only gives the value after it. To add to " + lead + " write " + lead + " += " + string.split(t, "=+ ", 1)[1]]) }
+    }
+    return notes + _routes(tree, _functions(tree)) + more_notes.of_tree(tree)
+}
+// what stands after the = where `name` is made with let or var: "" for a parameter, a module, a function
+fn first_value(name, scan, lines) {
+    if not collections.contains(scan["declared"], name) or scan["declared"][name] > len(lines) { return "" }
+    let text = lines[scan["declared"][name] - 1]
+    let lead = first_word(text)
+    if (lead != "let" and lead != "var") or not has(text, "=") { return "" }
+    return string.trim(string.split(string.split(text, "=", 1)[1], "//", 1)[0], " \t\r;")
+}
+// `let speed = 5`
+fn _gives_number(text) {
+    let lead = first_word(text)
+    if lead != "let" and lead != "var" { return false }
+    let parts = string.split(text, "=", 1)
+    return len(parts) == 2 and is_number(string.trim(parts[1], " "))
+}
+// a text, a list or a map that is written out there
+fn is_written_value(value) { return value != "" and (has("\"'[{", value[0]) or string.starts_with(value, "f\"") or string.starts_with(value, "input(") or string.ends_with(value, ".split(\" \")")) }
+// a command line or a query, where $name has a meaning of its own
+fn _is_other_language(text) {
+    for sign in ["$(", "; ", "&&", "\"$", "($"] { if has(text, sign) { return true } }
+    return false
+}
+fn _is_order(sign) { return sign == "<" or sign == ">" or sign == "<=" or sign == ">=" }
+fn _is_text(v) { try {
+        let x: str = v
+        return true
+    } catch problem { return false } }
+fn _is_list(v) { try {
+        let x: list[any] = v
+        return true
+    } catch problem { return false } }
+fn _is_map(v) { try {
+        let x: map[any, any] = v
+        return true
+    } catch problem { return false } }
+
+// a line that only computes something and forgets it
+fn _quiet_statement(statement, value, scan, lines, add) {
+    if not syntax.is_node(value) { return null }
+    let kind = value["node"]
+    if kind == "name" and collections.contains(scan["declared"], value["args"][0]) {
+        let name = value["args"][0]
+        if first_word(lines[scan["declared"][name] - 1]) == "fn" { add(statement, "this line only names the function. To make it work write the brackets: " + name + "()") } else { add(statement, "this line does nothing. To see the value write print(" + name + ")") }
+    }
+    if kind == "member" and value["args"][0]["node"] == "name" and collections.contains(scan["declared"], value["args"][0]["args"][0]) { add(statement, "this line only names the action. To make it work write the brackets: " + value["args"][0]["args"][0] + "." + value["args"][1] + "()") }
+    if kind == "binary" and value["args"][0] == "==" { add(statement, "this line compares and forgets the answer. To give a new value write one =") }
+    if kind == "call" and value["args"][0]["node"] == "member" and value["args"][0]["args"][0]["node"] == "name" and value["args"][0]["args"][0]["args"][0] == "random" and value["args"][0]["args"][1] == "shuffle" and not collections.contains(scan["declared"], "random") {
+        add(statement, "random.shuffle gives a new list and leaves the old one as it is, and this line forgets the new one. Keep it: xs = random.shuffle(xs)")
+    }
+    if kind == "call" and value["args"][0]["node"] == "member" and collections.contains(_NEW_VALUE, value["args"][0]["args"][1]) and value["args"][0]["args"][0]["node"] == "name" and is_written_value(first_value(value["args"][0]["args"][0]["args"][0], scan, lines)) {
+        let name = value["args"][0]["args"][0]["args"][0]
+        let method = value["args"][0]["args"][1]
+        add(statement, "`" + method + "` does not change " + name + ", it gives a new value, and this line forgets it. Keep it: " + name + " = " + name + "." + method + "(...), or print it.")
+    }
+}
+
+// the file that extra() speaks about: `import "shop.yus"` is looked for beside it
+var about_file = ""
+
+// the module of the program that is called `alias` in LINES: [its name, what others may use], or null
+fn _own_module(lines, alias) {
+    for text in lines {
+        let found = regex.groups("^\\s*import\\s+\"([^\"]+)\"\\s+as\\s+(\\w+)", text)
+        if len(found) == 0 or found[0][1] != alias { continue }
+        let source = read_lines(path.join(path.parent(about_file), found[0][0]))
+        var names = []
+        for row in source {
+            let made = regex.groups("^(?:abstract\\s+)?(?:async\\s+)?(?:fn|class|struct|enum|interface|let|var)\\s+([^\\W\\d]\\w*)", row)
+            if len(made) > 0 and made[0][0][0] != "_" { names.add(made[0][0]) }
+        }
+        return if len(names) == 0 { null } else { [found[0][0], names] }
+    }
+    return null
+}
+
+// an own file that is not there: a name beside it that is spelled nearly like this, or the files that are there
+fn _files_beside(message, file) {
+    if not string.starts_with(message, "there is no file ") or not string.ends_with(message, " to import") { return "" }
+    let wanted = [[string.slice(message, 17, len(message) - 10)]]
+    var there = []
+    let folder = path.parent(wanted[0][0])
+    try { there = collections.sorted(files.list_dir(if folder == "" { "." } else { folder })).keep(fn(name) => name.ends(".yus") and name != path.name(file)) } catch problem { there = [] }
+    let near = nearest(path.name(wanted[0][0]), there)
+    if near != null { return hint("did you mean `" + near + "`?") }
+    if len(there) == 0 { return hint("an own file is looked for beside the file that imports it, and no other program lies there. Make it, or write its folder too: import \"parts/shop.yus\" as shop") }
+    return hint("an own file is looked for beside the file that imports it. There lie: " + string.join(", ", first_n(there, 10)))
+}
+
+fn extra(message, file, line, col) {
+    if not enabled() { return "" }
+    about_file = file
+    let beside = _files_beside(message, file)
+    if beside != "" { return beside }
+    return extra_in(message, read_lines(file), line, col)
+}
+
+// an error without a place in a program: a command that was written wrongly, a file that is not there ...
+fn about(message) {
+    if not enabled() { return "" }
+    let told = general_advice.meaning(message, russian.wanted())
+    return if told == null { "" } else { _ready(told) }
+}
+
+// an advice that is in the language of the person already
+fn _ready(text) { return (if russian.wanted() { "\n  Подсказка: " } else { "\n  Hint: " }) + text }
+
+// what `message` means for a person: the exact rules, then the words of other languages, then what is right for every such error.  "" only for a message that nobody wrote an advice for
+// (tests/beginner/test_every_error.py keeps that from happening)
+fn extra_in(message, lines, line, col) {
+    var code = message
+    if len(code) > 5 and (code.starts("E") or code.starts("W")) and code[4] == " " { code = code[5:] }
+    let inside = len(lines) > 0 and line >= 1 and line <= len(lines)
+    if inside {
+        // an advice that goes wrong itself must not hide the message it belongs to
+        var exact = ""
+        try { exact = _exact(message, lines, line, col) } catch problem { exact = "" }
+        if exact != "" or code.has("stopped with Ctrl+C") { return exact }
+        let form = general_advice.form(code, lines, line, max(col, 1), russian.wanted())
+        if form != null { return _ready(form) }
+    }
+    let told = general_advice.meaning(code, russian.wanted())
+    return if told == null { "" } else { _ready(told) }
+}
+
+// the errors that a word of another language can make begin like this
+let STRANGE = ["expected ", "unexpected ", "unknown name: ", "unknown member", "unknown public module member: ", "unknown type: ", "`is` asks", "invalid "]
+fn _strange(code) {
+    for start in STRANGE { if code.starts(start) { return true } }
+    return code.has(" has no method '")
+}
+
+// the advice with the name of this program: friends[3] -> friends and not xs
+fn _named(letter, text, col, advice) {
+    let name = regex.groups("^([^\\W\\d]\\w*)\\[", string.slice(text, max(col - 1, 0), len(text)))
+    let out = hint(advice)
+    return if len(name) == 0 { out } else { regex.replace("(?<![\\w\"'])" + letter + "(?=\\.|\\[|\\?|\\)| |,)", name[0][0], out) }
+}
+
+// the same for a text that is open in an editor
+fn _exact(message, lines, line, col) {
+    if len(lines) == 0 or line < 1 or line > len(lines) { return "" }
+    var text = lines[line - 1]
+    if string.ends_with(text, "\r") { text = string.slice(text, 0, len(text) - 1) }
+    var code = message
+    // the analyzer's text "E103 unknown name: x" and the runtime's "unknown name: x"
+    if len(code) > 5 and string.starts_with(code, "E") and string.slice(code, 4, 5) == " " { code = string.slice(code, 5, len(code)) }
+    var scan = null
+    var plain = ""
+    // what this very line shows, then a word or a way of another language, then the older rules
+    let cell = if string.starts_with(code, "expected ") { foreign.of_a_cell(text) } else { null }
+    if cell != null { return _ready(if russian.wanted() { cell[1] } else { cell[0] }) }
+    if string.starts_with(code, "expected ") or string.starts_with(code, "unexpected ") or string.starts_with(code, "missing } after") { plain = more_syntax(code, lines, line, col) }
+    if plain != "" { return hint(plain) }
+    let unknown = if string.starts_with(code, "unknown name: ") { string.slice(code, 14, len(code)) } else { "" }
+    // a slip of the keyboard in a name of this file is that, also when another language knows the word
+    let slip = unknown != "" and nearest(unknown, scan_file(lines)["declared"].keys()) != null
+    let sheet = if unknown == "" { null } else { foreign.of_a_table(unknown) }
+    if sheet != null and scan_file(lines)["declared"].get(unknown) == null { return _ready(if russian.wanted() { sheet[1] } else { sheet[0] }) }
+    let word = if _strange(code) and not slip { foreign.known(text, unknown, if unknown == "" { col } else { 0 }) } else { null }
+    if word != null { return _ready(if russian.wanted() { word[1] } else { word[0] }) }
+    let call = general_advice.call_for(code, lines)
+    if call != "" { return hint("it is called like this: " + call) }
+    if string.starts_with(code, "unknown name: ") {
+        scan = scan_file(lines)
+        plain = beginner_name(string.slice(code, 14, len(code)), lines, line, col, scan)
+    } else if string.starts_with(code, "expected ") or string.starts_with(code, "unexpected ") or string.starts_with(code, "`is` asks for a type") { plain = beginner_syntax(code, lines, line, col) } else { plain = beginner_value(code, lines, line, col) }
+    if plain != "" { return hint(plain) }
+    // the same words where they stand before the place of the error: perhaps not its reason
+    let earlier = if _strange(code) and not slip { foreign.known(text, unknown) } else { null }
+    if earlier != null { return _ready(if russian.wanted() { earlier[1] } else { earlier[0] }) }
+    if string.starts_with(code, "unknown name: ") {
+        let name = string.slice(code, 14, len(code))
+        if (collections.contains(text, "f\"") or collections.contains(text, "f'")) and collections.contains(text, "{" + name + "}") and not collections.contains(text, "${" + name + "}") {
+            return hint("in a text that starts with f a value is written ${" + name + "}.")
+        }
+        return name_hint(string.slice(code, 14, len(code)), lines, line, scan)
+    }
+    if string.starts_with(code, "unknown member of std.") or string.starts_with(code, "unknown public module member: ") {
+        var module = ""
+        var member = ""
+        if string.starts_with(code, "unknown member of std.") {
+            let rest = string.split(string.slice(code, 22, len(code)), ": ")
+            module = rest[0]
+            member = rest[1]
+        } else {
+            member = string.slice(code, 30, len(code))
+            let before = string.slice(text, 0, col - 1)
+            let w = words_of(before)
+            if len(w) > 0 {
+                scan = scan_file(lines)
+                let alias = w[len(w) - 1][0]
+                if collections.contains(scan["aliases"], alias) { module = scan["aliases"][alias] } else {
+                    let own = _own_module(lines, alias)
+                    if own != null {
+                        let near = nearest(member, own[1])
+                        return hint(if near != null { "did you mean `" + near + "`?" } else { own[0] + " has: " + string.join(", ", first_n(own[1], 14)) })
+                    }
+                }
+            }
+        }
+        if module == "" { return "" }
+        if collections.contains(std_member_names(module), member) {
+            return hint("std." + module + "." + member + " exists, but not in a program that runs step by step. Build it: yumiscript build FILE -o prog, then ./prog.")
+        }
+        let expected = foreign.expected(module, member)
+        if expected != null { return _ready(if russian.wanted() { expected[1] } else { expected[0] }) }
+        if collections.contains(MEMBER_WORDS, module + "." + member) { return hint("in YumiScript this is written " + MEMBER_WORDS[module + "." + member]) }
+        let near = nearest(member, std_member_names(module))
+        if near != null { return hint("did you mean `" + near + "`?") }
+        // names that hold the word or are held by it, then those that people use most
+        let all = std_member_names(module)
+        let alike = all.keep(fn(name) => len(member) > 2 and len(name) > 2 and (name.lower().has(member.lower()) or member.lower().has(name.lower())))
+        let usual = foreign.USUAL.get(module, all).keep(fn(name) => name in all and name not in alike)
+        return hint("std." + module + " has: " + string.join(", ", first_n(alike + usual, 14)) + ". The whole list is in STANDARD_LIBRARY.md.")
+    }
+    if collections.contains(code, "expected newline or semicolon") or string.starts_with(code, "expected expression") or string.starts_with(code, "expected {") or string.starts_with(code, "expected ]") or string.starts_with(code, "expected )") or string.starts_with(code, "expected }") or string.starts_with(code, "unexpected character") {
+        return syntax_hint(code, text, col)
+    }
+    if string.ends_with(code, " already declared in this scope") or string.starts_with(code, "duplicate declaration of ") or collections.contains(code, "duplicate declaration of ") {
+        return hint("a name can be declared once in a scope. To change the value, assign it without `let` (the first declaration must be `var`): x = 2. For a second value pick another name.")
+    }
+    if collections.contains(code, " has no '") {
+        if collections.contains(text, "for ") and collections.contains(text, ".items()") { return hint("a loop with two names gives the key and the value of a map: for k, v in m { ... }") }
+        return hint("only objects, modules, texts, lists and maps have `.name`. A null (a function without `return`, a variable never set), a number, a tuple and a set have none.")
+    }
+    if collections.contains(code, " has no method '") {
+        let name = string.split(code, "'")[1]
+        if string.starts_with(code, "a text") {
+            if name in ["center", "ljust", "rjust", "padStart", "padEnd", "pad"] { return hint("a text gets a width inside of f\"\": f\"${name:>10}\" stands at the right, f\"${name:<10}\" at the left, f\"${name:^10}\" in the middle") }
+            if name == "zfill" { return hint("zeros in front of a number: f\"${number:03}\" makes 007 of 7") }
+            if name in ["isdigit", "isnumeric", "is_number", "isdecimal"] { return hint("whether a text is made of digits: regex.whole(\"\\\\d+\", s). Or try it: try { int(s) } catch e { ... }") }
+            if name in ["title", "capitalize", "capitalise", "ucfirst"] { return hint("the first letter big: s[0].upper() + s[1:]") }
+            if name in ["year", "month", "day", "hour", "minute", "weekday"] { return hint("a day is a text here. Its parts are named by datetime.parts(day)[\"" + name + "\"]") }
+        }
+        var kind = "a list"
+        if string.starts_with(code, "a text") { kind = "a text" }
+        if string.starts_with(code, "a map") { kind = "a map" }
+        if kind == "a text" and has(["add", "append", "push", "concat", "insert"], name) {
+            let before = words_of(string.slice(text, 0, col - 1))
+            return hint("to a text more is added with +: " + (if len(before) > 0 { before[len(before) - 1][0] } else { "name" }) + " + \"...\"")
+        }
+        if kind == "a text" and name == "join" { return hint("join is a method of the list: xs.join(\", \")") }
+        if collections.contains(METHOD_WORDS, name) { return hint("write " + with_name(METHOD_WORDS[name], text, col)) }
+        let near = nearest(name, string.split(string.split(string.split(code, "it has ", 1)[1], ";")[0], ", "))
+        if near != null { return hint("did you mean `" + near + "`?") }
+        if kind == "a map" and (name == "map" or name == "keep" or name == "each") { return hint("a map is walked with two names: for key, value in m { ... }. Only its values, as a list: " + with_name("m.values()", text, col)) }
+        if kind == "a map" { return hint("the value of a pair is read with its name in brackets: " + with_name("m[\"" + name + "\"]", text, col)) }
+        return ""
+    }
+    if string.ends_with(code, "()") and collections.contains(code, "' is a method, call it: .") { return hint("the brackets call a method: xs.first() and not xs.first.") }
+    if (string.ends_with(code, " is immutable; declare with var to reassign") or string.ends_with(code, " is immutable")) and (collections.contains(text, ".add(") or collections.contains(text, ".insert(") or collections.contains(text, ".remove(")) {
+        return hint("add, insert and remove change the variable, so it is declared with `var`: var " + string.split(code, " ")[0] + " = ...")
+    }
+    if string.ends_with(code, " names need a list or a tuple of 2 items, not int") { return hint("one value for each name: let a, b = 1, 2") }
+    if string.starts_with(code, "expected in, got ,") {
+        return hint("`for` takes one name, `for x in xs`, or two, `for where, what in xs`: the number (of a map: the key) and the item. Lists inside the list are not taken apart.")
+    }
+    if code == "a comment cannot stand inside ${ }" and collections.contains(text, "//") { return hint("`//` starts a comment in YumiScript; it is not a division. Write a div b: 7 div 2 gives 3.") }
+    if code == "list index out of range" or code == "string index out of range" {
+        return _named("xs", text, col, "indexes start at 0, so the last item of xs is xs[len(xs) - 1], or xs.last(); write xs.get(i, instead) where the place may be missing.")
+    }
+    if string.starts_with(code, "can only concatenate str (not \"Function\")") { return hint("behind a dot stands an action here, and an action gives its answer only with brackets: .text() and not .text") }
+    if string.starts_with(code, "can only concatenate str") {
+        return hint("`+` joins text with text only: convert the number first, \"count: \" + str(n).")
+    }
+    if string.starts_with(code, "unsupported operand type(s)") and collections.contains(code, "NoneType") {
+        return hint("one side is null. A variable that was never set, a missing map value, or a function without `return` gives null.")
+    }
+    if collections.contains(code, "collections.set_") and string.ends_with(code, "object is not iterable") { return hint("the second value must hold several things: a set @{1}, a list [1] or a text.") }
+    if string.ends_with(code, "object is not iterable") {
+        return hint("`for` walks a list, a map or a text. To repeat N times use `for i in range(N)`.")
+    }
+    if code == "value is not callable" {
+        return hint("only a function can be called with (...). The name before the bracket holds something else here.")
+    }
+    if len(code) >= 3 and string.starts_with(code, "'") and string.ends_with(code, "'") and not collections.contains(code, " ") {
+        let asked = words_of(string.slice(text, max(col - 1, 0), len(text)))
+        if len(asked) > 0 and regex.has("^api\\.\\w+\\(", first_value(asked[0][0], scan_file(lines), lines)) { return hint("the answer of a service is a map of its own, and what the service sent lies inside: " + asked[0][0] + "[\"json\"][" + "\"" + string.trim(code, "'") + "\"]. The number of the answer: " + asked[0][0] + "[\"status\"]") }
+        if has(text, "+= ") or has(text, "-= ") { return hint("the map has no " + code + " yet, so there is nothing to add to. m.add(\"" + string.trim(code, "'") + "\", 1) starts at 0 by itself.") }
+        return _named("m", text, col, "the map has no " + code + ". Ask first with if \"" + string.trim(code, "'") + "\" in m, or read with m.get(\"" + string.trim(code, "'") + "\", 0): it gives 0 when the key is not there. m?[\"" + string.trim(code, "'") + "\"] gives null then.")
+    }
+    if collections.contains(code, "collections.set_") and collections.contains(code, "for 'frozenset' objects doesn't apply") {
+        return hint("the first value must be a set, like @{1, 2}. A list becomes one this way: collections.set_union(@{}, xs). Two lists are joined with +: xs + ys.")
+    }
+    if collections.contains(code, "doesn't apply to a") {
+        return hint("a standard function got a value of the wrong type. Convert it first: str(x), int(x) or float(x).")
+    }
+    if collections.contains(code, "invalid literal for int()") or collections.contains(code, "could not convert string to float") {
+        return hint("the text is not a number. Check it first (std.validation) or wrap the conversion in try { ... } catch e { ... }.")
+    }
+    if collections.contains(code, "Address already in use") {
+        return hint("another program is listening on this port. Stop it, or pick another port (the templates read YUMI_PORT).")
+    }
+    if collections.contains(code, "expects at most") or collections.contains(code, ": missing argument ") {
+        return hint("the number of arguments must match the `fn` line: check how the function is declared.")
+    }
+    if string.starts_with(code, "uncaught exception: ") {
+        return hint("a `throw` was not caught. Wrap the call in try { ... } catch e { print(e) } or fix the cause.")
+    }
+    return ""
+}
+
+// "YumiScript error: FILE:LINE:COL: unknown public module member: NAME" -> [file, line, col, name] or null
+fn parse_member_error(text) {
+    let first = string.split(text, "\n")[0]
+    let marker = ": unknown public module member: "
+    let parts = string.split(first, marker, 1)
+    if len(parts) != 2 { return null }
+    var head = parts[0]
+    if string.starts_with(head, "YumiScript error: ") { head = string.slice(head, 18, len(head)) }
+    // FILE:LINE:COL, the file name may hold colons: split from the right
+    let cut = string.split(head, ":")
+    if len(cut) < 3 { return null }
+    let col = cut[len(cut) - 1]
+    let line = cut[len(cut) - 2]
+    if not is_number(col) or not is_number(line) { return null }
+    var file = ""
+    var i = 0
+    while i < len(cut) - 2 {
+        if i > 0 { file = file + ":" }
+        file = file + cut[i]
+        i = i + 1
+    }
+    return [file, int(line), int(col), string.trim(parts[1], " \r")]
+}
+
+// which module the member of an "unknown public module member" error belongs to ("" when the source line does not say)
+fn member_module(info) {
+    let lines = read_lines(info[0])
+    if info[1] < 1 or info[1] > len(lines) { return "" }
+    let before = string.slice(lines[info[1] - 1], 0, info[2] - 1)
+    let w = words_of(before)
+    if len(w) == 0 { return "" }
+    let scan = scan_file(lines)
+    let alias = w[len(w) - 1][0]
+    if collections.contains(scan["aliases"], alias) { return scan["aliases"][alias] }
+    return ""
+}
+
+fn vm_lacks_member(text) {
+    let info = parse_member_error(text)
+    if info == null { return false }
+    let module = member_module(info)
+    if module == "" { return false }
+    return collections.contains(std_member_names(module), info[3])
+}
+
+fn first_n(items, n) {
+    var out = []
+    var i = 0
+    while i < len(items) and i < n {
+        out = append(out, items[i])
+        i = i + 1
+    }
+    return out
+}
+
+fn syntax_hint(code, text, col) {
+    let lead = first_word(text)
+    let trimmed = string.trim(text, " \t")
+    if lead == "function" or lead == "def" or lead == "func" { return hint("functions are written `fn`: fn add(a, b) { return a + b }") }
+    if collections.contains(text, "elif ") or collections.contains(text, "elsif ") or collections.contains(text, "elseif ") { return hint("write `else if`: } else if x == 2 {") }
+    if lead == "print" and string.starts_with(string.trim(string.slice(trimmed, 5, len(trimmed)), " "), "\"") { return hint("print is a function: print(\"hello\")") }
+    if lead == "echo" or lead == "println" or lead == "console" { return hint("to show a value write print(value)") }
+    if collections.contains(text, "++") or collections.contains(text, "--") { return hint("there is no ++ or --. Write i += 1 (the variable must be declared with `var`).") }
+    if collections.contains(code, "unexpected character '\"'") { return hint("a text must be closed on the same line: \"like this\". Check the closing quote. A text over several lines has three quotes on both ends: \"\"\" ... \"\"\"") }
+    if collections.contains(code, "unexpected character '“'") or collections.contains(code, "unexpected character '”'") or collections.contains(code, "unexpected character '‘'") or collections.contains(code, "unexpected character '’'") { return hint("these are typographic quotes (from a word processor). Use the plain straight quote \".") }
+    if collections.contains(code, "unexpected character '&'") { return hint("`and` is written as the word: a and b. (For the bits of numbers: math.bit_and(a, b))") }
+    if collections.contains(code, "unexpected character '|'") { return hint("`or` is written as the word: a or b") }
+    if collections.contains(code, "unexpected character '!'") { return hint("`not` is written as the word: not ready (and `!=` for not equal)") }
+    if collections.contains(code, "unexpected character '''") { return hint("texts use double quotes: \"like this\".") }
+    if collections.contains(code, "unexpected character ';'") { return "" }
+    if string.starts_with(code, "expected {, got =") { return hint("`=` stores a value, `==` compares: if x == 3 { ... }") }
+    if string.starts_with(code, "expected }, got ") and collections.contains(string.slice(text, 0, col - 1), "${") { return hint("one expression stands between ${ and }: f\"total ${price * n}\"") }
+    if string.starts_with(code, "expected }, got STRING") or string.starts_with(code, "expected }, got NUMBER") or string.starts_with(code, "expected }, got ID") { return hint("a comma is missing between two entries: {\"a\": 1, \"b\": 2}") }
+    if string.starts_with(code, "expected ], got :") { return hint("a part of a text or a list has two ends, xs[from:to]; there is no step.") }
+    if string.starts_with(code, "expected expression, got NL") {
+        let end = string.trim(text, " \t;")
+        if string.ends_with(end, "+") or string.ends_with(end, "-") or string.ends_with(end, "*") or string.ends_with(end, "/") or string.ends_with(end, "and") or string.ends_with(end, "or") { return hint("something is missing after the operator: an expression may continue on the next line, but not after a `;`.") }
+        if collections.contains(text, "//") { return hint("`//` starts a comment in YumiScript; it is not a division. Write a div b: 7 div 2 gives 3.") }
+        if string.ends_with(end, "=") { return hint("the value must begin on the line of the `=`; it may continue on the next lines after a `(`, a `[`, a `{`, a comma or an operator.") }
+        return ""
+    }
+    if collections.contains(text, "//") and (string.starts_with(code, "expected )") or string.starts_with(code, "expected ]")) { return hint("`//` starts a comment in YumiScript; it is not a division. Write a div b: 7 div 2 gives 3.") }
+    if collections.contains(code, "expected newline or semicolon") {
+        let w = word_at(text, col)
+        if collections.contains(FOREIGN, w) { return hint("YumiScript spells `" + w + "` as `" + FOREIGN[w] + "`.") }
+        let meant = nearest(lead, KEYWORDS)
+        if meant != null and not collections.contains(KEYWORDS, lead) { return hint("the line begins with `" + lead + "`. Did you mean `" + meant + "`?") }
+        // only where two orders really stand side by side: print(1) print(2)
+        if not string.ends_with(string.trim(string.slice(text, 0, col - 1)), ")") and not collections.contains(KEYWORDS, w) or w == "" { return "" }
+        return hint("two commands cannot share a line without `;`. Check the word before the arrow: a missing `{`, `}`, `(` or `)`, or a word that is not YumiScript.")
+    }
+    return ""
+}
+
+// `//` is a comment: `let half = 7 // 2` stores 7.  A note for the places that look like division: the comment is a single number, or a single name that the file declares
+// `checked`: `yumiscript check` and `lint` say what stands in braces themselves (W302)
+fn slash_notes(file, checked = false) {
+    var out = []
+    if not enabled() { return out }
+    for one in notes_in(read_lines(file)) { if not (checked and more_notes.is_brace_note(one[2])) { out = append(out, file + ":" + str(one[0]) + ":" + str(one[1]) + ": " + note(one[2])) } }
+    var more = []
+    // a note that goes wrong itself must not stop the program it is about
+    try { more = _routes_of_files(file, not checked) } catch problem { more = [] }
+    for one in more {
+        let text = one[0] + ":" + str(one[1]) + ":" + str(one[2]) + ": " + note(one[3])
+        if text not in out { out.add(text) }
+    }
+    return out
+}
+
+// the numbers of a line that begin with a zero: [[digits, column]]
+fn _zeros(chars) {
+    var out = []
+    var quote = ""
+    var i = 0
+    while i < len(chars) {
+        let c = chars[i]
+        if quote != "" {
+            if c == "\\" { i = i + 1 } else if c == quote { quote = "" }
+        } else if c == "\"" or c == "'" { quote = c } else if c == "#" or c == "/" and i + 1 < len(chars) and chars[i + 1] == "/" { return out } else if c >= "0" and c <= "9" or is_word_start(c) or c == "." {
+            var j = i
+            while j < len(chars) and (is_word_char(chars[j]) or chars[j] == ".") { j = j + 1 }
+            let word = string.join("", chars[i:j])
+            if c == "0" and len(word) > 1 and is_number(word) and not has(word, ".") { out = append(out, [word, i + 1]) }
+            i = j - 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn _plain(digits) {
+    var out = digits
+    while len(out) > 1 and out[0] == "0" { out = string.slice(out, 1, len(out)) }
+    return out
+}
+
+// the lines with spaces in place of what stands between three quotes: a page or a letter in a program is no program (https://..., 007)
+fn _outside(lines) {
+    let plain = string.join("\n", lines)
+    if not has(plain, "\"\"\"") and not has(plain, "'''") { return lines }
+    let out = collections.list_builder()
+    var open = ""
+    for text in lines {
+        let chars = string.chars(text)
+        let kept = collections.list_builder()
+        var quote = ""
+        var i = 0
+        while i < len(chars) {
+            let c = chars[i]
+            let three = i + 2 < len(chars) and (c == "\"" or c == "'") and chars[i + 1] == c and chars[i + 2] == c
+            if open != "" {
+                if c == "\\" {
+                    kept.push(" ")
+                    i = i + 1
+                    if i < len(chars) { kept.push(" ") }
+                } else if three and c == open {
+                    kept.push("   ")
+                    open = ""
+                    i = i + 2
+                } else { kept.push(" ") }
+            } else if quote != "" {
+                kept.push(c)
+                if c == "\\" and i + 1 < len(chars) {
+                    i = i + 1
+                    kept.push(chars[i])
+                } else if c == quote { quote = "" }
+            } else if three {
+                kept.push(c + c + " ")          // an empty text
+                open = c
+                i = i + 2
+            } else if c == "#" or c == "/" and i + 1 < len(chars) and chars[i + 1] == "/" {
+                for rest in chars[i:] { kept.push(rest) }
+                break
+            } else {
+                kept.push(c)
+                if c == "\"" or c == "'" { quote = c }
+            }
+            i = i + 1
+        }
+        out.push(string.join("", kept.to_list()))
+    }
+    return out.to_list()
+}
+
+fn notes_in(given) {
+    if len(given) == 0 { return [] }
+    var notes = quiet_notes(given)
+    let lines = _outside(given)
+    var scan = null
+    var number = 0
+    for text in lines {
+        number = number + 1
+        var chars = string.chars(text)
+        for one in _zeros(chars) { notes = append(notes, [number, one[1], "a number has no zeros in front: " + one[0] + " is " + _plain(one[0]) + ". If they matter, as in a code or a telephone number, write a text: \"" + one[0] + "\""]) }
+        var in_string = false
+        var i = 0
+        var at = -1
+        while i < len(chars) {
+            let c = chars[i]
+            if in_string {
+                if c == "\\" { i = i + 1 } else if c == "\"" { in_string = false }
+            } else if c == "\"" {
+                in_string = true
+            } else if c == "#" {
+                break
+            } else if c == "/" and i + 1 < len(chars) and chars[i + 1] == "/" {
+                at = i
+                break
+            }
+            i = i + 1
+        }
+        if at > 0 {
+            let before = string.trim(string.slice(text, 0, at), " \t")
+            let body = string.trim(string.slice(text, at + 2, len(text)), " \t\r")
+            if before != "" and body != "" {
+                let last = before[len(before) - 1]
+                let operand_before = is_word_char(last) or last == ")" or last == "]"
+                var single = false
+                if is_number(body) and len(string.split(body, ".")) < 3 { single = true } else if all_word(body) {
+                    if scan == null { scan = scan_file(lines) }
+                    single = collections.contains(scan["declared"], body) or collections.contains(BUILTINS, body)
+                    // `let speed = 5 // enemies` says what the number is for, unless the word is itself a number that is known here
+                    if single and _gives_number(before) { single = is_number(first_value(body, scan, first_n(lines, number - 1))) }
+                } else if string.ends_with(body, ")") and all_word(string.split(body, "(")[0]) and collections.contains(body, "(") and not collections.contains(body, " ") {
+                    if scan == null { scan = scan_file(lines) }
+                    single = collections.contains(scan["declared"], string.split(body, "(")[0])
+                }
+                // two spaces before it: a remark at the side, nobody divides like that
+                let aside = at > 1 and string.slice(text, at - 2, at) == "  "
+                if operand_before and single and not aside and not string.ends_with(before, "{") and not string.ends_with(before, ",") {
+                    notes = append(notes, [number, at + 1, "`//` starts a comment in YumiScript, so `" + body + "` is ignored; this is not a division. Write a div b: 7 div 2 gives 3."])
+                }
+            }
+        }
+    }
+    var out = []
+    for one in collections.sorted(notes) { if len(out) == 0 or out[len(out) - 1] != one { out = append(out, one) } }
+    return out
+}
+
+fn is_number(text) {
+    if len(text) == 0 { return false }
+    for c in string.chars(text) {
+        if not ((c >= "0" and c <= "9") or c == ".") { return false }
+    }
+    return true
+}
+
+fn all_word(text) {
+    if len(text) == 0 or not is_word_start(text[0]) { return false }
+    for c in string.chars(text) {
+        if not is_word_char(c) { return false }
+    }
+    return true
+}
+
+fn command_hint(command, commands) {
+    if not enabled() { return "" }
+    let aliases = {"new": "init", "create": "init", "start": "run", "exec": "run", "execute": "run", "serve": "run", "tests": "test", "format": "fmt", "install-deps": "install", "packages": "ypm"}
+    if collections.contains(aliases, command) {
+        return "  " + line_of("did you mean `yumiscript " + aliases[command] + "`? (`yumiscript init NAME` makes a new project, `yumiscript run` runs it.)")
+    }
+    let near = nearest(command, string.split(commands, ", "))
+    if near != null { return "  " + line_of("did you mean `yumiscript " + near + "`?") }
+    return "  " + line_of("`yumiscript help` lists the commands.")
+}

@@ -1,0 +1,272 @@
+// Methods of test_ypm.PackageManagerTests (G.3 "network" group, docs/TEST_NET_NOSESSION.md) checked on the NATIVE package manager: the tool `yumiscript-ypm` of this tree
+// (selfhost/ypm, built by the seed) works on packages made in scratch directories and registries that are directories (or, for the remote one, a registry served over HTTP
+// by this program on loopback); the oracles are the tool's exit status and text, the lock file, and the files on disk.  The Python methods ran yumiscript_core.ypm in process.
+// Not ported: test_payload_validation (it calls the reference's decoder on crafted objects: REFERENCE_ONLY candidate).   Run: testrun --yus tests/g2_programs
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.json as jsonlib
+import std.net as net
+import std.process as process
+import std.string as string
+import std.system as system
+
+var DIR = ""
+var COUNTER = 0
+
+fn dir() {
+    if DIR == "" { DIR = pl.scratch("ypm-net3") }
+    return DIR
+}
+
+fn fresh() {
+    COUNTER = COUNTER + 1
+    let d = dir() + "/t" + str(COUNTER)
+    files.mkdir_p(d)
+    return d
+}
+
+fn ypm_bin() { return pl.build_program(dir(), "selfhost/ypm/main.yus", "yumiscript-ypm") }
+
+fn env() { return {"PATH": "/usr/bin:/bin", "TMPDIR": pl.scratch_base()} }
+
+// the tool in `cwd`; ok = the exit status must be 0 (else 1); returns the text of both outputs
+fn invoke(w, args, cwd, ok, registry = null) {
+    var reg = w["reg"]
+    if registry != null { reg = registry }
+    let r = procs.run([ypm_bin()] + args + ["--registry", reg], {"env": env(), "cwd": cwd, "timeout_ms": 300000})
+    var want = 1
+    if ok { want = 0 }
+    mt.assert_equal(r["code"], want, string.join(" ", args) + ": " + r["out"] + r["err"])
+    return r["out"] + r["err"]
+}
+
+fn world() {
+    let d = fresh()
+    let w = {"dir": d, "reg": d + "/registry", "app": d + "/app"}
+    let made = procs.run([ypm_bin(), "init", w["app"], "--name", "demo"], {"env": env(), "timeout_ms": 120000})
+    mt.assert_equal(made["code"], 0, made["out"] + made["err"])
+    return w
+}
+
+fn lib(w, name, ver, deps) {
+    let root = w["dir"] + "/" + name + "-" + ver
+    let made = procs.run([ypm_bin(), "init", root, "--name", name], {"env": env(), "timeout_ms": 120000})
+    mt.assert_equal(made["code"], 0, made["out"] + made["err"])
+    var text = "[package]\nentry = \"src/main.yus\"\nname = \"" + name + "\"\nversion = \"" + ver + "\"\n\n[dependencies]\n"
+    for pair in collections.items(deps) { text = text + pair[0] + " = \"" + pair[1] + "\"\n" }
+    files.write_text(root + "/yumiscript.toml", text)
+    files.write_text(root + "/src/main.yus", "let number = 42\n")
+    return root
+}
+
+fn publish(w, name, ver = "1.0.0", deps = {}) {
+    let root = lib(w, name, ver, deps)
+    invoke(w, ["publish"], root, true)
+    return root
+}
+
+fn lock_of(app) { return jsonlib.parse(files.read_text(app + "/yumiscript.lock")) }
+
+// the entry file of an installed package (the tool's `resolve`); null when the project does not declare it
+fn entry_of(project, name) {
+    let r = procs.run([ypm_bin(), "resolve", project, name], {"env": env(), "timeout_ms": 120000})
+    if r["code"] != 0 { return null }
+    return string.trim(r["out"])
+}
+
+fn read_request_path(c) {
+    let first = net.read_line(c)
+    if first == null { return null }
+    var line = first
+    while line != null and string.trim(line) != "" { line = net.read_line(c) }
+    let parts = string.split(first, " ")
+    if len(parts) < 2 { return null }
+    return parts[1]
+}
+
+fn respond(c, status, reason, body) {
+    net.send(c, "HTTP/1.1 " + str(status) + " " + reason + "\r\nContent-Type: application/octet-stream\r\nContent-Length: " + str(len(encoding.utf8(body))) + "\r\nConnection: close\r\n\r\n" + body)
+}
+
+// serve the files of `root` to everyone who asks while the child `h` runs, collecting what it prints on both streams; returns {"served", "code", "out", "err"}
+fn serve_until_done(listener, root, h) {
+    var served = 0
+    var out = []
+    var err = []
+    var out_done = false
+    var err_done = false
+    var ticks = 0
+    while not (out_done and err_done) and ticks < 60000 {
+        var c = net.accept_some(listener)
+        while c != null {
+            net.set_timeout(c, 10000)
+            let path = read_request_path(c)
+            if path == null or string.starts_with(path, "/..") {
+                respond(c, 400, "Bad Request", "")
+            } else if files.exists(root + path) {
+                respond(c, 200, "OK", files.read_text(root + path))
+            } else {
+                respond(c, 404, "Not Found", "")
+            }
+            net.close(c)
+            served = served + 1
+            c = net.accept_some(listener)
+        }
+        net.poll([h], 20)
+        if not out_done {
+            let chunk = process.read_some(h, 4096, 1)
+            if chunk == null { out_done = true } else { out = out + chunk }
+        }
+        if not err_done {
+            let chunk = process.read_some(h, 4096, 2)
+            if chunk == null { err_done = true } else { err = err + chunk }
+        }
+        ticks = ticks + 1
+    }
+    let code = process.wait(h, 30000)
+    return {"served": served, "code": code, "out": encoding.text(out), "err": encoding.text(err)}
+}
+
+
+// test_ypm.PackageManagerTests.test_resolution_backtracks_and_conflicts_are_atomic
+fn test_resolution_backtracks_and_conflicts_are_atomic() {
+    let w = world()
+    publish(w, "z", "1.0.0")
+    publish(w, "z", "2.0.0")
+    publish(w, "a", "1.0.0", {"z": "^1.0.0"})
+    publish(w, "a", "1.1.0", {"z": "^2.0.0"})
+    invoke(w, ["add", "a", "^1.0.0"], w["app"], true)
+    invoke(w, ["add", "z", "1.0.0"], w["app"], true)
+    mt.assert_equal(lock_of(w["app"])["packages"]["a"]["version"], "1.0.0")
+    let manifest = files.read_text(w["app"] + "/yumiscript.toml")
+    let lock = files.read_text(w["app"] + "/yumiscript.lock")
+    invoke(w, ["add", "z", "5.0.0"], w["app"], false)
+    mt.assert_equal(files.read_text(w["app"] + "/yumiscript.toml"), manifest)
+    mt.assert_equal(files.read_text(w["app"] + "/yumiscript.lock"), lock)
+}
+
+// test_ypm.PackageManagerTests.test_install_pinned_update_advances
+fn test_install_pinned_update_advances() {
+    let w = world()
+    publish(w, "dep", "1.0.0")
+    invoke(w, ["add", "dep", "^1.0.0"], w["app"], true)
+    publish(w, "dep", "1.1.0")
+    invoke(w, ["clean"], w["app"], true)
+    invoke(w, ["install"], w["app"], true)
+    mt.assert_equal(lock_of(w["app"])["packages"]["dep"]["version"], "1.0.0")
+    invoke(w, ["update"], w["app"], true)
+    mt.assert_equal(lock_of(w["app"])["packages"]["dep"]["version"], "1.1.0")
+}
+
+// test_ypm.PackageManagerTests.test_reject_cache_and_registry_tamper
+fn test_reject_cache_and_registry_tamper() {
+    let w = world()
+    let root = publish(w, "dep")
+    invoke(w, ["add", "dep"], w["app"], true)
+    var cache = ""
+    for name in files.list_dir(w["app"] + "/.yumiscript/cache") { if string.ends_with(name, ".ypkg") { cache = w["app"] + "/.yumiscript/cache/" + name } }
+    mt.assert_true(cache != "", "no cached archive")
+    files.write_text(cache, "invalid")
+    mt.assert_in("integrity", invoke(w, ["install"], w["app"], false))
+    invoke(w, ["clean"], w["app"], true)
+    // another archive of the same version in the registry (a changed source), the index still has the digest of the first
+    let other = {"dir": w["dir"], "reg": w["dir"] + "/registry2"}
+    files.write_text(root + "/src/main.yus", "print(2)")
+    invoke(other, ["publish"], root, true)
+    files.write_text(w["reg"] + "/dep/1.0.0.ypkg", files.read_text(other["reg"] + "/dep/1.0.0.ypkg"))
+    mt.assert_in("integrity", invoke(w, ["install"], w["app"], false))
+}
+
+// test_ypm.PackageManagerTests.test_reject_installed_tamper
+fn test_reject_installed_tamper() {
+    let w = world()
+    let root = lib(w, "dep", "1.0.0", {})
+    invoke(w, ["add", "dep", "--path", root], w["app"], true)
+    files.write_text(entry_of(w["app"], "dep"), "print(2)")
+    mt.assert_in("modified", invoke(w, ["install"], w["app"], false))
+}
+
+// test_ypm.PackageManagerTests.test_snapshot_and_cached_offline_install
+fn test_snapshot_and_cached_offline_install() {
+    let w = world()
+    let root = lib(w, "dep", "1.0.0", {})
+    invoke(w, ["add", "dep", "--path", root], w["app"], true)
+    files.remove(root + "/src/main.yus")
+    invoke(w, ["install"], w["app"], true)
+    mt.assert_true(files.exists(entry_of(w["app"], "dep")), "the installed entry is gone")
+}
+
+// test_ypm.PackageManagerTests.test_publish_immutable_and_no_local_dependency
+fn test_publish_immutable_and_no_local_dependency() {
+    let w = world()
+    let root = publish(w, "dep")
+    invoke(w, ["publish"], root, false)
+    let other = lib(w, "other", "1.0.0", {"dep": "path:../dep-1.0.0"})
+    invoke(w, ["publish"], other, false)
+}
+
+// test_ypm.PackageManagerTests.test_transitive_declared_only
+fn test_transitive_declared_only() {
+    let w = world()
+    publish(w, "z")
+    publish(w, "a", "1.0.0", {"z": "1.0.0"})
+    invoke(w, ["add", "a"], w["app"], true)
+    mt.assert_true(entry_of(w["app"], "z") == null, "z is visible to the app without being declared")
+    let a_entry = entry_of(w["app"], "a")
+    mt.assert_true(a_entry != null, "a is not installed")
+    // the project of the installed package a: the directory above its src/
+    let a_project = string.slice(a_entry, 0, len(a_entry) - len("/src/main.yus"))
+    let z_entry = entry_of(a_project, "z")
+    mt.assert_true(z_entry != null and files.exists(z_entry), "a cannot see its own declared dependency z")
+}
+
+// test_ypm.PackageManagerTests.test_recover_interrupted_commit
+fn test_recover_interrupted_commit() {
+    let w = world()
+    invoke(w, ["install"], w["app"], true)
+    let lock = lock_of(w["app"])
+    files.write_text(w["app"] + "/.yumiscript/pending.json", jsonlib.encode({"manifest": files.read_text(w["app"] + "/yumiscript.toml"), "lock": lock}))
+    files.write_text(w["app"] + "/yumiscript.lock", "broken")
+    invoke(w, ["install"], w["app"], true)
+    mt.assert_equal(lock_of(w["app"]), lock)
+    mt.assert_true(not files.exists(w["app"] + "/.yumiscript/pending.json"), "the journal is still there")
+}
+
+// test_ypm.PackageManagerTests.test_remote_registry_with_local_http_fixture: a registry served by this program over HTTP on loopback
+fn test_remote_registry_with_local_http_fixture() {
+    let w = world()
+    publish(w, "netlib")
+    let l = net.listen("127.0.0.1", 0)
+    let url = "http://127.0.0.1:" + str(net.local_port(l))
+    var results = []
+    for step in [["add", "netlib"], ["clean"], ["install"]] {
+        let r = against(l, w, step + ["--registry", url])
+        mt.assert_equal(r["code"], 0, string.join(" ", step) + ": " + r["out"] + r["err"])
+    }
+    files.write_text(w["reg"] + "/netlib/index.json", "{\"1.0.0\": \"" + string.join("", ["0000000000000000", "0000000000000000", "0000000000000000", "0000000000000000"]) + "\"}")
+    let bad = against(l, w, ["update", "--registry", url])
+    mt.assert_equal(bad["code"], 1, bad["out"] + bad["err"])
+    mt.assert_in("digest", bad["out"] + bad["err"])
+    net.close(l)
+}
+
+fn against(l, w, args) {
+    let h = process.spawn([ypm_bin()] + args, {"env": env(), "cwd": w["app"], "stdin": "null", "stdout": "pipe", "stderr": "pipe"})
+    return serve_until_done(l, w["reg"], h)
+}
+
+
+mt.test("test_resolution_backtracks_and_conflicts_are_atomic", test_resolution_backtracks_and_conflicts_are_atomic)
+mt.test("test_install_pinned_update_advances", test_install_pinned_update_advances)
+mt.test("test_reject_cache_and_registry_tamper", test_reject_cache_and_registry_tamper)
+mt.test("test_reject_installed_tamper", test_reject_installed_tamper)
+mt.test("test_snapshot_and_cached_offline_install", test_snapshot_and_cached_offline_install)
+mt.test("test_publish_immutable_and_no_local_dependency", test_publish_immutable_and_no_local_dependency)
+mt.test("test_transitive_declared_only", test_transitive_declared_only)
+mt.test("test_recover_interrupted_commit", test_recover_interrupted_commit)
+mt.test("test_remote_registry_with_local_http_fixture", test_remote_registry_with_local_http_fixture)
+system.exit(mt.run())

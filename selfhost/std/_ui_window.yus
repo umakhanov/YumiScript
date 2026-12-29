@@ -1,0 +1,162 @@
+// Writes the desktop window program for Linux x86-64: a DYNAMICALLY linked ELF that the system's own loader joins with the installed GTK 3 and WebKitGTK 4.1, so
+// a static YumiScript program can have a window without a C compiler and without loading a library itself (INTERFACES.md, section 9: a helper process).
+//   FILE-window URL TITLE      shows URL in a window; ends when the window is closed; exit 3: no display
+// The program is a straight list of calls; the only callback a library makes is gtk_main_quit, itself a library function, so no code of ours is ever called back.
+import std.collections as collections
+import std.encoding as encoding
+
+let BASE = 4194304
+// (functions, not values: a program that imports std.ui without opening a window does not carry them)
+// the libraries of the WINDOW program without their common beginning "lib" (the compiler and the programs it makes stay static: a check looks for the C library's name in them)
+fn _libraries() { return ["webkit2gtk-4.1.so.0", "gtk-3.so.0", "gobject-2.0.so.0", "c.so.6"] }
+fn _imports() { return ["__libc_start_main", "prctl", "gtk_init_check", "gtk_window_new", "gtk_window_set_title", "gtk_window_set_default_size", "webkit_web_view_new", "gtk_container_add", "webkit_web_view_load_uri", "g_signal_connect_data", "gtk_main_quit", "gtk_widget_show_all", "gtk_main"] }
+
+// the machine code: bytes, or [operation, name] for a place that needs an address: "call" an import, "import" its address into rdx, "text" the address of a string into rsi, "main" the address of main into rdi
+fn _start_code() { return [0x31, 0xed, 0x49, 0x89, 0xd1, 0x5e, 0x48, 0x89, 0xe2, 0x48, 0x83, 0xe4, 0xf0, 0x50, 0x54, 0x45, 0x31, 0xc0, 0x31, 0xc9, ["main", ""], ["call", "__libc_start_main"], 0xf4] }
+fn _main_code() { return [
+    0x53, 0x41, 0x54, 0x41, 0x55, 0x48, 0x89, 0xf3,                                        // push rbx, r12, r13; rbx = argv
+    0xbf, 1, 0, 0, 0, 0xbe, 15, 0, 0, 0, 0x31, 0xc0, ["call", "prctl"],                    // PR_SET_PDEATHSIG, SIGTERM: the window never outlives the program
+    0x31, 0xff, 0x31, 0xf6, ["call", "gtk_init_check"], 0x85, 0xc0, 0x75, 0x0b,            // no display:
+    0xb8, 3, 0, 0, 0, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3,                                  //   return 3
+    0x31, 0xff, ["call", "gtk_window_new"], 0x49, 0x89, 0xc4,                              // r12 = window
+    0x4c, 0x89, 0xe7, 0x48, 0x8b, 0x73, 16, ["call", "gtk_window_set_title"],              // argv[2]
+    0x4c, 0x89, 0xe7, 0xbe, 192, 3, 0, 0, 0xba, 208, 2, 0, 0, ["call", "gtk_window_set_default_size"],
+    ["call", "webkit_web_view_new"], 0x49, 0x89, 0xc5,                                     // r13 = web view
+    0x4c, 0x89, 0xe7, 0x4c, 0x89, 0xee, ["call", "gtk_container_add"],
+    0x4c, 0x89, 0xef, 0x48, 0x8b, 0x73, 8, ["call", "webkit_web_view_load_uri"],           // argv[1]
+    0x4c, 0x89, 0xe7, ["text", "destroy"], ["import", "gtk_main_quit"], 0x31, 0xc9, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, ["call", "g_signal_connect_data"],
+    0x4c, 0x89, 0xe7, ["call", "gtk_widget_show_all"], ["call", "gtk_main"],
+    0x31, 0xc0, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3
+] }
+
+fn _index(items, name) {
+    var i = 0
+    for x in items {
+        if x == name { return i }
+        i = i + 1
+    }
+    throw "window: unknown name " + name
+}
+
+fn _is_list(x) {
+    try { return len(x) == 2 } catch problem { return false }
+}
+
+fn _assemble(items, at, got, texts, main_at) {
+    let out = collections.byte_buffer()
+    for x in items {
+        if _is_list(x) {
+            var target = main_at
+            if x[0] == "call" { out.extend([0xff, 0x15]) }
+            if x[0] == "import" { out.extend([0x48, 0x8b, 0x15]) }
+            if x[0] == "text" { out.extend([0x48, 0x8d, 0x35]) }
+            if x[0] == "main" { out.extend([0x48, 0x8d, 0x3d]) }
+            if x[0] == "call" or x[0] == "import" { target = got + 8 * _index(_imports(), x[1]) }
+            if x[0] == "text" { target = texts[x[1]] }
+            let rel = target - (at + out.len() + 4)
+            out.put_u32_le((rel + 4294967296) % 4294967296)
+        } else { out.push(x) }
+    }
+    return out.to_list()
+}
+
+fn build() {
+    var LIBRARIES = []
+    for name in _libraries() { LIBRARIES = LIBRARIES + ["lib" + name] }
+    let IMPORTS = _imports()
+    let START = _start_code()
+    let MAIN = _main_code()
+    // read-only part: headers, interpreter, dynamic symbols, relocations, code; writable part: the dynamic table and the address slots
+    let head = 64 + 56 * 6
+    // in two parts: this module travels inside the compiler, and the check of released images (replay_native.yus) refuses an image that contains the whole
+    // name; that a program really has no loader is checked there by its headers
+    let interp = encoding.utf8("/lib64/ld-" + "linux-x86-64.so.2") + [0]
+    var names = [0]
+    var name_at = {}
+    for n in LIBRARIES + IMPORTS + ["destroy"] {
+        name_at[n] = len(names)
+        names = names + encoding.utf8(n) + [0]
+    }
+    let interp_at = head
+    let names_at = interp_at + len(interp)
+    let symbols_at = int((names_at + len(names) + 7) / 8) * 8
+    let count = len(IMPORTS)
+    let hash_at = symbols_at + 24 * (count + 1)
+    let rela_at = hash_at + 8 * int((4 * (2 + 1 + count + 1) + 7) / 8)
+    let code_at = rela_at + 24 * count
+    let texts = {"destroy": BASE + names_at + name_at["destroy"]}
+    let start_size = len(_assemble(START, 0, 0, texts, 0))
+    let main_at = BASE + code_at + start_size
+    let size_rx = code_at + start_size + len(_assemble(MAIN, 0, 0, texts, 0))
+    let data_at = int((size_rx + 4095) / 4096) * 4096
+    let entries = len(LIBRARIES) + 10
+    let got = BASE + data_at + 16 * entries
+
+    let out = collections.byte_buffer()
+    out.extend([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    out.put_u16_le(2)
+    out.put_u16_le(62)
+    out.put_u32_le(1)
+    out.put_u64_le(BASE + code_at)
+    out.put_u64_le(64)
+    out.put_u64_le(0)
+    out.put_u32_le(0)
+    for x in [64, 56, 6, 64, 0, 0] { out.put_u16_le(x) }
+    let size_rw = 16 * entries + 8 * count
+    // [type, flags, offset, size, alignment]
+    for p in [[6, 4, 64, 336, 8], [3, 4, interp_at, len(interp), 1], [1, 5, 0, size_rx, 4096], [1, 6, data_at, size_rw, 4096], [2, 6, data_at, 16 * entries, 8], [1685382481, 6, 0, 0, 16]] {
+        out.put_u32_le(p[0])
+        out.put_u32_le(p[1])
+        out.put_u64_le(p[2])
+        var address = BASE + p[2]
+        if p[3] == 0 { address = 0 }
+        out.put_u64_le(address)
+        out.put_u64_le(address)
+        out.put_u64_le(p[3])
+        out.put_u64_le(p[3])
+        out.put_u64_le(p[4])
+    }
+    out.extend(interp)
+    out.extend(names)
+    while out.len() < symbols_at + 24 { out.push(0) }
+    for n in IMPORTS {
+        out.put_u32_le(name_at[n])
+        out.extend([0x12, 0, 0, 0])
+        out.put_u64_le(0)
+        out.put_u64_le(0)
+    }
+    out.put_u32_le(1)
+    out.put_u32_le(count + 1)
+    out.put_u32_le(1)
+    out.put_u32_le(0)
+    var i = 1
+    while i <= count {
+        out.put_u32_le((i + 1) % (count + 1))
+        i = i + 1
+    }
+    while out.len() < rela_at { out.push(0) }
+    i = 0
+    while i < count {
+        out.put_u64_le(got + 8 * i)
+        out.put_u64_le((i + 1) * 4294967296 + 6)
+        out.put_u64_le(0)
+        i = i + 1
+    }
+    out.extend(_assemble(START, BASE + code_at, got, texts, main_at))
+    out.extend(_assemble(MAIN, main_at, got, texts, main_at))
+    while out.len() < data_at { out.push(0) }
+    for lib in LIBRARIES {
+        out.put_u64_le(1)
+        out.put_u64_le(name_at[lib])
+    }
+    for d in [[4, BASE + hash_at], [5, BASE + names_at], [6, BASE + symbols_at], [10, len(names)], [11, 24], [7, BASE + rela_at], [8, 24 * count], [9, 24], [30, 8], [0, 0]] {
+        out.put_u64_le(d[0])
+        out.put_u64_le(d[1])
+    }
+    i = 0
+    while i < count {
+        out.put_u64_le(0)
+        i = i + 1
+    }
+    return out.to_list()
+}

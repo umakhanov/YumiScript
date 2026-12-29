@@ -1,0 +1,304 @@
+// The SQLite helper over the library of the system (libsqlite3) instead of the program sqlite3, which yhp_sqlite.yus drives.  The protocol is that of
+// selfhost/helpers/yhp_sqlite.yus (YHP1-TSV, docs/SYSLIB_MECHANISM.md section 5).  One source for Linux x86-64 and ARM64, macOS ARM64 and Windows x86-64.
+//   yumic build selfhost/helpers/yhp_sqlite_lib.yus -o DIR/yhp-sqlite-lib --profile=v3
+// $YUMI_SQLITE_LIBRARY names another library than the one of the system.
+import std.clib as clib
+import std.io as io
+import std.string as string
+import std.collections as collections
+import std.encoding as encoding
+import std.system as system
+
+let OK = 0
+let ROW = 100
+let DONE = 101
+let COPY = -1                       // SQLITE_TRANSIENT: SQLite makes its own copy of a value
+
+fn library() {
+    let own = system.getenv("YUMI_SQLITE_LIBRARY")
+    // Windows: only the one of the system, by its full path, so a DLL with this name beside the program or in the current folder is not taken
+    let root = system.getenv("SystemRoot") ?? "C:\\Windows"
+    var names = {"Linux": ["libsqlite3.so.0", "libsqlite3.so"], "Darwin": ["/usr/lib/libsqlite3.dylib"], "Windows": [root + "\\System32\\winsqlite3.dll"]}[system.platform()]
+    if own != null and own != "" { names = [own] }
+    for name in names { try { return clib.open(name) } catch problem { } }
+    io.write("HELLO\tyhp-sqlite\tYHP1\tnone\n")
+    io.write("?\terr\t14\tno SQLite library on this computer (looked for " + string.join(", ", names) + ")\n")
+    system.exit(3)
+}
+
+let L = library()
+let c_open = L.function("sqlite3_open_v2(text, buffer, int32, pointer) -> int32")
+let c_extended = L.function("sqlite3_extended_result_codes(pointer, int32) -> int32")
+let c_prepare = L.function("sqlite3_prepare_v2(pointer, text, int32, buffer, pointer) -> int32")
+let c_step = L.function("sqlite3_step(pointer) -> int32")
+let c_reset = L.function("sqlite3_reset(pointer) -> int32")
+let c_clear = L.function("sqlite3_clear_bindings(pointer) -> int32")
+let c_finalize = L.function("sqlite3_finalize(pointer) -> int32")
+let c_columns = L.function("sqlite3_column_count(pointer) -> int32")
+let c_name = L.function("sqlite3_column_name(pointer, int32) -> text")
+let c_type = L.function("sqlite3_column_type(pointer, int32) -> int32")
+let c_int = L.function("sqlite3_column_int64(pointer, int32) -> int")
+let c_float = L.function("sqlite3_column_double(pointer, int32) -> float")
+let c_text = L.function("sqlite3_column_text(pointer, int32) -> text")
+let c_blob = L.function("sqlite3_column_blob(pointer, int32) -> pointer")
+let c_bytes = L.function("sqlite3_column_bytes(pointer, int32) -> int32")
+let c_bind_int = L.function("sqlite3_bind_int64(pointer, int32, int) -> int32")
+let c_bind_null = L.function("sqlite3_bind_null(pointer, int32) -> int32")
+let c_bind_float = L.function("sqlite3_bind_double(pointer, int32, float) -> int32")
+let c_bind_text = L.function("sqlite3_bind_text(pointer, int32, text, int32, int) -> int32")         // up to its end, -1
+let c_bind_signs = L.function("sqlite3_bind_text(pointer, int32, bytes, int32, int) -> int32")       // with the character 0 inside
+let c_bind_blob = L.function("sqlite3_bind_blob(pointer, int32, buffer, int32, int) -> int32")
+let c_bind_zero = L.function("sqlite3_bind_zeroblob(pointer, int32, int32) -> int32")
+let c_exec = L.function("sqlite3_exec(pointer, text, pointer, pointer, pointer) -> int32")
+let c_changes = L.function("sqlite3_changes(pointer) -> int32")
+let c_rowid = L.function("sqlite3_last_insert_rowid(pointer) -> int")
+let c_message = L.function("sqlite3_errmsg(pointer) -> text")
+let c_code = L.function("sqlite3_extended_errcode(pointer) -> int32")
+let c_close = L.function("sqlite3_close_v2(pointer) -> int32")
+let c_version = L.function("sqlite3_libversion() -> text")
+
+let place = clib.buffer(8)
+var db = null
+
+// ---- the protocol
+fn escape(s) {
+    let t = s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+    return if "\u0000" in t { t.replace("\u0000", "\\0") } else { t }
+}
+
+fn unescape_marks(s) { return s.replace("\\t", "\t").replace("\\n", "\n").replace("\\r", "\r").replace("\\0", "\u0000") }
+
+fn unescape(s) {
+    if not ("\\" in s) { return s }
+    // a doubled sign is one sign, and it must not be taken for the beginning of another: a character that is not in the text stands for it meanwhile
+    for free in ["\u0001", "\u0002", "\u0003"] { if not (free in s) { return unescape_marks(s.replace("\\\\", free)).replace(free, "\\") } }
+    return string.join("\\", s.split("\\\\").map(unescape_marks))
+}
+
+fn reply(text) { io.write(text + "\n") }
+fn fail(id, code, message) { reply(id + "\terr\t" + str(code) + "\t" + escape(message)) }
+fn failed(id) { fail(id, c_code(db), c_message(db)) }
+
+// ---- statements are kept: a program asks with the same few texts again and again
+let KEPT = 64
+let KEPT_SIZE = 10000
+var kept = {}
+var single = null                   // one that is too long to be kept
+
+fn forget() {
+    for sql, st in kept { c_finalize(st) }
+    kept = {}
+}
+
+// the statement, null for a text with nothing in it, false for an error
+fn statement(sql) {
+    let old = kept.get(sql)
+    if old != null { return old }
+    if c_prepare(db, sql, -1, place, null) != OK { return false }
+    let made = clib.read(place, "pointer")
+    if made == null { return null }
+    if len(sql) > KEPT_SIZE { single = made } else {
+        if len(kept) >= KEPT { forget() }
+        kept[sql] = made
+    }
+    return made
+}
+
+fn release(st) {
+    c_reset(st)
+    if single != null {
+        c_finalize(single)
+        single = null
+    }
+}
+
+var PAIRS = []
+var BYTES = {}
+for a in "0123456789abcdef" { for b in "0123456789abcdef" { PAIRS.add(a + b) } }
+for i, pair in PAIRS { BYTES[pair] = i }
+
+// long values go piece by piece: a list needs eight bytes for each of theirs
+let STEP = 50000
+
+fn hex(at, n) {
+    let bytes = clib.copy(at, n)
+    var parts = []
+    for from in range(0, n, STEP) {
+        let out = collections.string_builder()
+        for i in range(from, min(n, from + STEP)) { out.push(PAIRS[bytes.get(i)]) }
+        parts.add(out.to_string())
+    }
+    return if len(parts) == 1 { parts[0] } else { string.join("", parts) }
+}
+
+fn unhex(h) {
+    let out = collections.byte_buffer()
+    for i in range(0, len(h), 2) { out.push(BYTES[h[i:i + 2]]) }
+    return out
+}
+
+// how many bytes a text has
+fn size(s) {
+    var n = 0
+    for from in range(0, len(s), STEP) { n += len(encoding.utf8(s[from:from + STEP])) }
+    return n
+}
+
+fn bind(st, k, given) {
+    let rest = given[1:]
+    match given[0] {
+        case "i" { return c_bind_int(st, k, int(rest)) }
+        case "f" { return c_bind_float(st, k, float(rest)) }
+        case "t" {
+            if not ("\u0000" in rest) { return c_bind_text(st, k, rest, -1, COPY) }
+            let bytes = encoding.utf8(rest)
+            return c_bind_signs(st, k, bytes, len(bytes), COPY)
+        }
+        case "x" {
+            if rest == "" { return c_bind_zero(st, k, 0) }
+            let bytes = unhex(rest)
+            return c_bind_blob(st, k, bytes, bytes.len(), COPY)
+        }
+        else { return c_bind_null(st, k) }
+    }
+}
+
+// a row goes to the program as one line, which has at most 64 MB there: a larger one is not even read from the database
+let LONGEST = 67108000
+let ROW_LARGE = "a row of the answer is larger than 64 MB (a BLOB counts twice): ask for fewer columns, or for parts with substr()"
+var taken = 0
+
+fn room(n) {
+    taken += n
+    if taken > LONGEST { throw ROW_LARGE }
+}
+
+fn cell(st, i) {
+    match c_type(st, i) {
+        case 1 { return "i" + str(c_int(st, i)) }
+        case 2 { return "f" + str(c_float(st, i)) }
+        case 5 { return "n" }
+        case 4 {
+            let n = c_bytes(st, i)
+            room(2 * n)
+            return if n == 0 { "x" } else { "x" + hex(c_blob(st, i), n) }
+        }
+        else {
+            let n = c_bytes(st, i)
+            room(n)
+            try {
+                let text = c_text(st, i)
+                if len(text) == n or size(text) == n { return "t" + escape(text) }
+                // C ends a text at the character 0, SQLite does not
+                return "t" + escape(encoding.text(clib.copy(c_blob(st, i), n).to_list()))
+            } catch problem {
+                if "UTF-8" in problem.message or "utf-8" in problem.message { throw "Could not decode to UTF-8 column '" + c_name(st, i) + "'" }
+                throw problem
+            }
+        }
+    }
+}
+
+// ---- the verbs
+fn open_file(id, path) {
+    let rc = c_open(path, place, 65542, null)         // read and write, make it, full mutex
+    db = clib.read(place, "pointer")
+    if rc != OK {
+        failed(id)
+        c_close(db)
+        db = null
+        return null
+    }
+    c_extended(db, 1)
+    reply(id + "\tok")
+}
+
+let PIECE = 30000
+
+fn run(id, verb, sql, values) {
+    let st = statement(sql)
+    if st == null { return reply(id + if verb == "query" { "\tok\t0" } else { "\tok\t0\t0" }) }
+    if st == false { return failed(id) }
+    c_clear(st)
+    for i, v in values {
+        if bind(st, i + 1, v) != OK {
+            failed(id)
+            return release(st)
+        }
+    }
+    let asked = verb == "query"
+    var out = collections.string_builder()
+    let start = id + "\trow\t"
+    var rows = 0
+    var waiting = 0
+    var rc = c_step(st)
+    // only now: a table that got a new column since the statement was made gives it, too
+    let n = if asked { c_columns(st) } else { 0 }
+    if asked { out.push(string.join("\t", [id, "cols"] + range(n).map(fn(i) => escape(c_name(st, i)))) + "\n") }
+    try {
+        while rc == ROW {
+            rows += 1
+            if asked {
+                taken = 0
+                var row = start + cell(st, 0)
+                for i in range(1, n) { row = row + "\t" + cell(st, i) }
+                out.push(row)
+                out.push("\n")
+                // a long answer goes out in pieces: the program reads them while the next ones are made, and this process never holds all of it
+                waiting += len(row)
+                if waiting > PIECE {
+                    io.write(out.to_string())
+                    out = collections.string_builder()
+                    waiting = 0
+                }
+            }
+            rc = c_step(st)
+        }
+    } catch problem {
+        release(st)
+        throw problem
+    }
+    if rc != DONE { failed(id) } else {
+        out.push(if asked { id + "\tok\t" + str(rows) + "\n" } else { id + "\tok\t" + str(c_changes(db)) + "\t" + str(c_rowid(db)) + "\n" })
+        io.write(out.to_string())
+    }
+    release(st)
+}
+
+fn shut() {
+    if db == null { return null }
+    forget()
+    c_close(db)
+    db = null
+}
+
+fn serve() {
+    reply("HELLO\tyhp-sqlite\tYHP1\tsqlite " + c_version() + " (system library)")
+    while true {
+        var line = ""
+        try { line = io.read_line() } catch e { return shut() }
+        var f = line.split("\t")
+        for i, x in f { f[i] = unescape(x) }
+        if len(f) < 2 {
+            fail("?", 1, "malformed request")
+            continue
+        }
+        let id = f[0]
+        let verb = f[1]
+        if verb == "close" {
+            shut()
+            return reply(id + "\tok")
+        }
+        try {
+            if verb == "open" {
+                if db != null { fail(id, 21, "database already open") } else if len(f) != 3 { fail(id, 1, "open needs a path") } else { open_file(id, f[2]) }
+            } else if db == null { fail(id, 21, "no database open") } else if verb == "script" {
+                if len(f) != 3 { fail(id, 1, "script needs SQL") } else if c_exec(db, f[2], null, null, null) != OK { failed(id) } else { reply(id + "\tok") }
+            } else if verb == "exec" or verb == "query" {
+                if len(f) < 3 { fail(id, 1, "missing SQL") } else { run(id, verb, f[2], f[3:]) }
+            } else { fail(id, 1, "unknown verb") }
+        } catch problem { fail(id, if problem.message == ROW_LARGE { 18 } else if problem.kind == "memory" or "out of memory" in problem.message { 7 } else { 1 }, problem.message) }
+    }
+}
+
+serve()

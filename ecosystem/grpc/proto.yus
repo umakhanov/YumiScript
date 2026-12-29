@@ -1,0 +1,568 @@
+// ecosystem/grpc/proto: Protocol Buffers messages as YumiScript maps (binary format: protobuf.dev/programming-guides/encoding, read 2026-12-22).
+//
+//   proto.encode(TYPES, "shop.Order", {"id": 7, "items": [{"name": "tea"}]}) -> bytes
+//   proto.decode(TYPES, "shop.Order", bytes) -> {"id": 7, "items": [...], ...}
+//
+// TYPES is what `yumiscript api generate FILE.proto` writes: {full name: [field, ...]} for messages and {full name: {name: number}} for enums; a field is
+//   {"n": number, "name": text, "type": T, "many": true (repeated), "packed": bool, "key": T (a map; "type" is its value), "track": true (presence is kept), "one": name of its oneof, "default": v}
+//   T: double float int32 int64 uint32 uint64 sint32 sint64 fixed32 fixed64 sfixed32 sfixed64 bool string bytes, or "enum:NAME", "msg:NAME".
+//
+// Values: numbers and booleans as they are; string is text; bytes is a list of 0..255; an enum value is its name (a number that has no name stays a number, both are accepted);
+// repeated is a list; a map is a map (its keys keep their type); a message is a map.
+// decode gives every field: without a value on the wire a plain field has its default (0, "", false, [], {}), a field that keeps presence (messages, `optional`, oneof members) is null.
+// (a proto2 field with a default of its own reads as that default, and is then written like a value that was set).
+// encode takes a map with any part of the fields; null and a missing field are the same; a field the message does not have is an error, and so is a value of a wrong type or range.
+// Unknown fields on the wire are skipped and not kept.  Errors: "proto: NAME.field: ...".
+import std.collections as collections
+import std.encoding as encoding
+import std.string as string
+import "../../selfhost/std/_py.yus" as py
+
+let _DEPTH = 100
+let _WIRE = {"double": 1, "fixed64": 1, "sfixed64": 1, "float": 5, "fixed32": 5, "sfixed32": 5, "string": 2, "bytes": 2}
+let _RANGE = {"int32": [-2147483648, 2147483647], "sint32": [-2147483648, 2147483647], "sfixed32": [-2147483648, 2147483647], "uint32": [0, 4294967295], "fixed32": [0, 4294967295], "int64": [-9223372036854775808, 9223372036854775807], "sint64": [-9223372036854775808, 9223372036854775807], "sfixed64": [-9223372036854775808, 9223372036854775807], "uint64": [0, 18446744073709551615], "fixed64": [0, 18446744073709551615]}
+let _TWO64 = 18446744073709551616
+
+fn _fail(where, text) { throw "proto: " + where + ": " + text }
+
+fn _has(m, k) { return collections.contains(m, k) }
+
+fn _wire(type) {
+    if _has(_WIRE, type) { return _WIRE[type] }
+    if string.starts_with(type, "msg:") { return 2 }
+    return 0
+}
+
+fn _name_of(type) { return string.split(type, ":", 1)[1] }
+
+// ---------------------------------------------------------------- floats: IEEE 754 bits <-> numbers, without a runtime primitive
+// (exponent bits, fraction bits) of the two formats: double 11 + 52, float 8 + 23
+fn _power(n) {
+    // 2 ** n as a float, exact for -1074..1023
+    var out = 1.0
+    var base = 2.0
+    var k = n
+    if n < 0 {
+        base = 0.5
+        k = 0 - n
+    }
+    while k > 0 {
+        if k % 2 == 1 { out = out * base }
+        k = int((k - k % 2) / 2)
+        if k > 0 { base = base * base }
+    }
+    return out
+}
+
+fn float_bits(value, wide) {
+    var e_bits = 8
+    var f_bits = 23
+    var bias = 127
+    if wide {
+        e_bits = 11
+        f_bits = 52
+        bias = 1023
+    }
+    let top = 2 ** (e_bits + f_bits)
+    let unit = 2 ** f_bits
+    let x = float(value)
+    if x != x { return (2 ** e_bits - 1) * unit + 2 ** (f_bits - 1) }
+    var sign = 0
+    // -0.0 is told from 0.0 by its text
+    if x < 0.0 or (x == 0.0 and string.starts_with(str(x), "-")) { sign = top }
+    var a = x
+    if x < 0.0 { a = 0.0 - x }
+    if a == 0.0 { return sign }
+    if a - a != 0.0 { return sign + (2 ** e_bits - 1) * unit }
+    // a = m * 2^e with 1 <= m < 2
+    var e = 0
+    for step in [512, 256, 128, 64, 32, 16, 8, 4, 2, 1] {
+        let up = _power(step)
+        if a >= up {
+            a = a / up
+            e = e + step
+        }
+    }
+    if a < 1.0 {
+        // small numbers: up by powers until 1 <= a
+        for step in [512, 256, 128, 64, 32, 16, 8, 4, 2, 1] {
+            let up = _power(step)
+            if a * up < 2.0 and a < 1.0 {
+                a = a * up
+                e = e - step
+            }
+        }
+        while a < 1.0 {
+            a = a * 2.0
+            e = e - 1
+        }
+    }
+    var shift = f_bits
+    var exponent = e + bias
+    if exponent < 1 {
+        // subnormal: fewer fraction bits
+        shift = f_bits + exponent - 1
+        exponent = 0
+    }
+    if shift < -1 { return sign }
+    // the fraction as an integer, rounded half to even (exact for double)
+    let scaled = a * _power(shift)
+    var n = int(scaled)
+    let rest = scaled - float(n)
+    if rest > 0.5 or (rest == 0.5 and n % 2 == 1) { n = n + 1 }
+    if exponent > 0 { n = n - unit }
+    // a carry goes on into the exponent by itself
+    let bits = exponent * unit + n
+    if bits >= (2 ** e_bits - 1) * unit { return sign + (2 ** e_bits - 1) * unit }
+    return sign + bits
+}
+
+fn bits_float(bits, wide) {
+    var e_bits = 8
+    var f_bits = 23
+    var bias = 127
+    if wide {
+        e_bits = 11
+        f_bits = 52
+        bias = 1023
+    }
+    let unit = 2 ** f_bits
+    let top = 2 ** (e_bits + f_bits)
+    var rest = bits
+    var sign = 1.0
+    if rest >= top {
+        rest = rest - top
+        sign = -1.0
+    }
+    let fraction = rest % unit
+    let exponent = int((rest - fraction) / unit)
+    if exponent == 2 ** e_bits - 1 {
+        if fraction != 0 { return float("nan") }
+        return sign * float("inf")
+    }
+    if exponent == 0 { return sign * float(fraction) * _power(1 - bias - f_bits) }
+    let e = exponent - bias - f_bits
+    // in two steps: the smallest normal numbers would otherwise pass through a subnormal power
+    if e < -1000 { return sign * (float(fraction + unit) * _power(-52)) * _power(e + 52) }
+    return sign * float(fraction + unit) * _power(e)
+}
+
+// ---------------------------------------------------------------- varints
+fn _put_varint(out, value) {
+    // value: 0 .. 2^64 - 1
+    if value < 128 {
+        out.push(value)
+        return null
+    }
+    var bytes = encoding.int_to_bytes(value, 8, "little")
+    // seven bits at a time, out of the eight-bit pieces
+    var acc = 0
+    var bits = 0
+    let groups = collections.list_builder()
+    for b in bytes {
+        acc = acc + b * 2 ** bits
+        bits = bits + 8
+        while bits >= 7 {
+            groups.push(acc % 128)
+            acc = int((acc - acc % 128) / 128)
+            bits = bits - 7
+        }
+    }
+    groups.push(acc % 128)
+    var last = groups.len() - 1
+    while last > 0 and groups.get(last) == 0 { last = last - 1 }
+    for i in range(0, last) { out.push(groups.get(i) + 128) }
+    out.push(groups.get(last))
+    return null
+}
+
+// -> [value, position after it]
+fn _varint(b, at, end, where) {
+    var value = 0
+    var weight = 1
+    var i = at
+    while true {
+        if i >= end { _fail(where, "the message ends inside a number") }
+        if i - at > 9 { _fail(where, "a number is longer than 10 bytes") }
+        let x = b[i]
+        value = value + (x % 128) * weight
+        i = i + 1
+        if x < 128 {
+            if value >= _TWO64 { return [value % _TWO64, i] }
+            return [value, i]
+        }
+        weight = weight * 128
+    }
+}
+
+// ---------------------------------------------------------------- encode
+fn _type_of(v) { return py.type_name(v) }
+
+fn _number(types, type, v, where) {
+    // the unsigned varint of a value of a varint type
+    if type == "bool" {
+        if not py.is_bool(v) { _fail(where, "expected a boolean, got " + _type_of(v)) }
+        if v { return 1 }
+        return 0
+    }
+    if string.starts_with(type, "enum:") {
+        let names = types[_name_of(type)]
+        var n = v
+        if py.is_str(v) {
+            if not _has(names, v) { _fail(where, "the enum " + _name_of(type) + " has no " + v) }
+            n = names[v]
+        }
+        if not py.is_int(n) or n < -2147483648 or n > 2147483647 { _fail(where, "expected the name of an enum value") }
+        if n < 0 { return n + _TWO64 }
+        return n
+    }
+    let r = _RANGE[type]
+    if not py.is_int(v) { _fail(where, "expected an integer, got " + _type_of(v)) }
+    if v < r[0] or v > r[1] { _fail(where, str(v) + " does not fit into " + type) }
+    if type == "sint32" or type == "sint64" {
+        if v < 0 { return (0 - v) * 2 - 1 }
+        return v * 2
+    }
+    if v < 0 { return v + _TWO64 }
+    return v
+}
+
+// one value without its tag
+fn _put_value(types, out, type, v, where, depth) {
+    let wire = _wire(type)
+    if wire == 0 { return _put_varint(out, _number(types, type, v, where)) }
+    if type == "string" {
+        if not py.is_str(v) { _fail(where, "expected text, got " + _type_of(v)) }
+        let bytes = encoding.utf8(v)
+        _put_varint(out, len(bytes))
+        out.extend(bytes)
+        return null
+    }
+    if type == "bytes" {
+        if not py.is_list(v) { _fail(where, "expected a list of bytes, got " + _type_of(v)) }
+        for x in v { if not py.is_int(x) or x < 0 or x > 255 { _fail(where, "expected a list of bytes (integers in 0..255)") } }
+        _put_varint(out, len(v))
+        out.extend(v)
+        return null
+    }
+    if wire == 2 {
+        let inner = _message(types, _name_of(type), v, where, depth + 1)
+        _put_varint(out, len(inner))
+        out.extend(inner)
+        return null
+    }
+    if type == "double" or type == "float" {
+        if not (py.is_int(v) or py.is_float(v)) { _fail(where, "expected a number, got " + _type_of(v)) }
+        if type == "double" { out.extend(encoding.int_to_bytes(float_bits(v, true), 8, "little")) } else { out.extend(encoding.int_to_bytes(float_bits(v, false), 4, "little")) }
+        return null
+    }
+    let r = _RANGE[type]
+    if not py.is_int(v) { _fail(where, "expected an integer, got " + _type_of(v)) }
+    if v < r[0] or v > r[1] { _fail(where, str(v) + " does not fit into " + type) }
+    if wire == 1 { out.extend(encoding.int_to_bytes(v, 8, "little", v < 0)) } else { out.extend(encoding.int_to_bytes(v, 4, "little", v < 0)) }
+    return null
+}
+
+fn _is_zero(type, v) {
+    if v == false or v == 0 and not py.is_float(v) { return true }
+    if py.is_float(v) { return v == 0.0 and not string.starts_with(str(v), "-") }
+    if py.is_str(v) or py.is_list(v) { return len(v) == 0 }
+    return false
+}
+
+fn _message(types, name, value, where, depth) {
+    if depth > _DEPTH { _fail(where, "messages are nested deeper than " + str(_DEPTH)) }
+    if not _has(types, name) { _fail(where, "there is no message " + name) }
+    if not py.is_map(value) { _fail(where, "expected a map for " + name + ", got " + _type_of(value)) }
+    let fields = types[name]
+    var known = {}
+    for f in fields { known[f["name"]] = true }
+    for pair in collections.items(value) { if not _has(known, pair[0]) { _fail(where, name + " has no field " + str(pair[0])) } }
+    let out = collections.list_builder()
+    var chosen = {}
+    for f in fields {
+        let key = f["name"]
+        if _has(value, key) and value[key] != null {
+            let v = value[key]
+            let type = f["type"]
+            let at = where + "." + key
+            if _has(f, "one") {
+                if _has(chosen, f["one"]) { _fail(where, "only one of " + chosen[f["one"]] + " and " + key + " can be set (oneof " + f["one"] + ")") }
+                chosen[f["one"]] = key
+            }
+            if _has(f, "key") {
+                if not py.is_map(v) { _fail(at, "expected a map, got " + _type_of(v)) }
+                for pair in collections.items(v) {
+                    let entry = collections.list_builder()
+                    _put_varint(entry, 8 + _wire(f["key"]))
+                    _put_value(types, entry, f["key"], pair[0], at + " key", depth)
+                    _put_varint(entry, 16 + _wire(type))
+                    _put_value(types, entry, type, pair[1], at + "[" + str(pair[0]) + "]", depth)
+                    _put_varint(out, f["n"] * 8 + 2)
+                    _put_varint(out, entry.len())
+                    out.extend(entry.to_list())
+                }
+            } else if _has(f, "many") {
+                if not py.is_list(v) { _fail(at, "expected a list, got " + _type_of(v)) }
+                if _has(f, "packed") and f["packed"] {
+                    if len(v) > 0 {
+                        let all = collections.list_builder()
+                        for x in v { _put_value(types, all, type, x, at, depth) }
+                        _put_varint(out, f["n"] * 8 + 2)
+                        _put_varint(out, all.len())
+                        out.extend(all.to_list())
+                    }
+                } else {
+                    for x in v {
+                        _put_varint(out, f["n"] * 8 + _wire(type))
+                        _put_value(types, out, type, x, at, depth)
+                    }
+                }
+            } else {
+                let one = collections.list_builder()
+                _put_value(types, one, type, v, at, depth)
+                // a plain field with its zero value is not sent; an enum's zero is its first value
+                var silent = not _has(f, "track") and _is_zero(type, v)
+                if not _has(f, "track") and string.starts_with(type, "enum:") { silent = one.len() == 1 and one.get(0) == 0 }
+                if not silent {
+                    _put_varint(out, f["n"] * 8 + _wire(type))
+                    out.extend(one.to_list())
+                }
+            }
+        }
+    }
+    return out.to_list()
+}
+
+fn encode(types, name, value) { return _message(types, name, value, name, 0) }
+
+// ---------------------------------------------------------------- decode
+fn _default(types, f) {
+    if _has(f, "key") { return {} }
+    if _has(f, "many") { return [] }
+    if _has(f, "default") { return f["default"] }
+    if _has(f, "track") { return null }
+    let type = f["type"]
+    if type == "string" { return "" }
+    if type == "bytes" { return [] }
+    if type == "bool" { return false }
+    if type == "double" or type == "float" { return 0.0 }
+    if string.starts_with(type, "enum:") { return _enum_name(types, type, 0) }
+    return 0
+}
+
+fn _enum_name(types, type, n) {
+    for pair in collections.items(types[_name_of(type)]) { if pair[1] == n { return pair[0] } }
+    return n
+}
+
+fn _signed(v, bits) {
+    if v >= 2 ** (bits - 1) { return v - 2 ** bits }
+    return v
+}
+
+fn _from_number(types, type, v) {
+    if type == "bool" { return v != 0 }
+    if type == "uint64" { return v }
+    if type == "uint32" { return v % 4294967296 }
+    if type == "int64" { return _signed(v, 64) }
+    if type == "int32" { return _signed(v % 4294967296, 32) }
+    if string.starts_with(type, "enum:") { return _enum_name(types, type, _signed(v % 4294967296, 32)) }
+    // zigzag
+    var n = v
+    if type == "sint32" { n = v % 4294967296 }
+    if n % 2 == 0 { return _halved(n) }
+    return 0 - _halved(n + 1)
+}
+
+// the half of an even number below 2^64, exactly (int(n / 2) would go through a float)
+fn _halved(n) {
+    let low = n % 4294967296
+    let high = int((n - low) / 4294967296)
+    return int((high - high % 2) / 2) * 4294967296 + (high % 2) * 2147483648 + int((low - low % 2) / 2)
+}
+
+fn _slice(b, from, to) {
+    let out = collections.list_builder()
+    out.reserve(to - from)
+    var i = from
+    while i < to {
+        out.push(b[i])
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+// one value of the wire type that belongs to `type` -> [value, position]
+fn _value(types, type, b, at, end, where, depth) {
+    let wire = _wire(type)
+    if wire == 0 {
+        let got = _varint(b, at, end, where)
+        return [_from_number(types, type, got[0]), got[1]]
+    }
+    if wire == 2 {
+        let size = _varint(b, at, end, where)
+        let stop = size[1] + size[0]
+        if stop > end { _fail(where, "a length runs past the end of the message") }
+        if type == "string" {
+            var text = ""
+            try { text = encoding.text(_slice(b, size[1], stop)) } catch problem { _fail(where, "the text is not UTF-8") }
+            return [text, stop]
+        }
+        if type == "bytes" { return [_slice(b, size[1], stop), stop] }
+        return [_read(types, _name_of(type), b, [[size[1], stop]], where, depth + 1), stop]
+    }
+    var width = 4
+    if wire == 1 { width = 8 }
+    if at + width > end { _fail(where, "the message ends inside a number") }
+    let raw = encoding.bytes_to_int(_slice(b, at, at + width), "little")
+    if type == "double" { return [bits_float(raw, true), at + 8] }
+    if type == "float" { return [bits_float(raw, false), at + 4] }
+    if type == "sfixed64" or type == "sfixed32" { return [_signed(raw, width * 8), at + width] }
+    return [raw, at + width]
+}
+
+// the position after a field this message does not know
+fn _skip(b, at, end, wire, number, where, depth) {
+    if wire == 0 { return _varint(b, at, end, where)[1] }
+    if wire == 1 or wire == 5 {
+        var to = at + 8
+        if wire == 5 { to = at + 4 }
+        if to > end { _fail(where, "the message ends inside a field") }
+        return to
+    }
+    if wire == 2 {
+        let size = _varint(b, at, end, where)
+        if size[1] + size[0] > end { _fail(where, "a length runs past the end of the message") }
+        return size[1] + size[0]
+    }
+    if wire == 3 {
+        // a group of proto2: up to its end tag
+        if depth > _DEPTH { _fail(where, "groups are nested too deeply") }
+        var i = at
+        while true {
+            let tag = _varint(b, i, end, where)
+            let inner = tag[0] % 8
+            let n = int((tag[0] - inner) / 8)
+            if inner == 4 {
+                if n != number { _fail(where, "a group ends with another number") }
+                return tag[1]
+            }
+            i = _skip(b, tag[1], end, inner, n, where, depth + 1)
+        }
+    }
+    _fail(where, "unknown wire type " + str(wire))
+}
+
+// the message `name` out of the pieces [from, end] of b.  A message that is no list may come in several parts, which count as one: later plain values win, lists and maps grow.  So the places of
+// the parts are collected and read one after the other at the end; joining what every part gave copied everything before it, and one message can come in hundreds of thousands of parts
+fn _read(types, name, b, pieces, where, depth) {
+    if depth > _DEPTH { _fail(where, "messages are nested deeper than " + str(_DEPTH)) }
+    if not _has(types, name) { _fail(where, "there is no message " + name) }
+    var out = {}
+    var by_number = {}
+    var lists = {}
+    var parts = {}
+    for f in types[name] {
+        by_number[f["n"]] = f
+        out[f["name"]] = _default(types, f)
+        if _has(f, "many") { lists[f["name"]] = collections.list_builder() }
+    }
+    for piece in pieces {
+        var at = piece[0]
+        let end = piece[1]
+        while at < end {
+            let tag = _varint(b, at, end, where)
+            at = tag[1]
+            let wire = tag[0] % 8
+            let number = int((tag[0] - wire) / 8)
+            if number == 0 or number > 536870911 { _fail(where, "bad field number " + str(number)) }
+            if not _has(by_number, number) {
+                at = _skip(b, at, end, wire, number, where, depth)
+            } else {
+                let f = by_number[number]
+                let key = f["name"]
+                let type = f["type"]
+                let place = where + "." + key
+                let own = _wire(type)
+                if _has(f, "key") {
+                    if wire != 2 { at = _skip(b, at, end, wire, number, where, depth) } else {
+                        let size = _varint(b, at, end, place)
+                        let stop = size[1] + size[0]
+                        if stop > end { _fail(place, "a length runs past the end of the message") }
+                        var k = _default(types, {"type": f["key"]})
+                        var v = _default(types, {"type": type})
+                        if string.starts_with(type, "msg:") { v = _read(types, _name_of(type), [], [], place, depth + 1) }
+                        at = size[1]
+                        while at < stop {
+                            let inner = _varint(b, at, stop, place)
+                            if inner[0] == 8 + _wire(f["key"]) {
+                                let got = _value(types, f["key"], b, inner[1], stop, place, depth)
+                                k = got[0]
+                                at = got[1]
+                            } else if inner[0] == 16 + own {
+                                let got = _value(types, type, b, inner[1], stop, place, depth)
+                                v = got[0]
+                                at = got[1]
+                            } else {
+                                at = _skip(b, inner[1], stop, inner[0] % 8, int((inner[0] - inner[0] % 8) / 8), place, depth)
+                            }
+                        }
+                        out[key][k] = v                      // in its place: a map taken out, changed and put back is copied for every entry
+                    }
+                } else if _has(f, "many") {
+                    let list = lists[key]
+                    if wire == own {
+                        let got = _value(types, type, b, at, end, place, depth)
+                        list.push(got[0])
+                        at = got[1]
+                    } else if wire == 2 and own != 2 {
+                        // the packed form, accepted whatever the description says
+                        let size = _varint(b, at, end, place)
+                        let stop = size[1] + size[0]
+                        if stop > end { _fail(place, "a length runs past the end of the message") }
+                        at = size[1]
+                        while at < stop {
+                            let got = _value(types, type, b, at, stop, place, depth)
+                            list.push(got[0])
+                            at = got[1]
+                        }
+                    } else {
+                        at = _skip(b, at, end, wire, number, where, depth)
+                    }
+                } else if wire != own {
+                    at = _skip(b, at, end, wire, number, where, depth)
+                } else {
+                    if string.starts_with(type, "msg:") {
+                        let size = _varint(b, at, end, place)
+                        at = size[1] + size[0]
+                        if at > end { _fail(place, "a length runs past the end of the message") }
+                        if not _has(parts, key) { parts[key] = collections.list_builder() }
+                        parts[key].push([size[1], at])
+                    } else {
+                        let got = _value(types, type, b, at, end, place, depth)
+                        at = got[1]
+                        out[key] = got[0]
+                    }
+                    if _has(f, "one") {
+                        // the last member on the wire is the one that is set
+                        for other in types[name] {
+                            if _has(other, "one") and other["one"] == f["one"] and other["name"] != key {
+                                out[other["name"]] = null
+                                if _has(parts, other["name"]) { parts[other["name"]].clear() }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for pair in collections.items(lists) { out[pair[0]] = pair[1].to_list() }
+    for f in types[name] {
+        let key = f["name"]
+        if _has(parts, key) and parts[key].len() > 0 { out[key] = _read(types, _name_of(f["type"]), b, parts[key].to_list(), where + "." + key, depth + 1) }
+    }
+    return out
+}
+
+fn decode(types, name, bytes) { return _read(types, name, bytes, [[0, len(bytes)]], name, 0) }

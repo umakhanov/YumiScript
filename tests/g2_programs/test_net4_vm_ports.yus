@@ -1,0 +1,137 @@
+// Direct YumiScript ports of nine methods: test_vm_objects.VMObjects (5) and test_bytecode.BytecodeTests (test_examples, test_instruction_and_frame_limits, test_round_trip).
+// The Python tests compare the tree interpreter with the bytecode VM (both Python); the same program has to give the same output in the two native implementations of the tree here:
+// the program compiled to bytecode by `yumiscript compile` and run by the native `yumiscript-vm`, and the program built to an executable by the seed compiler (profile v3).  The answers of the
+// Python reference (output of `execute` == output of `run_program(loads(dumps(compile_source(...))))`, a variable printed at the end as `print(NAME)`) were recorded ONCE by
+// devtools/record_native_runtime.py in tests/manifests/snippets/native_runtime.json (no Python at test time); the position prefix of a message (`FILE.yus:L:C: `) is removed on both sides.
+//  - test_instruction_and_frame_limits: literal expectations of the Python test: "instruction limit" (`--max-steps 30` on `while true {}`), "frame limit" (a function calling itself), "positive integers"
+//    (`--max-steps -1`: the native VM took it silently before this port; it now refuses it with status 1).
+//  - test_round_trip: the bytecode `yumiscript compile` writes for `let x=2` is, byte for byte, the encoding of the Python reference (its file-name field aside) and loads and runs.
+// test_tuples_sets_and_contracts: the contract `tuple[int]` (elements checked at run time, as the reference) in both implementations.  Not ported: test_bytecode.test_std_import_and_policy (the Loader(allowed_std=[]) policy is an embedding API of the Python host; the native tools have none).
+// NOT MEASURED (a SKIP with the reason, never a pass): no tools / compiler.   Run: testrun --yus tests/g2_programs/test_net4_vm_ports.yus
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.files as files
+import std.json as json
+import std.string as string
+import std.system as system
+
+let SYS = {"PATH": "/usr/bin:/bin"}
+
+fn table() { return json.parse(files.read_text(pl.root() + "/tests/manifests/snippets/native_runtime.json")) }
+
+fn strip_loc_line(line) {
+    let p = string.split(line, ": ", 1)
+    if len(p) == 2 {
+        let h = string.split(p[0], ":")
+        let k = len(h)
+        if k >= 2 and tl.is_number(h[k - 1]) and tl.is_number(h[k - 2]) and (k == 2 or (k == 3 and string.ends_with(h[0], ".yus"))) { return p[1] }
+    }
+    return line
+}
+
+// the position prefix of a message at the start of a line is removed (the Python recording does the same)
+fn strip_loc(text) {
+    var out = []
+    for line in string.split(text, "\n") { out = out + [strip_loc_line(line)] }
+    return string.join("\n", out)
+}
+
+var COUNT = 0
+
+fn compile(source, name) {
+    tl.tools(["yumiscript", "yumic", "yumiscript-vm"])
+    COUNT = COUNT + 1
+    let d = tl.fresh("vmp")
+    files.write_text(d + "/" + name + ".yus", source)
+    let r = tl.run([tl.tools_dir() + "/yumiscript", "compile", d + "/" + name + ".yus", "-o", d + "/" + name + ".ybc"], SYS, d, 120000)
+    mt.assert_equal(r["code"], 0, "native compile failed: " + r["out"] + r["err"])
+    return [d, d + "/" + name + ".ybc"]
+}
+
+// the program's output in both native implementations must be the recorded one
+fn same(entry, label) {
+    let c = compile(entry["source"], "p")
+    let v = tl.run([tl.tool("yumiscript-vm"), c[1]], SYS, "", 120000)
+    if v["code"] == 3 {
+        // the VM names what it does not have (status 3, nothing printed): the executable below is then the only implementation measured for this program
+        mt.assert_equal(v["out"], "", label)
+        mt.assert_in("not supported yet", v["err"], label)
+    } else {
+        mt.assert_equal(v["code"], 0, label + " (yumiscript-vm): " + v["err"])
+        mt.assert_equal(strip_loc(v["out"]), entry["stdout"], label + ": output of yumiscript-vm")
+    }
+    let exe = pl.build_text(tl.fresh("vmexe"), "vm_port_" + label, entry["source"])
+    let e = tl.run([exe], SYS, "", 120000)
+    mt.assert_equal(e["code"], 0, label + " (executable): " + e["err"])
+    mt.assert_equal(strip_loc(e["out"]), entry["stdout"], label + ": output of the built executable")
+}
+
+fn group(method) {
+    let entries = table()["vm_objects"][method]
+    var i = 0
+    for entry in entries {
+        same(entry, method + "_" + str(i))
+        i = i + 1
+    }
+}
+
+fn test_finally_unwinds_loops_and_returns() { group("test_finally_unwinds_loops_and_returns") }
+
+fn test_classes_methods_and_nominal_checks() { group("test_classes_methods_and_nominal_checks") }
+
+fn test_privacy_and_caught_runtime_errors() { group("test_privacy_and_caught_runtime_errors") }
+
+fn test_host_callable_and_parallel_map() { group("test_host_callable_and_parallel_map") }
+
+fn test_tuples_sets_and_contracts() { group("test_tuples_sets_and_contracts") }
+
+fn test_examples() {
+    let t = table()["bytecode"]["examples"]
+    mt.assert_equal(len(collections.items(t)), 2)
+    for pair in collections.items(t) {
+        let source = files.read_text(pl.root() + "/examples/" + pair[0] + ".yus")
+        mt.assert_equal(source, pair[1]["source"], pair[0] + ": the example is the recorded one")
+        same(pair[1], "example_" + pair[0])
+    }
+}
+
+fn test_instruction_and_frame_limits() {
+    let a = compile("while true {}", "spin")
+    let r = tl.run([tl.tool("yumiscript-vm"), "--max-steps", "30", a[1]], SYS, "", 60000)
+    mt.assert_equal(r["code"], 1, r["out"])
+    mt.assert_in("instruction limit", r["err"])
+    let b = compile("fn f() { return f() }; f()", "deep")
+    let d = tl.run([tl.tool("yumiscript-vm"), b[1]], SYS, "", 60000)
+    mt.assert_equal(d["code"], 1, d["out"])
+    mt.assert_in("frame limit", d["err"])
+    let c = compile("", "empty")
+    let n = tl.run([tl.tool("yumiscript-vm"), "--max-steps", "-1", c[1]], SYS, "", 60000)
+    mt.assert_equal(n["code"], 1, n["out"])
+    mt.assert_in("positive integers", n["err"])
+    let ok = tl.run([tl.tool("yumiscript-vm"), "--max-steps", "5", c[1]], SYS, "", 60000)
+    mt.assert_equal(ok["code"], 0, ok["err"])
+}
+
+fn test_round_trip() {
+    let t = table()["bytecode"]["round_trip"]
+    let c = compile(t["source"], "r")
+    let text = files.read_text(c[1])
+    // the file-name field is the only difference (the Python test compiles without a name)
+    let named = string.replace(text, "[\"" + c[0] + "/r.yus\",", "[\"\",", 1)
+    mt.assert_equal(named, t["encoded"])
+    let v = tl.run([tl.tool("yumiscript-vm"), c[1]], SYS, "", 60000)
+    mt.assert_equal(v["code"], 0, v["err"])
+}
+
+mt.test("test_finally_unwinds_loops_and_returns", test_finally_unwinds_loops_and_returns)
+mt.test("test_classes_methods_and_nominal_checks", test_classes_methods_and_nominal_checks)
+mt.test("test_privacy_and_caught_runtime_errors", test_privacy_and_caught_runtime_errors)
+mt.test("test_host_callable_and_parallel_map", test_host_callable_and_parallel_map)
+mt.test("test_tuples_sets_and_contracts", test_tuples_sets_and_contracts)
+mt.test("test_examples", test_examples)
+mt.test("test_instruction_and_frame_limits", test_instruction_and_frame_limits)
+mt.test("test_round_trip", test_round_trip)
+system.exit(mt.run())

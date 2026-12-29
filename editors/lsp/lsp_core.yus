@@ -1,0 +1,469 @@
+// Language server for YumiScript, written in YumiScript: the message logic (no input or output here).
+//   handle(state, text)  one JSON-RPC message in, {"out": [JSON texts to send], "exit": null | exit code, "state": next state} out
+//   frame(body)          the text of one message with its Content-Length header
+// Diagnostics come from the self-hosted compiler front end (selfhost/analyzer.yus: the analysis behind `yumic check --lint`).
+// Documents are synchronised in full (textDocumentSync change = 1), nothing is read from disk but imported modules.
+// Requests (KL-47): completion, definition, references, rename, formatting answer like the reference server (yumiscript_core/tooling_lsp.py),
+// from the symbol table of the same analysis (analyzer.editor_symbols) and the formatter of `yumiscript-edit fmt` (selfhost/format.yus).
+// Like the reference they work on the open document alone and, like it, do not follow a name into another module (KL-49), as long as the client names no folder.  An editor does
+// (rootUri or workspaceFolders of `initialize`), and then project.yus answers: what stands behind a dot, names of other files, renaming over files; messages carry the hint of
+// `yumiscript run`, in Russian too (YUMI_LANG, else the system).
+import "../../selfhost/analyzer.yus" as analyzer
+import "../../selfhost/checks.yus" as checks
+import "../../selfhost/format.yus" as format
+import "../../selfhost/hints.yus" as hints
+import "project.yus" as projects
+import std.path as path
+import std.json as json
+import std.string as string
+import std.collections as collections
+import std.encoding as encoding
+
+let HEX = "0123456789abcdef"
+
+let BUILTINS = ["print", "input", "len", "range", "int", "float", "str", "abs", "min", "max", "sum", "round", "append", "ord", "chr"]
+let KEYWORDS = ["let", "var", "fn", "if", "else", "while", "for", "in", "return", "true", "false", "null", "and", "or", "not", "break", "continue"]
+let FEATURES = ["textDocument/completion", "textDocument/definition", "textDocument/references", "textDocument/rename", "textDocument/formatting"]
+
+// docs: uri -> {"text", "version"} of the open documents
+fn new_state() {
+    return {"shutdown": false, "docs": {}, "root": null}
+}
+
+// the answer of handle(): messages to send, an exit code or null, and the state to use for the next message
+fn done(state, out, exit_code) {
+    return {"out": out, "exit": exit_code, "state": state}
+}
+
+fn frame(body) {
+    return "Content-Length: " + str(len(encoding.utf8(body))) + "\r\n\r\n" + body
+}
+
+fn hex_value(c) {
+    let low = string.lower(c)
+    for i in range(16) {
+        if string.slice(HEX, i, i + 1) == low { return i }
+    }
+    return -1
+}
+
+// file:///a%20b/c.yus -> /a b/c.yus ; other schemes (untitled:...) -> null
+fn path_of(uri) {
+    if not string.starts_with(uri, "file://") { return null }
+    let rest = string.chars(string.slice(uri, 7, len(uri)))
+    var bytes = []
+    var i = 0
+    while i < len(rest) {
+        let c = rest[i]
+        if c == "%" and i + 2 < len(rest) and hex_value(rest[i + 1]) >= 0 and hex_value(rest[i + 2]) >= 0 {
+            bytes = append(bytes, hex_value(rest[i + 1]) * 16 + hex_value(rest[i + 2]))
+            i = i + 3
+        } else {
+            for b in encoding.utf8(c) { bytes = append(bytes, b) }
+            i = i + 1
+        }
+    }
+    return encoding.text(bytes)
+}
+
+// column (1-based, in characters) -> LSP character (UTF-16 code units, 0-based)
+fn utf16_offset(chars, col) {
+    var units = 0
+    var i = 0
+    while i < col - 1 and i < len(chars) {
+        if ord(chars[i]) > 65535 { units = units + 2 } else { units = units + 1 }
+        i = i + 1
+    }
+    return units + (col - 1 - i)
+}
+
+fn word_length(chars, col) {
+    var n = 0
+    var i = col - 1
+    while i < len(chars) and (string.is_alnum(chars[i]) or chars[i] == "_") {
+        n = n + 1
+        i = i + 1
+    }
+    if n == 0 { return 1 }
+    return n
+}
+
+fn diagnostics_of(uri, text, full = false) {
+    var issues = []
+    try {
+        checks.forget()
+        issues = checks.issues(text, path_of(uri), true)
+    } catch e {
+        issues = [["E000", "the analyzer failed: " + str(e), 1, 1]]
+    }
+    let lines = string.split(text, "\n")
+    // the notes of `yumiscript run` (selfhost/hints.yus) for a program that parses; what the analyzer says about the same place comes first
+    if len(issues) == 0 or issues[0][0] != "E001" {
+        for note in hints.notes_in(lines) {
+            var said = false
+            for issue in issues { if issue[2] == note[0] and issue[3] == note[1] { said = true } }
+            if not said { issues = append(issues, ["note", hints.spoken(note[2]), note[0], note[1]]) }
+        }
+    }
+    var out = []
+    for issue in issues {
+        let line_no = issue[2]
+        var chars = []
+        if line_no >= 1 and line_no <= len(lines) { chars = string.chars(lines[line_no - 1]) }
+        let start = utf16_offset(chars, issue[3])
+        var severity = 1
+        if string.starts_with(issue[0], "W") or issue[0] == "note" { severity = 2 }
+        out = append(out, {
+            "range": {"start": {"line": line_no - 1, "character": start},
+                      "end": {"line": line_no - 1, "character": start + word_length(chars, issue[3])}},
+            "severity": severity, "source": "yumiscript", "code": issue[0], "message": (if issue[0] == "W302" { hints.spoken(issue[1]) } else { issue[1] }) + advice(issue, lines, full)})
+    }
+    return out
+}
+
+// "\nHint: ..." for an editor that is used by a person
+fn advice(issue, lines, full) {
+    if not full or issue[0] == "note" { return "" }
+    let more = hints.extra_in(issue[1], lines, issue[2], issue[3])
+    if more == "" { return "" }
+    return "\n" + string.trim(more, " \n")
+}
+
+fn publish(uri, version, items) {
+    return json.encode({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+                        "params": {"uri": uri, "version": version, "diagnostics": items}})
+}
+
+fn reply(id, result) {
+    return json.encode({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+fn fail(id, code, message) {
+    return json.encode({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+fn has(msg, key) {
+    try {
+        return collections.contains(msg, key)
+    } catch e {
+        return false
+    }
+}
+
+// msg[key] or null (also when msg is not a map)
+fn field(msg, key) {
+    try {
+        if collections.contains(msg, key) { return msg[key] }
+    } catch e {
+        return null
+    }
+    return null
+}
+
+// a copy of the map without `key`
+fn without(m, key) {
+    var out = {}
+    for entry in collections.items(m) {
+        if entry[0] != key { out[entry[0]] = entry[1] }
+    }
+    return out
+}
+
+// the state with the document `uri` set (the state is not changed in place)
+fn with_doc(state, uri, text, version) {
+    var docs = without(state["docs"], uri)
+    docs[uri] = {"text": text, "version": version}
+    return {"shutdown": state["shutdown"], "docs": docs, "root": state["root"]}
+}
+
+// ---- requests ----
+
+// the text of `chars` line positions: LSP character (UTF-16 units) -> column (1-based, in characters), or 0 when the position is
+// not a character boundary or is past the end of the line (the reference then finds no symbol)
+fn column_at(chars, offset) {
+    if offset < 0 { return 0 }
+    var units = 0
+    var i = 0
+    while units < offset and i < len(chars) {
+        if ord(chars[i]) > 65535 { units = units + 2 } else { units = units + 1 }
+        i = i + 1
+    }
+    if units != offset { return 0 }
+    return i + 1
+}
+
+// the range of the name of length `size` characters that starts at (line, col)
+fn range_at(lines, line, col, size) {
+    var chars = []
+    if line >= 1 and line <= len(lines) { chars = string.chars(lines[line - 1]) }
+    return {"start": {"line": line - 1, "character": utf16_offset(chars, col)}, "end": {"line": line - 1, "character": utf16_offset(chars, col + size)}}
+}
+
+// the analysis the requests use: the reference's Document (no module path: imports are not read), {"symbols", "tokens", "rename_complete", "issues", "top"}
+fn analysis_of(uri, text) {
+    var issues = []
+    try {
+        issues = analyzer.analyze_source(text, null, false)
+    } catch e {
+        issues = [["E000", "the analyzer failed: " + str(e), 1, 1]]
+        return {"symbols": [], "tokens": [], "rename_complete": false, "issues": issues, "top": []}
+    }
+    return {"symbols": analyzer.editor_symbols(), "tokens": analyzer.editor_tokens(), "rename_complete": analyzer.editor_rename_complete(), "issues": issues, "top": analyzer.editor_top_names()}
+}
+
+// the index of the first symbol (in binding order) with a declaration or use that covers the position, or -1 (Analysis.symbol_at)
+fn symbol_at(info, lines, position) {
+    let line = position["line"]
+    if line < 0 or line >= len(lines) { return -1 }
+    let col = column_at(string.chars(lines[line]), position["character"])
+    if col == 0 { return -1 }
+    var i = 0
+    for sym in info["symbols"] {
+        let size = len(string.chars(sym["name"]))
+        if sym["line"] == line + 1 and sym["col"] <= col and col < sym["col"] + size { return i }
+        for use in sym["uses"] {
+            if use[0] == line + 1 and use[1] <= col and col < use[1] + size { return i }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn name_length(sym) {
+    return len(string.chars(sym["name"]))
+}
+
+fn is_identifier(name) {
+    let chars = string.chars(name)
+    if len(chars) == 0 { return false }
+    var i = 0
+    for c in chars {
+        if not (string.is_alnum(c) or c == "_") { return false }
+        if i == 0 and c >= "0" and c <= "9" { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn uri_of(file) {
+    var out = "file://"
+    for b in encoding.utf8(file) {
+        if (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 47 or b == 46 or b == 45 or b == 95 or b == 126 { out = out + chr(b) } else { out = out + "%" + string.upper(string.slice(HEX, int(b / 16), int(b / 16) + 1) + string.slice(HEX, b % 16, b % 16 + 1)) }
+    }
+    return out
+}
+
+// the answers of project.yus in the form of the protocol; null for what works on one document
+fn answer_in_project(state, id, method, params, uri, text, lines) {
+    var open = {}
+    var uris = {}
+    for name in state["docs"] {
+        let file = path_of(name)
+        if file != null {
+            open[file] = state["docs"][name]["text"]
+            uris[file] = name
+        }
+    }
+    let project = {"root": state["root"], "path": path_of(uri), "open": open}
+    if project["path"] == null { return null }
+    let position = field(params, "position")
+    if position == null { return null }
+    let line = position["line"] + 1
+    if line < 1 or line > len(lines) { return null }
+    let col = column_at(string.chars(lines[line - 1]), position["character"])
+    if col == 0 { return null }
+    fn place(p, size) {
+        var name = uri_of(p["path"])
+        if collections.contains(uris, p["path"]) { name = uris[p["path"]] }
+        return {"uri": name, "range": range_at(string.split(projects.text_of(project, p["path"]), "\n"), p["line"], p["col"], size)}
+    }
+    if method == "textDocument/completion" { return reply(id, projects.complete(project, text, line, col)) }
+    if method == "textDocument/definition" {
+        let found = projects.definition(project, line, col)
+        if found == null { return reply(id, null) }
+        return reply(id, place(found, found["size"]))
+    }
+    if method != "textDocument/references" and method != "textDocument/rename" { return null }
+    let found = projects.usages(project, line, col)
+    if method == "textDocument/references" {
+        if found == null { return reply(id, []) }
+        var out = []
+        for p in found["places"] { out = append(out, place(p, len(found["name"]))) }
+        let context = field(params, "context")
+        if context != null { if not collections.get(context, "includeDeclaration", true) and len(out) > 0 { out = out[1:] } }
+        return reply(id, out)
+    }
+    if found == null { return fail(id, -32602, hints.spoken("only names of values, functions and classes can be renamed")) }
+    let name = field(params, "newName")
+    if name == found["name"] { return reply(id, {"documentChanges": []}) }
+    let problem = projects.rename_problem(project, found, name)
+    if problem != "" { return fail(id, -32602, hints.spoken(problem)) }
+    var changes = []
+    var where = {}
+    for p in found["places"] {
+        let at = place(p, len(found["name"]))
+        if not collections.contains(where, at["uri"]) {
+            where[at["uri"]] = len(changes)
+            var version = null
+            if collections.contains(state["docs"], at["uri"]) { version = state["docs"][at["uri"]]["version"] }
+            changes = append(changes, {"textDocument": {"uri": at["uri"], "version": version}, "edits": []})
+        }
+        let n = where[at["uri"]]
+        changes[n]["edits"] = append(changes[n]["edits"], {"range": at["range"], "newText": name})
+    }
+    return reply(id, {"documentChanges": changes})
+}
+
+fn answer(state, id, method, params) {
+    let td = field(params, "textDocument")
+    var uri = null
+    if td != null { uri = field(td, "uri") }
+    if uri == null or not collections.contains(state["docs"], uri) { return fail(id, -32602, "document is not open") }
+    let text = state["docs"][uri]["text"]
+    let lines = string.split(text, "\n")
+    if method == "textDocument/formatting" {
+        var formatted = text
+        try {
+            formatted = format.format_source(text)
+        } catch e {
+            var detail = str(e)
+            if has(e, "detail") { detail = e["detail"] }
+            // a file with a mistake is saved as it is; the mistake is underlined already
+            if state["root"] != null { return reply(id, []) }
+            return fail(id, -32602, detail)
+        }
+        if formatted == text { return reply(id, []) }
+        let last = string.chars(lines[len(lines) - 1])
+        return reply(id, [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": len(lines) - 1, "character": utf16_offset(last, len(last) + 1)}}, "newText": formatted}])
+    }
+    if state["root"] != null {
+        let known = answer_in_project(state, id, method, params, uri, text, lines)
+        if known != null { return known }
+    }
+    let info = analysis_of(uri, text)
+    if method == "textDocument/completion" {
+        var names = []
+        for n in BUILTINS { names = append(names, n) }
+        for n in KEYWORDS { names = append(names, n) }
+        for n in info["top"] { names = append(names, n) }
+        var items = []
+        for n in collections.sorted(collections.unique(names)) { items = append(items, {"label": n}) }
+        return reply(id, items)
+    }
+    let position = field(params, "position")
+    if position == null { return fail(id, -32602, "'position'") }
+    let found = symbol_at(info, lines, position)
+    if found < 0 {
+        if method == "textDocument/references" { return reply(id, []) }
+        return reply(id, null)
+    }
+    let sym = info["symbols"][found]
+    let size = name_length(sym)
+    if method == "textDocument/definition" {
+        return reply(id, {"uri": uri, "range": range_at(lines, sym["line"], sym["col"], size)})
+    }
+    var usages = [[sym["line"], sym["col"]]]
+    for use in sym["uses"] { usages = append(usages, use) }
+    if method == "textDocument/references" {
+        var include = true
+        let context = field(params, "context")
+        if context != null { include = collections.get(context, "includeDeclaration", true) }
+        var out = []
+        var first = true
+        for u in usages {
+            if include or not first { out = append(out, {"uri": uri, "range": range_at(lines, u[0], u[1], size)}) }
+            first = false
+        }
+        return reply(id, out)
+    }
+    // rename
+    let name = field(params, "newName")
+    if name == null { return fail(id, -32602, "'newName'") }
+    if name == sym["name"] { return reply(id, {"changes": {}}) }
+    if not is_identifier(name) or collections.contains(KEYWORDS, name) or collections.contains(BUILTINS, name) {
+        return fail(id, -32602, "expected a non-reserved YumiScript identifier")
+    }
+    if not info["rename_complete"] or len(info["issues"]) > 0 { return fail(id, -32602, "rename requires a fully indexed valid document") }
+    for t in info["tokens"] {
+        if t[0] == "ID" and t[1] == name { return fail(id, -32602, "rename could capture existing name " + name) }
+    }
+    if sym["parameter"] { return fail(id, -32602, "renaming named parameters requires a project index") }
+    if sym["top"] and not string.starts_with(sym["name"], "_") { return fail(id, -32602, "rename of public module exports requires a project index") }
+    var edits = []
+    for u in usages { edits = append(edits, {"range": range_at(lines, u[0], u[1], size), "newText": name}) }
+    return reply(id, {"documentChanges": [{"textDocument": {"uri": uri, "version": state["docs"][uri]["version"]}, "edits": edits}]})
+}
+
+fn handle(state, raw) {
+    var msg = null
+    try {
+        msg = json.parse(raw)
+    } catch e {
+        return done(state, [fail(null, -32700, "parse error")], null)
+    }
+    let method = field(msg, "method")
+    let id = field(msg, "id")
+    let has_id = id != null
+    if method == null {
+        // a response of the client, or something that is not a request
+        if has_id and not has(msg, "result") and not has(msg, "error") {
+            return done(state, [fail(id, -32600, "invalid request")], null)
+        }
+        return done(state, [], null)
+    }
+    var params = field(msg, "params")
+    if params == null { params = {} }
+    if state["shutdown"] and method != "exit" {
+        if has_id { return done(state, [fail(id, -32600, "the server is shutting down")], null) }
+        return done(state, [], null)
+    }
+    if method == "initialize" {
+        var opened = state
+        var dots = {}
+        var root = field(params, "rootUri")
+        let folders = field(params, "workspaceFolders")
+        if root == null and folders != null { if len(folders) > 0 { root = field(folders[0], "uri") } }
+        // an editor without a folder (one file): initializationOptions {"single": true}
+        let options = field(params, "initializationOptions")
+        if root != null or (options != null and field(options, "single") == true) {
+            var folder = ""
+            if root != null { if path_of(root) != null { folder = path_of(root) } }
+            opened = {"shutdown": false, "docs": state["docs"], "root": folder}
+            if folder != "" { try { opened["root"] = path.normalize(folder) } catch e { } }
+            dots = {"triggerCharacters": ["."]}
+        }
+        return done(opened, [reply(id, {
+            "capabilities": {"textDocumentSync": {"openClose": true, "change": 1}, "positionEncoding": "utf-16", "completionProvider": dots,
+                             "definitionProvider": true, "referencesProvider": true, "renameProvider": true, "documentFormattingProvider": true},
+            "serverInfo": {"name": "yumiscript-lsp (written in YumiScript)"}})], null)
+    }
+    if method == "shutdown" {
+        return {"out": [reply(id, null)], "exit": null, "state": {"shutdown": true, "docs": state["docs"], "root": state["root"]}}
+    }
+    if method == "exit" {
+        var code = 1
+        if state["shutdown"] { code = 0 }
+        return done(state, [], code)
+    }
+    if method == "textDocument/didOpen" {
+        let doc = params["textDocument"]
+        return done(with_doc(state, doc["uri"], doc["text"], collections.get(doc, "version", null)), [publish(doc["uri"], collections.get(doc, "version", null), diagnostics_of(doc["uri"], doc["text"], state["root"] != null))], null)
+    }
+    if method == "textDocument/didChange" {
+        let doc = params["textDocument"]
+        let changes = params["contentChanges"]
+        if len(changes) == 0 { return done(state, [], null) }
+        return done(with_doc(state, doc["uri"], changes[len(changes) - 1]["text"], collections.get(doc, "version", null)), [publish(doc["uri"], collections.get(doc, "version", null), diagnostics_of(doc["uri"], changes[len(changes) - 1]["text"], state["root"] != null))], null)
+    }
+    if method == "textDocument/didClose" {
+        return done({"shutdown": state["shutdown"], "root": state["root"], "docs": without(state["docs"], params["textDocument"]["uri"])}, [publish(params["textDocument"]["uri"], null, [])], null)
+    }
+    if collections.contains(FEATURES, method) {
+        if not has_id { return done(state, [], null) }
+        return done(state, [answer(state, id, method, params)], null)
+    }
+    if has_id {
+        return done(state, [fail(id, -32601, "method not found: " + method)], null)
+    }
+    return done(state, [], null)
+}

@@ -1,0 +1,262 @@
+// tests/test_release_repro.py (2 methods) without Python (G.3), on the tree of the recorded commit (tests/manifests/snippets/release_repro.json, written by devtools/record_release_repro.py):
+//   Reproducible.test_perturbed_copies_give_identical_archives: the files of the reference inventory (the member names of the recorded reference ZIP, without "yumiscript/") are copied twice into
+//     other directories (forward / reversed creation order, permission bits 644/755 and 664/775 by the executable bit, other modification times), packed by the NATIVE release tool (zip, wheel,
+//     zip with wheel, package; other cwd, TZ, LANG, SOURCE_DATE_EPOCH) and packed again in the first place with an empty environment: every archive is byte-identical (sha-256); the ZIP has exactly
+//     the inventory names (release zipcheck --names), every member stamped 2026-01-01 00:00:00, the ZIP with the wheel ends with yumiscript/dist/<wheel>, and the tar has modes 644/755 only, mtime 0, uid/gid 0.
+//   TarModes.test_release_package_maps_modes_like_git_and_build_tar_keeps_the_real_ones: `release package` of two three-file trees with other permission bits gives equal tars with the modes
+//     644 / 644 / 755 (git's); `build tar --tree=` keeps the real bits: the two tars differ and the second holds the modes 600 / 664 / 775.  The tar listing is read with the system tar.
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.json as json
+import std.string as string
+import std.system as system
+
+var DIR = ""
+var REC = null
+
+fn dir() {
+    if DIR == "" { DIR = pl.scratch("repro") }
+    return DIR
+}
+
+fn rec() {
+    if REC == null { REC = json.parse(files.read_text(pl.root() + "/tests/manifests/snippets/release_repro.json")) }
+    return REC
+}
+
+fn tools() {
+    let d = dir() + "/tools"
+    files.mkdir_p(d)
+    pl.build_program(d, "selfhost/build/build.yus", "build")
+    return pl.build_program(d, "selfhost/build/release.yus", "release")
+}
+
+fn sh(script, cwd) {
+    let r = procs.run(["/bin/sh", "-c", script], {"cwd": cwd, "env": {"PATH": "/usr/bin:/bin"}, "timeout_ms": 600000})
+    mt.assert_equal(r["code"], 0, script + ": " + r["out"] + r["err"])
+    return r
+}
+
+// `git archive COMMIT` extracted into a fresh directory under UMASK
+fn extract(name, umask) {
+    // the tree comes from `git archive` of the recorded commit: a git checkout (the object store) and the system git, tar and sh, as the Python method uses.
+    // The shipped tree in the isolated root of the independence run has none of them: a SKIP naming it (NOT MEASURED, never a pass)
+    if not files.exists(pl.root() + "/.git") { mt.skip("needs a git checkout of the tree (.git), which the shipped tree does not have: NOT MEASURED") }
+    for p in ["git", "tar"] {
+        if procs.exists_program(p) == null { mt.skip("needs the system program " + p + ", which is not installed here: NOT MEASURED") }
+    }
+    if not files.exists("/bin/sh") { mt.skip("needs /bin/sh, which this root file system does not have: NOT MEASURED") }
+    // the recorded commit is one of the project's own repository.  The public copy (it has no governance/internal) has a history of its own without it: NOT MEASURED there.
+    // In the project's repository a commit that is missing stays an error, below
+    if not files.exists(pl.root() + "/governance/internal") {
+        let known = procs.run(["/bin/sh", "-c", "git -C '" + pl.root() + "' cat-file -e " + rec()["commit"] + "^{tree}"], {"env": {"PATH": "/usr/bin:/bin"}, "timeout_ms": 60000})
+        if known["code"] != 0 { mt.skip("the recorded commit " + string.slice(rec()["commit"], 0, 12) + " is not in this repository (the public copy has a history of its own): NOT MEASURED") }
+    }
+    let tree = dir() + "/" + name
+    files.mkdir_p(tree)
+    sh("umask " + umask + "; git -C '" + pl.root() + "' archive " + rec()["commit"] + " | tar -x --no-same-permissions -C '" + tree + "'", dir())
+    return tree
+}
+
+fn wheel_name(tree) {
+    // the version of the tree (yumiscript_core/version.py), PEP 440 spelling, like the Python module's WHEEL_VERSION
+    var version = ""
+    for line in string.split(files.read_text(tree + "/yumiscript_core/version.py"), "\n") {
+        if string.starts_with(line, "VERSION = ") { version = string.replace(string.replace(line, "VERSION = ", ""), "\"", "") }
+    }
+    mt.assert_true(version != "", "VERSION of the tree")
+    return "yumiscript_language-" + string.replace(string.replace(version, "-dev.", ".dev"), "-rc.", "rc") + "-py3-none-any.whl"
+}
+
+fn release(args, cwd, tz) {
+    let r = procs.run([tools()] + args, {"cwd": cwd, "env": {"PATH": "/usr/bin:/bin", "TZ": tz}, "timeout_ms": 900000})
+    mt.assert_equal(r["code"], 0, string.join(" ", args) + ": " + r["out"] + r["err"])
+    return r
+}
+
+// {kind: path} of the four archives of the tree (the Python module's products(); zip and wheel STORED like release_support.release)
+fn products(tree, out, cwd, tz) {
+    files.mkdir_p(out)
+    let wheel = out + "/" + wheel_name(tree)
+    let made = {"zip": out + "/yumiscript.zip", "wheel": wheel, "zipwheel": out + "/yumiscript-with-wheel.zip", "tar": out + "/yumiscript.tar"}
+    release(["zip", "--store", "-o", made["zip"], "--root", tree], cwd, tz)
+    release(["wheel", "--store", "-o", wheel, "--root", tree], cwd, tz)
+    release(["zip", "--store", "-o", made["zipwheel"], "--root", tree, "--wheel", wheel], cwd, tz)
+    release(["package", "-o", made["tar"], "--root", tree], cwd, tz)
+    return made
+}
+
+
+fn u16(d, at) { return d[at] + d[at + 1] * 256 }
+fn u32(d, at) { return u16(d, at) + u16(d, at + 2) * 65536 }
+
+
+// [name, [y, m, d, h, mi, s]] of every member, from the central directory at the end of the file
+fn members_of(path) {
+    let size = files.size(path)
+    var tail_len = 4000000
+    if tail_len > size { tail_len = size }
+    let base = size - tail_len
+    let d = files.read_chunk(path, base, tail_len)
+    var eocd = len(d) - 22
+    while eocd >= 0 and u32(d, eocd) != 101010256 { eocd = eocd - 1 }
+    mt.assert_true(eocd >= 0, "end of central directory")
+    let total = u16(d, eocd + 10)
+    var at = u32(d, eocd + 16) - base
+    mt.assert_true(at >= 0, "the central directory is within the last bytes read")
+    var out = []
+    var k = 0
+    while k < total {
+        let t = u16(d, at + 12)
+        let dt = u16(d, at + 14)
+        let nlen = u16(d, at + 28)
+        var raw = []
+        var i = 0
+        while i < nlen {
+            raw = raw + [d[at + 46 + i]]
+            i = i + 1
+        }
+        out = out + [[encoding.text(raw), [1980 + int(dt / 512), int(dt / 32) % 16, dt % 32, int(t / 2048), int(t / 32) % 64, (t % 32) * 2]]]
+        at = at + 46 + nlen + u16(d, at + 30) + u16(d, at + 32)
+        k = k + 1
+    }
+    return out
+}
+
+fn release_env(args, cwd, env) {
+    var e = {"PATH": "/usr/bin:/bin"}
+    for entry in collections.items(env) { e[entry[0]] = entry[1] }
+    let r = procs.run([tools()] + args, {"cwd": cwd, "env": e, "timeout_ms": 900000})
+    mt.assert_equal(r["code"], 0, string.join(" ", args) + ": " + r["out"] + r["err"])
+    return r
+}
+
+fn products_env(tree, out, cwd, env) {
+    files.mkdir_p(out)
+    let wheel = out + "/" + wheel_name(tree)
+    let made = {"zip": out + "/yumiscript.zip", "wheel": wheel, "zipwheel": out + "/yumiscript-with-wheel.zip", "tar": out + "/yumiscript.tar"}
+    release_env(["zip", "--store", "-o", made["zip"], "--root", tree], cwd, env)
+    release_env(["wheel", "--store", "-o", wheel, "--root", tree], cwd, env)
+    release_env(["zip", "--store", "-o", made["zipwheel"], "--root", tree, "--wheel", wheel], cwd, env)
+    release_env(["package", "-o", made["tar"], "--root", tree], cwd, env)
+    return made
+}
+
+// copy the files of the NAMES file from SRC into DST in the order of the file (ORDER cmd: cat / tac), with the permission flavour and the modification times of SEED
+fn copy_tree(src, dst, names_file, order, modes, seed) {
+    sh("i=0; " + order + " '" + names_file + "' | while IFS= read -r n; do i=$((i+1)); mkdir -p \"" + dst + "/$(dirname \"$n\")\"; cp \"" + src + "/$n\" \"" + dst + "/$n\"; if [ -x \"" + src + "/$n\" ]; then chmod " + string.split(modes, ",")[1] + " \"" + dst + "/$n\"; else chmod " + string.split(modes, ",")[0] + " \"" + dst + "/$n\"; fi; touch -d @$((1500000000 + (i * " + str(seed) + " + " + str(seed) + ") % 200000000)) \"" + dst + "/$n\"; done", dir())
+}
+
+fn test_perturbed_copies_give_identical_archives() {
+    let src = extract("srctree", "022")
+    var names = []
+    for m in rec()["reference_members"] { names = names + [string.slice(m[0], len("yumiscript/"), len(m[0]))] }
+    mt.assert_true(len(names) > 1000, "the inventory")
+    let names_file = dir() + "/names.txt"
+    files.write_text(names_file, string.join("\n", names) + "\n")
+    var prefixed = []
+    for n in names { prefixed = prefixed + ["yumiscript/" + n] }
+    files.write_text(dir() + "/names_prefixed.txt", string.join("\n", prefixed) + "\n")
+    let a = dir() + "/a/src"
+    let b = dir() + "/deeper/than/the/other/one/b-tree"
+    copy_tree(src, a, names_file, "cat", "644,755", 1234567)
+    copy_tree(src, b, names_file, "tac", "664,775", 7654321)
+    let cwd_a = dir() + "/cwd-a"
+    let cwd_b = dir() + "/cwd-b/x"
+    files.mkdir_p(cwd_a)
+    files.mkdir_p(cwd_b)
+    let one = products_env(a, dir() + "/out-a", cwd_a, {"TZ": "UTC", "LANG": "C"})
+    let two = products_env(b, dir() + "/out-b", cwd_b, {"TZ": "Asia/Tokyo", "LANG": "C.UTF-8", "SOURCE_DATE_EPOCH": "1"})
+    for pair in collections.items(one) {
+        mt.assert_equal(crypto.sha256_file(pair[1]), crypto.sha256_file(two[pair[0]]), pair[0])
+    }
+    let three = products_env(a, dir() + "/out-c", cwd_b, {})
+    for pair in collections.items(one) {
+        mt.assert_equal(crypto.sha256_file(pair[1]), crypto.sha256_file(three[pair[0]]), pair[0])
+    }
+    // the set of files is the inventory of the reference, the time stamps are fixed
+    let chk = release_env(["zipcheck", one["zip"], "--names", dir() + "/names_prefixed.txt"], dir(), {})
+    mt.assert_true(string.ends_with(string.trim(chk["out"]), " 0 problems"), chk["out"])
+    let zm = members_of(one["zip"])
+    mt.assert_equal(len(zm), len(names))
+    var k = 0
+    while k < len(zm) {
+        mt.assert_equal(zm[k][0], "yumiscript/" + names[k])
+        mt.assert_equal(zm[k][1], [2026, 1, 1, 0, 0, 0], zm[k][0])
+        k = k + 1
+    }
+    let wm = members_of(one["zipwheel"])
+    mt.assert_equal(wm[len(wm) - 1][0], "yumiscript/dist/" + wheel_name(a))
+    // the tar: modes 644/755 only, mtime 0, uid and gid 0
+    let listing = sh("tar --numeric-owner --full-time -tvf '" + one["tar"] + "' | awk '{ if (($1 != \"-rw-r--r--\" && $1 != \"-rwxr-xr-x\") || $2 != \"0/0\" || $4 != \"1970-01-01\" || $5 != \"00:00:00\") bad++; n++ } END { print n \" \" bad + 0 }'", dir())
+    let parts = string.split(string.trim(listing["out"]), " ")
+    mt.assert_equal(int(parts[0]), len(names))
+    mt.assert_equal(parts[1], "0", listing["out"])
+}
+
+fn mode_tree(base, bits) {
+    files.mkdir_p(base + "/scripts")
+    files.mkdir_p(base + "/bootstrap")
+    files.write_text(base + "/README.md", "r\n")
+    files.write_text(base + "/scripts/tool.py", "print(1)\n")
+    files.write_bytes(base + "/bootstrap/yumic-seed", [127, 69, 76, 70, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    files.chmod(base + "/README.md", octal(bits[0]))
+    files.chmod(base + "/scripts/tool.py", octal(bits[1]))
+    files.chmod(base + "/bootstrap/yumic-seed", octal(bits[2]))
+}
+
+fn octal(text) {
+    var v = 0
+    for c in string.chars(text) { v = v * 8 + int(c) }
+    return v
+}
+
+// the mode column (and the name) of `tar -tv`, sorted: the system tar where it is installed; otherwise (a root file system without tar, sh or awk) the
+// ustar headers read by probe_lib.tar_members, the same columns
+fn tar_modes(path, named) {
+    if procs.exists_program("tar") != null and procs.exists_program("awk") != null and procs.exists_program("sort") != null and files.exists("/bin/sh") {
+        var field = "$1"
+        if named { field = "$1, $6" }
+        let r = sh("tar --numeric-owner -tvf '" + path + "' | awk '{ print " + field + " }' | LC_ALL=C sort", dir())
+        return string.split(string.trim(r["out"]), "\n")
+    }
+    var rows = []
+    for m in pl.tar_members(path) {
+        if named { rows = rows + [pl.tar_mode_text(m) + " " + m["name"]] } else { rows = rows + [pl.tar_mode_text(m)] }
+    }
+    return collections.sorted(rows)
+}
+
+fn test_release_package_maps_modes_like_git_and_build_tar_keeps_the_real_ones() {
+    let tmp = dir() + "/tarmodes"
+    files.mkdir_p(tmp)
+    let build = dir() + "/tools/build"
+    mode_tree(tmp + "/one", ["644", "644", "755"])
+    mode_tree(tmp + "/two", ["664", "600", "775"])
+    var outs = []
+    for name in ["one", "two"] {
+        let out = tmp + "/" + name + ".tar"
+        release_env(["package", "-o", out, "--root", tmp + "/" + name, "--build", build], tmp, {})
+        outs = outs + [out]
+    }
+    mt.assert_equal(crypto.sha256_file(outs[0]), crypto.sha256_file(outs[1]))
+    mt.assert_equal(tar_modes(outs[0], true), ["-rw-r--r-- yumiscript/README.md", "-rw-r--r-- yumiscript/scripts/tool.py", "-rwxr-xr-x yumiscript/bootstrap/yumic-seed"])
+    var raw = []
+    for name in ["one", "two"] {
+        let out = tmp + "/" + name + "-raw.tar"
+        let r = procs.run([build, "tar", "-o", out, "--tree=" + tmp + "/" + name], {"cwd": tmp, "env": {"PATH": "/usr/bin:/bin"}, "timeout_ms": 120000})
+        mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+        raw = raw + [out]
+    }
+    mt.assert_true(crypto.sha256_file(raw[0]) != crypto.sha256_file(raw[1]), "the default of `build tar` is the real permission bits")
+    mt.assert_equal(tar_modes(raw[1], false), ["-rw-------", "-rw-rw-r--", "-rwxrwxr-x"])
+}
+
+mt.test("test_perturbed_copies_give_identical_archives", test_perturbed_copies_give_identical_archives)
+mt.test("test_release_package_maps_modes_like_git_and_build_tar_keeps_the_real_ones", test_release_package_maps_modes_like_git_and_build_tar_keeps_the_real_ones)
+system.exit(mt.run())

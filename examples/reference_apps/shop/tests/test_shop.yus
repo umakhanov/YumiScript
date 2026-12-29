@@ -1,0 +1,201 @@
+// Unit checks of the rules, the payment simulator and the data layer of YumiScript Market (run: build this file and start it with the shop directory as the working
+// directory; exit status 0 means every check passed).  TEST_DATA names a writable directory for a throw-away database.
+import "../src/rules.yus" as rules
+import "../src/payments.yus" as payments
+import "../src/store.yus" as store
+import "../src/tables.yus" as tables
+import std.database as database
+import std.system as system
+import std.testing as test
+
+// ---- money
+test.equal(rules.parse_money("12.50"), 1250)
+test.equal(rules.parse_money("12"), 1200)
+test.equal(rules.parse_money("12.5"), 1250)
+test.equal(rules.parse_money("0.01"), 1)
+test.equal(rules.parse_money("100000.00"), 10000000)
+test.equal(rules.parse_money("100000.01"), -1)
+for bad in ["", "0", "0.00", "-1", "+1", "1.234", "1.", ".5", "1,5", "1e3", "abc", "1.2.3", "12345678901", " "] {
+    test.equal(rules.parse_money(bad), -1)
+}
+test.equal(rules.parse_qty("0"), 0)
+test.equal(rules.parse_qty("10"), 10)
+test.equal(rules.parse_qty("11"), -1)
+test.equal(rules.parse_qty("-1"), -1)
+test.equal(rules.parse_qty("x"), -1)
+test.equal(rules.parse_qty(""), -1)
+
+// ---- cards
+test.equal(rules.card_digits("4242 4242-4242 4242"), "4242424242424242")
+test.equal(rules.card_digits("4242a4242"), "")
+test.require(rules.luhn_ok("4242424242424242"), "the approved test card passes Luhn")
+test.require(rules.luhn_ok("4000000000000002"), "the declined test card passes Luhn")
+test.require(rules.luhn_ok("4000000000009995"), "the no-funds test card passes Luhn")
+test.require(not rules.luhn_ok("4242424242424241"), "a wrong check digit")
+test.require(not rules.luhn_ok("42"), "too short")
+test.require(not rules.luhn_ok("4242424242424242424242"), "too long")
+test.equal(len(rules.check_card("4242 4242 4242 4242", "12/30", "123", 2026, 12)), 0)
+test.equal(len(rules.check_card("4242 4242 4242 4242", "12/26", "1234", 2026, 12)), 0)
+test.equal(rules.check_card("4242 4242 4242 4242", "11/26", "123", 2026, 12)["expiry"], "is in the past")
+test.equal(rules.check_card("4242 4242 4242 4242", "13/30", "123", 2026, 12)["expiry"], "must look like 12/30")
+test.equal(rules.check_card("4242 4242 4242 4242", "1230", "123", 2026, 12)["expiry"], "must look like 12/30")
+test.equal(rules.check_card("", "12/30", "123", 2026, 12)["card"], "is required")
+test.equal(rules.check_card("1234 5678 9012 3456", "12/30", "123", 2026, 12)["card"], "is not a valid card number")
+test.equal(rules.check_card("4242 4242 4242 4242", "12/30", "12", 2026, 12)["cvc"], "must be 3 or 4 digits")
+test.equal(rules.check_card("4242 4242 4242 4242", "12/30", "12a", 2026, 12)["cvc"], "must be 3 or 4 digits")
+test.equal(rules.check_card("4242 4242 4242 4242", "12/30", "", 2026, 12)["cvc"], "is required")
+
+// ---- checkout form
+let good = rules.check_checkout({"name": ["  Ann Lee "], "email": ["ann@example.com"], "address": ["1 Main St"], "city": ["Oslo"], "postcode": ["0150"]})
+test.require(good["ok"], "a valid delivery form")
+test.equal(good["value"]["name"], "Ann Lee")
+let empty = rules.check_checkout({})
+test.require(not empty["ok"], "an empty form")
+test.equal(empty["errors"]["name"], "is required")
+test.equal(empty["errors"]["email"], "is required")
+test.require(not rules.check_checkout({"name": ["A"], "email": ["not-an-email"], "address": ["x"], "city": ["y"], "postcode": ["0150"]})["ok"], "a bad email")
+test.require(not rules.check_checkout({"name": ["A"], "email": ["a@b.co"], "address": ["x"], "city": ["y"], "postcode": ["<b>"]})["ok"], "a bad postcode")
+
+// ---- products and slugs
+test.equal(rules.slugify("Pour-over coffee set!"), "pour-over-coffee-set")
+test.equal(rules.slugify("  --A  B--  "), "a-b")
+test.equal(rules.slugify("!!!"), "")
+test.equal(rules.slugify("Кофе"), "")
+test.equal(len(rules.slugify("a" + "bcdefghij" + "bcdefghij" + "bcdefghij" + "bcdefghij" + "bcdefghij" + "bcdefghij")), 48)
+test.require(rules.check_product({"price": ["9.99"], "stock": ["5"]}, false)["ok"], "price and stock")
+test.require(not rules.check_product({"price": ["0"], "stock": ["5"]}, false)["ok"], "a zero price")
+test.require(not rules.check_product({"price": ["9.99"], "stock": ["-1"]}, false)["ok"], "a negative stock")
+test.require(not rules.check_product({"price": ["9.99"], "stock": ["100001"]}, false)["ok"], "a huge stock")
+test.require(rules.check_product({"name": ["Mug"], "category": ["Kitchen"], "summary": ["A mug"], "description": ["Holds coffee."], "price": ["4.00"], "stock": ["3"]}, true)["ok"], "a new product")
+test.require(not rules.check_product({"name": ["Mug"], "category": ["Garden"], "summary": ["A mug"], "description": ["x"], "price": ["4.00"], "stock": ["3"]}, true)["ok"], "an unknown category")
+test.equal(rules.sort_of("price_desc"), "price_desc")
+test.equal(rules.sort_of("; DROP TABLE"), "new")
+test.equal(rules.category_of("Audio"), "Audio")
+test.equal(rules.category_of("audio"), "")
+
+// ---- the order life cycle
+test.require(rules.can_move("pending", "paid"), "pending to paid")
+test.require(rules.can_move("paid", "shipped"), "paid to shipped")
+test.require(rules.can_move("shipped", "refunded"), "shipped to refunded")
+test.require(not rules.can_move("shipped", "cancelled"), "shipped cannot be cancelled")
+test.require(not rules.can_move("failed", "paid"), "failed is final")
+test.require(not rules.can_move("refunded", "paid"), "refunded is final")
+test.require(not rules.can_move("cancelled", "pending"), "cancelled is final")
+test.require(not rules.admin_can_set("pending", "paid"), "an admin cannot mark an order paid")
+test.require(not rules.admin_can_set("pending", "failed"), "an admin cannot mark an order failed")
+test.require(rules.admin_can_set("pending", "cancelled"), "an admin may cancel a pending order")
+test.require(rules.restocks("pending", "failed"), "a failed payment gives the goods back")
+test.require(rules.restocks("paid", "refunded"), "a refund gives the goods back")
+test.require(not rules.restocks("pending", "paid"), "paying keeps the goods out of the stock")
+test.require(not rules.restocks("paid", "shipped"), "shipping keeps them out")
+
+// ---- the payment simulator and its signatures
+test.equal(payments.charge("4242424242424242", 1000)["outcome"], "succeeded")
+test.equal(payments.charge("4000000000000002", 1000)["code"], "declined")
+test.equal(payments.charge("4000000000009995", 1000)["code"], "insufficient_funds")
+test.equal(payments.charge("4111111111111111", 1000)["code"], "unknown_card")
+test.equal(payments.charge("4242424242424242", 0)["outcome"], "failed")
+test.require(payments.charge("4242424242424242", 1000)["reference"] != payments.charge("4242424242424242", 1000)["reference"], "every charge has its own reference")
+// the HMAC-SHA256 test vector of Wikipedia / RFC 4231 style: key "key", the quick brown fox
+test.equal(payments.sign("key", "The quick brown fox jumps over the lazy dog"), "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8")
+let text = payments.event_text("ord_0123456789abcdef", 4900, payments.charge("4242424242424242", 4900))
+let sig = payments.sign("s3cret", text)
+test.require(payments.verify("s3cret", text, sig), "a good signature")
+test.require(payments.verify("s3cret", text, sig), "the same signature again")
+test.require(not payments.verify("other", text, sig), "another secret")
+test.require(not payments.verify("s3cret", text + " ", sig), "a changed text")
+test.require(not payments.verify("s3cret", text, "00" + sig), "a signature of the wrong length")
+test.require(not payments.verify("", text, payments.sign("", text)), "an empty secret never verifies")
+test.require(not payments.verify("s3cret", text, ""), "no signature")
+test.equal(payments.parse_event(text)["type"], "payment.succeeded")
+test.require(payments.parse_event("not json") == null, "not json")
+test.require(payments.parse_event("[1,2]") == null, "a list")
+test.require(payments.parse_event("{\"id\": \"evt_1234\", \"type\": \"refund\", \"order\": \"x\", \"amount\": 1}") == null, "an unknown type")
+test.require(payments.parse_event("{\"id\": \"e\", \"type\": \"payment.failed\", \"order\": \"x\", \"amount\": 1}") == null, "a short id")
+
+// ---- the data layer on a throw-away database
+let dir = system.getenv("TEST_DATA", "/tmp")
+let db = database.open(dir + "/unit.sqlite")
+tables.make(db)
+test.equal(store.count_products(db, "", ""), 12)
+test.equal(store.count_products(db, "Audio", ""), 3)
+test.equal(store.count_products(db, "", "lamp"), 1)
+test.equal(store.count_products(db, "", "100%"), 0)
+test.equal(store.count_products(db, "", "_"), 0)
+test.equal(len(store.list_products(db, "", "", "price_asc", 1)), 6)
+test.equal(store.list_products(db, "", "", "price_asc", 1)[0]["slug"], "travel-bottle")
+test.equal(store.list_products(db, "", "", "price_desc", 1)[0]["slug"], "wireless-headphones")
+test.equal(len(store.list_products(db, "", "", "name", 2)), 6)
+let speaker = store.product_by_slug(db, "pocket-speaker")
+test.equal(speaker["stock"], 3)
+let lamp = store.product_by_slug(db, "oak-desk-lamp")
+test.require(store.product_by_slug(db, "nope") == null, "no such product")
+
+let customer = {"name": "Ann", "email": "ann@example.com", "address": "1 Main St", "city": "Oslo", "postcode": "0150"}
+let one = store.cart_lines(db, {})
+test.require(one["empty"], "an empty cart")
+let view = store.cart_lines(db, {str(speaker["id"]): 2, str(lamp["id"]): 1, "99999": 1})
+test.equal(len(view["lines"]), 2)
+test.equal(view["total"], 2 * 5900 + 4900)
+test.require(view["ok"], "enough stock")
+test.require(not store.cart_lines(db, {str(speaker["id"]): 4})["ok"], "more than the stock holds")
+
+// two orders for the last three speakers: the second one fails and changes nothing
+let first = store.create_order(db, customer, view["lines"], "ord_aaaaaaaaaaaaaaaa")
+test.require(first["ok"], "the first order is placed")
+test.equal(first["total"], 16700)
+test.equal(store.product_by_slug(db, "pocket-speaker")["stock"], 1)
+test.equal(store.product_by_slug(db, "oak-desk-lamp")["stock"], 24)
+let second = store.create_order(db, customer, store.cart_lines(db, {str(lamp["id"]): 1, str(speaker["id"]): 2})["lines"], "ord_bbbbbbbbbbbbbbbb")
+test.require(not second["ok"], "the second order is refused")
+test.equal(store.product_by_slug(db, "oak-desk-lamp")["stock"], 24)
+test.require(store.order_by_ref(db, "ord_bbbbbbbbbbbbbbbb") == null, "a refused order leaves nothing behind")
+
+// the payment event: applied once, a copy changes nothing
+let order = store.order_by_ref(db, "ord_aaaaaaaaaaaaaaaa")
+test.equal(order["status"], "pending")
+let paid = {"id": "evt_0001", "type": "payment.succeeded", "order": "ord_aaaaaaaaaaaaaaaa", "amount": 16700}
+test.equal(store.handle_event(db, {"id": "evt_0002", "type": "payment.succeeded", "order": "ord_aaaaaaaaaaaaaaaa", "amount": 1}), "amount_mismatch")
+test.equal(store.handle_event(db, {"id": "evt_0003", "type": "payment.succeeded", "order": "ord_cccccccccccccccc", "amount": 1}), "unknown_order")
+test.equal(store.order_by_ref(db, "ord_aaaaaaaaaaaaaaaa")["status"], "pending")
+test.equal(store.handle_event(db, paid), "applied")
+test.equal(store.handle_event(db, paid), "duplicate")
+test.equal(store.order_by_ref(db, "ord_aaaaaaaaaaaaaaaa")["status"], "paid")
+test.equal(store.handle_event(db, {"id": "evt_0004", "type": "payment.failed", "order": "ord_aaaaaaaaaaaaaaaa", "amount": 16700}), "ignored")
+test.equal(store.order_by_ref(db, "ord_aaaaaaaaaaaaaaaa")["status"], "paid")
+test.equal(store.dashboard(db)["revenue"], 16700)
+
+// the admin: shipped, then a refund puts the goods back; a final order does not move
+test.equal(store.set_status(db, order["id"], "paid"), "illegal")
+test.equal(store.set_status(db, order["id"], "shipped"), "ok")
+test.equal(store.set_status(db, order["id"], "cancelled"), "illegal")
+test.equal(store.set_status(db, order["id"], "refunded"), "ok")
+test.equal(store.set_status(db, order["id"], "shipped"), "illegal")
+test.equal(store.set_status(db, 999999, "shipped"), "missing")
+test.equal(store.product_by_slug(db, "pocket-speaker")["stock"], 3)
+test.equal(store.product_by_slug(db, "oak-desk-lamp")["stock"], 25)
+
+// a failed payment gives the goods back, and so does the clock
+let third = store.create_order(db, customer, store.cart_lines(db, {str(speaker["id"]): 3})["lines"], "ord_dddddddddddddddd")
+test.require(third["ok"], "a third order")
+test.equal(store.product_by_slug(db, "pocket-speaker")["stock"], 0)
+test.equal(store.handle_event(db, {"id": "evt_0005", "type": "payment.failed", "order": "ord_dddddddddddddddd", "amount": 17700}), "applied")
+test.equal(store.order_by_ref(db, "ord_dddddddddddddddd")["status"], "failed")
+test.equal(store.product_by_slug(db, "pocket-speaker")["stock"], 3)
+let fourth = store.create_order(db, customer, store.cart_lines(db, {str(speaker["id"]): 2})["lines"], "ord_eeeeeeeeeeeeeeee")
+test.require(fourth["ok"], "a fourth order")
+test.equal(store.expire_pending(db, 0), 0)
+test.equal(store.expire_pending(db, store.now() + 10), 1)
+test.equal(store.order_by_ref(db, "ord_eeeeeeeeeeeeeeee")["status"], "cancelled")
+test.equal(store.product_by_slug(db, "pocket-speaker")["stock"], 3)
+
+// admin products
+let made = store.create_product(db, {"name": "Test mug", "category": "Kitchen", "summary": "A mug", "description": "Holds coffee.", "price_cents": 400, "stock": 7})
+test.equal(made, "test-mug")
+test.equal(store.create_product(db, {"name": "Test mug", "category": "Kitchen", "summary": "A mug", "description": "Holds coffee.", "price_cents": 400, "stock": 7}), "test-mug-2")
+let mug = store.product_by_slug(db, "test-mug")
+test.equal(store.update_product(db, mug["id"], 450, 2, 0), 1)
+test.require(store.product_by_slug(db, "test-mug") == null, "an inactive product is not on sale")
+test.equal(store.update_product(db, 99999, 450, 2, 1), 0)
+database.close(db)
+print("shop rules, payments and store: ok")

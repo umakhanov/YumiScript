@@ -1,0 +1,84 @@
+// PROTOTYPE (stage I, not a supported target): ELF64 writer for Linux AArch64 (static, no interpreter), written in YumiScript.
+//
+// Same layout idea as selfhost/native/elf.yus (x86-64) with the differences that matter on AArch64:
+//   e_machine = EM_AARCH64 (183);
+//   segment alignment 0x10000 (64 KiB), because Linux kernels for AArch64 are built with 4, 16 or 64 KiB pages and a segment
+//   boundary that is only 4 KiB aligned cannot be mapped on the latter two (the x86 writer uses 0x1000).
+// Load address 0x400000 (a multiple of 64 KiB).  Segments: R+X (header and code), R (constants), R+W (bss, no file bytes), GNU_STACK R+W.
+import std.collections as collections
+import std.string as string
+import "../../elf.yus" as elf
+
+let BASE = 4194304          // 0x400000
+let PAGE = 65536            // 0x10000
+let HEADER_SIZE = 288       // 64 (ELF header) + 4 * 56 (program headers)
+let PT_LOAD = 1
+let PT_GNU_STACK = 0x6474e551
+let FLAG_X = 1
+let FLAG_W = 2
+let FLAG_R = 4
+let EM_AARCH64 = 183
+let DYNAMIC_HEADER = 512    // 64 + 8 * 56
+// a program that calls C libraries (elf.yus, build_dynamic); the path of the loader is put together, see there
+let CPU = {"kind": 2, "machine": EM_AARCH64, "move": 1025, "page": PAGE, "base": BASE, "loader": string.join("-", ["/lib/ld", "linux", "aarch64.so.1"])}
+
+fn dynamic_offset(bss_len) { return elf.dynamic_offset(bss_len, PAGE) }
+
+fn align_up(n, alignment) { return n + (alignment - n % alignment) % alignment }
+
+// Addresses for code of `code_len` bytes, `ro_len` bytes of constants and `bss_len` bytes of zeroed data.
+fn layout(code_len, ro_len, bss_len, dynamic_at = -1) {
+    var header = HEADER_SIZE
+    if dynamic_at >= 0 { header = DYNAMIC_HEADER }
+    let code_end = header + code_len
+    let ro_offset = align_up(code_end, PAGE)
+    let file_size = ro_offset + ro_len
+    var place = {"code_offset": header, "code_vaddr": BASE + header, "code_end": code_end, "dynamic_at": dynamic_at}
+    place["ro_offset"] = ro_offset
+    place["ro_vaddr"] = BASE + ro_offset
+    place["ro_len"] = ro_len
+    place["bss_offset"] = file_size
+    place["bss_vaddr"] = BASE + align_up(file_size, PAGE) + file_size % PAGE    // congruent to the file offset modulo the page size
+    place["bss_len"] = bss_len
+    place["file_size"] = file_size
+    return place
+}
+
+fn program_header(out, kind, flags, offset, vaddr, filesz, memsz, alignment) {
+    out.put_u32_le(kind)
+    out.put_u32_le(flags)
+    out.put_u64_le(offset)
+    out.put_u64_le(vaddr)
+    out.put_u64_le(vaddr)
+    out.put_u64_le(filesz)
+    out.put_u64_le(memsz)
+    out.put_u64_le(alignment)
+}
+
+// The whole executable as a list of bytes. `entry_offset` is the entry point relative to the start of the code.
+fn build(place, code, constants, entry_offset) {
+    if place["dynamic_at"] >= 0 { return elf.build_dynamic(place, elf.buffer_of(code), elf.buffer_of(constants), entry_offset, CPU).to_list() }
+    let out = collections.byte_buffer()
+    out.extend([127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])   // magic, ELFCLASS64, little endian, version 1, System V
+    out.put_u16_le(2)                                   // e_type: ET_EXEC
+    out.put_u16_le(EM_AARCH64)                          // e_machine
+    out.put_u32_le(1)                                   // e_version
+    out.put_u64_le(place["code_vaddr"] + entry_offset)  // e_entry
+    out.put_u64_le(64)                                  // e_phoff
+    out.put_u64_le(0)                                   // e_shoff: no section headers
+    out.put_u32_le(0)                                   // e_flags
+    out.put_u16_le(64)                                  // e_ehsize
+    out.put_u16_le(56)                                  // e_phentsize
+    out.put_u16_le(4)                                   // e_phnum
+    out.put_u16_le(0)                                   // e_shentsize
+    out.put_u16_le(0)                                   // e_shnum
+    out.put_u16_le(0)                                   // e_shstrndx
+    program_header(out, PT_LOAD, FLAG_R + FLAG_X, 0, BASE, place["code_end"], place["code_end"], PAGE)
+    program_header(out, PT_LOAD, FLAG_R, place["ro_offset"], place["ro_vaddr"], place["ro_len"], place["ro_len"], PAGE)
+    program_header(out, PT_LOAD, FLAG_R + FLAG_W, place["bss_offset"], place["bss_vaddr"], 0, place["bss_len"], PAGE)
+    program_header(out, PT_GNU_STACK, FLAG_R + FLAG_W, 0, 0, 0, 0, 16)
+    out.extend(code)
+    out.pad_to(PAGE)
+    out.extend(constants)
+    return out.to_list()
+}

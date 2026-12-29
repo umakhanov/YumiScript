@@ -1,0 +1,779 @@
+// The dependency commands of the package manager in YumiScript: add, remove, install, update and publish with path dependencies and a local registry
+// directory.  A port of yumiscript_core.ypm: project_archive, decode, candidates, resolve (the same backtracking search), the lock file, the installed
+// snapshots under .yumiscript/packages and the journal that makes add/remove recoverable.  Everything that is written is byte for byte the
+// reference's (tests/test_ypm_commands.py compares the files).  Files are written with std.files.write_text (temporary file and rename in the
+// runtime), a snapshot directory is built in a temporary directory and renamed into place with std.files.rename, like the reference.
+//
+// A registry may also be given as http://127.0.0.1:PORT (or localhost): index.json and the archives are fetched with ecosystem/http over std.net
+// (round 10).  Since round 16 a registry over https, at a host name or at an IPv6 address is fetched with std.http (the yhp-tls helper); without the helper
+// the command is refused with status 3.  Not ported, with status 3: input files that are not valid UTF-8 or JSON (the reference prints Python decoder messages).
+import "package.yus" as pkg
+import "fsutil.yus" as fs
+import "signing.yus" as signing
+import "../../ecosystem/http/http.yus" as http
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.io as io
+import std.http as sthttp
+import std.json as json
+import std.path as path
+import std.string as string
+import std.system as system
+import "../errtext.yus" as et
+
+let MAX_BYTES = 268435456          // the sources of a project, a package on this computer: what files.read_text takes
+let MAX_FETCHED = 8388608          // a package that a registry sends
+let MAX_FILES = 256
+let MAX_PACKAGES = 100
+let MAX_MANIFEST = 65536
+
+fn fail(text) { pkg.fail(text) }
+fn require(condition, text) { pkg.require(condition, text) }
+
+fn sha(text) { return crypto.sha256(text) }
+
+// (a list of bytes takes eight times the room of the text: a long one is counted in pieces)
+fn byte_length(text) {
+    var size = 0
+    var at = 0
+    while at < len(text) {
+        size = size + len(encoding.utf8(text[at:at + 262144]))
+        at = at + 262144
+    }
+    return size
+}
+
+// ---- JSON as the reference writes it: json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+fn packed(v) {
+    let kind = pkg.json_kind(v)
+    if kind == "dict" {
+        var keys = []
+        for pair in collections.items(v) { keys = keys + [pair[0]] }
+        var parts = []
+        for k in collections.sorted(keys) { parts = parts + [pkg.jstr(k) + ":" + packed(v[k])] }
+        return "{" + string.join(",", parts) + "}"
+    }
+    if kind == "list" {
+        var parts = []
+        for item in v { parts = parts + [packed(item)] }
+        return "[" + string.join(",", parts) + "]"
+    }
+    if kind == "str" { return pkg.jstr(v) }
+    if kind == "float" { pkg.unsupported("a floating point number in a package file") }
+    return json.encode(v)
+}
+
+fn parse_json(text, what) {
+    try {
+        return json.parse(text)
+    } catch e {
+        pkg.unsupported(what + " that is not valid JSON (the reference's decoder wording is not ported): " + et.plain(e))
+    }
+}
+
+// read_bytes of the reference, as text
+fn read_text(file, limit) {
+    try {
+        return pkg.read_regular(file, limit)
+    } catch e {
+        if pkg.is_text(e) { throw e }
+        if collections.contains(e, "unsupported") { throw e }
+        throw e
+    }
+}
+
+// ---- versions
+fn compare(a, b) {
+    var i = 0
+    while i < 3 {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn matches(spec, actual) {
+    let a = pkg.version(actual)
+    if spec == "*" { return true }
+    if string.starts_with(spec, "^") {
+        let lower = pkg.version(string.slice(spec, 1, len(spec)))
+        var upper = [lower[0], lower[1], lower[2] + 1]
+        if lower[0] > 0 {
+            upper = [lower[0] + 1, 0, 0]
+        } else if lower[1] > 0 {
+            upper = [0, lower[1] + 1, 0]
+        }
+        return compare(lower, a) <= 0 and compare(a, upper) < 0
+    }
+    return compare(a, pkg.version(spec)) == 0
+}
+
+fn manifest_of(root) {
+    return pkg.parse_manifest(read_text(path.join(root, "yumiscript.toml"), MAX_MANIFEST))
+}
+
+// ---- the package archive of a project directory
+var arch_files = {}
+var arch_folded = []
+var arch_size = 0
+
+fn archive_walk(root, folder) {
+    let names = collections.sorted(files.list_dir(folder))
+    var dirs = []
+    for name in names {
+        let full = path.join(folder, name)
+        if fs.kind_of(full, true) == "dir" {
+            require(fs.kind_of(full, false) != "symlink", "source directory symlink")
+            dirs = dirs + [full]
+        }
+    }
+    for name in names {
+        let full = path.join(folder, name)
+        if fs.kind_of(full, true) != "dir" and string.ends_with(name, ".yus") {
+            var relative = string.slice(full, len(root) + 1, len(full))
+            let key = pkg.source_name(relative)
+            let folded = string.lower(key)
+            require(not collections.contains(arch_folded, folded), "case-insensitive filename collision")
+            arch_folded = arch_folded + [folded]
+            let text = read_text(full, MAX_BYTES - arch_size)
+            arch_size = arch_size + byte_length(text)
+            require(len(arch_files) < MAX_FILES, "too many package files")
+            arch_files[key] = text
+        }
+    }
+    for full in dirs { archive_walk(root, full) }
+}
+
+fn packed_archive(info, table) {
+    return "{\"dependencies\":" + pkg.jobject(info["dependencies"]) + ",\"files\":" + pkg.jobject(table) + ",\"format\":1,\"package\":" + pkg.jobject(info["package"]) + "}"
+}
+
+fn project_archive(root) {
+    let info = manifest_of(root)
+    let base = path.join(root, "src")
+    require(fs.kind_of(base, true) == "dir" and fs.kind_of(base, false) != "symlink", "invalid src directory")
+    arch_files = {}
+    arch_folded = []
+    arch_size = 0
+    archive_walk(root, base)
+    require(collections.contains(arch_files, info["package"]["entry"]), "package entry missing")
+    let raw = packed_archive(info, arch_files)
+    require(byte_length(raw) <= MAX_BYTES, "package exceeds size limit")
+    return raw
+}
+
+fn decode(raw) {
+    let obj = parse_json(raw, "a package archive")
+    require(pkg.is_dict(obj) and collections.contains(obj, "format") and pkg.json_kind(obj["format"]) == "int" and obj["format"] == 1, "unsupported package format")
+    var package = null
+    var deps = null
+    if collections.contains(obj, "package") { package = obj["package"] }
+    if collections.contains(obj, "dependencies") { deps = obj["dependencies"] }
+    if deps == null or not pkg.is_dict(deps) {
+        pkg.normalize(package, {})
+        fail("invalid dependencies")
+    }
+    pkg.normalize(package, deps)
+    var table = null
+    if collections.contains(obj, "files") { table = obj["files"] }
+    require(table != null and pkg.is_dict(table) and len(table) >= 1 and len(table) <= MAX_FILES, "invalid source files")
+    var folded = []
+    for pair in collections.items(table) {
+        pkg.source_name(pair[0])
+        let low = string.lower(pair[0])
+        require(pkg.is_text(pair[1]) and not collections.contains(folded, low), "invalid or overlapping source files")
+        folded = folded + [low]
+    }
+    // "src/a.yus" cannot be a file and the folder of another one
+    for name in folded {
+        var at = ""
+        for piece in string.split(name, "/") {
+            if at != "" { require(at == name or not collections.contains(folded, at), "a package file is also a folder: " + pkg.pyrepr(at)) }
+            at = if at == "" { piece } else { at + "/" + piece }
+        }
+    }
+    require(collections.contains(table, package["entry"]), "package entry missing")
+    return obj
+}
+
+// fingerprints of the keys that signed the registry packages of this run ("NAME@VERSION" -> fingerprint); see signing.yus
+var SIGNERS = {}
+
+fn record(obj, digest) {
+    var names = []
+    for pair in collections.items(obj["dependencies"]) { names = names + [pair[0]] }
+    var row = {"version": obj["package"]["version"], "entry": obj["package"]["entry"], "sha256": digest, "deps": collections.sorted(names)}
+    let key = obj["package"]["name"] + "@" + obj["package"]["version"]
+    if collections.contains(SIGNERS, key) { row["signer"] = SIGNERS[key] }
+    return row
+}
+
+// ---- registry (a directory of NAME/VERSION.ypkg)
+fn need_registry(registry) {
+    if registry == "" { pkg.unsupported("HOME is not set, so the default registry directory ~/.yumiscript-registry is unknown (give --registry DIR or set YUMI_REGISTRY)") }
+}
+
+// ---- a registry served over plain http from a loopback host (RemoteRegistry of the reference): NAME/index.json and NAME/VERSION.ypkg
+fn is_remote(registry) { return string.starts_with(registry, "http://") or string.starts_with(registry, "https://") }
+
+// urllib's texts for what goes wrong: "<urlopen error [Errno 111] Connection refused>", "HTTP Error 404: File not found"
+fn urlopen_text(e) {
+    let text = et.plain(e)
+    let at = string.split(text, "[Errno ")
+    if len(at) >= 2 { return "<urlopen error [Errno " + string.join("[Errno ", slice_from(at, 1)) + ">" }
+    if collections.contains(text, "timed out") { return "<urlopen error timed out>" }
+    return "<urlopen error " + text + ">"
+}
+
+fn slice_from(items, from) {
+    var out = []
+    var i = from
+    while i < len(items) {
+        out = out + [items[i]]
+        i = i + 1
+    }
+    return out
+}
+
+// the reason phrases of http.client.responses: std.http returns the status only, and urllib prints the server's phrase ("HTTP Error 404: Not Found")
+let REASONS = {"100": "Continue", "101": "Switching Protocols", "200": "OK", "201": "Created", "202": "Accepted", "203": "Non-Authoritative Information", "204": "No Content", "205": "Reset Content", "206": "Partial Content", "300": "Multiple Choices", "301": "Moved Permanently", "302": "Found", "303": "See Other", "304": "Not Modified", "305": "Use Proxy", "307": "Temporary Redirect", "308": "Permanent Redirect", "400": "Bad Request", "401": "Unauthorized", "402": "Payment Required", "403": "Forbidden", "404": "Not Found", "405": "Method Not Allowed", "406": "Not Acceptable", "407": "Proxy Authentication Required", "408": "Request Timeout", "409": "Conflict", "410": "Gone", "411": "Length Required", "412": "Precondition Failed", "413": "Content Too Large", "414": "URI Too Long", "415": "Unsupported Media Type", "416": "Range Not Satisfiable", "417": "Expectation Failed", "418": "I'm a Teapot", "421": "Misdirected Request", "422": "Unprocessable Content", "423": "Locked", "424": "Failed Dependency", "425": "Too Early", "426": "Upgrade Required", "428": "Precondition Required", "429": "Too Many Requests", "431": "Request Header Fields Too Large", "451": "Unavailable For Legal Reasons", "500": "Internal Server Error", "501": "Not Implemented", "502": "Bad Gateway", "503": "Service Unavailable", "504": "Gateway Timeout", "505": "HTTP Version Not Supported", "506": "Variant Also Negotiates", "507": "Insufficient Storage", "508": "Loop Detected", "510": "Not Extended", "511": "Network Authentication Required"}
+
+fn reason_of(status) {
+    if collections.contains(REASONS, str(status)) { return REASONS[str(status)] }
+    return ""
+}
+
+// a registry over https, or at a host name / an IPv6 address, goes through std.http (yhp-tls: name resolution, TLS with the chain and the host name always
+// verified; roots from the system or from $SSL_CERT_FILE).  Without the helper the command is refused with status 3 and the helper's own text.
+fn secure_fetch(registry, suffix, limit) {
+    var r = null
+    try {
+        r = sthttp.request("GET", registry + "/" + suffix, null, null, 10)
+    } catch e {
+        let text = et.plain(e)
+        if collections.contains(text, "helper yhp-tls not found") { pkg.unsupported(text) }
+        pkg.fail("<urlopen error " + string.replace(text, "std.http.request: ", "") + ">")
+    }
+    if r["status"] < 200 or r["status"] > 299 { pkg.fail("HTTP Error " + str(r["status"]) + ": " + reason_of(r["status"])) }
+    require(len(encoding.utf8(r["body"])) <= limit, "registry response exceeds size limit")
+    return r["body"]
+}
+
+fn remote_fetch(registry, suffix, limit) {
+    let rest = string.split(registry, "://", 1)[1]
+    let host = string.split(string.split(rest, "/")[0], ":")[0]
+    if string.starts_with(registry, "https://") or string.starts_with(rest, "[") or (host != "127.0.0.1" and host != "localhost" and not http.is_ipv4(host)) {
+        return secure_fetch(registry, suffix, limit)
+    }
+    var r = null
+    try {
+        r = http.request("GET", registry + "/" + suffix, {}, "", {"timeout_ms": 10000, "max_body": limit + 1})
+    } catch e {
+        if collections.contains(et.plain(e), "too large") { pkg.fail("registry response exceeds size limit") }
+        pkg.fail(urlopen_text(e))
+    }
+    if r["status"] < 200 or r["status"] > 299 { pkg.fail("HTTP Error " + str(r["status"]) + ": " + r["reason"]) }
+    require(len(r["body_bytes"]) <= limit, "registry response exceeds size limit")
+    return r["body"]
+}
+
+// the text of NAME/VERSION.ypkg.sig, or null when the registry has none
+fn signature_text(registry, name, number) {
+    if is_remote(registry) {
+        pkg.safe_name(name)
+        pkg.version(number)
+        try {
+            return remote_fetch(registry, name + "/" + number + ".ypkg.sig", 4096)
+        } catch e {
+            if pkg.is_dict(e) and collections.contains(e, "error") { return null }
+            throw e
+        }
+    }
+    let file = path.join(path.join(registry, name), number + ".ypkg.sig")
+    if fs.kind_of(file, true) == "missing" { return null }
+    return read_text(file, 4096)
+}
+
+// when $YUMI_YPM_TRUSTED_KEYS is set: the package must carry a valid signature of a trusted key; returns the signer's fingerprint (null when signatures are not required)
+fn verify_signed(registry, name, number, raw) {
+    let keys = signing.trusted_keys_file()
+    if keys == null {
+        // a package that comes over the network (an https registry) must be signed unless the user explicitly accepts unsigned packages;
+        // local directories and loopback test registries keep working without keys
+        if string.starts_with(registry, "https://") and system.getenv("YUMI_YPM_ALLOW_UNSIGNED") != "1" {
+            pkg.fail("package " + name + " " + number + " comes from a network registry: set YUMI_YPM_TRUSTED_KEYS to verify its signature (or YUMI_YPM_ALLOW_UNSIGNED=1 to accept unsigned packages)")
+        }
+        return null
+    }
+    let what = name + " " + number
+    let text = signature_text(registry, name, number)
+    require(text != null, "package " + what + " is not signed (" + number + ".ypkg.sig is missing) and YUMI_YPM_TRUSTED_KEYS requires a signature")
+    return signing.verify_text(keys, raw, text, what)
+}
+
+fn registry_archive(registry, name, number) {
+    need_registry(registry)
+    if is_remote(registry) {
+        pkg.safe_name(name)
+        pkg.version(number)
+        return remote_fetch(registry, name + "/" + number + ".ypkg", MAX_FETCHED)
+    }
+    let folder = path.join(registry, name)
+    require(fs.kind_of(folder, false) != "symlink", "invalid registry package directory")
+    return read_text(path.join(folder, number + ".ypkg"), MAX_BYTES)
+}
+
+// Path.resolve(): symbolic links of the part that exists are followed, the rest is kept
+fn resolve_path(given) {
+    let joined = path.normalize(given)
+    try {
+        return files.realpath(joined)
+    } catch e {
+        return joined
+    }
+}
+
+// Path(a) / b
+fn join_spec(base, rest) {
+    if string.starts_with(rest, "/") { return rest }
+    return path.join(base, rest)
+}
+
+fn local_root(base, spec) {
+    return resolve_path(join_spec(base, string.slice(spec, 5, len(spec))))
+}
+
+// the candidates of the reference's generator, as a plan that is loaded one at a time: {"kind": "none"|"path"|"registry", ...}
+fn candidate_plan(registry, name, requests) {
+    var paths = []
+    var versions = []
+    for r in requests {
+        if string.starts_with(r[0], "path:") {
+            let resolved = local_root(r[1], r[0])
+            if not collections.contains(paths, resolved) { paths = paths + [resolved] }
+        } else {
+            versions = versions + [r[0]]
+        }
+    }
+    if len(paths) > 1 { return {"kind": "none"} }
+    if len(paths) == 1 { return {"kind": "path", "base": paths[0], "versions": versions} }
+    need_registry(registry)
+    var numbers = []
+    var digests = null
+    if is_remote(registry) {
+        // the index: {"VERSION": "sha256 of the archive"}, every archive is checked against it
+        pkg.safe_name(name)
+        let versions = parse_json(remote_fetch(registry, name + "/index.json", MAX_MANIFEST), "the registry index")
+        require(pkg.is_dict(versions) and len(versions) <= 512, "invalid registry index")
+        digests = {}
+        for pair in collections.items(versions) {
+            pkg.version(pair[0])
+            require(pkg.digest_ok(pair[1]), "invalid index digest")
+            numbers = numbers + [pair[0]]
+            digests = with_entry(digests, pair[0], pair[1])
+        }
+    } else {
+        let folder = path.join(registry, name)
+        if fs.kind_of(folder, true) == "missing" { return {"kind": "none"} }
+        require(fs.kind_of(folder, false) != "symlink", "invalid registry package directory")
+        for entry in files.list_dir(folder) {
+            if string.ends_with(entry, ".ypkg") {
+                let stem = string.slice(entry, 0, len(entry) - 5)
+                if pkg.version_parts(stem) != null { numbers = numbers + [stem] }
+            }
+        }
+    }
+    require(len(numbers) <= 512, "too many versions")
+    // newest first
+    var ordered = []
+    for n in numbers {
+        var placed = false
+        var next = []
+        for existing in ordered {
+            if not placed and compare(pkg.version_parts(n), pkg.version_parts(existing)) > 0 {
+                next = next + [n]
+                placed = true
+            }
+            next = next + [existing]
+        }
+        if not placed { next = next + [n] }
+        ordered = next
+    }
+    var wanted = []
+    for n in ordered {
+        var ok = true
+        for v in versions {
+            if ok and not matches(v, n) { ok = false }
+        }
+        if ok { wanted = wanted + [n] }
+    }
+    return {"kind": "registry", "numbers": wanted, "digests": digests}
+}
+
+fn plan_size(plan) {
+    if plan["kind"] == "path" { return 1 }
+    if plan["kind"] == "registry" { return len(plan["numbers"]) }
+    return 0
+}
+
+// the i-th candidate [raw, obj, location] or null when the reference's generator yields none at that point
+fn plan_load(plan, registry, name, i) {
+    if plan["kind"] == "path" {
+        let raw = project_archive(plan["base"])
+        let obj = decode(raw)
+        if obj["package"]["name"] != name { return null }
+        for v in plan["versions"] {
+            if not matches(v, obj["package"]["version"]) { return null }
+        }
+        return [raw, obj, plan["base"]]
+    }
+    let number = plan["numbers"][i]
+    let raw = registry_archive(registry, name, number)
+    if plan["digests"] != null { require(sha(raw) == plan["digests"][number], "registry digest mismatch") }
+    let signer = verify_signed(registry, name, number, raw)
+    if signer != null { SIGNERS[name + "@" + number] = signer }
+    let obj = decode(raw)
+    require(name == obj["package"]["name"] and number == obj["package"]["version"], "registry metadata mismatch")
+    var local = false
+    for pair in collections.items(obj["dependencies"]) {
+        if string.starts_with(pair[1], "path:") { local = true }
+    }
+    require(not local, "registry package contains local dependency")
+    return [raw, obj, null]
+}
+
+// ---- the resolver: backtracking across transitive constraints, one version and source per name
+var attempts = 0
+var root_name = ""
+var registry_dir = ""
+
+fn tail(items) {
+    var out = []
+    var i = 1
+    while i < len(items) {
+        out = out + [items[i]]
+        i = i + 1
+    }
+    return out
+}
+
+fn with_entry(table, key, value) {
+    var out = {}
+    for pair in collections.items(table) { out[pair[0]] = pair[1] }
+    out[key] = value
+    return out
+}
+
+fn search(queue, chosen, constraints) {
+    require(len(chosen) <= MAX_PACKAGES, "too many resolved packages")
+    if len(queue) == 0 { return chosen }
+    let head = queue[0]
+    let name = head[0]
+    let spec = head[1]
+    let base = head[2]
+    if name == root_name { return null }
+    var earlier = []
+    if collections.contains(constraints, name) { earlier = constraints[name] }
+    let requests = earlier + [[spec, base]]
+    let next_constraints = with_entry(constraints, name, requests)
+    if collections.contains(chosen, name) {
+        let current = chosen[name][1]
+        let location = chosen[name][2]
+        var ok = false
+        if string.starts_with(spec, "path:") {
+            ok = location != null and location == local_root(base, spec)
+        } else {
+            ok = matches(spec, current["package"]["version"])
+        }
+        if ok { return search(tail(queue), chosen, next_constraints) }
+        return null
+    }
+    let plan = candidate_plan(registry_dir, name, requests)
+    var i = 0
+    while i < plan_size(plan) {
+        let candidate = plan_load(plan, registry_dir, name, i)
+        i = i + 1
+        if candidate == null { continue }
+        attempts = attempts + 1
+        require(attempts <= 1000, "resolution limit exceeded")
+        var extra = []
+        for pair in collections.items(candidate[1]["dependencies"]) { extra = extra + [[pair[0], pair[1], candidate[2]]] }
+        let result = search(tail(queue) + extra, with_entry(chosen, name, candidate), next_constraints)
+        if result != null { return result }
+    }
+    return null
+}
+
+fn resolve(project, info, registry) {
+    attempts = 0
+    root_name = info["package"]["name"]
+    registry_dir = registry
+    var pending = []
+    for pair in collections.items(info["dependencies"]) { pending = pending + [[pair[0], pair[1], project]] }
+    let result = search(pending, {}, {})
+    require(result != null, "unable to resolve dependency versions or sources")
+    return result
+}
+
+// ---- installed snapshots
+fn install_snapshot(state, raw, obj, digest) {
+    let cache = fs.make_directory(state, "cache")
+    let cached = path.join(cache, digest + ".ypkg")
+    if fs.kind_of(cached, true) != "missing" {
+        require(sha(read_text(cached, MAX_BYTES)) == digest, "cached package was modified")
+    } else {
+        fs.atomic(cached, raw)
+    }
+    let store = fs.make_directory(state, "packages")
+    let final = path.join(store, digest)
+    let table = obj["files"]
+    if fs.kind_of(final, true) != "missing" {
+        check_tree(final, table)
+        return 0
+    }
+    require(fs.kind_of(final, false) != "symlink", "invalid package snapshot")
+    // like the reference: written into a temporary directory of the state directory, then renamed into place in one step
+    let scratch = path.join(state, "tmp" + crypto.token_hex(4))
+    try {
+        let staging = path.join(scratch, "snapshot")
+        files.mkdir_p(staging)
+        for pair in collections.items(table) {
+            let target = path.join(staging, pair[0])
+            files.mkdir_p(path.parent(target))
+            files.write_text(target, pair[1])
+        }
+        files.rename(staging, final)
+        files.remove_dir(scratch)
+    } catch e {
+        if fs.kind_of(scratch, false) == "dir" { fs.remove_tree(scratch) }
+        throw e
+    }
+    return 0
+}
+
+// check_tree of the reference: the folder is an installed snapshot (not a link) whose files are exactly those of the archive, with their text
+fn check_tree(folder, table) {
+    require(fs.kind_of(folder, false) != "symlink" and fs.kind_of(folder, true) == "dir", "invalid installed snapshot")
+    let found = collections.list_builder()
+    check_collect(folder, folder, table, found)
+    require(len(found.to_list()) == len(table), "installed package files missing")
+    return 0
+}
+
+// the walk of check_tree: every file of the installed snapshot is one of the archive and has its text; the keys found go into `found`
+fn check_collect(root, folder, table, found) {
+    let names = collections.sorted(files.list_dir(folder))
+    var dirs = []
+    for name in names {
+        let full = path.join(folder, name)
+        if fs.kind_of(full, true) == "dir" {
+            require(fs.kind_of(full, false) != "symlink", "snapshot directory symlink")
+            dirs = dirs + [full]
+        }
+    }
+    for name in names {
+        let full = path.join(folder, name)
+        if fs.kind_of(full, true) != "dir" {
+            let key = string.slice(full, len(root) + 1, len(full))
+            var same = false
+            if collections.contains(table, key) {
+                same = read_text(full, MAX_BYTES) == table[key]
+            }
+            require(same, "installed package modified: " + key)
+            found.push(key)
+        }
+    }
+    for full in dirs { check_collect(root, full, table, found) }
+}
+
+// ---- recovery of an interrupted add/remove
+fn recover(project, state) {
+    let journal = path.join(state, "pending.json")
+    if fs.kind_of(journal, true) == "missing" { return 0 }
+    let tx = parse_json(read_text(journal, 512 * 1024), "the transaction journal .yumiscript/pending.json")
+    require(pkg.is_dict(tx) and collections.contains(tx, "manifest") and pkg.is_text(tx["manifest"]), "invalid transaction")
+    let info = pkg.parse_manifest(tx["manifest"])
+    var lock = null
+    if collections.contains(tx, "lock") { lock = tx["lock"] }
+    lock = pkg.checked_lock(lock)
+    require(lock["manifest"] == sha(pkg.packed_manifest(info)), "invalid transaction fingerprint")
+    fs.atomic(path.join(project, "yumiscript.lock"), packed(lock) + "\n")
+    fs.atomic(path.join(project, "yumiscript.toml"), tx["manifest"])
+    files.remove(journal)
+    return 0
+}
+
+// ---- the lock
+fn get_signer(row) {
+    if collections.contains(row, "signer") { return row["signer"] }
+    return null
+}
+
+fn rows_equal(row, expected) {
+    if len(row) != len(expected) { return false }
+    for key in ["version", "entry", "sha256"] {
+        if not collections.contains(row, key) or row[key] != expected[key] { return false }
+    }
+    if collections.contains(expected, "signer") and (not collections.contains(row, "signer") or row["signer"] != expected["signer"]) { return false }
+    if not collections.contains(row, "deps") or len(row["deps"]) != len(expected["deps"]) { return false }
+    var i = 0
+    while i < len(expected["deps"]) {
+        if row["deps"][i] != expected["deps"][i] { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// traverse the edges of the trusted manifest and archives, also for cached installs; {name: [raw, obj, local]}
+fn locked_packages(project, state, registry, info, lock) {
+    var todo = []
+    for pair in collections.items(info["dependencies"]) { todo = todo + [[pair[0], pair[1], project, true]] }
+    var selected = {}
+    var local_roots = {}
+    let entries = lock["packages"]
+    while len(todo) > 0 {
+        let item = todo[len(todo) - 1]
+        var rest = []
+        var k = 0
+        while k < len(todo) - 1 {
+            rest = rest + [todo[k]]
+            k = k + 1
+        }
+        todo = rest
+        let name = item[0]
+        let spec = item[1]
+        let base = item[2]
+        let local_allowed = item[3]
+        require(collections.contains(entries, name) and name != info["package"]["name"], "dependency missing from lock")
+        let row = entries[name]
+        var local = null
+        if string.starts_with(spec, "path:") {
+            require(local_allowed and base != null, "registry package contains local dependency")
+            local = local_root(base, spec)
+            require(not collections.contains(local_roots, name) or local_roots[name] == local, "local source conflict")
+            local_roots = with_entry(local_roots, name, local)
+        } else {
+            require(matches(spec, row["version"]), "locked version violates constraint")
+        }
+        if collections.contains(selected, name) { continue }
+        let cache = path.join(fs.make_directory(state, "cache"), row["sha256"] + ".ypkg")
+        var raw = ""
+        if fs.kind_of(cache, true) != "missing" {
+            raw = read_text(cache, MAX_BYTES)
+        } else if local != null {
+            raw = project_archive(local)
+        } else {
+            raw = registry_archive(registry, name, row["version"])
+        }
+        require(sha(raw) == row["sha256"], "integrity mismatch: " + name)
+        let locked_signer = get_signer(row)
+        let trust = signing.trusted_keys_file()
+        if trust != null and local == null {
+            require(locked_signer != null and collections.contains(signing.listed_fingerprints(trust), locked_signer), "package " + name + " is not signed by a trusted key (lock has no trusted signer); run update")
+            if fs.kind_of(cache, true) == "missing" {
+                require(verify_signed(registry, name, row["version"], raw) == locked_signer, "package " + name + " is signed by another key than the lock records; run update")
+            }
+        }
+        if locked_signer != null { SIGNERS[name + "@" + row["version"]] = locked_signer }
+        let obj = decode(raw)
+        require(obj["package"]["name"] == name and rows_equal(row, record(obj, sha(raw))), "invalid lock metadata")
+        var edges = []
+        for pair in collections.items(obj["dependencies"]) { edges = edges + [[pair[0], pair[1], local, local != null]] }
+        todo = todo + edges
+        selected = with_entry(selected, name, [raw, obj, local])
+    }
+    require(len(selected) == len(entries), "unused entries in lock")
+    for pair in collections.items(selected) { require(collections.contains(entries, pair[0]), "unused entries in lock") }
+    return selected
+}
+
+// a registry that no longer shows a version (or somebody on the way who hides it) gives an older one: that is no mistake, but nobody should get it without a word
+fn tell_steps_back(lockfile, rows) {
+    var before = null
+    try { before = json.parse(read_text(lockfile, 512 * 1024))["packages"] } catch e { return null }
+    if not pkg.is_dict(before) { return null }
+    for pair in collections.items(rows) {
+        if not collections.contains(before, pair[0]) { continue }
+        try {
+            let old = before[pair[0]]["version"]
+            if compare(pkg.version(old), pkg.version(pair[1]["version"])) > 0 { io.write_err("warning: " + pair[0] + " goes back from " + old + " to " + pair[1]["version"] + ": the registry offers nothing newer that fits\n") }
+        } catch e { }
+    }
+}
+
+fn sync(project, state, info, registry, mode) {
+    let fingerprint = sha(pkg.packed_manifest(info))
+    let lockfile = path.join(project, "yumiscript.lock")
+    var chosen = null
+    var lock = null
+    if mode == "install" and fs.kind_of(lockfile, true) != "missing" {
+        lock = pkg.load_lock(project)
+        require(lock["manifest"] == fingerprint, "manifest changed; run update")
+        chosen = locked_packages(project, state, registry, info, lock)
+    } else {
+        chosen = resolve(project, info, registry)
+        var rows = {}
+        for pair in collections.items(chosen) { rows[pair[0]] = record(pair[1][1], sha(pair[1][0])) }
+        if fs.kind_of(lockfile, true) != "missing" { tell_steps_back(lockfile, rows) }
+        lock = {"format": 1, "manifest": fingerprint, "packages": rows}
+    }
+    for pair in collections.items(chosen) {
+        install_snapshot(state, pair[1][0], pair[1][1], sha(pair[1][0]))
+    }
+    if mode == "add" or mode == "remove" {
+        fs.atomic(path.join(state, "pending.json"), packed({"manifest": fs.manifest_text(info), "lock": lock}))
+        recover(project, state)
+    } else {
+        fs.atomic(lockfile, packed(lock) + "\n")
+    }
+    return lock
+}
+
+// ---- publish into a local registry directory
+fn publish(project, registry) {
+    let raw = project_archive(project)
+    let obj = decode(raw)
+    for pair in collections.items(obj["dependencies"]) {
+        require(not string.starts_with(pair[1], "path:"), "publish requires versioned dependencies")
+    }
+    let package = obj["package"]
+    need_registry(registry)
+    require(not is_remote(registry), "publishing requires a local registry directory")
+    if fs.kind_of(registry, true) == "missing" {
+        files.mkdir_p(registry)
+    } else if fs.kind_of(registry, true) != "dir" {
+        throw {"error": "[Errno 17] File exists: " + pkg.pyrepr(registry)}
+    }
+    require(fs.kind_of(registry, false) != "symlink", "registry symlink prohibited")
+    let folder = fs.make_directory(registry, package["name"])
+    fs.take_lock(folder)
+    let dest = path.join(folder, package["version"] + ".ypkg")
+    require(fs.kind_of(dest, true) == "missing", "package version already published")
+    let index = path.join(folder, "index.json")
+    var existing = {}
+    if fs.kind_of(index, true) != "missing" {
+        existing = parse_json(read_text(index, MAX_MANIFEST), "the registry index")
+    }
+    require(pkg.is_dict(existing) and len(existing) < 512, "invalid or full registry index")
+    existing = with_entry(existing, package["version"], sha(raw))
+    fs.atomic(dest, raw)
+    let sign_key = signing.sign_key_file()
+    if sign_key != null {
+        try {
+            signing.sign_file(sign_key, dest, dest + ".sig")
+        } catch e {
+            files.remove(dest)
+            throw e
+        }
+    }
+    try {
+        fs.atomic(index, packed(existing))
+    } catch e {
+        files.remove(dest)
+        throw e
+    }
+    return dest
+}

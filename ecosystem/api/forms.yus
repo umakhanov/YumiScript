@@ -1,0 +1,140 @@
+// ecosystem/api/forms: request bodies made of files -- one file as it is, or multipart/form-data (RFC 7578) -- read from the disk in pieces while they are sent.
+//
+//   import "ecosystem/api/forms.yus" as forms
+//   let f = forms.multipart({"title": "Report"}, {"file": "/tmp/report.pdf"})      # {"type": the Content-Type header, "body": what wire.open takes}
+//   let f = forms.multipart(null, {"file": {"name": "a.wav", "mime": "audio/wav", "data": bytes}})
+//   let f = forms.file("/tmp/report.pdf")
+//
+// A file is a path or a map {"path"} | {"data": bytes or text} with optional "name" and "mime".  A field value is text, a number, a boolean, or a list of them (the field is repeated).
+import std.string as string
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.crypto as crypto
+import "../../selfhost/std/_py.yus" as py
+
+let _PIECE = 65536
+let _MIME = {"txt": "text/plain", "html": "text/html", "css": "text/css", "csv": "text/csv", "js": "text/javascript", "json": "application/json", "xml": "application/xml", "pdf": "application/pdf", "zip": "application/zip", "gz": "application/gzip", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp", "gif": "image/gif", "svg": "image/svg+xml", "mp3": "audio/mpeg", "wav": "audio/wav", "flac": "audio/flac", "ogg": "audio/ogg", "m4a": "audio/mp4", "mp4": "video/mp4", "webm": "video/webm"}
+
+fn base_name(path) {
+    let parts = string.split(path, "/")
+    return parts[len(parts) - 1]
+}
+
+fn mime_of(name) {
+    let parts = string.split(base_name(name), ".")
+    let ext = string.lower(parts[len(parts) - 1])
+    if len(parts) > 1 and collections.contains(_MIME, ext) { return _MIME[ext] }
+    return "application/octet-stream"
+}
+
+// -> {"name", "mime", "size", "path" or null, "data" or null}
+fn _describe(given) {
+    var m = given
+    if py.is_str(given) { m = {"path": given} }
+    if not py.is_map(m) { throw "std.api.forms: a file is a path or a map with \"path\" or \"data\"" }
+    var out = {"name": "file", "mime": null, "size": 0, "path": null, "data": null}
+    if collections.contains(m, "path") {
+        if not files.exists(m["path"]) { throw "std.api.forms: no such file: " + str(m["path"]) }
+        out["path"] = m["path"]
+        out["name"] = base_name(m["path"])
+        out["size"] = files.size(m["path"])
+    } else if collections.contains(m, "data") {
+        if py.is_str(m["data"]) { out["data"] = encoding.utf8(m["data"]) } else { out["data"] = m["data"] }
+        out["size"] = len(out["data"])
+    } else {
+        throw "std.api.forms: a file is a path or a map with \"path\" or \"data\""
+    }
+    if collections.contains(m, "name") { out["name"] = m["name"] }
+    if collections.contains(m, "mime") { out["mime"] = m["mime"] } else { out["mime"] = mime_of(out["name"]) }
+    return out
+}
+
+// reads a list of byte lists and files one piece at a time
+class _Source(_parts, _at: int = 0, _offset: int = 0) {
+    fn next() {
+        while self._at < len(self._parts) {
+            let part = self._parts[self._at]
+            if py.is_list(part) {
+                self._at = self._at + 1
+                if len(part) > 0 { return part }
+            } else {
+                let left = part["size"] - self._offset
+                if left > 0 {
+                    var n = _PIECE
+                    if left < n { n = left }
+                    let piece = files.read_chunk(part["path"], self._offset, n)
+                    if len(piece) == 0 { throw "std.api.forms: " + part["path"] + " became shorter while it was sent" }
+                    self._offset = self._offset + len(piece)
+                    return piece
+                }
+                self._at = self._at + 1
+                self._offset = 0
+            }
+        }
+        return null
+    }
+}
+
+fn describe(given) { return _describe(given) }
+
+fn _body(parts) {
+    var size = 0
+    for p in parts { if py.is_list(p) { size = size + len(p) } else { size = size + p["size"] } }
+    let source = _Source(parts)
+    return {"length": size, "next": fn() => source.next()}
+}
+
+fn _content(f) {
+    if f["data"] != null { return f["data"] }
+    return {"path": f["path"], "size": f["size"]}
+}
+
+fn file(given) {
+    let f = _describe(given)
+    return {"type": f["mime"], "body": _body([_content(f)])}
+}
+
+// a name inside a quoted header parameter: the escapes browsers use (HTML standard, multipart/form-data encoding)
+fn _quoted(name) {
+    return "\"" + string.replace(string.replace(string.replace(str(name), "\"", "%22"), "\r", "%0D"), "\n", "%0A") + "\""
+}
+
+fn _shown(v) {
+    if py.is_str(v) { return v }
+    if py.is_bool(v) {
+        if v { return "true" }
+        return "false"
+    }
+    if py.is_int(v) or py.is_float(v) { return str(v) }
+    throw "std.api.forms: a form field is text, a number, a boolean or a list of them"
+}
+
+// what stands between the parts; made once when a form may be sent twice
+fn new_boundary() { return "yumiscript-" + crypto.token_hex(16) }
+
+fn multipart(fields, given_files = null, between = null) {
+    let boundary = if between == null { new_boundary() } else { between }
+    var parts = []
+    if fields != null {
+        for pair in collections.items(fields) {
+            var values = pair[1]
+            if not py.is_list(values) { values = [values] }
+            for v in values {
+                parts = parts + [encoding.utf8("--" + boundary + "\r\nContent-Disposition: form-data; name=" + _quoted(pair[0]) + "\r\n\r\n" + _shown(v) + "\r\n")]
+            }
+        }
+    }
+    if given_files != null {
+        for pair in collections.items(given_files) {
+            var list = pair[1]
+            if not py.is_list(list) { list = [list] }
+            for one in list {
+                let f = _describe(one)
+                parts = parts + [encoding.utf8("--" + boundary + "\r\nContent-Disposition: form-data; name=" + _quoted(pair[0]) + "; filename=" + _quoted(f["name"]) + "\r\nContent-Type: " + f["mime"] + "\r\n\r\n"), _content(f), [13, 10]]
+            }
+        }
+    }
+    parts = parts + [encoding.utf8("--" + boundary + "--\r\n")]
+    return {"type": "multipart/form-data; boundary=" + boundary, "body": _body(parts)}
+}

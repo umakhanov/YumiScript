@@ -1,0 +1,640 @@
+// ecosystem/api/wire: one HTTP/1.1 exchange whose answer is read WHILE IT ARRIVES, with byte bodies and streamed uploads.  The transport under std.ai (all providers)
+// and the file and stream functions of std.api; std.http stays the simple call that returns a finished text body.
+//
+//   import "ecosystem/api/wire.yus" as wire
+//   let r = wire.open("POST", url, {"Content-Type": "application/json"}, "{}", 30)     # headers and body may be null; the last argument is the time-out in seconds
+//   r.status, r.reason, r.header("content-type"), r.headers()                          # the head of the answer is there when open returns
+//   r.read()                     # the next bytes of the body (a list of 0..255), null at its end
+//   r.line()                     # the next line as text without its line end, null at the end of the body
+//   r.all(limit), r.text(limit)  # the rest of the body as bytes / as text (at most `limit` bytes, else an error)
+//   r.close()                    # always safe, also twice
+//
+// body: null, text (sent as UTF-8), bytes (a list), or {"length": n, "next": f}: f() returns the next bytes and null at the end (n null = chunked coding).
+// timeout limits every wait (connect, each read); total (optional, seconds) limits the whole exchange from the call of open.
+//
+// http:// to any host over a plain socket (names through helpers.resolve_ipv4), https:// through the yhp-tls helper with full certificate checks, exactly like std.http.
+// Redirects are not followed.  Every error is text "std.api.KIND: detail" with KIND one of url, header, connect, timeout, interrupted, protocol, limit, text.
+// No error text contains a header value or the query of the URL: keys and tokens travel there.
+import std.string as string
+import std.collections as collections
+import std.encoding as encoding
+import std.net as net
+import std.process as process
+import std.time as time
+import "../helpers/helpers.yus" as helpers
+import "../../selfhost/std/_py.yus" as py
+
+let _MAX_HEAD_LINE = 65536
+let _MAX_LINE = 8388608
+
+fn _fail(kind, text) {
+    throw "std.api." + kind + ": " + text
+}
+
+fn _find(s, needle) {
+    var i = 0
+    let n = len(s)
+    while i < n {
+        if s[i] == needle { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn _digits(s) {
+    if len(s) == 0 { return false }
+    for c in s {
+        if c < "0" or c > "9" { return false }
+    }
+    return true
+}
+
+fn _is_ipv4(s) {
+    let parts = string.split(s, ".")
+    if len(parts) != 4 { return false }
+    for p in parts {
+        if not _digits(p) or len(p) > 3 or int(p) > 255 { return false }
+    }
+    return true
+}
+
+fn is_loopback(host) {
+    return host == "localhost" or host == "::1" or (_is_ipv4(host) and string.starts_with(host, "127."))
+}
+
+// split(url) -> {"scheme", "host", "port", "authority", "target"}; the target is path and query, the fragment is dropped
+fn split(url) {
+    if not py.is_str(url) { _fail("url", "expected text") }
+    var scheme = ""
+    if string.starts_with(url, "http://") { scheme = "http" }
+    if string.starts_with(url, "https://") { scheme = "https" }
+    if scheme == "" { _fail("url", "the address must start with http:// or https://") }
+    let rest = string.slice(url, len(scheme) + 3, len(url))
+    var cut = 0
+    while cut < len(rest) and rest[cut] != "/" and rest[cut] != "?" and rest[cut] != "#" { cut = cut + 1 }
+    let authority = string.slice(rest, 0, cut)
+    var target = string.slice(rest, cut, len(rest))
+    let hash = _find(target, "#")
+    if hash >= 0 { target = string.slice(target, 0, hash) }
+    if target == "" or target[0] == "?" { target = "/" + target }
+    if _find(authority, "@") >= 0 { _fail("url", "a user name or password in the address is not supported: use a header") }
+    var host = authority
+    var tail = ""
+    if len(authority) > 0 and authority[0] == "[" {
+        let close = _find(authority, "]")
+        if close < 0 { _fail("url", "bad IPv6 address") }
+        host = string.slice(authority, 1, close)
+        tail = string.slice(authority, close + 1, len(authority))
+    } else {
+        let colon = _find(authority, ":")
+        if colon >= 0 {
+            host = string.slice(authority, 0, colon)
+            tail = string.slice(authority, colon, len(authority))
+        }
+    }
+    host = string.lower(host)
+    if host == "" { _fail("url", "the address has no host") }
+    var port = 80
+    if scheme == "https" { port = 443 }
+    if tail != "" and tail != ":" {
+        let digits = string.slice(tail, 1, len(tail))
+        if tail[0] != ":" or not _digits(digits) or len(digits) > 5 or int(digits) > 65535 { _fail("url", "bad port in the url") }
+        port = int(digits)
+    }
+    for c in authority + target {
+        if ord(c) <= 32 or ord(c) >= 127 { _fail("url", "the address has a character that must be percent-encoded") }
+    }
+    return {"scheme": scheme, "host": host, "port": port, "authority": authority, "target": target}
+}
+
+fn _head(method, where, headers, body) {
+    let out = collections.string_builder()
+    out.push(method + " " + where["target"] + " HTTP/1.1\r\nHost: " + where["authority"] + "\r\n")
+    var given = {}
+    if headers != null {
+        if not py.is_map(headers) { _fail("header", "headers must be a map of text") }
+        for pair in collections.items(headers) {
+            let name = pair[0]
+            let value = pair[1]
+            if not py.is_str(name) or not py.is_str(value) or name == "" { _fail("header", "headers must be a map of text") }
+            for c in name {
+                if ord(c) <= 32 or ord(c) >= 127 or c == ":" { _fail("header", "bad header name") }
+            }
+            for c in value {
+                if (ord(c) < 32 and c != "\t") or ord(c) >= 127 { _fail("header", "the value of " + name + " must be printable ASCII") }
+            }
+            given[string.lower(name)] = true
+            out.push(name + ": " + value + "\r\n")
+        }
+    }
+    for name in ["host", "content-length", "transfer-encoding", "connection"] {
+        if collections.contains(given, name) { _fail("header", "the header " + name + " is set by the client") }
+    }
+    if not collections.contains(given, "user-agent") { out.push("User-Agent: yumiscript\r\n") }
+    if not collections.contains(given, "accept-encoding") { out.push("Accept-Encoding: identity\r\n") }
+    if body["kind"] == "bytes" { out.push("Content-Length: " + str(len(body["data"])) + "\r\n") }
+    if body["kind"] == "text" { out.push("Content-Length: " + str(body["length"]) + "\r\n") }
+    if body["kind"] == "source" {
+        if body["length"] == null { out.push("Transfer-Encoding: chunked\r\n") } else { out.push("Content-Length: " + str(body["length"]) + "\r\n") }
+    }
+    if body["kind"] == "none" and method != "GET" and method != "HEAD" { out.push("Content-Length: 0\r\n") }
+    out.push("Connection: close\r\n\r\n")
+    return out.to_string()
+}
+
+// how many bytes a text has in UTF-8, without a list of them
+fn _text_length(s) {
+    let b = collections.byte_buffer()
+    b.put_text(s)
+    return b.len()
+}
+
+fn _body(body) {
+    if body == null { return {"kind": "none"} }
+    if py.is_str(body) { return {"kind": "text", "data": body, "length": _text_length(body)} }
+    if py.is_list(body) { return {"kind": "bytes", "data": body} }
+    if py.is_map(body) and collections.contains(body, "next") and collections.contains(body, "length") { return {"kind": "source", "length": body["length"], "next": body["next"]} }
+    _fail("url", "the body must be null, text, bytes or {\"length\": n, \"next\": function}")
+}
+
+// ---------------------------------------------------------------- the connection and the answer
+fn _now() {
+    return int(time.monotonic() * 1000)
+}
+
+class _Link(tls: bool, h, ms: int, stop: int, open: bool = true) {
+    fn wait_ms() {
+        if self.stop == 0 { return self.ms }
+        let left = self.stop - _now()
+        if left <= 0 { _fail("timeout", "the whole exchange took too long") }
+        if left < self.ms { return left }
+        return self.ms
+    }
+    fn send(data) {
+        if self.tls { return process.write(self.h, data) }
+        net.set_timeout(self.h, self.wait_ms())
+        return net.send(self.h, data)
+    }
+    // the next bytes, [] at the end of the stream
+    fn pull() {
+        let ms = self.wait_ms()
+        if self.tls {
+            if len(net.poll([self.h], ms)) == 0 { _fail("timeout", "no data within the time-out") }
+            return process.read_bytes(self.h, 65536)
+        }
+        net.set_timeout(self.h, ms)
+        return net.read_bytes(self.h, 65536)
+    }
+    // nothing more will be sent; what the peer still sends can be read
+    fn finish() {
+        if self.open {
+            if self.tls { try { process.close_stdin(self.h) } catch problem { } } else { try { net.shutdown_write(self.h) } catch problem { } }
+        }
+        return null
+    }
+    // like pull with another time-out: null when nothing arrived within `ms`
+    fn pull_within(ms) {
+        if self.tls {
+            if len(net.poll([self.h], ms)) == 0 { return null }
+            return process.read_bytes(self.h, 65536)
+        }
+        net.set_timeout(self.h, ms)
+        try {
+            return net.read_bytes(self.h, 65536)
+        } catch problem {
+            if string.ends_with(str(problem), "timed out") { return null }
+            throw problem
+        }
+    }
+    fn close() {
+        if not self.open { return null }
+        self.open = false
+        if self.tls {
+            try { process.close_stdin(self.h) } catch problem { }
+            try { process.kill(self.h, 9) } catch problem { }
+            try { process.close(self.h) } catch problem { }
+            try { process.wait(self.h) } catch problem { }
+        } else {
+            try { net.close(self.h) } catch problem { }
+        }
+        return null
+    }
+}
+
+fn _io_error(problem) {
+    let text = str(problem)
+    if string.starts_with(text, "std.api.") { throw text }
+    if string.ends_with(text, "timed out") { _fail("timeout", "no data within the time-out") }
+    if string.starts_with(text, "std.net.") or string.starts_with(text, "std.process.") { _fail("interrupted", "the connection broke") }
+    throw problem
+}
+
+// mode of the body: 0 finished, 1 fixed length, 2 chunked, 3 to the end of the connection
+class Answer(_link, _buf, status: int = 0, reason: str = "", _pairs = null, _pos: int = 0, _mode: int = 0, _left: int = 0, _in_chunk: bool = false, _eof: bool = false, _line_buf = null, _line_pos: int = 0, _done: bool = false) {
+    fn _more() {
+        if self._eof { return false }
+        var chunk = []
+        try {
+            chunk = self._link.pull()
+        } catch problem {
+            self.close()
+            _io_error(problem)
+        }
+        if len(chunk) == 0 {
+            self._eof = true
+            return false
+        }
+        if self._pos == self._buf.len() {
+            self._buf.clear()
+            self._pos = 0
+        }
+        self._buf.extend(chunk)
+        return true
+    }
+    // one line of the head or of the chunk framing, as text without its line end; null when the stream ended first
+    fn _raw_line() {
+        let out = collections.string_builder()
+        var n = 0
+        while true {
+            while self._pos < self._buf.len() {
+                let b = self._buf.get(self._pos)
+                self._pos = self._pos + 1
+                if b == 10 {
+                    let text = out.to_string()
+                    if len(text) > 0 and text[len(text) - 1] == "\r" { return string.slice(text, 0, len(text) - 1) }
+                    return text
+                }
+                out.push(chr(b))
+                n = n + 1
+                if n > _MAX_HEAD_LINE { _fail("protocol", "a line of the answer head is too long") }
+            }
+            if not self._more() { return null }
+        }
+    }
+    fn read_head(method) {
+        var code = 100
+        var early = 0
+        while code >= 100 and code < 200 {
+            // "wait, the answer follows": a server that says only that must not hold the program for ever
+            early = early + 1
+            if early > 20 { _fail("protocol", "the server does not come to its answer") }
+            let first = self._raw_line()
+            if first == null { _fail("interrupted", "the server closed the connection without an answer") }
+            let parts = string.split(first, " ")
+            if len(parts) < 2 or not string.starts_with(parts[0], "HTTP/1.") or not _digits(parts[1]) or len(parts[1]) != 3 { _fail("protocol", "the answer is not HTTP/1.1") }
+            code = int(parts[1])
+            let at = len(parts[0]) + len(parts[1]) + 2
+            self.status = code
+            self.reason = ""
+            if at < len(first) { self.reason = string.slice(first, at, len(first)) }
+            var pairs = []
+            var open = true
+            while open {
+                let line = self._raw_line()
+                if line == null { _fail("interrupted", "the connection ended in the answer head") }
+                if line == "" {
+                    open = false
+                } else {
+                    let colon = _find(line, ":")
+                    if colon < 1 { _fail("protocol", "bad header line in the answer") }
+                    pairs = pairs + [[string.lower(string.slice(line, 0, colon)), string.trim(string.slice(line, colon + 1, len(line)))]]
+                    if len(pairs) > 200 { _fail("protocol", "too many headers in the answer") }
+                }
+            }
+            self._pairs = pairs
+        }
+        let coding = self.header("transfer-encoding")
+        let length = self.header("content-length")
+        if method == "HEAD" or code == 204 or code == 304 {
+            self._mode = 0
+        } else if coding != null and string.lower(coding) == "chunked" {
+            self._mode = 2
+        } else if length != null {
+            if not _digits(length) or len(length) > 15 { _fail("protocol", "bad Content-Length") }
+            self._mode = 1
+            self._left = int(length)
+        } else {
+            self._mode = 3
+        }
+        if self._mode == 1 and self._left == 0 { self._mode = 0 }
+        if self._mode == 0 { self.close() }
+        return null
+    }
+    // the first header with this name (any case) or null
+    fn header(name) {
+        let want = string.lower(name)
+        for p in self._pairs {
+            if p[0] == want { return p[1] }
+        }
+        return null
+    }
+    // all headers with lower-case names; a repeated header is joined with ", "
+    fn headers() {
+        var out = {}
+        for p in self._pairs {
+            if collections.contains(out, p[0]) { out[p[0]] = out[p[0]] + ", " + p[1] } else { out[p[0]] = p[1] }
+        }
+        return out
+    }
+    fn _take(most) {
+        var n = self._buf.len() - self._pos
+        if most >= 0 and n > most { n = most }
+        let whole = self._pos == 0 and n == self._buf.len()
+        if whole {
+            let all = self._buf.to_list()
+            self._buf.clear()
+            return all
+        }
+        let out = collections.list_builder()
+        out.reserve(n)
+        var i = self._pos
+        let end = self._pos + n
+        while i < end {
+            out.push(self._buf.get(i))
+            i = i + 1
+        }
+        self._pos = end
+        return out.to_list()
+    }
+    // the next bytes of the body, null at its end
+    fn read() {
+        while true {
+            if self._mode == 0 { return null }
+            if self._mode == 2 and not self._in_chunk {
+                let line = self._raw_line()
+                if line == null {
+                    self.close()
+                    _fail("interrupted", "the answer ended before its last chunk")
+                }
+                let size = _chunk_size(line)
+                if size == 0 {
+                    var trailer = self._raw_line()
+                    var lines = 0
+                    while trailer != null and trailer != "" {
+                        lines = lines + 1
+                        if lines > 200 {
+                            self.close()
+                            _fail("protocol", "too many lines behind the answer")
+                        }
+                        trailer = self._raw_line()
+                    }
+                    self._mode = 0
+                    self.close()
+                    return null
+                }
+                self._left = size
+                self._in_chunk = true
+            }
+            if self._pos >= self._buf.len() {
+                if not self._more() {
+                    let whole = self._mode == 3
+                    self._mode = 0
+                    self.close()
+                    if not whole { _fail("interrupted", "the answer is shorter than announced") }
+                    return null
+                }
+            }
+            if self._mode == 3 { return self._take(-1) }
+            let part = self._take(self._left)
+            self._left = self._left - len(part)
+            if self._left == 0 {
+                if self._mode == 1 {
+                    self._mode = 0
+                    self.close()
+                } else {
+                    self._in_chunk = false
+                    if self._raw_line() != "" {
+                        self.close()
+                        _fail("protocol", "bad chunk end")
+                    }
+                }
+            }
+            return part
+        }
+    }
+    // the next line of the body as text (UTF-8) without LF or CR LF; null at the end; a last line without a line end is returned too
+    fn line(limit = 8388608) {
+        if self._line_buf == null { self._line_buf = collections.list_builder() }
+        let buf = self._line_buf
+        var i = self._line_pos
+        while true {
+            while i < buf.len() {
+                if buf.get(i) == 10 { return self._line_text(i, i + 1) }
+                i = i + 1
+            }
+            if i - self._line_pos > limit {
+                self.close()
+                _fail("limit", "a line is longer than " + str(limit) + " bytes")
+            }
+            var part = null
+            if not self._done { part = self.read() }
+            if part == null {
+                self._done = true
+                if self._line_pos >= buf.len() { return null }
+                return self._line_text(buf.len(), buf.len())
+            }
+            if self._line_pos == buf.len() {
+                buf.clear()
+                self._line_pos = 0
+                i = 0
+            } else if self._line_pos > 65536 {
+                let rest = collections.list_builder()
+                var k = self._line_pos
+                while k < buf.len() {
+                    rest.push(buf.get(k))
+                    k = k + 1
+                }
+                buf.clear()
+                buf.extend(rest.to_list())
+                i = i - self._line_pos
+                self._line_pos = 0
+            }
+            buf.extend(part)
+        }
+    }
+    fn _line_text(end, next) {
+        let out = collections.list_builder()
+        var stop = end
+        if stop > self._line_pos and self._line_buf.get(stop - 1) == 13 and next > end { stop = stop - 1 }
+        var k = self._line_pos
+        while k < stop {
+            out.push(self._line_buf.get(k))
+            k = k + 1
+        }
+        self._line_pos = next
+        return _utf8(out.to_list())
+    }
+    fn all(limit = 8388608) {
+        let out = collections.list_builder()
+        while true {
+            let part = self.read()
+            if part == null { return out.to_list() }
+            out.extend(part)
+            if out.len() > limit {
+                self.close()
+                _fail("limit", "the answer is larger than " + str(limit) + " bytes")
+            }
+        }
+    }
+    fn text(limit = 8388608) { return _utf8(self.all(limit)) }
+    fn close() {
+        self._link.close()
+        return null
+    }
+}
+
+fn _utf8(bytes) {
+    try {
+        return encoding.text(bytes)
+    } catch problem {
+        _fail("text", "the answer is not UTF-8")
+    }
+}
+
+fn _chunk_size(line) {
+    var size = 0
+    var digits = 0
+    for c in string.trim(string.split(line, ";")[0]) {
+        let o = ord(c)
+        var v = -1
+        if o >= 48 and o <= 57 { v = o - 48 }
+        if o >= 65 and o <= 70 { v = o - 55 }
+        if o >= 97 and o <= 102 { v = o - 87 }
+        if v < 0 { _fail("protocol", "bad chunk size") }
+        size = size * 16 + v
+        digits = digits + 1
+        if digits > 12 { _fail("protocol", "bad chunk size") }
+    }
+    if digits == 0 { _fail("protocol", "bad chunk size") }
+    return size
+}
+
+// at: the address of the server when somebody has looked it up already (and judged it): the name is not asked for a second time, it could have another answer by now
+fn _connect(where, ms, stop, alpn = null, starttls = null, at = null) {
+    if where["scheme"] == "http" {
+        var target = at ?? where["host"]
+        if target != "localhost" and not _is_ipv4(target) {
+            try {
+                target = helpers.resolve_ipv4(target, ms)
+            } catch problem {
+                if string.ends_with(str(problem), "in time") { _fail("timeout", "the name " + where["host"] + " could not be looked up in time") }
+                _fail("connect", "the name " + where["host"] + " has no address")
+            }
+        }
+        try {
+            return _Link(false, net.connect(target, where["port"], ms), ms, stop)
+        } catch problem {
+            if string.ends_with(str(problem), "timed out") { _fail("timeout", "no connection within the time-out") }
+            _fail("connect", "no connection to " + where["host"] + ":" + str(where["port"]))
+        }
+    }
+    let found = helpers.search("yhp-tls")
+    if found["path"] == null { _fail("connect", "helper yhp-tls not found (needed for https://; set YUMI_HELPER_DIR); looked in: " + string.join(", ", found["tried"])) }
+    var argv = [found["path"], "--greeting", "err", "--timeout", str(int((ms + 999) / 1000))]
+    if alpn != null { argv = argv + ["--alpn", alpn] }
+    if starttls != null { argv = argv + ["--starttls", starttls] }
+    // the certificate is still asked for the name
+    if at != null and at != where["host"] { argv = argv + ["--sni", where["host"]] }
+    let p = process.spawn(argv + [at ?? where["host"], str(where["port"])], {"stderr": "pipe"})
+    var hello = null
+    try { hello = process.read_line(p, 2) } catch problem { hello = null }
+    let link = _Link(true, p, ms, stop)
+    if hello == null or not string.starts_with(hello, "OK") {
+        link.close()
+        if hello == null { hello = "the helper ended" }
+        _fail("connect", "TLS to " + where["host"] + ":" + str(where["port"]) + ": " + hello)
+    }
+    return link
+}
+
+// dial(url, seconds) -> a two-way byte connection to the server of an http:// or https:// address: send(bytes), pull_within(ms) (bytes, [] at the end, null = nothing yet), close().
+// For protocols that start as HTTP and go on in their own way (WebSocket, HTTP/2).  alpn: the protocol that must be agreed in the TLS handshake ("h2").
+// starttls "smtp": the connection begins without TLS, the helper asks for it in the words of that protocol and goes on only with it
+fn dial(url, seconds, alpn = null, starttls = null, at = null) {
+    return _connect(split(url), _milliseconds(seconds), 0, alpn, starttls, at)
+}
+
+// link(handle, seconds) -> the same for a connection of std.net that was accepted
+fn link(handle, seconds) {
+    return _Link(false, handle, _milliseconds(seconds), 0)
+}
+
+fn _hex(n) {
+    let digits = "0123456789abcdef"
+    if n < 16 { return digits[n] }
+    return _hex(int(n / 16)) + digits[n % 16]
+}
+
+fn _send_source(link, body) {
+    let next = body["next"]
+    var sent = 0
+    while true {
+        let part = next()
+        if part == null {
+            if body["length"] == null {
+                link.send(encoding.utf8("0\r\n\r\n"))
+            } else if sent != body["length"] {
+                _fail("url", "the body source gave " + str(sent) + " bytes, " + str(body["length"]) + " were announced")
+            }
+            return null
+        }
+        sent = sent + len(part)
+        if body["length"] == null {
+            if len(part) > 0 {
+                link.send(encoding.utf8(_hex(len(part)) + "\r\n"))
+                link.send(part)
+                link.send([13, 10])
+            }
+        } else {
+            if sent > body["length"] { _fail("url", "the body source gave more bytes than announced") }
+            link.send(part)
+        }
+    }
+}
+
+fn _milliseconds(seconds) {
+    if (not py.is_int(seconds) and not py.is_float(seconds)) or py.is_bool(seconds) or not (seconds > 0 and seconds <= 86400) { _fail("url", "a time-out is a number of seconds in (0, 86400]") }
+    let ms = int(seconds * 1000)
+    if ms < 1 { return 1 }
+    return ms
+}
+
+fn open(method, url, headers = null, body = null, timeout = 30, total = null, at = null) {
+    let where = split(url)
+    for c in method {
+        if c < "A" or c > "Z" { _fail("url", "the method must be upper-case letters") }
+    }
+    let ms = _milliseconds(timeout)
+    var stop = 0
+    if total != null { stop = _now() + _milliseconds(total) }
+    let payload = _body(body)
+    let head = _head(method, where, headers, payload)
+    let link = _connect(where, ms, stop, null, null, at)
+    let answer = Answer(link, collections.list_builder())
+    var broken = null
+    try {
+        if payload["kind"] == "bytes" {
+            link.send(encoding.utf8(head) + payload["data"])
+        } else if payload["kind"] == "text" and payload["length"] > 0 {
+            link.send(head + payload["data"])
+        } else {
+            link.send(encoding.utf8(head))
+            if payload["kind"] == "source" { _send_source(link, payload) }
+        }
+    } catch problem {
+        // a server may answer (413, 401) and stop reading before the whole body was sent: its answer explains more than the broken pipe
+        if string.starts_with(str(problem), "std.api.") or not string.starts_with(str(problem), "std.") {
+            link.close()
+            throw problem
+        }
+        broken = problem
+    }
+    try {
+        answer.read_head(method)
+    } catch problem {
+        link.close()
+        if broken != null { _io_error(broken) }
+        _io_error(problem)
+    }
+    return answer
+}

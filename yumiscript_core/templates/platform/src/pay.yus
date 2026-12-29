@@ -1,0 +1,56 @@
+import "data.yus" as data
+import std.database as database
+import std.telegram as tg
+import std.logging as logging
+
+fn notify(user_id, text) {
+    let user = data.user_by_id(user_id)
+    if user == null or user["consent"] != 1 { return false }   # без согласия уведомлений нет
+    try { tg.send(tg.bot(), user_id, text); return true }
+    catch e { logging.write("warning", "уведомление не доставлено"); return false }
+}
+
+fn valid_event(event) {
+    try {
+        let id: str = event["event_id"]
+        let kind: str = event["type"]
+        let order: int = event["order_id"]
+        let amount: int = event["amount_minor"]
+        let currency: str = event["currency"]
+        let reference: str = event["payment_ref"]
+        return len(id) >= 1 and len(id) <= 100 and len(reference) <= 100 and len(currency) == 3 and (kind == "payment.succeeded" or kind == "payment.failed")
+    } catch e { return false }
+}
+
+# Возвращает [код ответа, статус]. Повторная доставка одного event_id безопасна.
+fn apply(event) {
+    if not valid_event(event) { return [400, "bad event"] }
+    let order = data.order_any(event["order_id"])
+    if order == null { return [404, "unknown order"] }
+    if order["amount_minor"] != event["amount_minor"] or order["currency"] != event["currency"] {
+        data.audit("webhook", "mismatch", "order " + str(order["id"]))
+        return [422, "amount or currency mismatch"]
+    }
+    if database.get(data.db, "payment_events", {"event_id": event["event_id"]}) != null { return [200, "duplicate"] }
+    var outcome = "ignored"
+    fn commit(tx) {
+        database.insert(tx, "payment_events", {"event_id": event["event_id"], "order_id": order["id"], "kind": event["type"], "at": data.now()}, null)
+        if event["type"] == "payment.succeeded" and (order["status"] == "new" or order["status"] == "failed") {
+            database.update(tx, "orders", {"status": "paid", "payment_ref": event["payment_ref"], "paid_at": data.now()}, {"id": order["id"]})
+            return "paid"
+        }
+        if event["type"] == "payment.failed" and order["status"] == "new" {
+            database.update(tx, "orders", {"status": "failed", "payment_ref": event["payment_ref"]}, {"id": order["id"]})
+            return "failed"
+        }
+        return "ignored"
+    }
+    try { outcome = database.atomic(data.db, commit) }
+    catch e {
+        if database.get(data.db, "payment_events", {"event_id": event["event_id"]}) != null { return [200, "duplicate"] }
+        throw e
+    }
+    data.audit("webhook", outcome, "order " + str(order["id"]))
+    if outcome == "paid" { notify(order["user_id"], "Оплата заказа №" + str(order["id"]) + " принята: " + data.money(order["amount_minor"]) + " " + order["currency"]) }
+    return [200, outcome]
+}

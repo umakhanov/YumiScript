@@ -1,0 +1,167 @@
+// Test server for ecosystem/postgres/postgres_async.yus.  argv: PGPORT USER PASSWORD DATABASE [CONNECTIONS (default 1)] [QUERY_TIMEOUT_MS (default 30000)]
+//   GET  /ok                  -> "ok" at once
+//   POST /query               JSON {"sql", "params": [...], "simple": bool, "timeout_ms": n}  -> JSON {"ok": true, "results": [...], "status"} or {"ok": false, "error", "code"}  (503 {"error": "no connection"} when none is alive)
+//   GET  /status              -> {"alive": n, "pending": [per connection], "closed": [errors seen]}
+//   POST /reconnect           -> opens the dead connections again
+//   POST /drop                -> closes every connection from the client side (Terminate)
+// Prints "PORT n", and "READY" when every connection finished its handshake.
+import std.cli as cli
+import std.collections as collections
+import std.json as json
+import std.system as system
+import "../../../ecosystem/http/http.yus" as http
+import "../../../ecosystem/postgres/postgres_async.yus" as pga
+
+let a = cli.args()
+let pg_port = int(a[0])
+let pg_user = a[1]
+let pg_password = a[2]
+let pg_db = a[3]
+var nconns = 1
+if len(a) >= 5 { nconns = int(a[4]) }
+var qt = 30000
+if len(a) >= 6 { qt = int(a[5]) }
+
+let srv = http.server_new("127.0.0.1", 0, http.default_limits())
+print("PORT " + str(srv["port"]))
+let conns = collections.list_builder()
+var parked = {}
+var next_key = 0
+var closed = collections.list_builder()
+var ready_count = 0
+
+fn open_one() {
+    return pga.connect(srv, "127.0.0.1", pg_port, pg_user, pg_password, pg_db, {"query_timeout_ms": qt})
+}
+
+fn fill() {
+    var i = 0
+    while i < nconns {
+        if i >= conns.len() {
+            conns.push(open_one())
+        } else if conns.get(i) == null or not pga.alive(srv, conns.get(i)) {
+            conns.set(i, open_one())
+        }
+        i = i + 1
+    }
+    return null
+}
+
+fn pick() {
+    var best = null
+    var n = 1000000
+    for c in conns.to_list() {
+        if c != null and pga.alive(srv, c) and pga.pending(c) < n {
+            best = c
+            n = pga.pending(c)
+        }
+    }
+    return best
+}
+
+fn alive_count() {
+    var n = 0
+    for c in conns.to_list() {
+        if c != null and pga.alive(srv, c) { n = n + 1 }
+    }
+    return n
+}
+
+fn handle_request(ex) {
+    let req = ex["req"]
+    let p = req["path"]
+    if p == "/ok" { return http.text(200, "ok") }
+    if p == "/status" {
+        let pend = collections.list_builder()
+        for c in conns.to_list() {
+            if c != null { pend.push(pga.pending(c)) }
+        }
+        return http.json_response(200, {"alive": alive_count(), "pending": pend.to_list(), "closed": closed.to_list()})
+    }
+    if p == "/reconnect" {
+        fill()
+        return http.json_response(200, {"ok": true})
+    }
+    if p == "/drop" {
+        for c in conns.to_list() {
+            if c != null { pga.close(srv, c) }
+        }
+        return http.json_response(200, {"ok": true})
+    }
+    if p == "/query" {
+        let body = json.parse(http.body_text(req))
+        let c = pick()
+        if c == null { return http.json_response(503, {"ok": false, "error": "no connection"}) }
+        next_key = next_key + 1
+        let k = "k" + str(next_key)
+        parked[k] = ex
+        var params = []
+        if collections.contains(body, "params") { params = body["params"] }
+        var timeout = 0
+        if collections.contains(body, "timeout_ms") { timeout = body["timeout_ms"] }
+        try {
+            if collections.contains(body, "simple") and body["simple"] {
+                pga.simple(srv, c, body["sql"], {"key": k})
+            } else {
+                pga.query_timeout(srv, c, body["sql"], params, {"key": k}, timeout)
+            }
+        } catch e {
+            parked = without(parked, k)
+            return http.json_response(400, {"ok": false, "error": str(e)})
+        }
+        return null
+    }
+    return http.text(404, "nf")
+}
+
+fn without(m, k) {
+    var out = {}
+    for pair in collections.items(m) {
+        if pair[0] != k { out[pair[0]] = pair[1] }
+    }
+    return out
+}
+
+fn on_pg(e) {
+    let t = e["type"]
+    if t == "pg_ready" {
+        ready_count = ready_count + 1
+        if ready_count == nconns { print("READY") }
+    } else if t == "pg_closed" {
+        closed.push(e["error"])
+    } else if t == "pg_result" {
+        let k = e["tag"]["key"]
+        if collections.contains(parked, k) {
+            let ex = parked[k]
+            parked = without(parked, k)
+            if e["ok"] {
+                http.reply(ex, http.json_response(200, {"ok": true, "results": e["results"], "status": e["status"]}))
+            } else {
+                http.reply(ex, http.json_response(200, {"ok": false, "error": e["error"], "code": e["code"]}))
+            }
+        }
+    }
+    return null
+}
+
+fill()
+while true {
+    let ev = http.next_event(srv, 300)
+    let t = ev["type"]
+    if t == "request" {
+        var resp = null
+        try {
+            resp = handle_request(ev)
+        } catch e {
+            print("ERROR route: " + str(e))
+            resp = http.text(500, "internal error")
+        }
+        if resp != null { http.reply(ev, resp) }
+    } else if t == "stream_data" or t == "stream_closed" {
+        for c in conns.to_list() {
+            if c != null and pga.owns(c, ev) {
+                for e in pga.feed(srv, c, ev) { on_pg(e) }
+            }
+        }
+    }
+}

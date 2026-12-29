@@ -1,0 +1,14 @@
+-- demo catalogue: twelve products in four categories (prices in cents; one product is sold out and one has only three left)
+INSERT INTO products (slug, name, category, summary, description, price_cents, stock, tone, active, created_at) VALUES
+('oak-desk-lamp', 'Oak desk lamp', 'Desk', 'Warm light, solid oak base.', 'A dimmable LED lamp on a hand-finished oak base. Three brightness steps, a 1.5 m cable and a weighted foot that does not tip.', 4900, 25, 1, 1, 1767225600),
+('felt-desk-mat', 'Felt desk mat', 'Desk', 'Soft, wide, quiet.', 'A 90 x 40 cm mat of 3 mm wool felt. It keeps the mouse quiet and the table clean, and it rolls up for travel.', 3200, 40, 2, 1, 1767225601),
+('steel-pen-set', 'Steel pen set', 'Desk', 'Three pens, one case.', 'Fine, medium and broad ballpoints in brushed steel, with a leather-free fabric case. Refills fit any standard cartridge.', 2400, 60, 3, 1, 1767225602),
+('wireless-headphones', 'Wireless headphones', 'Audio', 'Over-ear, 30 hours.', 'Closed-back headphones with a 30-hour battery, a detachable cable and a folding frame. They pair with two devices at once.', 12900, 12, 4, 1, 1767225603),
+('pocket-speaker', 'Pocket speaker', 'Audio', 'Small, loud, splash-proof.', 'A 10-hour speaker the size of a fist. IPX5 splash protection, a strap loop and a USB-C port that also charges your phone.', 5900, 3, 5, 1, 1767225604),
+('studio-microphone', 'Studio microphone', 'Audio', 'USB, cardioid, plug and play.', 'A cardioid condenser microphone with a headphone jack for zero-latency monitoring. It works with every common system without drivers.', 8900, 0, 6, 1, 1767225605),
+('carry-on-backpack', 'Carry-on backpack', 'Travel', '22 litres, fits under the seat.', 'A water-resistant 22-litre backpack with a padded laptop pocket, a hidden passport slot and a luggage strap.', 7900, 18, 1, 1, 1767225606),
+('packing-cubes', 'Packing cubes (set of 3)', 'Travel', 'Order for your suitcase.', 'Three zip cubes in recycled nylon. They compress a week of clothes and take the guesswork out of unpacking.', 2900, 50, 2, 1, 1767225607),
+('travel-bottle', 'Insulated travel bottle', 'Travel', '500 ml, cold for a day.', 'Double-wall stainless steel, leak-proof lid, fits a car cup holder. Keeps drinks cold for 24 hours or hot for 12.', 2200, 80, 3, 1, 1767225608),
+('pour-over-set', 'Pour-over coffee set', 'Kitchen', 'Dripper, carafe, filters.', 'A ceramic dripper, a 600 ml glass carafe and 100 paper filters: everything for the first good cup of the day.', 4200, 15, 4, 1, 1767225609),
+('cast-iron-pan', 'Cast iron pan', 'Kitchen', '26 cm, pre-seasoned.', 'A heavy 26 cm pan that goes from the stove to the oven. Pre-seasoned, and it only gets better with use.', 5400, 9, 5, 1, 1767225610),
+('linen-apron', 'Linen apron', 'Kitchen', 'Washed linen, deep pockets.', 'A stone-washed linen apron with two deep pockets and an adjustable neck strap. One size fits most.', 2800, 30, 6, 1, 1767225611);

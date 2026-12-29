@@ -1,0 +1,705 @@
+// replay_native: replays a manifest of recorded NATIVE runs (devtools/record_native_diff.py, format 3) with YumiScript tools only.  Every session (the builds and runs of one
+// Python test, in order) is one test in the mtest format (`NAME ... ok|FAIL|skipped`, `Ran N tests`, exit 0 / 1 / 77 / 5 as mtest.yus).
+//
+//   replay_native MANIFEST [MANIFEST ...] --compiler YUMIC [--root DIR] [--filter TEXT] [--limit N] [--timeout-ms N]
+//
+// Two kinds of steps, as recorded:
+//   build   the program (a repository path, or the recorded text of the file and of the files it imports, under "programs") is compiled with `YUMIC build SRC -o OUT FLAGS`
+//           (the profile of the native driver, v1, when the flags name none): the exit status has to be the recorded one, and a refusal has to give the recorded message
+//           (the driver's own position prefix and "native: " are ignored: the diagnostic of the construct and its position are compared); a successful build is checked as an ELF
+//           file (static, x86-64, no interpreter, no writable-and-executable segment, ... the invariants of tests/test_native_backend.check_elf, here written in YumiScript)
+//   run     the binary (built by an earlier build step of the session, or placed from the program table) is run with the recorded argument list, working directory, environment
+//           and standard input, after the test's own changes since the previous step (`setup`) are applied
+// and in both: the exit status, standard output and standard error have to equal the recorded ones (paths normalised: {ROOT}, {T<i>}, {TOOL:key}), and every file of the scratch
+// directories has to have the recorded kind, permission bits and content hash, and no other file may exist.
+// Executables: a file of a scratch directory is the executable of program KEY ("x:MODE:KEY") when its bytes equal a build of KEY made by this replay: the build from the
+// program table (a directory of the replay), or the build that a build step of the SAME session made (in the session's scratch directory) from files whose text is the
+// program table's (same_program_text: a changed program text is never accepted that way).  Both are needed because a native
+// executable embeds the real path of its source files (the "FILE:LINE:COL: " of a contract error, like the reference): the same program text built in two directories gives
+// two different files.  Nothing else is masked: any other difference of the bytes is a failure.
+// Nothing is measured in time: a step that needs longer than --timeout-ms (default 300 s) is a failure.
+// Build: ./bootstrap/yumic-seed build selfhost/build/replay_native.yus -o replay_native --profile=v3
+import "zipwriter.yus" as zipw
+import "mtest.yus" as mt
+import "procs.yus" as procs
+import std.cli as cli
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.io as io
+import std.json as json
+import std.regex as regex
+import std.string as string
+import std.system as system
+
+var COMPILER = ""
+var ROOT = "."
+var WORK = ""
+var TIMEOUT_MS = 300000
+var BLOBS = {}
+var TOOLBIN = {}
+var TOOLSHA = {}
+var SESSION_SHA = {}                         // program key -> sha-256 of the executable a build step of the current session made from it (see "Executables" in the header)
+var PROGRAMS = {}
+
+fn usage() {
+    io.write_err("usage: replay_native MANIFEST [MANIFEST ...] --compiler YUMIC [--root DIR] [--filter TEXT] [--limit N] [--timeout-ms N]\n")
+    system.exit(2)
+}
+
+fn octal(n) {
+    if n == 0 { return "0" }
+    var digits = ""
+    var v = n
+    while v > 0 {
+        digits = str(v % 8) + digits
+        v = int(v / 8)
+    }
+    return digits
+}
+
+fn base_name(p) {
+    let parts = string.split(p, "/")
+    return parts[len(parts) - 1]
+}
+
+// a tool is built once; every session gets its own copy under the names the recording used (the command line `yumiscript` finds `yumiscript-ypm`, `yumiscript-vm`, `yumic` next to itself,
+// and two tests may call the same program by different names)
+var BUILT = {}
+
+// the source file of a program of the table: a repository path, or the recorded text written under WORK/programs/KEY
+// a "templated" program names its scratch directories ({T0}/db): it is written again, expanded, for every build of a session
+var SESSION = null
+var SESSION_ROOTS = []
+
+fn program_source(key) {
+    let p = PROGRAMS[key]
+    if collections.contains(p, "path") { return ROOT + "/" + p["path"] }
+    var dir = WORK + "/programs/" + key
+    let templated = collections.contains(p, "templated")
+    if templated { dir = dir + "-" + SESSION["id"] }
+    if templated or not files.exists(dir) {
+        for pair in collections.items(p["files"]) {
+            let target = dir + "/" + pair[0]
+            files.mkdir_p(string.slice(target, 0, len(target) - len(base_name(target)) - 1))
+            if templated { files.write_text(target, expand(SESSION, SESSION_ROOTS, pair[1])) } else { files.write_text(target, pair[1]) }
+        }
+    }
+    return dir + "/" + p["main"]
+}
+
+// a program that the test wrote into the checkout and that imports by a relative path: it is built where the replay put it (the build step), never from the table
+fn is_inrepo(key) {
+    return string.starts_with(key, "@") and collections.contains(PROGRAMS[key], "in_repo")
+}
+
+fn is_template(key) {
+    return string.starts_with(key, "@") and collections.contains(PROGRAMS[key], "templated")
+}
+
+// the arguments of `YUMIC build` for a program: its recorded flags; the native driver's default profile is v1, and its default paths are the modules' real
+// paths (selfhost/native/native_main.yus without --reproducible), which `yumic build` writes with --absolute-paths (its own default is relative paths)
+fn build_argv(key, out, source) {
+    let p = PROGRAMS[key]
+    var argv = [COMPILER, "build", source, "-o", out]
+    var profile = false
+    var reproducible = false
+    for f in p["flags"] {
+        argv = argv + [f]
+        if string.starts_with(f, "--profile=") { profile = true }
+        if f == "--reproducible" or string.starts_with(f, "--remap-path-prefix=") { reproducible = true }
+    }
+    if not profile { argv = argv + ["--profile=v1"] }
+    if not reproducible { argv = argv + ["--absolute-paths"] }
+    return argv
+}
+
+fn build_tool(src) {
+    // a template is built for the scratch directories of one session
+    var cache = src
+    if is_template(src) { cache = src + "|" + SESSION["id"] }
+    if collections.contains(BUILT, cache) { return BUILT[cache] }
+    let dir = WORK + "/built"
+    files.mkdir_p(dir)
+    let out = dir + "/" + str(len(BUILT))
+    // a probe of the repository was built by the native driver of the recording, which writes the modules' real paths (build_argv): --absolute-paths
+    var argv = [COMPILER, "build", ROOT + "/" + src, "-o", out, "--profile=v3", "--absolute-paths"]
+    if string.starts_with(src, "@") { argv = build_argv(src, out, program_source(src)) }
+    let built = procs.run(argv, {"cwd": ROOT, "merge": true, "timeout_ms": 900000})
+    if built["code"] != 0 { mt.fail("building " + src + " failed: " + built["out"]) }
+    BUILT[cache] = out
+    TOOLSHA[src] = crypto.sha256_file(out)
+    return out
+}
+
+fn place_tool(dir, src, name) {
+    let built = build_tool(src)
+    let target = dir + "/" + name
+    zipw.copy_file(built, target)
+    files.chmod(target, 493)
+    return target
+}
+
+// the placeholder pairs of a session, longest real path first (the same order as the recorder)
+fn pairs_of(session, roots) {
+    var pairs = []
+    var i = 0
+    for root in roots {
+        pairs = pairs + [[root, "{T" + str(i) + "}"]]
+        i = i + 1
+    }
+    for pair in collections.items(session["tools"]) {
+        if collections.contains(TOOLBIN, pair[0]) { pairs = pairs + [[TOOLBIN[pair[0]], "{TOOL:" + pair[0] + "}"]] }
+    }
+    pairs = pairs + [[ROOT, "{ROOT}"], [WORK, "{TMP}"]]
+    var sorted_pairs = []
+    while len(pairs) > 0 {
+        var best = 0
+        var j = 1
+        while j < len(pairs) {
+            if len(pairs[j][0]) > len(pairs[best][0]) { best = j }
+            j = j + 1
+        }
+        sorted_pairs = sorted_pairs + [pairs[best]]
+        var rest = []
+        var k = 0
+        while k < len(pairs) {
+            if k != best { rest = rest + [pairs[k]] }
+            k = k + 1
+        }
+        pairs = rest
+    }
+    return sorted_pairs
+}
+
+fn clip(text) {
+    if len(text) > 300 { return string.slice(text, 0, 300) }
+    return text
+}
+
+// elapsed times are not part of a result: "1.5 s", "0.0017447330028517172 s" and "20 ms" are masked in the output (the recording is masked the same way by devtools/merge_tools.py)
+let TIME = "[0-9]+\\.[0-9]+(e-[0-9]+)? s|[0-9]+ ms"
+
+// how deep a runaway recursion comes depends on the length of the environment and of the paths: a count of a thousand and more is masked
+fn mask_times(whole) {
+    var text = whole
+    if collections.contains(text, " times)") { text = regex.replace("\\([0-9]{4,} times\\)", "(MANY times)", text) }
+    var out = []
+    for line in string.split(text, "\n") {
+        if (collections.contains(line, " s") or collections.contains(line, " ms")) and len(line) < 20000 { out = out + [regex.replace(TIME, "<TIME>", line)] } else { out = out + [line] }
+    }
+    return string.join("\n", out)
+}
+
+// the Python test read the output as text with universal newlines (a "\r\n" or a lone "\r" is "\n"): the replay reads it the same way
+fn universal_newlines(text) { return string.replace(string.replace(text, "\r\n", "\n"), "\r", "\n") }
+
+// {SIZE:i} in a recorded output (devtools/record_native_diff.py): the size of the file named by argument i of the step, as the replay built it
+fn with_sizes(text, session, roots, step_argv, cwd) {
+    if not collections.contains(text, "{SIZE:") { return text }
+    var out = text
+    var i = 0
+    for a in step_argv {
+        let token = "{SIZE:" + str(i) + "}"
+        if collections.contains(out, token) {
+            var path = expand(session, roots, a)
+            if not string.starts_with(path, "/") { path = cwd + "/" + path }
+            if files.exists(path) { out = string.replace(out, token, str(files.size(path))) }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn normalize_output(pairs, text) { return mask_times(normalize(pairs, universal_newlines(text))) }
+
+fn normalize(pairs, text) {
+    var out = text
+    for pair in pairs { out = replace_path(out, pair[0], pair[1]) }
+    return out
+}
+
+// every occurrence of the directory `path` that starts a path (not the tail of a longer one: "native_runtime/src/lexer.rs" keeps its "/src" when the root is /src,
+// the isolated root of the independence run)
+fn replace_path(text, path, token) {
+    let parts = string.split(text, path)
+    if len(parts) == 1 { return text }
+    var out = parts[0]
+    var i = 1
+    while i < len(parts) {
+        let left = parts[i - 1]
+        var c = ""
+        if len(left) > 0 { c = string.slice(left, len(left) - 1, len(left)) } else if i > 1 { c = string.slice(path, len(path) - 1, len(path)) }
+        let inside = c != "" and (string.is_alnum(c) or c == "_" or c == "-" or c == "." or c == "/")
+        if inside { out = out + path + parts[i] } else { out = out + token + parts[i] }
+        i = i + 1
+    }
+    return out
+}
+
+fn expand(session, roots, text) {
+    var out = text
+    var i = 0
+    for root in roots {
+        out = string.replace(out, "{T" + str(i) + "}", root)
+        i = i + 1
+    }
+    for pair in collections.items(session["tools"]) {
+        if collections.contains(TOOLBIN, pair[0]) { out = string.replace(out, "{TOOL:" + pair[0] + "}", TOOLBIN[pair[0]]) }
+    }
+    return string.replace(string.replace(out, "{ROOT}", ROOT), "{TMP}", WORK)
+}
+
+// the PATH of this process: a program that starts a helper (sqlite3) finds it where the replay finds its own tools; a recorded PATH names the machine of the recording
+fn own_path() {
+    let p = system.getenv("PATH")
+    if p == null or p == "" { return "/usr/bin:/bin" }
+    return p
+}
+
+fn which(name) {
+    for dir in string.split(own_path(), ":") {
+        if dir != "" and files.exists(dir + "/" + name) { return dir + "/" + name }
+    }
+    return null
+}
+
+fn sh(argv) {
+    let r = procs.run(argv, {"env": {"PATH": "/usr/bin:/bin"}, "merge": true, "timeout_ms": 60000})
+    if r["code"] != 0 { mt.fail(string.join(" ", argv) + " failed: " + r["out"]) }
+}
+
+fn apply_op(session, roots, op) {
+    let base = roots[op["root"]] + "/" + op["path"]
+    if op["op"] == "mkdir" {
+        files.mkdir_p(base)
+    } else if op["op"] == "remove" {
+        procs.rmtree(base)
+    } else if op["op"] == "symlink" {
+        procs.rmtree(base)
+        sh(["ln", "-s", expand(session, roots, op["to"]), base])
+    } else {
+        let parent = string.slice(base, 0, len(base) - len(base_name(base)) - 1)
+        files.mkdir_p(parent)
+        if files.exists(base) { files.chmod(base, 420) }
+        if collections.contains(op, "tool") {
+            if not collections.contains(TOOLBIN, op["tool"]) { mt.fail("the tool " + op["tool"] + " is not available for the file " + op["path"]) }
+            zipw.copy_file(TOOLBIN[op["tool"]], base)
+        } else {
+            let body = BLOBS[op["blob"]]
+            if collections.contains(body, "ref") {
+                zipw.copy_file(ROOT + "/" + body["ref"], base)
+            } else if collections.contains(body, "t") { files.write_text(base, expand(session, roots, body["t"])) } else { files.write_bytes(base, encoding.unbase64(body["b64"])) }
+        }
+        files.chmod(base, op["m"])
+    }
+}
+
+// true when the files a build step compiled (its source and the files next to it that the program table lists) have the text of the program table: only then is the
+// session's own build an identity of the program KEY (a changed program text must not be accepted through it)
+fn same_program_text(key, source) {
+    let p = PROGRAMS[key]
+    if collections.contains(p, "path") { return source == ROOT + "/" + p["path"] }
+    if not string.ends_with(source, "/" + p["main"]) and source != p["main"] { return false }
+    let dir = string.slice(source, 0, len(source) - len(p["main"]))
+    for pair in collections.items(p["files"]) {
+        var text = null
+        try {
+            text = files.read_text(dir + pair[0])
+        } catch problem {
+            return false
+        }
+        var want = pair[1]
+        if collections.contains(p, "templated") { want = expand(SESSION, SESSION_ROOTS, pair[1]) }
+        if text != want { return false }
+    }
+    return true
+}
+
+fn file_sig(session, pairs, p, kind_hint) {
+    let st = files.lstat(p)
+    let mode = st["mode"] % 512
+    let digest = crypto.sha256_file(p)
+    for pair in collections.items(session["tools"]) {
+        if collections.contains(TOOLSHA, pair[0]) and digest == TOOLSHA[pair[0]] { return "x:" + octal(mode) + ":" + pair[0] }
+        if collections.contains(SESSION_SHA, pair[0]) and digest == SESSION_SHA[pair[0]] { return "x:" + octal(mode) + ":" + pair[0] }
+    }
+    if kind_hint != "b" {
+        var text = null
+        try {
+            text = files.read_text(p)
+        } catch problem {
+            text = null
+        }
+        if text != null { return "t:" + octal(mode) + ":" + string.slice(crypto.sha256(normalize(pairs, text)), 0, 20) }
+    }
+    return "b:" + octal(mode) + ":" + string.slice(digest, 0, 20)
+}
+
+fn walk(session, pairs, dir, rel, expected) {
+    var out = {}
+    for name in collections.sorted(files.list_dir(dir)) {
+        let p = dir + "/" + name
+        var r = name
+        if rel != "" { r = rel + "/" + name }
+        let st = files.lstat(p)
+        if st["kind"] == "dir" {
+            out[r] = "d"
+            for pair in collections.items(walk(session, pairs, p, r, expected)) { out[pair[0]] = pair[1] }
+        } else if st["kind"] == "symlink" {
+            out[r] = "l"
+        } else {
+            var hint = ""
+            if collections.contains(expected, r) { hint = string.slice(expected[r], 0, 1) }
+            out[r] = file_sig(session, pairs, p, hint)
+        }
+    }
+    return out
+}
+
+fn expected_of(sig) {
+    // a symlink is "l:<hash>" in the recording: only the kind is compared
+    if string.starts_with(sig, "l:") { return "l" }
+    return sig
+}
+
+// the invariants of every emitted binary (tests/test_native_backend.check_elf, written in YumiScript): a static x86-64 little-endian ELF64 executable, program headers of 56 bytes, no
+// interpreter and no dynamic section, no segment that is writable and executable, a non-executable stack, loadable segments congruent modulo their page and inside the file and
+// not overlapping, exactly one executable loadable segment holds the entry point, and the image names no dynamic loader or libc
+fn u16(d, at) { return d[at] + d[at + 1] * 256 }
+
+fn u32(d, at) { return d[at] + d[at + 1] * 256 + d[at + 2] * 65536 + d[at + 3] * 16777216 }
+
+fn u64(d, at) { return u32(d, at) + u32(d, at + 4) * 4294967296 }
+
+fn has_text(d, text) {
+    let n = len(text)
+    let first = text[0]
+    var i = 0
+    let limit = len(d) - n
+    while i <= limit {
+        if d[i] == first {
+            var k = 1
+            var same = true
+            while k < n and same {
+                if d[i + k] != text[k] { same = false }
+                k = k + 1
+            }
+            if same { return true }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn check_elf(path, where) {
+    let d = zipw.read_whole(path)
+    if len(d) < 64 or d[0] != 127 or d[1] != 69 or d[2] != 76 or d[3] != 70 { mt.fail(where + ": not an ELF file") }
+    mt.assert_equal(d[4], 2, where + ": ELFCLASS64")
+    mt.assert_equal(d[5], 1, where + ": little endian")
+    mt.assert_equal(u16(d, 16), 3, where + ": ET_DYN (static PIE, no relocation; 0.6.1 SEC-03)")
+    mt.assert_equal(u16(d, 18), 62, where + ": x86-64")
+    let entry = u64(d, 24)
+    let phoff = u64(d, 32)
+    mt.assert_equal(u16(d, 54), 56, where + ": program header size")
+    let phnum = u16(d, 56)
+    mt.assert_true(phnum > 0, where + ": has program headers")
+    var loads = []
+    var exec_loads = []
+    var executable = false
+    var i = 0
+    while i < phnum {
+        let base = phoff + 56 * i
+        let kind = u32(d, base)
+        let flags = u32(d, base + 4)
+        let offset = u64(d, base + 8)
+        let vaddr = u64(d, base + 16)
+        let filesz = u64(d, base + 32)
+        let memsz = u64(d, base + 40)
+        let align = u64(d, base + 48)
+        if kind == 3 { mt.fail(where + ": a dynamic loader (PT_INTERP)") }
+        if kind == 2 { mt.fail(where + ": a dynamic section (PT_DYNAMIC)") }
+        let writable = (flags / 2) % 2 == 1
+        let runs = flags % 2 == 1
+        if writable and runs { mt.fail(where + ": W^X violated by program header " + str(i)) }
+        mt.assert_true(filesz <= memsz, where + ": file size of segment " + str(i) + " is above its memory size")
+        if kind == 1 {
+            if align > 0 { mt.assert_equal(vaddr % align, offset % align, where + ": offset and address of segment " + str(i) + " are not congruent modulo the page") }
+            mt.assert_true(offset + filesz <= len(d), where + ": segment " + str(i) + " is not inside the file")
+            loads = loads + [[vaddr, vaddr + memsz]]
+            if runs {
+                executable = true
+                if vaddr <= entry and entry < vaddr + filesz { exec_loads = exec_loads + [i] }
+            }
+        }
+        if kind == 1685382481 and runs { mt.fail(where + ": an executable stack") }
+        i = i + 1
+    }
+    mt.assert_true(executable, where + ": an executable segment exists")
+    mt.assert_equal(len(exec_loads), 1, where + ": the entry point lies in exactly one executable segment")
+    var a = 0
+    while a < len(loads) {
+        var b = a + 1
+        while b < len(loads) {
+            if loads[a][0] < loads[b][1] and loads[b][0] < loads[a][1] { mt.fail(where + ": loadable segments overlap") }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    if has_text(d, "ld-linux") { mt.fail(where + ": the image names a dynamic loader") }
+    if has_text(d, "libc.so") { mt.fail(where + ": the image names libc") }
+}
+
+// the first line of a refusal, as a diagnostic: the native driver (a YumiScript program run by the host) says `YumiScript error: FILE:L:C: uncaught exception: native: unsupported: WHAT at L:C`,
+// the compiler built from it `FILE: native: unsupported: WHAT at L:C`: both are `native: unsupported: WHAT at L:C`; a syntax error is `native: syntax error: DETAIL at L:C` in the
+// driver and `FILE:L:C: E001 DETAIL` in the compiler
+let SYNTAX = "([^ ]+):([0-9]+):([0-9]+): E[0-9]+ (.*)"
+
+fn diagnostic(text) {
+    if len(text) == 0 { return "" }
+    let line = string.split(text, "\n")[0]
+    var at = 0
+    var found = -1
+    while at + 8 <= len(line) and found < 0 {
+        if string.slice(line, at, at + 8) == "native: " { found = at }
+        at = at + 1
+    }
+    if found >= 0 { return string.slice(line, found, len(line)) }
+    if regex.matches(SYNTAX, line) { return regex.replace(SYNTAX, "native: syntax error: \\4 at \\2:\\3", line) }
+    return line
+}
+
+fn run_step(session, roots, pairs, step, index) {
+    for op in step["setup"] { apply_op(session, roots, op) }
+    // "=" in a recorded tree: the tool left the file as it was; the signatures from right before the run are kept for that
+    var before = {}
+    var bi = 0
+    for root in roots {
+        if collections.contains(step["after"], str(bi)) {
+            var relative = false
+            for pair in collections.items(step["after"][str(bi)]) {
+                if pair[1] == "=" { relative = true }
+            }
+            if relative { before[str(bi)] = walk(session, pairs, root, "", {}) }
+        }
+        bi = bi + 1
+    }
+    var argv = []
+    for a in step["argv"] { argv = argv + [expand(session, roots, a)] }
+    var env = {"PATH": "/usr/bin:/bin"}
+    if step["inherit"] {
+        env["HOME"] = WORK + "/home"
+        env["TMPDIR"] = WORK
+    } else {
+        env = {}
+    }
+    for pair in collections.items(step["env"]) {
+        var value = expand(session, roots, pair[1])
+        if pair[0] == "PATH" and value != "/nonexistent" and value != "" { value = own_path() }
+        env[pair[0]] = value
+    }
+    var options = {"env": env, "timeout_ms": TIMEOUT_MS, "merge": step["merge"]}
+    var cwd = expand(session, roots, step["cwd"])
+    if not files.exists(cwd) { cwd = ROOT }
+    options["cwd"] = cwd
+    if step["stdin"] != null {
+        let input = expand(session, roots, step["stdin"])
+        if len(input) > 30000 {
+            // procs.run writes the whole input before it reads: a tool that answers a large input while it reads it would block on its full pipe, so a large input comes from a file
+            let source = WORK + "/stdin-" + session["id"] + "-" + str(index)
+            files.write_text(source, input)
+            argv = ["/bin/sh", "-c", "exec \"$0\" \"$@\" < " + source] + argv
+        } else {
+            options["stdin"] = input
+        }
+    }
+    if collections.contains(step, "build") {
+        let out = expand(session, roots, step["out"])
+        let where = "step " + str(index + 1) + " (build " + step["build"] + " -> " + out + ")"
+        // the source is the file that the test wrote (it is in the scratch directory by now), else the program of the table
+        var source = expand(session, roots, step["src"])
+        if not files.exists(source) { source = program_source(step["build"]) }
+        let r = procs.run(build_argv(step["build"], out, source), {"cwd": ROOT, "timeout_ms": TIMEOUT_MS})
+        mt.assert_false(r["timed_out"], where + ": timed out after " + str(TIMEOUT_MS) + " ms")
+        // a refusal is a non-zero status (the driver run by the host says 1 for every error, the compiler 1 or 2 for a usage error)
+        if (r["code"] == 0) != (step["code"] == 0) { mt.fail(where + ": exit status " + str(r["code"]) + ", expected " + str(step["code"]) + "; output: " + clip(r["out"] + r["err"])) }
+        if r["code"] == 0 {
+            mt.assert_equal(r["out"], step["stdout"], where + ": standard output")
+            mt.assert_equal(r["err"], step["stderr"], where + ": standard error")
+            check_elf(out, where)
+            if same_program_text(step["build"], source) { SESSION_SHA[step["build"]] = crypto.sha256_file(out) }
+            if is_template(step["build"]) or is_inrepo(step["build"]) {
+                TOOLSHA[step["build"]] = crypto.sha256_file(out)
+                TOOLBIN[step["build"]] = out
+            }
+        } else {
+            // the construct and its position when the refusal is one of the backend (`native: ...`); another message (a usage error of the driver, a front-end error with its own
+            // wording) is only required to be a refusal
+            let want = diagnostic(step["stdout"] + step["stderr"])
+            if string.starts_with(want, "native: ") and not string.starts_with(want, "native: unknown profile") { mt.assert_equal(normalize(pairs, diagnostic(r["out"] + r["err"])), want, where + ": the diagnostic") }
+        }
+    } else {
+        let where = "step " + str(index + 1) + " (" + string.join(" ", step["argv"]) + ")"
+        let r = procs.run(argv, options)
+        mt.assert_false(r["timed_out"], where + ": timed out after " + str(TIMEOUT_MS) + " ms")
+        if r["code"] != step["code"] {
+            var detail = r["err"]
+            if step["merge"] { detail = r["out"] }
+            mt.fail(where + ": exit status " + str(r["code"]) + ", expected " + str(step["code"]) + "; standard error: " + clip(detail))
+        }
+        if collections.contains(step, "stdout_word0") {
+            // a stat of a host file (devtools/record_native_diff.py): only the first word, the kind, is the product's answer; the rest is the host's
+            let words = regex.find("[^ \\t\\n\\r]+", r["out"])
+            var first = ""
+            if len(words) > 0 { first = words[0] }
+            mt.assert_equal(first, step["stdout"], where + ": the first word of standard output")
+        } else {
+            mt.assert_equal(normalize_output(pairs, r["out"]), with_sizes(step["stdout"], session, roots, step["argv"], cwd), where + ": standard output")
+        }
+        if not step["merge"] { mt.assert_equal(normalize_output(pairs, r["err"]), step["stderr"], where + ": standard error") }
+    }
+    let where = "step " + str(index + 1)
+    var i = 0
+    for root in roots {
+        if not collections.contains(step["after"], str(i)) {
+            i = i + 1
+            continue
+        }
+        let want = step["after"][str(i)]
+        let got = walk(session, pairs, root, "", want)
+        for pair in collections.items(want) {
+            var expected = expected_of(pair[1])
+            if expected == "=" {
+                if collections.contains(before, str(i)) and collections.contains(before[str(i)], pair[0]) { expected = before[str(i)][pair[0]] }
+            }
+            if not collections.contains(got, pair[0]) { mt.fail(where + ": the file " + pair[0] + " in {T" + str(i) + "} is missing") }
+            if got[pair[0]] != expected { mt.fail(where + ": the file " + pair[0] + " in {T" + str(i) + "} is " + got[pair[0]] + ", expected " + expected) }
+        }
+        for pair in collections.items(got) {
+            if not collections.contains(want, pair[0]) { mt.fail(where + ": the unexpected file " + pair[0] + " in {T" + str(i) + "}") }
+        }
+        i = i + 1
+    }
+}
+
+// what a session needs from the host: the programs of "needs" (an absolute path: that file, e.g. /proc or /bin/sh, for a probe that reads /proc or starts a
+// shell), ln(1) for a symbolic link the test made, /bin/sh for an input given through a file.  Missing (the isolated root of the independence run): a SKIP that
+// names it (NOT MEASURED, never a pass)
+fn needs_of(session) {
+    var out = []
+    if collections.contains(session, "needs") { out = out + session["needs"] }
+    for step in session["steps"] {
+        for op in step["setup"] {
+            if op["op"] == "symlink" and not collections.contains(out, "ln") { out = out + ["ln"] }
+        }
+        if collections.contains(step, "stdin") and step["stdin"] != null and len(step["stdin"]) > 30000 and not collections.contains(out, "/bin/sh") { out = out + ["/bin/sh"] }
+    }
+    return out
+}
+
+fn run_session(session) {
+    for need in needs_of(session) {
+        if string.starts_with(need, "/") {
+            if not files.exists(need) { mt.skip("needs " + need + ", which this root file system does not have") }
+        } else if which(need) == null { mt.skip("needs " + need + " on PATH") }
+    }
+    BLOBS = session["_blobs"]
+    PROGRAMS = session["_programs"]
+    let dir = WORK + "/" + session["id"]
+    files.mkdir_p(dir + "/tools")
+    SESSION = session
+    var roots = []
+    var i = 0
+    while i < session["roots"] {
+        // the last component of the directory is kept: a tool may take a name from it
+        var root = dir + "/t" + str(i) + "/" + session["root_names"][i]
+        // a scratch directory that the test made inside the checkout (a probe next to the sources, imports by a relative path): the replay makes it there too, and removes it
+        if collections.contains(session["repo_roots"], i) { root = ROOT + "/tmp-replay-" + session["id"] + "-" + session["root_names"][i] }
+        files.mkdir_p(root)
+        roots = roots + [root]
+        i = i + 1
+    }
+    SESSION_ROOTS = roots
+    SESSION_SHA = {}
+    TOOLBIN = {}
+    try {
+        var placed = {}
+        for pair in collections.items(session["tools"]) {
+            if not is_inrepo(pair[0]) { placed[pair[0]] = place_tool(dir + "/tools", pair[0], pair[1]) }
+        }
+        TOOLBIN = placed
+        let pairs = pairs_of(session, roots)
+        var index = 0
+        for step in session["steps"] {
+            run_step(session, roots, pairs, step, index)
+            index = index + 1
+        }
+    } finally {
+        procs.rmtree(dir)
+        for r in roots {
+            if string.starts_with(r, ROOT + "/tmp-replay-") { procs.rmtree(r) }
+        }
+    }
+}
+
+fn make(session) {
+    return fn() => run_session(session)
+}
+
+fn stem_of(p) {
+    var name = base_name(p)
+    if string.ends_with(name, ".json") { name = string.slice(name, 0, len(name) - 5) }
+    return name
+}
+
+fn main() {
+    let args = cli.args()
+    if len(args) < 1 or string.starts_with(args[0], "--") { usage() }
+    var manifests = []
+    var i = 0
+    while i < len(args) and not string.starts_with(args[i], "--") {
+        manifests = manifests + [args[i]]
+        i = i + 1
+    }
+    var filter = ""
+    var limit = -1
+    while i < len(args) {
+        let a = args[i]
+        if i + 1 >= len(args) { usage() }
+        let v = args[i + 1]
+        if a == "--compiler" { COMPILER = v } else if a == "--root" { ROOT = v } else if a == "--filter" { filter = v } else if a == "--limit" { limit = int(v) } else if a == "--timeout-ms" { TIMEOUT_MS = int(v) } else { usage() }
+        i = i + 2
+    }
+    if COMPILER == "" { usage() }
+    ROOT = files.realpath(ROOT)
+    var base = system.getenv("TMPDIR")
+    if base == null or base == "" { base = "/tmp" }
+    WORK = base + "/replayt-" + crypto.token_hex(6)
+    files.mkdir_p(WORK + "/home")
+    var count = 0
+    var index = 0
+    for path in manifests {
+        let manifest = json.parse(string.replace(files.read_text(path), "\\u2063", ""))
+        if manifest["format"] != 3 or manifest["kind"] != "native" {
+            io.write_err("replay_native: unsupported manifest format\n")
+            procs.rmtree(WORK)
+            return 2
+        }
+        for session in manifest["sessions"] {
+            let id = stem_of(path) + ":" + session["id"]
+            let label = id + " " + string.join(",", session["tests"])
+            if filter != "" and not collections.contains(label, filter) { continue }
+            if limit >= 0 and count >= limit { break }
+            let item = {"id": "m" + str(index) + "-" + session["id"], "tests": session["tests"], "roots": session["roots"], "root_names": session["root_names"], "tools": session["tools"], "steps": session["steps"], "_blobs": manifest["blobs"], "_programs": manifest["programs"], "needs": collections.get(session, "needs", []), "repo_roots": collections.get(session, "repo_roots", [])}
+            mt.test(id + " [" + session["tests"][0] + "]", make(item))
+            count = count + 1
+        }
+        index = index + 1
+    }
+    let status = mt.run()
+    procs.rmtree(WORK)
+    return status
+}
+
+system.exit(main())

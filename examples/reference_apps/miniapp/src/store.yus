@@ -1,0 +1,121 @@
+// store: users, tasks and points of the Mini App in SQLite (std.database; one connection, transactions where two statements must go together).
+import std.database as database
+import std.time as time
+
+var handle = null
+
+fn open(path) {
+    handle = database.open(path)
+    // a user is made when a valid initData first arrives; id is the Telegram user id
+    database.model(handle, "users", {"first_name": "text =", "username": "text =", "points": "int = 0", "bonus_day": "int = 0", "created": "int", "last_seen": "int"})
+    database.model(handle, "tasks", {
+        "user_id": "int -> users", "title": "text", "done": "int = 0", "rewarded": "int = 0", "created": "int", "done_at": "int = 0"
+    }, index = [["user_id", "id"]])
+    return null
+}
+
+fn close() {
+    if handle != null {
+        database.close(handle)
+        handle = null
+    }
+    return null
+}
+
+fn now() {
+    return int(time.unix())
+}
+
+fn clip(value, limit) {
+    var t = ""
+    if value != null { t = str(value) }
+    if len(t) > limit { return t[:limit] }
+    return t
+}
+
+fn touch_user(id, first_name, username) {
+    database.execute(handle, "INSERT INTO users (id, first_name, username, created, last_seen) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET first_name = excluded.first_name, username = excluded.username, last_seen = excluded.last_seen",
+        [id, clip(first_name, 64), clip(username, 64), now(), now()])
+    return null
+}
+
+fn user(id) {
+    let rows = database.query(handle, "SELECT id, first_name, username, points FROM users WHERE id = ?", [id])
+    if len(rows) == 0 { return null }
+    return rows[0]
+}
+
+fn points(id) {
+    let u = user(id)
+    if u == null { return 0 }
+    return u["points"]
+}
+
+fn task_of(r) {
+    return {"id": r["id"], "title": r["title"], "done": r["done"] == 1, "created": r["created"]}
+}
+
+fn tasks(id) {
+    let rows = database.query(handle, "SELECT id, title, done, created FROM tasks WHERE user_id = ? ORDER BY done ASC, id DESC LIMIT 500", [id])
+    var out = []
+    for r in rows { out = out + [task_of(r)] }
+    return out
+}
+
+fn counts(id) {
+    let open_n = database.query(handle, "SELECT COUNT(*) AS n FROM tasks WHERE user_id = ? AND done = 0", [id])[0]["n"]
+    let done_n = database.query(handle, "SELECT COUNT(*) AS n FROM tasks WHERE user_id = ? AND done = 1", [id])[0]["n"]
+    return {"open": open_n, "done": done_n}
+}
+
+// a new task, or null when the user already has `limit` open tasks
+fn add_task(id, title, limit) {
+    if counts(id)["open"] >= limit { return null }
+    let t = now()
+    let new_id = database.insert(handle, "tasks", {"user_id": id, "title": title, "created": t})
+    return {"id": new_id, "title": title, "done": false, "created": t}
+}
+
+// flips done; the first completion of a task pays `reward` points (a task that is un-done and done again pays nothing more).
+// {"task": ..., "awarded": n}, or null when the task is not this user's
+fn toggle(id, task_id, reward) {
+    fn work(tx) {
+        let rows = database.query(tx, "SELECT id, title, done, rewarded, created FROM tasks WHERE id = ? AND user_id = ?", [task_id, id])
+        if len(rows) == 0 { return null }
+        let r = rows[0]
+        var awarded = 0
+        if r["done"] == 1 {
+            database.execute(tx, "UPDATE tasks SET done = 0 WHERE id = ?", [task_id])
+        } else {
+            database.execute(tx, "UPDATE tasks SET done = 1, done_at = ? WHERE id = ?", [now(), task_id])
+            if r["rewarded"] == 0 {
+                database.execute(tx, "UPDATE tasks SET rewarded = 1 WHERE id = ?", [task_id])
+                database.execute(tx, "UPDATE users SET points = points + ? WHERE id = ?", [reward, id])
+                awarded = reward
+            }
+        }
+        let after = database.query(tx, "SELECT id, title, done, created FROM tasks WHERE id = ?", [task_id])[0]
+        return {"task": task_of(after), "awarded": awarded}
+    }
+    return database.atomic(handle, work)
+}
+
+fn delete_task(id, task_id) {
+    return database.execute(handle, "DELETE FROM tasks WHERE id = ? AND user_id = ?", [task_id, id]) > 0
+}
+
+// the daily bonus: once per UTC day; the points awarded, or 0 when it was already claimed today
+fn claim_bonus(id, amount) {
+    let today = int(now() / 86400)
+    fn work(tx) {
+        let rows = database.query(tx, "SELECT bonus_day FROM users WHERE id = ?", [id])
+        if len(rows) == 0 or rows[0]["bonus_day"] >= today { return 0 }
+        database.execute(tx, "UPDATE users SET bonus_day = ?, points = points + ? WHERE id = ?", [today, amount, id])
+        return amount
+    }
+    return database.atomic(handle, work)
+}
+
+fn totals() {
+    return {"users": database.query(handle, "SELECT COUNT(*) AS n FROM users", [])[0]["n"], "tasks": database.query(handle, "SELECT COUNT(*) AS n FROM tasks", [])[0]["n"]}
+}

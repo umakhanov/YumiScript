@@ -1,0 +1,158 @@
+// Native counterpart of test_zipreader_yumiscript.WrittenByYumiScript.test_a_changed_source_file_is_reported_as_different: the deflated ZIP of the tree (written by the native release tool,
+// ~13 MB) is rewritten with ONE member changed (LICENSE + "x", stored) and `release zipcheck --root TREE --wheel WHEEL` must exit 1 and report exactly one DIFFERENT line, yumiscript/LICENSE.
+// The rewrite never holds the archive as a byte list (that ran out of memory): the central directory is read in pieces, the unchanged bytes before and after the member are copied
+// with head/tail, only the local record of the member, the central directory and the end record are built here.
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/zipwriter.yus" as zw
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.json as json
+import std.string as string
+import std.system as system
+
+fn u16(d, at) { return d[at] + d[at + 1] * 256 }
+fn u32(d, at) { return d[at] + d[at + 1] * 256 + d[at + 2] * 65536 + d[at + 3] * 16777216 }
+
+fn file_bytes(path, offset, n) {
+    let out = collections.list_builder()
+    out.reserve(n)
+    var at = offset
+    while at < offset + n {
+        var k = offset + n - at
+        if k > 8388608 { k = 8388608 }
+        let piece = files.read_chunk(path, at, k)
+        if len(piece) == 0 { break }
+        out.extend(piece)
+        at = at + len(piece)
+    }
+    return out.take()
+}
+
+fn put(d, at, bytes) {
+    var out = d
+    var i = 0
+    while i < len(bytes) {
+        out[at + i] = bytes[i]
+        i = i + 1
+    }
+    return out
+}
+
+fn head(text, n) {
+    if len(text) > n { return string.slice(text, 0, n) }
+    return text
+}
+
+var DIR = ""
+var TOOL = ""
+fn release(args) {
+    if TOOL == "" { TOOL = pl.build_program(DIR, "selfhost/build/release.yus", "release") }
+    return procs.run([TOOL] + args, {"env": {"PATH": "/usr/bin:/bin"}, "merge": true, "timeout_ms": 1800000})
+}
+
+// the copy of `z` at `out` in which the member `victim` holds `data` (stored); every other byte is the original; returns the number of members
+fn rewrite_one_member(z, out, victim, data) {
+    let size = files.size(z)
+    var tail_at = size - 65557
+    if tail_at < 0 { tail_at = 0 }
+    let tail = file_bytes(z, tail_at, size - tail_at)
+    var e = len(tail) - 22
+    while e >= 0 and u32(tail, e) != 101010256 { e = e - 1 }
+    mt.assert_true(e >= 0, "end of central directory record")
+    let count = u16(tail, e + 10)
+    let cd_size = u32(tail, e + 12)
+    let cd_at = u32(tail, e + 16)
+    var cd = file_bytes(z, cd_at, cd_size)
+    // pass 1: the member
+    var i = 0
+    var k = 0
+    var v_off = -1
+    var v_at = -1
+    var v_csize = 0
+    while k < count {
+        let nlen = u16(cd, i + 28)
+        var raw = []
+        var j = 0
+        while j < nlen {
+            raw = raw + [cd[i + 46 + j]]
+            j = j + 1
+        }
+        if encoding.text(raw) == victim {
+            v_at = i
+            v_off = u32(cd, i + 42)
+            v_csize = u32(cd, i + 20)
+        }
+        i = i + 46 + nlen + u16(cd, i + 30) + u16(cd, i + 32)
+        k = k + 1
+    }
+    mt.assert_true(v_off >= 0, "the member " + victim + " is in the archive")
+    let nlen = u16(cd, v_at + 28)
+    let local_head = 30 + nlen + u16(file_bytes(z, v_off + 28, 2), 0)
+    var local = file_bytes(z, v_off, local_head)
+    mt.assert_equal(u32(local, 0), 67324752, "local header signature")
+    mt.assert_equal(int(u16(local, 6) / 8) % 2, 0, "no data descriptor")
+    let crc = zw.crc32(data)
+    local = put(local, 8, zw.le(0, 2))
+    local = put(local, 14, zw.le(crc, 4) + zw.le(len(data), 4) + zw.le(len(data), 4))
+    let old_end = v_off + local_head + v_csize
+    let delta = len(data) - v_csize
+    // pass 2: the central directory with the new offsets and the new method, CRC and sizes of the member
+    i = 0
+    k = 0
+    while k < count {
+        let n = u16(cd, i + 28)
+        let off = u32(cd, i + 42)
+        if i == v_at {
+            cd = put(cd, i + 10, zw.le(0, 2))
+            cd = put(cd, i + 16, zw.le(crc, 4) + zw.le(len(data), 4) + zw.le(len(data), 4))
+        } else if off > v_off {
+            cd = put(cd, i + 42, zw.le(off + delta, 4))
+        }
+        i = i + 46 + n + u16(cd, i + 30) + u16(cd, i + 32)
+        k = k + 1
+    }
+    var eocd = put(file_bytes(z, tail_at + e, 22), 16, zw.le(cd_at + delta, 4))
+    // the archive put together in YumiScript (std.files, no head / tail / cat): the bytes before the member, the member written stored, the bytes up to the
+    // central directory, the new central directory and end record
+    let whole = collections.list_builder()
+    whole.reserve(size + delta)
+    whole.extend(file_bytes(z, 0, v_off))
+    whole.extend(local + data)
+    whole.extend(file_bytes(z, old_end, cd_at - old_end))
+    whole.extend(cd + eocd)
+    files.write_bytes(out, whole.take())
+    mt.assert_equal(files.size(out), size + delta + 0, "the rewritten archive is longer by the change of the member")
+    return count
+}
+
+fn test_a_changed_source_file_is_reported_as_different() {
+    let root = pl.root()
+    if root == "" { mt.skip("the repository was not found: set YUMI_ROOT (NOT MEASURED)") }
+    DIR = pl.scratch("zipchanged")
+    let whl = DIR + "/" + json.parse(files.read_text(root + "/tests/manifests/snippets/wheel_oracle.json"))["name"]
+    let w = release(["wheel", "-o", whl, "--root", root])
+    mt.assert_equal(w["code"], 0, w["out"])
+    let z = DIR + "/all.zip"
+    let made = release(["zip", "-o", z, "--root", root, "--wheel", whl])
+    mt.assert_equal(made["code"], 0, made["out"])
+    // the archive as the tool wrote it is clean (so that the difference below comes from the change alone)
+    let clean = release(["zipcheck", z, "--root", root, "--wheel", whl])
+    mt.assert_equal(clean["code"], 0, head(clean["out"], 1500))
+    let changed = DIR + "/changed.zip"
+    let members = rewrite_one_member(z, changed, "yumiscript/LICENSE", files.read_bytes(root + "/LICENSE") + [120])
+    mt.assert_true(members > 100, "members: " + str(members))
+    let r = release(["zipcheck", changed, "--root", root, "--wheel", whl])
+    mt.assert_equal(r["code"], 1, head(r["out"], 1500))
+    mt.assert_in("DIFFERENT yumiscript/LICENSE", r["out"])
+    var different = 0
+    for line in string.split(r["out"], "\n") {
+        if string.starts_with(line, "DIFFERENT") { different = different + 1 }
+    }
+    mt.assert_equal(different, 1, head(r["out"], 800))
+}
+
+mt.test("test_a_changed_source_file_is_reported_as_different", test_a_changed_source_file_is_reported_as_different)
+system.exit(mt.run())

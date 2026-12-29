@@ -1,0 +1,519 @@
+// ecosystem/websocket: WebSocket (RFC 6455) SERVER for native YumiScript programs on the event loop of ecosystem/http (std.net.poll: many sockets, one thread, nothing blocks).
+// Plain functions and maps; the connection state lives in builders (mutable by reference).  Interface notes: docs/stages/h.md.
+//
+//   let ev = http.next_event(srv, 100)
+//   if ev["type"] == "request" and ws.is_upgrade(ev["req"]) {
+//       let r = ws.accept(ev, {"max_message": 1048576})   // answers the handshake (101) or an error (400/403/426); r["ok"], r["ws"]
+//       if r["ok"] { sockets[str(ev["conn"])] = r["ws"] }                   // keep the handle: the application owns the table
+//   }
+//   if ev["type"] == "ws_data" {                          // bytes arrived: drain the complete messages (never blocks)
+//       let w = sockets[str(ev["conn"])]
+//       while true {
+//           let m = ws.receive(w)    // null (no complete message yet) | {"type": "text", "data": text} | {"type": "binary", "data": bytes} | {"type": "pong", "data": bytes}
+//                                    // | {"type": "close", "code": n, "reason": text, "clean": bool}   (our Close frame is queued, the TCP connection is lingering-closed)
+//           if m == null { break }
+//           if m["type"] == "close" { break }
+//           if m["type"] == "text" { ws.send_text(w, m["data"]) }
+//       }
+//   }
+//   if ev["type"] == "closed" { forget(sockets, ev["conn"]) }                // the TCP connection is gone (client left, was dropped for being too slow, or after close)
+//   ws.broadcast(list_of_w, text) / broadcast_binary: one frame built once, queued to every socket; returns the number of sockets that were dropped
+// Pings are answered inside receive().  A protocol violation makes the server send Close (1002, 1007, 1009 ...) and report {"type": "close", "clean": false}.
+// Client frames must be masked, server frames are never masked.
+//
+// Subprotocols and permessage-deflate (stage H3, both OFF unless the application asks for them in the options of accept):
+//   "subprotocols": ["chat.v2", "chat.v1"]   the protocols the application speaks, in ITS order of preference (RFC 7230 tokens, no repeats).  The handshake answers with
+//                                            Sec-WebSocket-Protocol: the first of them that the client offered (names compared case-sensitively), exactly one value.  When the
+//                                            client offered none of them (or nothing) the header is left out and the connection is accepted: the application can look at
+//                                            ws.protocol(w) (null then) and close.  A malformed Sec-WebSocket-Protocol header of the client (an element that is not a token,
+//                                            an empty or a repeated element) is answered with 400.
+//   "subprotocol_required": true             no matching subprotocol is a refusal: 400 and no upgrade (the client sees a failed handshake)
+//   "deflate": true                          permessage-deflate (RFC 7692) is negotiated when the client offers it: the first acceptable offer wins, offers with unknown or
+//                                            invalid parameters are declined (the next offer is tried), other extensions are ignored, a Sec-WebSocket-Extensions header that
+//                                            cannot be parsed is a 400.  The answer always has server_no_context_takeover and client_no_context_takeover: each message is
+//                                            compressed on its own, no history is kept between messages (allowed by the RFC, accepted by browsers); server_max_window_bits is
+//                                            honoured (the compressor never reaches back further than the client's window).
+//   "deflate_threshold": 256                 messages shorter than this many bytes are sent as they are (a compressed message is also sent plain when it would not be shorter)
+//   "deflate_level": 8                       hash-chain limit of the compressor (1..4096; more = smaller output, slower)
+//   "deflate_max_ratio": 128                 a received message may inflate to at most max(64 KiB, ratio * its compressed size) bytes, and never beyond "max_message":
+//                                            decompression bombs close with 1009; 0 = only "max_message" limits it
+// "max_message" applies to the DECOMPRESSED size.  ws.protocol(w) is the chosen subprotocol (or null), ws.compressed(w) tells whether permessage-deflate is in use.
+// Messages are compressed by send_text / send_binary / broadcast / broadcast_binary; send_fragmented and control frames are never compressed.  Received frames: RSV1 is
+// accepted on the first frame of a text / binary message only when deflate was negotiated (RSV1 on a continuation or control frame, or without negotiation: 1002), invalid
+// compressed data closes with 1007, too much output with 1009.
+import std.string as string
+import std.collections as collections
+import std.encoding as encoding
+import "../http/http.yus" as http
+import std.crypto as nc
+import "../codec.yus" as codec
+import "../../selfhost/std/_ws.yus" as wsx
+import "../../selfhost/std/_py.yus" as py
+
+let GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+// indexes in the state builder
+let ST_POS = 0
+let ST_FRAG = 1      // 0 none, 1 text message in progress, 2 binary
+let ST_CLOSED = 2    // 1 once the TCP connection is closed
+let ST_SENT = 3      // 1 once our Close frame went out
+let ST_Z = 4         // 1 while the message in progress is compressed (RSV1 on its first frame)
+
+fn has_token(value, token) {
+    for part in string.split(value, ",") {
+        if string.lower(string.trim(part)) == token { return true }
+    }
+    return false
+}
+
+fn is_upgrade(req) {
+    let h = req["headers"]
+    return collections.contains(h, "upgrade") and string.lower(string.trim(h["upgrade"])) == "websocket"
+}
+
+fn accept_key(key) {
+    return encoding.base64(codec.from_hex(nc.sha1(key + GUID)))
+}
+
+fn refuse(ex, status, message, extra_headers) {
+    var headers = extra_headers
+    headers["Content-Type"] = "text/plain; charset=utf-8"
+    http.reply(ex, http.response(status, headers, message + "\n"))
+    return {"ok": false, "status": status}
+}
+
+// null when the options of accept are usable, else the text of the first problem (accept throws it: a wrong option is a programming error)
+fn options_error(opts) {
+    if collections.contains(opts, "subprotocols") {
+        let list = opts["subprotocols"]
+        if not wsx_is_list(list) { return "subprotocols must be a list of names" }
+        var seen = []
+        for name in list {
+            if not wsx.ws_is_token(name) { return "a subprotocol name must be a token (letters, digits and !#$%&'*+-.^_`|~): " + str(name) }
+            for s in seen {
+                if s == name { return "subprotocol " + name + " is listed twice" }
+            }
+            seen = seen + [name]
+        }
+    }
+    if collections.contains(opts, "subprotocol_required") and opts["subprotocol_required"] != true and opts["subprotocol_required"] != false { return "subprotocol_required must be true or false" }
+    if collections.contains(opts, "deflate") and opts["deflate"] != true and opts["deflate"] != false { return "deflate must be true or false" }
+    if collections.contains(opts, "deflate_threshold") and not (wsx_is_int(opts["deflate_threshold"]) and opts["deflate_threshold"] >= 0) { return "deflate_threshold must be an integer >= 0" }
+    if collections.contains(opts, "deflate_level") and not (wsx_is_int(opts["deflate_level"]) and opts["deflate_level"] >= 1 and opts["deflate_level"] <= 4096) { return "deflate_level must be an integer in 1..4096" }
+    if collections.contains(opts, "deflate_max_ratio") and not (wsx_is_int(opts["deflate_max_ratio"]) and opts["deflate_max_ratio"] >= 0) { return "deflate_max_ratio must be an integer >= 0" }
+    return null
+}
+
+fn wsx_is_list(v) {
+    return py.is_list(v)
+}
+
+fn wsx_is_int(v) {
+    return py.is_int(v) and not py.is_bool(v)
+}
+
+// Handshake.  opts: "max_message" (bytes, default 1 MiB), "allowed_origins" (list of exact Origin values; absent = any origin is accepted, a browser
+// page of ANY site could then open the socket: set it for anything with cookies or state), "violation_reasons" (default true: the Close frame sent for a
+// protocol violation carries the reason text; false: the status code only, as the reference's std.web sends it).
+fn accept(ex, opts) {
+    let req = ex["req"]
+    let h = req["headers"]
+    if req["method"] != "GET" or req["version"] != "HTTP/1.1" { return refuse(ex, 400, "WebSocket needs GET and HTTP/1.1", {}) }
+    if not is_upgrade(req) or not collections.contains(h, "connection") or not has_token(h["connection"], "upgrade") { return refuse(ex, 400, "not a WebSocket upgrade request", {}) }
+    if not collections.contains(h, "sec-websocket-version") or string.trim(h["sec-websocket-version"]) != "13" { return refuse(ex, 426, "unsupported WebSocket version", {"Sec-WebSocket-Version": "13"}) }
+    if not collections.contains(h, "sec-websocket-key") { return refuse(ex, 400, "missing Sec-WebSocket-Key", {}) }
+    let key = string.trim(h["sec-websocket-key"])
+    let raw = codec.b64_decode(key)
+    if raw == null or len(raw) != 16 { return refuse(ex, 400, "bad Sec-WebSocket-Key", {}) }
+    if collections.contains(opts, "allowed_origins") {
+        var ok = false
+        if collections.contains(h, "origin") {
+            for o in opts["allowed_origins"] {
+                if o == h["origin"] { ok = true }
+            }
+        }
+        if not ok { return refuse(ex, 403, "origin not allowed", {}) }
+    }
+    var max_message = 1048576
+    if collections.contains(opts, "max_message") { max_message = opts["max_message"] }
+    let bad = options_error(opts)
+    if bad != null { throw "websocket.accept: " + bad }
+    // subprotocol (RFC 6455 4.2.2): the application's order of preference decides, one value in the answer
+    var chosen = null
+    if collections.contains(opts, "subprotocols") and len(opts["subprotocols"]) > 0 {
+        var offered = []
+        if collections.contains(h, "sec-websocket-protocol") {
+            offered = wsx.ws_parse_protocols(h["sec-websocket-protocol"])
+            if offered == null { return refuse(ex, 400, "bad Sec-WebSocket-Protocol", {}) }
+        }
+        chosen = wsx.ws_choose_protocol(offered, opts["subprotocols"])
+        if chosen == null and collections.contains(opts, "subprotocol_required") and opts["subprotocol_required"] { return refuse(ex, 400, "none of the offered subprotocols is supported", {}) }
+    }
+    // permessage-deflate (RFC 7692), only when the application enabled it
+    var z = null
+    var negotiated = ""
+    if collections.contains(opts, "deflate") and opts["deflate"] and collections.contains(h, "sec-websocket-extensions") {
+        let n = wsx.ws_negotiate_deflate(h["sec-websocket-extensions"])
+        if n == null { return refuse(ex, 400, "bad Sec-WebSocket-Extensions", {}) }
+        if n["accepted"] {
+            var threshold = 256
+            var level = 8
+            var ratio = 128
+            if collections.contains(opts, "deflate_threshold") { threshold = opts["deflate_threshold"] }
+            if collections.contains(opts, "deflate_level") { level = opts["deflate_level"] }
+            if collections.contains(opts, "deflate_max_ratio") { ratio = opts["deflate_max_ratio"] }
+            z = {"threshold": threshold, "level": level, "bits": n["bits"], "ratio": ratio}
+            negotiated = "Sec-WebSocket-Extensions: " + n["response"] + "\r\n"
+        }
+    }
+    var more = ""
+    if chosen != null { more = "Sec-WebSocket-Protocol: " + chosen + "\r\n" }
+    more = more + negotiated
+    if collections.contains(opts, "extra_headers") {
+        for pair in opts["extra_headers"] { more = more + pair[0] + ": " + pair[1] + "\r\n" }
+    }
+    let head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept_key(key) + "\r\n" + more + "\r\n"
+    let buf = http.upgrade(ex, head)
+    if buf == null { return {"ok": false, "status": 0} }
+    let st = collections.list_builder()
+    st.extend([0, 0, 0, 0, 0])
+    // "wmax": the most bytes of one message as they come over the wire (a compressed message may be a little longer than its content)
+    var wmax = max_message
+    if z != null { wmax = wsx.ws_wire_limit(max_message) }
+    return {"ok": true, "ws": {"c": ex["conn"], "ex": {"srv": ex["srv"], "conn": ex["conn"]}, "buf": buf, "st": st, "msg": collections.list_builder(), "max": max_message, "wmax": wmax, "proto": chosen, "z": z, "vr": not (collections.contains(opts, "violation_reasons") and opts["violation_reasons"] == false)}}
+}
+
+// the subprotocol chosen in the handshake (text) or null
+fn protocol(w) {
+    return w["proto"]
+}
+
+// true when permessage-deflate was negotiated for this connection
+fn compressed(w) {
+    return w["z"] != null
+}
+
+// ---------------------------------------------------------------- sending
+fn frame(opcode, payload, fin) {
+    return frame_ex(opcode, payload, fin, false)
+}
+
+// frame() with the RSV1 bit (the first frame of a compressed message)
+fn frame_ex(opcode, payload, fin, rsv1) {
+    let out = collections.list_builder()
+    var b0 = opcode
+    if fin { b0 = b0 + 128 }
+    if rsv1 { b0 = b0 + 64 }
+    out.push(b0)
+    let n = len(payload)
+    if n < 126 {
+        out.push(n)
+    } else if n < 65536 {
+        out.push(126)
+        out.push(int(n / 256))
+        out.push(n % 256)
+    } else {
+        out.push(127)
+        var shift = 7
+        while shift >= 0 {
+            var d = n
+            var k = 0
+            while k < shift {
+                d = int(d / 256)
+                k = k + 1
+            }
+            out.push(d % 256)
+            shift = shift - 1
+        }
+    }
+    out.extend(payload)
+    return out.to_list()
+}
+
+fn send_raw(w, bytes) {
+    if w["st"].get(ST_CLOSED) == 1 { return false }
+    return http.send_chunk(w["ex"], bytes)
+}
+
+// true while the TCP connection of the socket is open
+fn is_open(w) {
+    return w["st"].get(ST_CLOSED) == 0 and http.is_open(w["ex"])
+}
+
+// The frame of one data message for the socket w: compressed (RSV1) when permessage-deflate is in use, the message is not shorter than the threshold and compressing
+// makes it shorter; a plain frame otherwise.  cache = collections.list_builder() shared by the calls of ONE message (a broadcast): the plain and the compressed frame
+// are built once for all the sockets that need them.
+fn encode_data(w, opcode, payload, cache) {
+    let z = w["z"]
+    var key = "plain"
+    if z != null and len(payload) > 0 and len(payload) >= z["threshold"] {
+        key = "z" + str(z["level"]) + "/" + str(z["bits"])
+    }
+    var i = 0
+    while i < cache.len() {
+        if cache.get(i) == key { return cache.get(i + 1) }
+        i = i + 2
+    }
+    var out = null
+    if key == "plain" {
+        out = frame(opcode, payload, true)
+    } else {
+        let packed = wsx.ws_deflate_message(payload, z["level"], z["bits"])
+        if len(packed) < len(payload) {
+            out = frame_ex(opcode, packed, true, true)
+        } else {
+            out = encode_data_plain(opcode, payload, cache)
+        }
+    }
+    cache.push(key)
+    cache.push(out)
+    return out
+}
+
+fn encode_data_plain(opcode, payload, cache) {
+    var i = 0
+    while i < cache.len() {
+        if cache.get(i) == "plain" { return cache.get(i + 1) }
+        i = i + 2
+    }
+    let out = frame(opcode, payload, true)
+    cache.push("plain")
+    cache.push(out)
+    return out
+}
+
+// one text / binary frame queued to every socket in the list; returns how many of them failed (and were dropped)
+fn broadcast(sockets, text) {
+    let bytes = encoding.utf8(text)
+    let cache = collections.list_builder()
+    var failed = 0
+    for w in sockets {
+        if not send_raw(w, encode_data(w, 1, bytes, cache)) { failed = failed + 1 }
+    }
+    return failed
+}
+
+fn broadcast_binary(sockets, data) {
+    let cache = collections.list_builder()
+    var failed = 0
+    for w in sockets {
+        if not send_raw(w, encode_data(w, 2, data, cache)) { failed = failed + 1 }
+    }
+    return failed
+}
+
+fn send_text(w, text) { return send_raw(w, encode_data(w, 1, encoding.utf8(text), collections.list_builder())) }
+fn send_binary(w, bytes) { return send_raw(w, encode_data(w, 2, bytes, collections.list_builder())) }
+
+// a message in several frames (for tests and for streaming large payloads): kind "text" or "binary", pieces = list of byte lists
+fn send_fragmented(w, kind, pieces) {
+    var first = true
+    var i = 0
+    while i < len(pieces) {
+        var op = 0
+        if first {
+            op = 1
+            if kind == "binary" { op = 2 }
+        }
+        if not send_raw(w, frame(op, pieces[i], i == len(pieces) - 1)) { return false }
+        first = false
+        i = i + 1
+    }
+    return true
+}
+
+fn send_ping(w, bytes) { return send_raw(w, frame(9, bytes, true)) }
+fn send_pong(w, bytes) { return send_raw(w, frame(10, bytes, true)) }
+
+fn close_payload(code, reason) {
+    if code == 0 { return [] }
+    var p = [int(code / 256), code % 256]
+    let r = encoding.utf8(reason)
+    // the whole control frame must fit 125 bytes
+    if len(r) > 123 {
+        var cut = collections.list_builder()
+        var i = 0
+        while i < 123 {
+            cut.push(r[i])
+            i = i + 1
+        }
+        while cut.len() > 0 and not http.valid_utf8(cut.to_list()) { cut.pop() }
+        return p + cut.to_list()
+    }
+    return p + r
+}
+
+fn hard_close(w) {
+    if w["st"].get(ST_CLOSED) == 1 { return null }
+    w["st"].set(ST_CLOSED, 1)
+    // lingering close in the loop: the peer can read our Close frame instead of getting a reset over unread input
+    http.end_stream(w["ex"])
+    return null
+}
+
+// Starts the closing handshake: queues Close(code, reason), then the connection lingers (bounded: 0.5 s) and closes.  code 0 = no status code.
+fn close(w, code, reason) {
+    if w["st"].get(ST_SENT) == 0 {
+        w["st"].set(ST_SENT, 1)
+        send_raw(w, frame(8, close_payload(code, reason), true))
+    }
+    hard_close(w)
+    return null
+}
+
+// ---------------------------------------------------------------- receiving
+// the frame at the read position if it is completely buffered:
+//   null (need more bytes)  |  {"error": code, "message": text}  |  {"opcode", "fin", "payload" (unmasked bytes)}   (consumes the frame)
+fn parse_frame(w) {
+    let buf = w["buf"]
+    let st = w["st"]
+    let pos = st.get(ST_POS)
+    let avail = buf.len() - pos
+    if avail < 2 { return null }
+    let b0 = buf.get(pos)
+    let b1 = buf.get(pos + 1)
+    let fin = int(b0 / 128)
+    let rsv = int(b0 / 16) % 8
+    let opcode = b0 % 16
+    let masked = int(b1 / 128)
+    let len7 = b1 % 128
+    // RSV1 (4) is the permessage-deflate bit: only on the first frame of a text / binary message and only when it was negotiated
+    var rsv1 = false
+    if rsv != 0 {
+        if rsv != 4 or w["z"] == null { return {"error": 1002, "message": "reserved bits set"} }
+        if opcode == 0 or opcode >= 8 { return {"error": 1002, "message": "RSV1 on a frame that cannot carry it"} }
+        rsv1 = true
+    }
+    if masked == 0 { return {"error": 1002, "message": "client frames must be masked"} }
+    if (opcode >= 3 and opcode <= 7) or opcode >= 11 { return {"error": 1002, "message": "unknown opcode"} }
+    let control = opcode >= 8
+    if control and (fin == 0 or len7 > 125) { return {"error": 1002, "message": "bad control frame"} }
+    var header = 2
+    var n = len7
+    if len7 == 126 {
+        header = 4
+        if avail < header { return null }
+        n = buf.get(pos + 2) * 256 + buf.get(pos + 3)
+    } else if len7 == 127 {
+        header = 10
+        if avail < header { return null }
+        if buf.get(pos + 2) >= 128 { return {"error": 1002, "message": "64-bit length with the top bit set"} }
+        n = 0
+        var i = 2
+        while i < 10 {
+            n = n * 256 + buf.get(pos + i)
+            if n > 4611686018427387904 { return {"error": 1009, "message": "frame too large"} }
+            i = i + 1
+        }
+    }
+    if n > w["wmax"] { return {"error": 1009, "message": "message too big"} }
+    if avail < header + 4 + n { return null }
+    let mk = pos + header
+    let payload = collections.list_builder()
+    var i = 0
+    let m0 = buf.get(mk)
+    let m1 = buf.get(mk + 1)
+    let m2 = buf.get(mk + 2)
+    let m3 = buf.get(mk + 3)
+    let base = mk + 4
+    while i < n {
+        var key = m0
+        let r = i % 4
+        if r == 1 { key = m1 } else if r == 2 { key = m2 } else if r == 3 { key = m3 }
+        payload.push(codec.xor8(buf.get(base + i), key))
+        i = i + 1
+    }
+    let next = pos + header + 4 + n
+    if next == buf.len() {
+        buf.clear()
+        st.set(ST_POS, 0)
+    } else {
+        st.set(ST_POS, next)
+    }
+    return {"opcode": opcode, "fin": fin == 1, "payload": payload.to_list(), "rsv1": rsv1}
+}
+
+fn violation(w, code, message) {
+    if collections.contains(w, "vr") and not w["vr"] { close(w, code, "") } else { close(w, code, message) }
+    return {"type": "close", "code": code, "reason": message, "clean": false}
+}
+
+fn valid_close_code(c) {
+    if c >= 1000 and c <= 1003 { return true }
+    if c >= 1007 and c <= 1011 { return true }
+    return c >= 3000 and c <= 4999
+}
+
+// The next complete message, or null when none is buffered.  See the header comment for the result types.
+fn receive(w) {
+    let st = w["st"]
+    if st.get(ST_CLOSED) == 1 { return null }
+    let msg = w["msg"]
+    while true {
+        let f = parse_frame(w)
+        if f == null { return null }
+        if collections.contains(f, "error") { return violation(w, f["error"], f["message"]) }
+        let op = f["opcode"]
+        if op == 8 {
+            let p = f["payload"]
+            var code = 1005
+            var reason = ""
+            if len(p) == 1 { return violation(w, 1002, "Close payload of one byte") }
+            if len(p) >= 2 {
+                code = p[0] * 256 + p[1]
+                if not valid_close_code(code) { return violation(w, 1002, "invalid close code") }
+                var rb = collections.list_builder()
+                var i = 2
+                while i < len(p) {
+                    rb.push(p[i])
+                    i = i + 1
+                }
+                let rt = codec.text_strict(rb.to_list())
+                if rt == null { return violation(w, 1007, "Close reason is not UTF-8") }
+                reason = rt
+            }
+            // answer with the same code (1005 = none was given: echo an empty Close) and close
+            if st.get(ST_SENT) == 0 {
+                st.set(ST_SENT, 1)
+                if code == 1005 { send_raw(w, frame(8, [], true)) } else { send_raw(w, frame(8, [int(code / 256), code % 256], true)) }
+            }
+            hard_close(w)
+            return {"type": "close", "code": code, "reason": reason, "clean": true}
+        }
+        if op == 9 {
+            send_pong(w, f["payload"])
+            continue
+        }
+        if op == 10 { return {"type": "pong", "data": f["payload"]} }
+        // data frames
+        if op == 0 {
+            if st.get(ST_FRAG) == 0 { return violation(w, 1002, "continuation frame without a message") }
+        } else {
+            if st.get(ST_FRAG) != 0 { return violation(w, 1002, "new message inside a fragmented one") }
+            st.set(ST_FRAG, op)
+            if f["rsv1"] { st.set(ST_Z, 1) } else { st.set(ST_Z, 0) }
+        }
+        var limit = w["max"]
+        if st.get(ST_Z) == 1 { limit = w["wmax"] }
+        if msg.len() + len(f["payload"]) > limit { return violation(w, 1009, "message too big") }
+        msg.extend(f["payload"])
+        if f["fin"] {
+            let kind = st.get(ST_FRAG)
+            st.set(ST_FRAG, 0)
+            var all = msg.to_list()
+            msg.clear()
+            if st.get(ST_Z) == 1 {
+                st.set(ST_Z, 0)
+                let r = wsx.ws_inflate_message(all, w["max"], w["z"]["ratio"])
+                if collections.contains(r, "error") { return violation(w, r["error"], r["message"]) }
+                all = r["data"]
+            }
+            if kind == 1 {
+                let tx = codec.text_strict(all)
+                if tx == null { return violation(w, 1007, "text message is not valid UTF-8") }
+                return {"type": "text", "data": tx}
+            }
+            return {"type": "binary", "data": all}
+        }
+    }
+    return null
+}

@@ -1,0 +1,220 @@
+// Direct YumiScript port of tests/test_toolchain_layout.py (G.3): the toolchain directory a user gets from `yumiscript dist SOURCE_TREE -o DIR`, and what runs from a copy of it
+// with an EMPTY environment.  The chain of the Python set-up, step by step: the seed builds a stage compiler from this tree, the stage compiler builds the six tools
+// into A, `A/yumiscript dist ROOT -o B --helpers H` builds them again with A's compiler (H holds two fake helper files), B is copied to C (here by a YumiScript copy of the
+// tree, the Python test uses shutil.copytree) and used from there.  ELF program headers are read with std.files.read_chunk.
+// One YumiScript test per Python method, with the same name.   Run: testrun --yus tests/g2_programs/test_tools_layout.yus
+import std.crypto as crypto
+import "../../selfhost/build/zipwriter.yus" as large
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.string as string
+import std.system as system
+
+let TOOLS = ["yumiscript", "yumic", "yumiscript-vm", "yumiscript-ypm", "yumiscript-edit", "yumiscript-sim"]
+let SOURCES = {"yumic": "selfhost/yumic.yus", "yumiscript-vm": "selfhost/vm/yumiscript_vm.yus", "yumiscript-ypm": "selfhost/ypm/main.yus", "yumiscript-edit": "selfhost/cli/edit.yus", "yumiscript-sim": "selfhost/cli/sim.yus", "yumiscript": "selfhost/cli/yumiscript.yus"}
+
+var WORK = ""
+var DIST = null
+
+fn build(compiler, source, output) {
+    // tool-chain builds are made with --reproducible (as `yumiscript dist` makes them): the copies must be byte-identical
+    let r = procs.run([compiler, "build", source, "-o", output, "--profile=v3", "--reproducible"], {"cwd": pl.root(), "env": {"PATH": "/usr/bin:/bin", "TMPDIR": pl.scratch_base()}, "timeout_ms": 900000})
+    mt.assert_equal(r["code"], 0, "building " + source + " failed: " + r["out"] + r["err"])
+}
+
+// a copy of the tree src at dst (files with their bytes and permission bits, directories, symbolic links kept as links are not expected here)
+fn copy_tree(src, dst) {
+    files.mkdir_p(dst)
+    for name in files.list_dir(src) {
+        let a = src + "/" + name
+        let b = dst + "/" + name
+        let st = files.lstat(a)
+        if st["kind"] == "dir" {
+            copy_tree(a, b)
+        } else {
+            mt.assert_equal(st["kind"], "file", "only files and directories are expected in a toolchain directory: " + a)
+            large.copy_file(a, b)
+            files.chmod(b, st["mode"])
+        }
+    }
+}
+
+fn A() { return WORK + "/A" }
+fn B() { return WORK + "/B" }
+fn C() { return WORK + "/C" }
+
+fn setup() {
+    if DIST != null { return DIST }
+    WORK = tl.fresh("layout-")
+    files.mkdir_p(A())
+    if pl.compiler() == null { mt.skip("no seed compiler (NOT MEASURED)") }
+    build(pl.compiler(), pl.root() + "/selfhost/yumic.yus", WORK + "/stage")
+    for pair in collections.items(SOURCES) { build(WORK + "/stage", pl.root() + "/" + pair[1], A() + "/" + pair[0]) }
+    let helpers = WORK + "/helpers-in"
+    files.mkdir_p(helpers)
+    files.write_bytes(helpers + "/yhp-sqlite", encoding.utf8("\u007fELF fake sqlite helper"))
+    files.write_bytes(helpers + "/yhp-tls", encoding.utf8("\u007fELF fake tls helper"))
+    let r = procs.run([A() + "/yumiscript", "dist", pl.root(), "-o", B(), "--helpers", helpers], {"cwd": WORK, "env": {}, "timeout_ms": 900000})
+    DIST = r
+    if r["code"] == 0 { copy_tree(B(), C()) }
+    return DIST
+}
+
+// one tool of a toolchain directory, EMPTY environment
+fn sh(dir, args, cwd) {
+    let r = procs.run([dir + "/yumiscript"] + args, {"cwd": cwd, "env": {}, "timeout_ms": 300000, "raw": true})
+    return [r["code"], encoding.text(r["out_bytes"]), encoding.text(r["err_bytes"])]
+}
+
+fn le(bytes, off, n) {
+    var v = 0
+    var i = n - 1
+    while i >= 0 {
+        v = v * 256 + bytes[off + i]
+        i = i - 1
+    }
+    return v
+}
+
+// PT_INTERP present in the program headers of a 64-bit ELF file (a dynamically linked program)
+fn has_interpreter(path) {
+    let head = files.read_chunk(path, 0, 64)
+    mt.assert_true(len(head) == 64 and head[0] == 127 and head[1] == 69 and head[2] == 76 and head[3] == 70 and head[4] == 2, path + " is not a 64-bit ELF file")
+    let phoff = le(head, 32, 8)
+    let phentsize = le(head, 54, 2)
+    let phnum = le(head, 56, 2)
+    let table = files.read_chunk(path, phoff, phentsize * phnum)
+    for i in range(phnum) {
+        if le(table, i * phentsize, 4) == 3 { return true }
+    }
+    return false
+}
+
+// os.access(X_OK) of the root user: some execute bit is set
+fn executable(path) {
+    let m = files.stat(path)["mode"]
+    return int(m / 64) % 2 == 1 or int(m / 8) % 2 == 1 or m % 2 == 1
+}
+
+fn same_bytes(a, b) { return files.size(a) == files.size(b) and crypto.sha256_file(a) == crypto.sha256_file(b) }
+
+fn rel_files(top, dir, prefix) {
+    var out = []
+    for name in files.list_dir(dir) {
+        let p = dir + "/" + name
+        if files.stat(p)["kind"] == "dir" {
+            out = out + rel_files(top, p, prefix + name + "/")
+        } else {
+            out = out + [prefix + name]
+        }
+    }
+    return out
+}
+
+fn lines(text) {
+    var out = []
+    for l in string.split(string.trim(text), "\n") { out = out + [l] }
+    return out
+}
+
+// ------------------------------------------------------------------------------------------------ Layout
+
+fn test_dist_succeeded_and_listed_what_it_built() {
+    let d = setup()
+    mt.assert_equal([d["code"], d["err"]], [0, ""], d["out"])
+    for name in TOOLS { mt.assert_in("built " + B() + "/" + name, d["out"]) }
+    mt.assert_in("copied " + B() + "/templates", d["out"])
+    let ls = lines(d["out"])
+    mt.assert_equal(ls[len(ls) - 1], B())
+}
+
+fn test_the_directory_holds_exactly_the_documented_files() {
+    setup()
+    mt.assert_equal(tl.names(B()), collections.sorted(TOOLS + ["templates", "helpers"]))
+    mt.assert_equal(tl.names(B() + "/helpers"), ["yhp-sqlite", "yhp-tls"])
+    for name in ["yhp-sqlite", "yhp-tls"] { mt.assert_true(executable(B() + "/helpers/" + name), name) }
+    let expected = collections.sorted(rel_files(pl.root() + "/yumiscript_core/templates", pl.root() + "/yumiscript_core/templates", ""))
+    let found = collections.sorted(rel_files(B() + "/templates", B() + "/templates", ""))
+    mt.assert_equal(found, expected)
+}
+
+fn test_tools_are_static_executables() {
+    setup()
+    for name in TOOLS {
+        mt.assert_true(executable(B() + "/" + name), name)
+        mt.assert_false(has_interpreter(B() + "/" + name), name + " is dynamically linked")
+    }
+}
+
+// the compiler that dist ran (built by the seed's descendant) and the compiler it produced are the same file: a fixed point
+fn test_the_compiler_reproduces_itself() {
+    setup()
+    mt.assert_true(same_bytes(A() + "/yumic", B() + "/yumic"))
+}
+
+fn test_every_tool_of_the_copy_is_identical() {
+    setup()
+    for name in TOOLS { mt.assert_true(same_bytes(B() + "/" + name, C() + "/" + name), name) }
+}
+
+// ------------------------------------------------------------------------------------------------ FromTheCopy
+
+fn work() {
+    setup()
+    return tl.fresh("work-")
+}
+
+fn test_build_makes_a_program_that_needs_nothing() {
+    let w = work()
+    files.write_text(w + "/hello.yus", "import std.json as json\nprint(json.encode({\"x\": [1, 2]}))\n")
+    let r = sh(C(), ["build", "hello.yus", "-o", "hello"], w)
+    mt.assert_equal([r[0], r[2]], [0, ""])
+    mt.assert_false(has_interpreter(w + "/hello"))
+    let p = procs.run([w + "/hello"], {"cwd": w, "env": {}})
+    mt.assert_equal([p["code"], p["out"]], [0, "{\"x\":[1,2]}\n"])
+}
+
+fn test_init_with_a_template_finds_the_templates_next_to_the_tools() {
+    let w = work()
+    let r = sh(C(), ["init", "--template", "notes", "app"], w)
+    mt.assert_equal([r[0], r[2]], [0, ""], r[1])
+    mt.assert_true(files.exists(w + "/app/yumiscript.toml"))
+    var n = 0
+    for f in rel_files(w + "/app", w + "/app", "") {
+        if string.ends_with(f, ".yus") { n = n + 1 }
+    }
+    mt.assert_true(n > 0)
+}
+
+// the sqlite client looks for yhp-sqlite in YUMI_HELPER_DIR, then next to the executable, then ./helpers: the layout has ./helpers
+fn test_helpers_are_found_next_to_the_tools() {
+    setup()
+    mt.assert_true(files.exists(C() + "/helpers/yhp-sqlite"))
+}
+
+fn test_dist_from_the_copy_builds_the_same_directory() {
+    let w = work()
+    let again = WORK + "/D"
+    let r = sh(C(), ["dist", pl.root(), "-o", again], w)
+    mt.assert_equal([r[0], r[2]], [0, ""], r[1])
+    for name in TOOLS { mt.assert_true(same_bytes(again + "/" + name, B() + "/" + name), name) }
+    mt.assert_in("helpers: built from selfhost/helpers", r[1])
+    for name in ["yhp-sqlite", "yhp-tls"] { mt.assert_equal(files.stat(again + "/helpers/" + name)["kind"], "file", name) }
+    mt.assert_equal(files.stat(again + "/helpers/SHA256SUMS")["kind"], "file")
+}
+
+mt.test("test_dist_succeeded_and_listed_what_it_built", test_dist_succeeded_and_listed_what_it_built)
+mt.test("test_the_directory_holds_exactly_the_documented_files", test_the_directory_holds_exactly_the_documented_files)
+mt.test("test_tools_are_static_executables", test_tools_are_static_executables)
+mt.test("test_the_compiler_reproduces_itself", test_the_compiler_reproduces_itself)
+mt.test("test_every_tool_of_the_copy_is_identical", test_every_tool_of_the_copy_is_identical)
+mt.test("test_build_makes_a_program_that_needs_nothing", test_build_makes_a_program_that_needs_nothing)
+mt.test("test_init_with_a_template_finds_the_templates_next_to_the_tools", test_init_with_a_template_finds_the_templates_next_to_the_tools)
+mt.test("test_helpers_are_found_next_to_the_tools", test_helpers_are_found_next_to_the_tools)
+mt.test("test_dist_from_the_copy_builds_the_same_directory", test_dist_from_the_copy_builds_the_same_directory)
+system.exit(mt.run())

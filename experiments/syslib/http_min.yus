@@ -1,0 +1,114 @@
+// Minimal HTTP/1.1 over std.net, in the native v3 subset (prototype of the plain-HTTP layer; TLS goes through a helper, see docs/SYSLIB_MECHANISM.md).
+// Messages use "Connection: close" and Content-Length only (no chunked encoding, no keep-alive negotiation beyond that).
+import std.net as net
+import std.process as process
+import std.string as string
+import std.encoding as encoding
+
+// The transport kind of a handle: 0 = a std.net connection, 1 = a std.process handle (the TLS helper's pipes)
+fn io_line(k, h) {
+    if k == 0 { return net.read_line(h) }
+    return process.read_line(h)
+}
+
+fn io_exact(k, h, n) {
+    if k == 0 { return net.read_exact(h, n) }
+    return process.read_exact(h, n)
+}
+
+fn io_send(k, h, data) {
+    if k == 0 { return net.send(h, data) }
+    return process.write(h, data)
+}
+
+fn chomp(line) {
+    // the line without a trailing carriage return
+    if line != null and len(line) > 0 and line[len(line) - 1] == "\r" { return string.slice(line, 0, len(line) - 1) }
+    return line
+}
+
+// headers up to the blank line -> map of lower-case names to values
+fn read_headers(c, k) {
+    var headers = {}
+    while true {
+        let line = chomp(io_line(k, c))
+        if line == null { throw "http: connection closed inside the headers" }
+        if line == "" { break }
+        let at = string.split(line, ":", 1)
+        if len(at) != 2 { throw "http: bad header line" }
+        headers[string.lower(at[0])] = string.trim(at[1])
+    }
+    return headers
+}
+
+fn read_body(c, k, headers) {
+    if collections_has(headers, "content-length") {
+        return io_exact(k, c, int(headers["content-length"]))
+    }
+    return ""
+}
+
+fn collections_has(m, k) {
+    for key in m {
+        if key == k { return true }
+    }
+    return false
+}
+
+// a request on the connection: {"method", "path", "headers", "body"}
+fn read_request(c) {
+    let first = chomp(net.read_line(c))
+    if first == null { throw "http: connection closed before a request" }
+    let parts = string.split(first, " ")
+    if len(parts) != 3 { throw "http: bad request line" }
+    let headers = read_headers(c, 0)
+    let body = read_body(c, 0, headers)
+    return {"method": parts[0], "path": parts[1], "headers": headers, "body": body}
+}
+
+fn respond(c, status, reason, body) {
+    let n = len(encoding.utf8(body))
+    net.send(c, "HTTP/1.1 " + str(status) + " " + reason + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " + str(n) + "\r\nConnection: close\r\n\r\n" + body)
+}
+
+// one request / response exchange over a transport of kind k; returns {"status", "headers", "body"}
+fn request_via(k, c, method, host, path, body) {
+    let n = len(encoding.utf8(body))
+    io_send(k, c, method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\nContent-Length: " + str(n) + "\r\nConnection: close\r\n\r\n" + body)
+    let status_line = chomp(io_line(k, c))
+    if status_line == null { throw "http: connection closed before a response" }
+    let parts = string.split(status_line, " ", 2)
+    if len(parts) < 2 { throw "http: bad status line" }
+    let headers = read_headers(c, k)
+    let text = read_body(c, k, headers)
+    return {"status": int(parts[1]), "headers": headers, "body": text}
+}
+
+fn request(c, method, host, path, body) { return request_via(0, c, method, host, path, body) }
+
+// HTTPS (or plain HTTP to a named host) through the TLS helper process: opts = {"ca": file or null, "plain": bool}
+fn get_via_helper(helper, host, port, path, ca) {
+    var argv = [helper]
+    if ca != null { argv = argv + ["--ca", ca] }
+    argv = argv + [host, str(port)]
+    let p = process.spawn(argv, {"stderr": "inherit"})
+    let hello = process.read_line(p)
+    if hello == null or not string.starts_with(hello, "OK") {
+        process.close(p)
+        process.wait(p)
+        throw "tls helper: " + str(hello)
+    }
+    var r = request_via(1, p, "GET", host, path, "")
+    r["tls"] = hello
+    process.close_stdin(p)
+    process.close(p)
+    process.wait(p)
+    return r
+}
+
+fn get(host, port, path) {
+    let c = net.connect(host, port, 5000)
+    let r = request(c, "GET", host, path, "")
+    net.close(c)
+    return r
+}

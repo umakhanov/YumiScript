@@ -1,0 +1,185 @@
+// PROTOTYPE (stage I round 2, NOT a supported target): WebAssembly binary module writer, written in YumiScript.  It is a BUILDER for the integer/function subset
+// (value m_types i32/i64, functions with locals and structured control flow, m_imports of functions, one linear memory, data segments, m_exports); it is not a
+// code generator for the YumiScript IR: there is no tagged runtime, no collector and no heap here, so no YumiScript program is compiled to WebAssembly by this file.
+// The next step toward a real target is described in docs/PLATFORMS.md (section 6.3).  Verified by tests/platform/test_wasm.py with node's WebAssembly.
+//
+// Use:  reset(); let t = type([I32, I32], [I32]); let f = func(t, [], [LOCAL_GET, 0, LOCAL_GET, 1, I32_ADD]); export_func("add", f); build()
+// Function bodies are lists of bytes; the helpers i32_const/i64_const/uleb/sleb produce the variable-length numbers.  The END of the function body is added
+// by func().  Imports must be declared before the first func() (imported functions take the first indices).
+let I32 = 0x7f
+let I64 = 0x7e
+let VOID = 0x40               // block type "no result"
+// opcodes of the subset
+let UNREACHABLE = 0x00
+let BLOCK = 0x02
+let LOOP = 0x03
+let IF = 0x04
+let ELSE = 0x05
+let END = 0x0b
+let BR = 0x0c
+let BR_IF = 0x0d
+let RETURN = 0x0f
+let CALL = 0x10
+let DROP = 0x1a
+let LOCAL_GET = 0x20
+let LOCAL_SET = 0x21
+let LOCAL_TEE = 0x22
+let I32_LOAD = 0x28
+let I32_STORE = 0x36
+let I32_CONST = 0x41
+let I64_CONST = 0x42
+let I32_EQZ = 0x45
+let I32_EQ = 0x46
+let I32_NE = 0x47
+let I32_LT_S = 0x48
+let I32_GT_S = 0x4a
+let I32_LE_S = 0x4c
+let I32_GE_S = 0x4e
+let I64_EQZ = 0x50
+let I64_EQ = 0x51
+let I64_NE = 0x52
+let I64_LT_S = 0x53
+let I64_GT_S = 0x55
+let I64_LE_S = 0x57
+let I64_GE_S = 0x59
+let I32_ADD = 0x6a
+let I32_SUB = 0x6b
+let I32_MUL = 0x6c
+let I32_DIV_S = 0x6d
+let I32_REM_S = 0x6f
+let I64_ADD = 0x7c
+let I64_SUB = 0x7d
+let I64_MUL = 0x7e
+let I64_DIV_S = 0x7f
+let I64_REM_S = 0x81
+let I64_REM_U = 0x82
+
+var m_types = []         // each: [params, results]
+var m_imports = []       // each: [module, name, type index]
+var m_funcs = []         // each: [type index, locals, body]
+var m_exports = []       // each: [name, kind (0 func, 2 memory), index]
+var m_pages = 0
+var m_datas = []         // each: [offset, bytes]
+
+fn reset() {
+    m_types = []
+    m_imports = []
+    m_funcs = []
+    m_exports = []
+    m_pages = 0
+    m_datas = []
+}
+
+// ---- numbers: LEB128.  Values are limited to the range in which YumiScript arithmetic is exact (|v| < 2^53) and to 63-bit signed for sleb.
+fn uleb(v) {
+    var out = []
+    var rest = v
+    while true {
+        let low = rest % 128
+        rest = int((rest - low) / 128)
+        if rest == 0 {
+            out = out + [low]
+            return out
+        }
+        out = out + [low + 128]
+    }
+}
+
+fn sleb(v) {
+    var out = []
+    var rest = v
+    while true {
+        let low = rest % 128               // floor modulo: 0..127 also for negative numbers
+        rest = int((rest - low) / 128)     // arithmetic shift right by 7
+        let done = (rest == 0 and low < 64) or (rest == -1 and low >= 64)
+        if done {
+            out = out + [low]
+            return out
+        }
+        out = out + [low + 128]
+    }
+}
+
+fn i32_const(v) { return [I32_CONST] + sleb(v) }
+fn i64_const(v) { return [I64_CONST] + sleb(v) }
+
+fn name_bytes(text) {
+    var out = []
+    for ch in text { out = out + [ord(ch)] }          // ASCII names only
+    return uleb(len(out)) + out
+}
+
+fn vec(items) {
+    var out = uleb(len(items))
+    for item in items { out = out + item }
+    return out
+}
+
+fn section(id, payload) { return [id] + uleb(len(payload)) + payload }
+
+// ---- module parts
+fn add_type(params, results) {
+    m_types = m_types + [[params, results]]
+    return len(m_types) - 1
+}
+
+fn import_func(module_name, field, type_index) {
+    if len(m_funcs) > 0 { throw "wasm: imports must be declared before functions" }
+    m_imports = m_imports + [[module_name, field, type_index]]
+    return len(m_imports) - 1
+}
+
+// locals: a list of [count, valtype]; body: the instructions without the final END
+fn func(type_index, locals, body) {
+    m_funcs = m_funcs + [[type_index, locals, body]]
+    return len(m_imports) + len(m_funcs) - 1
+}
+
+fn export_func(name, index) { m_exports = m_exports + [[name, 0, index]] }
+fn export_memory(name) { m_exports = m_exports + [[name, 2, 0]] }
+fn memory(pages) { m_pages = pages }
+fn data(offset, bytes) { m_datas = m_datas + [[offset, bytes]] }
+
+fn build() {
+    var out = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]            // "\0asm", version 1
+    var type_items = []
+    for t in m_types {
+        type_items = type_items + [[0x60] + vec(map_single(t[0])) + vec(map_single(t[1]))]
+    }
+    out = out + section(1, vec(type_items))
+    if len(m_imports) > 0 {
+        var items = []
+        for im in m_imports { items = items + [name_bytes(im[0]) + name_bytes(im[1]) + [0] + uleb(im[2])] }
+        out = out + section(2, vec(items))
+    }
+    var fn_items = []
+    for f in m_funcs { fn_items = fn_items + [uleb(f[0])] }
+    out = out + section(3, vec(fn_items))
+    if m_pages > 0 { out = out + section(5, vec([[0] + uleb(m_pages)])) }       // limits flag 0: minimum only
+    if len(m_exports) > 0 {
+        var items = []
+        for e in m_exports { items = items + [name_bytes(e[0]) + [e[1]] + uleb(e[2])] }
+        out = out + section(7, vec(items))
+    }
+    var bodies = []
+    for f in m_funcs {
+        var local_items = []
+        for l in f[1] { local_items = local_items + [uleb(l[0]) + [l[1]]] }
+        let body = vec(local_items) + f[2] + [END]
+        bodies = bodies + [uleb(len(body)) + body]
+    }
+    out = out + section(10, vec(bodies))
+    if len(m_datas) > 0 {
+        var items = []
+        for d in m_datas { items = items + [[0] + i32_const(d[0]) + [END] + uleb(len(d[1])) + d[1]] }
+        out = out + section(11, vec(items))
+    }
+    return out
+}
+
+// a vector of single value-type bytes is the list itself, one byte per item
+fn map_single(list) {
+    var out = []
+    for v in list { out = out + [[v]] }
+    return out
+}

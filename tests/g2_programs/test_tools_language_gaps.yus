@@ -1,0 +1,180 @@
+// Direct YumiScript port of three methods of tests/test_language_gaps.py (G.3).  The Python test runs each program on the Python reference (AST and VM) and on the optional
+// Rust `yumiscript`; the expected answers are literals of the Python test (identical for the three runners there); here the program runs on the native `yumiscript run`
+// (selfhost/cli/yumiscript.yus + selfhost/vm/yumiscript_vm.yus built by the seed, the mapping of docs/G3_RUST_REFERENCE_ONLY.md) and, for the file programs, also as a
+// native executable built by the seed-built yumic.  One YumiScript test per Python method, with the same name.  (The seven methods ported here.)
+// Run: testrun --yus tests/g2_programs/test_tools_language_gaps.yus
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.files as files
+import std.json as json
+import std.regex as regex
+import std.string as string
+import std.system as system
+
+var DIR = ""
+
+fn root() {
+    if DIR == "" { DIR = tl.fresh("lg-") }
+    return DIR
+}
+
+fn source(name, text) {
+    let p = root() + "/" + name + ".yus"
+    files.write_text(p, text + "\n")
+    return p
+}
+
+fn env() {
+    tl.tools(["yumiscript", "yumiscript-vm", "yumic"])
+    let t = tl.tools_dir()
+    return {"PATH": "/usr/bin:/bin", "YUMI_VM": t + "/yumiscript-vm", "YUMI_YUMIC": t + "/yumic", "TMPDIR": pl.scratch_base()}
+}
+
+// the native `yumiscript run FILE` in the directory of the file: [stdout, stderr, status]
+fn native(path, steps = false) {
+    var argv = [tl.tool("yumiscript"), "run", path]
+    // the Rust runner of the Python test: `yumiscript run --max-steps 5000000 FILE`
+    if steps { argv = [tl.tool("yumiscript"), "run", "--max-steps", "5000000", path] }
+    let r = procs.run(argv, {"env": env(), "cwd": root(), "timeout_ms": 60000})
+    return [r["out"], r["err"], r["code"]]
+}
+
+// the same program as a native executable built by yumic: [stdout, stderr, status]
+fn built(path, name) {
+    let exe = root() + "/" + name + ".exe"
+    let b = procs.run([tl.tool("yumic"), "build", path, "-o", exe, "--profile=v3"], {"env": env(), "cwd": root(), "timeout_ms": 600000})
+    mt.assert_equal(b["code"], 0, b["out"] + b["err"])
+    let r = procs.run([exe], {"env": {"PATH": "/nonexistent"}, "cwd": root(), "timeout_ms": 60000})
+    return [r["out"], r["err"], r["code"]]
+}
+
+fn test_program_without_arguments_has_none() {
+    let path = source("noargs", "import std.cli as cli\nprint(cli.args(), len(cli.args()))")
+    mt.assert_equal(native(path)[0], "[] 0\n")
+    mt.assert_equal(built(path, "noargs")[0], "[] 0\n")
+}
+
+fn test_binary_files_roundtrip() {
+    let out = root() + "/blob.bin"
+    let text = "import std.files as files\nlet data = [0, 1, 127, 128, 255, 10, 13, 0]\nfiles.write_bytes(\"" + out + "\", data)\nprint(files.read_bytes(\"" + out + "\") == data, len(files.read_bytes(\"" + out + "\")))\n"
+    let path = source("binio", text)
+    for runner in ["run", "build"] {
+        files.remove(out)
+        var result = []
+        if runner == "run" { result = native(path) } else { result = built(path, "binio") }
+        mt.assert_equal(result, ["true 8\n", "", 0], runner)
+        mt.assert_equal(files.read_bytes(out), [0, 1, 127, 128, 255, 10, 13, 0], runner)
+    }
+}
+
+fn test_make_executable() {
+    let target = root() + "/tool.bin"
+    let text = "import std.files as files\nfiles.write_bytes(\"" + target + "\", [35, 33])\nfiles.make_executable(\"" + target + "\")\nprint(files.exists(\"" + target + "\"))"
+    let path = source("chmod", text)
+    for runner in ["run", "build"] {
+        files.remove(target)
+        var result = []
+        if runner == "run" { result = native(path) } else { result = built(path, "chmod") }
+        mt.assert_equal(result, ["true\n", "", 0], runner)
+        mt.assert_equal(files.stat(target)["mode"] % 512, 493, runner)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ PROGRAMS of the Python module
+// The texts of PROGRAMS and the answers of the reference for them (AST evaluator == bytecode VM, the test's normalisation: the program's path as FILE, the
+// random temporary name as /nothing/TMP) were recorded ONCE by devtools/record_reference_outputs.py language_gaps
+// (tests/manifests/reference_outputs/language_gaps.json); the Rust runner of the Python test is the native `yumiscript run` here.
+
+let REFERENCE = "tests/manifests/reference_outputs/language_gaps.json"
+
+fn programs() { return json.parse(files.read_text(pl.root() + "/" + REFERENCE))["cases"] }
+
+fn normalised(result, path) {
+    let err = regex.replace("/nothing/tmp[a-z0-9_]{8}", "/nothing/TMP", result[1])
+    return [string.replace(result[0], path, "FILE"), string.replace(err, path, "FILE"), result[2]]
+}
+
+fn test_programs_agree() {
+    var n = 0
+    for c in programs() {
+        let path = source(c["name"], c["text"])
+        mt.assert_equal(normalised(native(path, true), path), [c["out"], c["err"], c["code"]], c["name"] + ": the reference and the native yumiscript run differ")
+        n = n + 1
+    }
+    mt.assert_equal(n, 57)
+}
+
+fn test_error_cases_do_fail() {
+    let keys = ["range", "empty", "bad", "type", "negative", "huge", "surrogate", "unknown", "long", "dup", "size", "order", "signed", "int", "bool", "text"]
+    let valid = ["ord_chr", "list_builder", "byte_buffer", "string_builder", "byte_text", "cli_parse", "encoding", "identity"]
+    var n = 0
+    for c in programs() {
+        var hit = false
+        for k in keys {
+            if len(string.split(c["name"], k)) > 1 { hit = true }
+        }
+        if hit and not collections.contains(valid, c["name"]) {
+            let r = native(source("e_" + c["name"], c["text"]), true)
+            mt.assert_equal(r[2], 1, c["name"])
+            mt.assert_true(string.starts_with(r[1], "YumiScript error: "), c["name"] + ": " + r[1])
+            n = n + 1
+        }
+    }
+    mt.assert_true(n > 40, str(n))
+}
+
+fn test_valid_programs_succeed() {
+    var by_name = {}
+    for c in programs() { by_name[c["name"]] = c["text"] }
+    for name in ["ord_chr", "classes", "list_builder", "identity", "string_builder", "byte_buffer", "encoding", "cli_parse"] {
+        let r = native(source("ok_" + name, by_name[name]))
+        mt.assert_equal([r[1], r[2]], ["", 0], name)
+        mt.assert_true(r[0] != "", name)
+    }
+}
+
+fn test_large_list_builder_is_not_quadratic() {
+    let path = source("many", "import std.collections as c\nlet b = c.list_builder()\nfor i in range(200000) {\n    b.push(i)\n}\nprint(b.len(), b.get(199999))")
+    env()
+    let start = tl.now_ms()
+    let result = native(path, true)
+    let elapsed = tl.now_ms() - start
+    mt.assert_equal(result[0], "200000 199999\n", result[1])
+    mt.assert_true(elapsed < 5000, "took " + str(elapsed) + " ms")
+}
+
+// not a port of a Python method: the same 57 programs built by yumic --profile=v3 and run as native executables agree with the reference, apart from the
+// source excerpt of an uncaught error, which a native executable does not print (the first line of the error text is compared; built with --absolute-paths, the
+// position names the source's real path like the reference's `yumiscript run`, and FILE stands for it)
+fn first_error_line(text) {
+    if text == "" { return "" }
+    return regex.replace("FILE:\\d+:\\d+: ", "", string.split(text, "\n")[0])
+}
+
+fn test_programs_agree_built_natively() {
+    var n = 0
+    for c in programs() {
+        let path = source("x_" + c["name"], c["text"])
+        let exe = root() + "/x_" + c["name"] + ".exe"
+        let b = procs.run([tl.tool("yumic"), "build", path, "-o", exe, "--profile=v3", "--absolute-paths"], {"env": env(), "cwd": root(), "timeout_ms": 600000})
+        mt.assert_equal(b["code"], 0, c["name"] + ": " + b["out"] + b["err"])
+        let r = procs.run([exe], {"env": {}, "cwd": root(), "timeout_ms": 60000})
+        let got = normalised([r["out"], r["err"], r["code"]], path)
+        mt.assert_equal([got[0], first_error_line(got[1]), got[2]], [c["out"], first_error_line(c["err"]), c["code"]], c["name"] + ": the reference and the native executable differ")
+        n = n + 1
+    }
+    mt.assert_equal(n, 57)
+}
+
+mt.test("test_programs_agree", test_programs_agree)
+mt.test("test_programs_agree_built_natively", test_programs_agree_built_natively)
+mt.test("test_error_cases_do_fail", test_error_cases_do_fail)
+mt.test("test_valid_programs_succeed", test_valid_programs_succeed)
+mt.test("test_large_list_builder_is_not_quadratic", test_large_list_builder_is_not_quadratic)
+mt.test("test_program_without_arguments_has_none", test_program_without_arguments_has_none)
+mt.test("test_binary_files_roundtrip", test_binary_files_roundtrip)
+mt.test("test_make_executable", test_make_executable)
+system.exit(mt.run())

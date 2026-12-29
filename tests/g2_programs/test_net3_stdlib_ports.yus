@@ -1,0 +1,202 @@
+// Direct YumiScript ports of the remaining methods of tests/test_stdlib.py (HostTests: files, config, sqlite, database, process, threading, async, http; ValueTests: compression, registry)
+// on the NATIVE standard library: every assertion of the Python method is made with the native modules and the values of the Python test (text with non-ASCII letters, the
+// error classes, the rows).  The Python test reaches a module through get_module(name); here the module is imported (std.files, ...).
+// Differences that the port makes explicit: the barrier of the threading / async tests (two tasks that must run at the same time) is a flag each task sets and the other waits for;
+// the Python registry holds 33 modules (len(MODULES) == 33), the native standard library has more (std.web, std.telegram, ...): the 33 names of the reference are all importable here
+// and an unknown module (std.os, the KeyError of get_module) is refused by the compiler; the HTTP server of the Python test (ThreadingHTTPServer, a 201 echo and a 307) is a
+// std.net program built here (it answers the POST with 201 and the body, the GET with a 307).   NOT MEASURED (a SKIP with the reason, never a pass): no sqlite3 program for the helper, no compiler for the snippets.
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "apiruns_lib.yus" as lib
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.async as async
+import std.collections as collections
+import std.compression as compression
+import std.config as config
+import std.database as database
+import std.files as files
+import std.http as http
+import std.process as process
+import std.sqlite as sqlite
+import std.string as string
+import std.system as system
+import std.threading as threading
+import std.time as time
+
+fn base() {
+    lib.fresh()
+    return lib.scratch()
+}
+
+fn test_files() {
+    let d = base()
+    let sub = d + "/sub"
+    files.mkdir_p(sub)
+    for s in ["first", "замена"] {
+        files.write_text(sub + "/f", s)
+        mt.assert_equal(files.read_text(sub + "/f"), s)
+    }
+    mt.assert_equal(files.list(sub), ["f"])
+}
+
+fn test_config() {
+    let d = base()
+    files.write_text(d + "/app.ini", "[app]\nName=100%\n")
+    mt.assert_equal(config.load(d + "/app.ini"), {"app": {"Name": "100%"}})
+}
+
+fn test_sqlite() {
+    let d = base()
+    let path = d + "/demo.sqlite"
+    sqlite.execute(path, "create table items (name text)")
+    sqlite.execute(path, "insert into items values (?)", ["Алжанбек"])
+    mt.assert_equal(sqlite.query(path, "select name from items"), [{"name": "Алжанбек"}])
+    mt.assert_raises(fn() => sqlite.query(path, "delete from items"))
+}
+
+fn test_database() {
+    let d = base()
+    let path = d + "/base.sqlite"
+    database.transaction(path, [["create table t(v)", []], ["insert into t values(3)", []]])
+    for bad_statement in ["select * from missing", "commit"] {
+        mt.assert_raises(fn() => database.transaction(path, [["delete from t", []], [bad_statement, []]]))
+        mt.assert_equal(database.query(path, "select v from t"), [{"v": 3}])
+    }
+}
+
+fn test_process() {
+    let result = process.run(["/bin/sh", "-c", "echo done"])
+    mt.assert_equal(result["code"], 0)
+    mt.assert_equal(string.trim(result["stdout"]), "done")
+    mt.assert_raises(fn() => process.run("echo test"))
+    // a child that outlives the timeout (the reference test uses `sleep 3`; a shell loop needs no coreutils program, so a root file system with only a shell runs it)
+    mt.assert_raises_with(fn() => process.run(["/bin/sh", "-c", "while :; do :; done"], 0.05), "TimeoutExpired")
+}
+
+fn test_threading() {
+    var ready = {}
+    fn task(n) {
+        ready[str(n)] = true
+        var waited = 0.0
+        while len(ready) < 2 and waited < 3.0 {
+            time.sleep(0.01)
+            waited = waited + 0.01
+        }
+        mt.assert_equal(len(ready), 2, "both tasks run at the same time")
+        return n * 2
+    }
+    mt.assert_equal(threading.map(task, [1, 2], 2), [2, 4])
+}
+
+fn test_async() {
+    var ready = {}
+    var count = 0
+    fn first() {
+        ready["a"] = true
+        var waited = 0.0
+        while len(ready) < 2 and waited < 3.0 {
+            time.sleep(0.01)
+            waited = waited + 0.01
+        }
+        mt.assert_equal(len(ready), 2, "both functions run at the same time")
+        return "finished"
+    }
+    fn second() {
+        ready["b"] = true
+        var waited = 0.0
+        while len(ready) < 2 and waited < 3.0 {
+            time.sleep(0.01)
+            waited = waited + 0.01
+        }
+        mt.assert_equal(len(ready), 2, "both functions run at the same time")
+        return "finished"
+    }
+    mt.assert_equal(async.gather([first, second]), ["finished", "finished"])
+}
+
+let SERVER = "import std.net as net\nimport std.string as string\nlet l = net.listen(\"127.0.0.1\", 0)\nprint(\"http://127.0.0.1:\" + str(net.local_port(l)) + \"/\")\nvar served = 0\nwhile served < 2 {\n    let c = net.accept(l)\n    let request = string.trim(net.read_line(c))\n    var length = 0\n    var more = true\n    while more {\n        let line = string.trim(net.read_line(c))\n        if line == \"\" { more = false } else if string.starts_with(string.lower(line), \"content-length:\") { length = int(string.trim(string.slice(line, 15, len(line)))) }\n    }\n    if string.starts_with(request, \"POST\") {\n        let body = net.read_exact(c, length)\n        net.send(c, \"HTTP/1.1 201 Created\\r\\nContent-Length: \" + str(length) + \"\\r\\nConnection: close\\r\\n\\r\\n\" + body)\n    } else {\n        net.send(c, \"HTTP/1.1 307 Temporary Redirect\\r\\nLocation: /next\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n\")\n    }\n    net.close(c)\n    served = served + 1\n}\n"
+
+fn test_http() {
+    let d = base()
+    let exe = pl.build_text(d, "stdlib_http_server", SERVER)
+    var env = {"PATH": "/usr/bin:/bin"}
+    for name in ["YUMI_HELPER_DIR", "YUMI_SQLITE", "TMPDIR", "HOME"] {
+        let v = system.getenv(name, "")
+        if v != "" { env[name] = v }
+    }
+    let h = process.spawn([exe], {"env": env, "stdin": "null", "stdout": "pipe", "stderr": "null"})
+    try {
+        let first = process.read_line(h, 1, 30000)
+        mt.assert_true(first != null and string.starts_with(string.trim(first), "http://"), "the server printed no URL: " + str(first))
+        let url = string.trim(first) + "/"
+        let response = http.request("POST", url, "ёж", {"Content-Type": "text/plain"})
+        mt.assert_equal(response["status"], 201)
+        mt.assert_equal(response["body"], "ёж")
+        mt.assert_equal(http.request("GET", url)["status"], 307)
+        mt.assert_raises(fn() => http.request("GET", "file:///tmp"))
+    } catch e {
+        try { process.kill(h, 9) } catch e2 { }
+        try { process.wait(h, 5000) } catch e3 { }
+        throw e
+    }
+    try { process.kill(h, 9) } catch e2 { }
+    try { process.wait(h, 5000) } catch e3 { }
+}
+
+fn test_compression() {
+    var xs = []
+    var i = 0
+    while i < 30 {
+        for c in "hello world" { xs = xs + [ord(c)] }
+        i = i + 1
+    }
+    mt.assert_equal(compression.gunzip(compression.gzip(xs)), xs)
+    mt.assert_raises(fn() => compression.gunzip([1, 2]))
+}
+
+let NAMES = ["async", "cli", "collections", "compression", "config", "crypto", "csv", "database", "datetime", "decimal", "encoding", "errors", "files", "http", "io", "json", "logging", "math", "network", "path", "process", "random", "regex", "sqlite", "statistics", "string", "system", "tasks", "testing", "threading", "time", "validation", "xml"]
+
+fn test_registry() {
+    mt.assert_equal(len(NAMES), 33)
+    var text = ""
+    for n in NAMES { text = text + "import std." + n + " as m_" + n + "\n" }
+    let d = base()
+    pl.build_text(d, "registry_all", text + "print(\"all\")\n")
+    // an unknown module is refused by `yumiscript run` (the KeyError of get_module("os")): the tool built from this tree reports "unknown standard module: os"
+    tl.tools(["yumiscript", "yumic", "yumiscript-vm", "yumiscript-ypm"])
+    files.write_text(d + "/registry_os.yus", "import std.os as m_os\nprint(\"os\")\n")
+    let ran = tl.run([tl.tools_dir() + "/yumiscript", "run", d + "/registry_os.yus"], tl.environment(d), d)
+    mt.assert_true(ran["code"] != 0, "std.os must not exist: " + str(ran["code"]))
+    mt.assert_true(collections.contains(ran["out"] + ran["err"], "unknown standard module: os"), ran["out"] + ran["err"])
+}
+
+// product check (not a Python method): the native compiler refuses `import std.os` like the VM and the analyzer (E107), also when the import is never used; a known module builds
+fn test_a_native_build_refuses_an_unknown_standard_module() {
+    let d = base()
+    let cc = pl.compiler()
+    if cc == null { mt.skip("no compiler (NOT MEASURED)") }
+    files.write_text(d + "/unused_os.yus", "import std.os as m_os\nprint(\"os\")\n")
+    let refused = procs.run([cc, "build", d + "/unused_os.yus", "-o", d + "/unused_os", "--profile=v3"], {"env": {"TMPDIR": pl.scratch_base()}, "merge": true, "timeout_ms": 600000})
+    mt.assert_true(refused["code"] != 0, "the build of an unused import std.os succeeded")
+    mt.assert_true(collections.contains(refused["out"], "unknown standard module: os"), refused["out"])
+    mt.assert_true(not files.exists(d + "/unused_os"), "no program was written")
+    files.write_text(d + "/known.yus", "import std.json as m_json\nprint(m_json.encode(1))\n")
+    let built = procs.run([cc, "build", d + "/known.yus", "-o", d + "/known", "--profile=v3"], {"env": {"TMPDIR": pl.scratch_base()}, "merge": true, "timeout_ms": 600000})
+    mt.assert_equal(built["code"], 0, built["out"])
+}
+
+let child = lib.helpers()
+if child >= 0 { system.exit(child) }
+mt.test("test_files", test_files)
+mt.test("test_config", test_config)
+mt.test("test_sqlite", test_sqlite)
+mt.test("test_database", test_database)
+mt.test("test_process", test_process)
+mt.test("test_threading", test_threading)
+mt.test("test_async", test_async)
+mt.test("test_http", test_http)
+mt.test("test_compression", test_compression)
+mt.test("test_registry", test_registry)
+mt.test("test_a_native_build_refuses_an_unknown_standard_module", test_a_native_build_refuses_an_unknown_standard_module)
+system.exit(mt.run())

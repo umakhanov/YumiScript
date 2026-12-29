@@ -1,0 +1,250 @@
+// yhp-tls in YumiScript: the TLS client pipe of the syslib mechanism (protocol YHP1-TLS, docs/SYSLIB_MECHANISM.md section 6), written over the UNMODIFIED
+// `openssl s_client` of OpenSSL (>= 3.0): the one beside this program on macOS and Windows, the one of the system on Linux (../openssl.yus).  No TLS, no cryptography and no relay code of our own: this program only builds the command line, waits for the
+// handshake report of s_client, prints the one-line greeting and then leaves the byte stream to s_client, which shares this program's standard input and output.
+//
+//   yhp-tls [--starttls postgres|smtp] [--ca FILE] [--sni NAME] [--alpn NAME] [--timeout SECONDS] [--greeting out|err] HOST PORT
+//   --alpn NAME offers the protocol in the handshake ("h2" for std.grpc); nothing is offered without it.  s_client does not report what the server chose: the client of the protocol
+//   finds out from the first bytes.
+//
+// Greeting (first line on standard output, or on standard error with --greeting err): "OK <protocol> <cipher suite>" or "ERR <message>" (exit status 2).  After it the stream is opaque.
+//   * the certificate chain AND the host name are always verified (-verify_return_error, -verify_hostname NAME or -verify_ip for an address literal);
+//     there is no way to switch verification off.  --ca FILE: only that file is trusted (-CAfile FILE -no-CApath -no-CAstore); otherwise the OpenSSL default store.
+//   * SNI is NAME (--sni) or HOST; --starttls postgres uses the PostgreSQL SSLRequest of s_client, --starttls smtp its EHLO and STARTTLS (RFC 3207); the minimum protocol is TLS 1.2.
+//   * end of standard input: s_client runs with -ign_eof (implied by -quiet in the old helper's contract "read until the peer closes"): it keeps reading until the peer
+//     closes, but it does NOT half-close the TLS connection (the Go helper sent close_notify at the end of the input); servers that wait for it before they answer
+//     are PARTIAL (HTTP with "Connection: close", which std.http always sends, is not affected).
+//   * --plain (plain TCP to a host name) is NOT provided: a plain relay needs a byte-exact copy loop that YumiScript cannot write over its text stdin without a
+//     runtime change.  The helper answers "ERR --plain is not supported ..." (named); std.http resolves names for plain http itself (see std/http.yus).
+//   * the greeting has the protocol / cipher names of OpenSSL ("TLSv1.3 TLS_AES_256_GCM_SHA384") where the Go helper had "TLS 1.3 TLS_AES_128_GCM_SHA256".
+//   * the name of a program that is not there is a named error: "openssl program not found: install OpenSSL 3.x or set YUMI_OPENSSL".
+import std.io as io
+import std.files as files
+import std.cli as cli
+import std.system as system
+import std.process as process
+import std.string as string
+import std.net as net
+import std.encoding as encoding
+import std.collections as collections
+import std.time as time
+import "../errtext.yus" as et
+import "../openssl.yus" as openssl
+
+// where the greeting goes.  The bytes of the server come from openssl itself, so a server that speaks first (HTTP/2) can be faster than a greeting on the same stream:
+// with --greeting err it stands alone on standard error
+var greeting_err = false
+
+fn greet(line) { if greeting_err { io.write_err(line + "\n") } else { io.write(line + "\n") } }
+
+fn die(message) {
+    greet("ERR " + string.replace(message, "\n", " "))
+    system.exit(2)
+}
+
+var chosen = ""
+fn program() {
+    if chosen == "" { chosen = openssl.find() }
+    return chosen
+}
+
+fn check_openssl() {
+    // the one that was brought is known
+    if openssl.ours(program()) { return null }
+    var result = null
+    try {
+        result = process.run([program(), "version"], 10)
+    } catch e {
+        die("openssl program not found: " + openssl.absent() + " (" + et.plain(e) + ")")
+    }
+    let text = string.trim(result["stdout"], " \n\r")
+    let parts = string.split(text, " ")
+    if result["code"] != 0 or len(parts) < 2 or parts[0] != "OpenSSL" { die("openssl program is not OpenSSL 3.x: " + text) }
+    let major = string.split(parts[1], ".")[0]
+    var m = 0
+    try { m = int(major) } catch e { m = 0 }
+    if m < 3 { die("openssl program is too old: " + parts[1] + " (need 3.0 or newer)") }
+    return null
+}
+
+fn is_ipv4(s) {
+    let parts = string.split(s, ".")
+    if len(parts) != 4 { return false }
+    for p in parts {
+        if len(p) == 0 or len(p) > 3 { return false }
+        for c in p {
+            if ord(c) < 48 or ord(c) > 57 { return false }
+        }
+    }
+    return true
+}
+
+fn is_ipv6(s) {
+    var colons = 0
+    for c in s {
+        if c == ":" { colons = colons + 1 }
+    }
+    return colons >= 2
+}
+
+fn main() {
+    let args = cli.args()
+    var ca = ""
+    var sni = ""
+    var starttls = ""
+    var alpn = ""
+    var timeout = 15
+    var plain = false
+    var rest = []
+    var i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "--plain" {
+            plain = true
+        } else if a == "--starttls" or a == "--ca" or a == "--sni" or a == "--timeout" or a == "--alpn" or a == "--greeting" {
+            if i + 1 >= len(args) { die("usage: yhp-tls [--starttls postgres|smtp] [--ca FILE] [--sni NAME] [--alpn NAME] [--timeout S] [--greeting out|err] HOST PORT") }
+            i = i + 1
+            if a == "--starttls" { starttls = args[i] }
+            if a == "--ca" { ca = args[i] }
+            if a == "--sni" { sni = args[i] }
+            if a == "--alpn" { alpn = args[i] }
+            if a == "--greeting" { greeting_err = args[i] == "err" }
+            if a == "--timeout" {
+                try { timeout = int(args[i]) } catch e { die("bad --timeout") }
+            }
+        } else {
+            rest = rest + [a]
+        }
+        i = i + 1
+    }
+    if len(rest) != 2 { die("usage: yhp-tls [--starttls postgres|smtp] [--ca FILE] [--sni NAME] [--alpn NAME] [--timeout S] [--greeting out|err] HOST PORT") }
+    if starttls != "" and (starttls != "postgres" and starttls != "smtp" or plain) { die("--starttls takes only the values postgres and smtp and cannot be combined with --plain") }
+    if plain { die("--plain is not supported by the system openssl backend (plain TCP to a host name: use an IPv4 address or localhost, or https)") }
+    let host = rest[0]
+    let port = rest[1]
+    check_openssl()
+    var target = host + ":" + port
+    if is_ipv6(host) { target = "[" + host + "]:" + port }
+    var argv = [program(), "s_client", "-brief", "-ign_eof", "-verify_return_error", "-min_protocol", "TLSv1.2", "-connect", target]
+    var name = host
+    if sni != "" { name = sni }
+    if sni == "" and (is_ipv4(host) or is_ipv6(host)) {
+        argv = argv + ["-verify_ip", host]
+    } else {
+        argv = argv + ["-verify_hostname", name, "-servername", name]
+    }
+    // with --ca only that file; else the ways to the roots, one after the other: the next one is asked only when nobody knows the authority
+    var ways = [[]]
+    if ca != "" {
+        if not files.exists(ca) { die("tls: reading the CA file: open " + ca + ": no such file or directory") }
+        ways = [["-CAfile", openssl.written(ca), "-no-CApath", "-no-CAstore"]]
+    } else { ways = openssl.trust(program()) }
+    if alpn != "" { argv = argv + ["-alpn", alpn] }
+    if starttls != "" { argv = argv + ["-starttls", starttls] }
+    let deadline = crypto_now() + timeout * 1000
+    var made = null
+    for way in ways {
+        made = handshake(argv + way, deadline, timeout)
+        if made["verified"] or not unknown_authority(made["said"]) { break }
+    }
+    let h = made["process"]
+    let protocol = made["protocol"]
+    let cipher = made["cipher"]
+    if not made["verified"] {
+        // the handshake failed: what s_client said is the reason
+        let buffer = made["said"]
+        var reason = ""
+        for line in string.split(buffer, "\n") {
+            let l = string.trim(line, " \r")
+            if string.starts_with(l, "verify error:") { reason = verify_reason(string.slice(l, 13, len(l)), name) }
+        }
+        if reason == "" {
+            for line in string.split(buffer, "\n") {
+                let l = string.trim(line, " \r")
+                if reason == "" and (string.starts_with(l, "connect:") or has(l, "error:") or has(l, "errno=")) { reason = l }
+            }
+        }
+        if reason == "" and starttls == "postgres" {
+            // s_client says nothing when the server answers the SSLRequest with 'N': the Go helper's text, which the PostgreSQL client's sslmode=prefer waits for
+            die("server does not support TLS")
+        }
+        if reason == "" { reason = "the TLS connection could not be established" }
+        die("handshake: " + reason)
+    }
+    // "TLSv1.3" -> "TLS 1.3": the words of the Go helper (clients and tests read "OK TLS 1.3 TLS_...")
+    var shown = protocol
+    if string.starts_with(shown, "TLSv") { shown = "TLS " + string.slice(shown, 4, len(shown)) }
+    greet("OK " + shown + " " + cipher)
+    let code = process.wait(h)
+    if code < 0 { system.exit(1) }
+    system.exit(code)
+}
+
+// starts s_client and reads its report, which arrives on standard error, until "Verification: OK" or the end: {"process", "verified", "protocol", "cipher", "said"}.
+// Before that it takes nothing from standard input, so the bytes of the client are still there for a second one
+fn handshake(argv, deadline, timeout) {
+    var h = null
+    try {
+        h = process.spawn(argv, {"stdin": "inherit", "stdout": "inherit", "stderr": "pipe", "die_with_parent": true, "env_extra": openssl.settings(program())})
+    } catch e {
+        die("openssl program could not be started: " + et.plain(e))
+    }
+    var buffer = ""
+    var protocol = ""
+    var cipher = ""
+    var verified = false
+    var eof = false
+    while not verified and not eof {
+        var left = deadline - crypto_now()
+        if left <= 0 {
+            process.kill(h, 9)
+            process.wait(h)
+            die("handshake: timed out after " + str(timeout) + " s")
+        }
+        let ready = net.poll([h], left)
+        if len(ready) > 0 {
+            let chunk = process.read_some(h, 4096, 2)
+            if chunk == null {
+                eof = true
+            } else if len(chunk) > 0 {
+                buffer = buffer + encoding.text(chunk)
+            }
+        }
+        for line in string.split(buffer, "\n") {
+            if string.starts_with(line, "Protocol version: ") { protocol = string.trim(string.slice(line, 18, len(line)), " \r") }
+            if string.starts_with(line, "Ciphersuite: ") { cipher = string.trim(string.slice(line, 13, len(line)), " \r") }
+            if string.starts_with(line, "Verification: OK") { verified = true }
+        }
+    }
+    if not verified { process.wait(h) }
+    return {"process": h, "verified": verified, "protocol": protocol, "cipher": cipher, "said": buffer}
+}
+
+fn unknown_authority(said) {
+    for line in string.split(said, "\n") {
+        let l = string.trim(line, " \r")
+        if string.starts_with(l, "verify error:") and has(verify_reason(string.slice(l, 13, len(l)), ""), "unknown authority") { return true }
+    }
+    return false
+}
+
+// "num=20:unable to get local issuer certificate" -> the Go helper's wording ("tls: failed to verify certificate: x509: ...")
+fn verify_reason(text, name) {
+    let at = string.split(text, ":", 1)
+    var num = ""
+    if len(at) == 2 and string.starts_with(at[0], "num=") { num = string.slice(at[0], 4, len(at[0])) }
+    var detail = text
+    if len(at) == 2 { detail = at[1] }
+    var what = detail
+    if num == "2" or num == "18" or num == "19" or num == "20" or num == "21" or num == "27" { what = "certificate signed by unknown authority" }
+    if num == "9" or num == "10" { what = "certificate has expired or is not yet valid" }
+    if num == "62" or num == "64" { what = "certificate is not valid for " + name }
+    return "tls: failed to verify certificate: x509: " + what
+}
+
+fn has(text, needle) { return len(string.split(text, needle)) > 1 }
+
+fn crypto_now() {
+    return int(time.monotonic() * 1000)
+}
+
+main()

@@ -1,0 +1,268 @@
+// realtime: WebSocket echo/chat and Server-Sent Events fan-out in one native ELF, on the poll loop (many clients at once).
+//   realtime [--port N] [--max-message BYTES] [--timeout-ms MS] [--max-out BYTES] [--origin URL]...
+//   Prints "PORT n".
+//   GET /                      -> small HTML page with a WebSocket and an EventSource client
+//   GET /ws                    -> WebSocket: text is echoed ("echo: ..."), binary is echoed as is; text commands:
+//                                 "!close" closes with 1000 "bye", "!ping" sends a ping, "!frag" sends "a" "b" "c" as 3 fragments, "!big N" sends N bytes of "x",
+//                                 "!sub" subscribes the socket to the broadcast channel ("!unsub" leaves it), "!quit" ends the whole server
+//                                 an idle socket is pinged every --timeout-ms
+//   GET /events?count=N&interval_ms=M[&name=E]   -> N events named E (default "tick"; data = counter, two lines), then the stream ends; honours Last-Event-ID;
+//                                 many such streams run at once (timers in the loop)
+//   GET /feed                  -> endless SSE subscription to the broadcast channel
+//   POST /publish              -> body text is sent as event "msg" (SSE) and as a text frame (WebSocket subscribers) to everybody; answers {"sse": n, "ws": m, "dropped": k}
+//   GET /stats                 -> {"sse": n, "ws": m, "timed": k, "connections": c}
+//   GET /health
+import std.cli as cli
+import std.system as system
+import std.time as time
+import std.ui as ui
+import "../../../ecosystem/http/http.yus" as http
+import "../../../ecosystem/websocket/websocket.yus" as ws
+import "../../../ecosystem/websocket/sse.yus" as sse
+
+var port = 8080
+var limits = http.default_limits()
+var opts = {"max_message": 1048576}
+var origins = []
+var stop = false
+
+fn parse_args() {
+    let argv = cli.args()
+    var i = 0
+    while i < len(argv) {
+        let a = argv[i]
+        if i + 1 >= len(argv) {
+            print("realtime: missing value for " + a)
+            system.exit(2)
+        }
+        let v = argv[i + 1]
+        if a == "--port" { port = int(v) } else if a == "--max-out" { limits["max_out"] = int(v) } else if a == "--max-message" { opts["max_message"] = int(v) } else if a == "--timeout-ms" { limits["timeout_ms"] = int(v) } else if a == "--origin" { origins = origins + [v] } else {
+            print("realtime: unknown option " + a)
+            system.exit(2)
+        }
+        i = i + 2
+    }
+    if len(origins) > 0 { opts["allowed_origins"] = origins }
+}
+parse_args()
+let srv = http.server_new("127.0.0.1", port, limits)
+print("PORT " + str(srv["port"]))
+
+let PAGE = ui.html("realtime", ui.column([
+    ui.title("realtime"),
+    ui.heading("WebSocket"),
+    ui.slot("ws", [], "/ws", how = "socket", hello = "hello"),
+    ui.form("/", [ui.row([ui.field("Text", "", name = "text", style = {"flex": "1"}, rules = {"quiet": true, "hint": "a text to send"}), ui.submit("Send")], {"wrap": "nowrap"})], into = "ws"),
+    ui.heading("Server-sent events"),
+    ui.slot("sse", [], "/events?count=3&interval_ms=300", how = "stream", event = "tick")
+], {"max_width": 560, "margin": "0 auto", "padding": 20}))
+
+// tables owned by the application (key = connection handle as text)
+var sockets = {}       // WebSocket sessions
+var subscribed = {}    // handle -> true for sockets that joined the broadcast channel
+var last_seen = {}     // handle -> ms of the last activity (idle ping)
+var feeds = {}         // endless SSE subscribers: handle -> ex
+var timed = {}         // finite SSE streams: handle -> {"ex", "name", "count", "interval", "next", "i", "first"}
+
+fn now_ms() {
+    return int(time.monotonic() * 1000)
+}
+
+fn forget(h) {
+    let k = str(h)
+    if k in sockets { sockets = remove_key(sockets, k) }
+    if k in subscribed { subscribed = remove_key(subscribed, k) }
+    if k in last_seen { last_seen = remove_key(last_seen, k) }
+    if k in feeds { feeds = remove_key(feeds, k) }
+    if k in timed { timed = remove_key(timed, k) }
+    return null
+}
+
+fn remove_key(m, k) {
+    var out = {}
+    for pair in m.items() {
+        if pair[0] != k { out[pair[0]] = pair[1] }
+    }
+    return out
+}
+
+fn handle_text(w, d) {
+    if d == "!close" {
+        ws.close(w, 1000, "bye")
+        forget(w["c"])
+    } else if d == "!ping" {
+        ws.send_ping(w, [1, 2, 3])
+        ws.send_text(w, "pinged")
+    } else if d == "!frag" {
+        ws.send_fragmented(w, "text", [[97], [98], [99]])
+    } else if d == "!sub" {
+        subscribed[str(w["c"])] = true
+        ws.send_text(w, "subscribed")
+    } else if d == "!unsub" {
+        subscribed = remove_key(subscribed, str(w["c"]))
+        ws.send_text(w, "unsubscribed")
+    } else if d == "!quit" {
+        stop = true
+        ws.close(w, 1001, "going away")
+        forget(w["c"])
+    } else if d.starts("!big ") {
+        ws.send_text(w, "x" * int(d[5:]))
+    } else {
+        ws.send_text(w, "echo: " + d)
+    }
+    return null
+}
+
+fn drain_ws(h) {
+    let k = str(h)
+    if k not in sockets { return null }
+    let w = sockets[k]
+    last_seen[k] = now_ms()
+    while true {
+        let m = ws.receive(w)
+        if m == null { return null }
+        let t = m["type"]
+        if t == "close" {
+            forget(h)
+            return null
+        }
+        if t == "binary" {
+            ws.send_binary(w, m["data"])
+        } else if t == "text" {
+            handle_text(w, m["data"])
+            if k not in sockets { return null }
+        }
+    }
+    return null
+}
+
+fn start_events(ex) {
+    let q = ex["req"]["query"]
+    var count = 3
+    var interval = 100
+    var first = 1
+    var name = "tick"
+    if "name" in q { name = q["name"] }
+    if "count" in q { count = int(q["count"]) }
+    if "interval_ms" in q { interval = int(q["interval_ms"]) }
+    if "last-event-id" in ex["req"]["headers"] {
+        let last = ex["req"]["headers"]["last-event-id"]
+        if len(last) > 0 and len(last) < 10 { first = int(last) + 1 }
+    }
+    if count < 0 or count > 1000 or interval < 0 or interval > 5000 {
+        http.reply(ex, http.text(400, "bad count or interval\n"))
+        return null
+    }
+    if not sse.start(ex) { return null }
+    sse.retry(ex, 1500)
+    timed[str(ex["conn"])] = {"ex": ex, "name": name, "count": count, "interval": interval, "next": now_ms(), "i": 0, "first": first}
+    return null
+}
+
+fn run_timers() {
+    let now = now_ms()
+    for pair in timed.items() {
+        let s = pair[1]
+        if now < s["next"] { continue }
+        if s["i"] >= s["count"] {
+            sse.comment(s["ex"], "done")
+            sse.finish(s["ex"])
+            timed = remove_key(timed, pair[0])
+            continue
+        }
+        let n = s["first"] + s["i"]
+        if not sse.send(s["ex"], s["name"], "counter " + str(n) + "\nsecond line", str(n)) {
+            timed = remove_key(timed, pair[0])
+            continue
+        }
+        var upd = s
+        upd["i"] = s["i"] + 1
+        upd["next"] = now + s["interval"]
+        timed[pair[0]] = upd
+    }
+    // idle WebSockets get a ping
+    for pair in last_seen.items() {
+        if now - pair[1] >= limits["timeout_ms"] and pair[0] in sockets {
+            ws.send_ping(sockets[pair[0]], [])
+            last_seen[pair[0]] = now
+        }
+    }
+    return null
+}
+
+fn next_wait() {
+    var w = 200
+    let now = now_ms()
+    for pair in timed.items() {
+        let d = pair[1]["next"] - now
+        if d < w { w = d }
+    }
+    if w < 0 { w = 0 }
+    return w
+}
+
+fn publish(text) {
+    var subs = []
+    for pair in feeds.items() { subs = subs + [pair[1]] }
+    var dropped = sse.broadcast(subs, "msg", text, "")
+    var wsl = []
+    for pair in subscribed.items() {
+        if pair[0] in sockets { wsl = wsl + [sockets[pair[0]]] }
+    }
+    dropped = dropped + ws.broadcast(wsl, text)
+    return {"sse": len(subs), "ws": len(wsl), "dropped": dropped}
+}
+
+fn handle_request(ex) {
+    let req = ex["req"]
+    let p = req["path"]
+    if p == "/ws" {
+        let r = ws.accept(ex, opts)
+        if r["ok"] {
+            sockets[str(ex["conn"])] = r["ws"]
+            last_seen[str(ex["conn"])] = now_ms()
+        }
+    } else if p == "/events" {
+        start_events(ex)
+    } else if p == "/feed" {
+        if sse.start(ex) { feeds[str(ex["conn"])] = ex }
+    } else if p == "/publish" {
+        if req["method"] != "POST" {
+            http.reply(ex, http.text(405, "POST only\n"))
+        } else {
+            http.reply(ex, http.json_response(200, publish(req["body"])))
+        }
+    } else if p == "/stats" {
+        http.reply(ex, http.json_response(200, {"sse": len(feeds), "ws": len(subscribed), "sockets": len(sockets), "timed": len(timed), "connections": http.conn_count(srv)}))
+    } else if p == "/" {
+        http.reply(ex, http.html(200, PAGE))
+    } else if p == "/health" {
+        http.reply(ex, http.json_response(200, {"ok": true}))
+    } else {
+        http.reply(ex, http.text(404, "not found\n"))
+    }
+    return null
+}
+
+while not stop {
+    let ev = http.next_event(srv, next_wait())
+    let t = ev["type"]
+    if t == "request" {
+        try {
+            handle_request(ev)
+        } catch e {
+            http.reply(ev, http.text(400, "bad request\n"))
+        }
+    } else if t == "ws_data" {
+        drain_ws(ev["conn"])
+    } else if t == "closed" {
+        forget(ev["conn"])
+    }
+    run_timers()
+}
+// let queued Close frames out before the process ends
+var rounds = 0
+while rounds < 5 {
+    http.pump(srv, 40)
+    rounds = rounds + 1
+}

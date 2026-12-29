@@ -1,0 +1,190 @@
+// Direct YumiScript ports of the three PostgreSQL methods that tests/test_database.py and tests/test_decimal.py run only against a server (PostgresTests.test_pool_reconnects_and_reports_server_version,
+// PostgresStorage.test_numeric_sums_and_comparisons_run_in_the_database_exactly, PostgresStorage.test_a_value_beyond_the_column_precision_is_an_error_not_a_silent_change) with the NATIVE std.database
+// (its own PostgreSQL client) against a REAL throw-away server that THIS test starts (initdb + pg_ctl on loopback, as the OS user YUMI_PG_USER when the test runs as root), exactly like
+// test_database_dynamic.yus.  Every assertion of the Python methods is made here.  NOT MEASURED (a SKIP with the reason, never a pass): no server binaries (YUMI_PG_BINDIR or /usr/lib/postgresql/*/bin),
+// or running as root without that OS user, or no sqlite3 / compiler.
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.crypto as crypto
+import std.database as D
+import std.decimal as M
+import std.files as files
+import std.net as net
+import std.string as string
+import std.system as system
+
+fn openssl_program() { return "/usr/bin/openssl" }
+
+
+fn uid_is_root() {
+    if not pl.have_proc() { return false }
+    for l in string.split(files.read_text("/proc/self/status"), "\n") {
+        if string.starts_with(l, "Uid:") { return string.split(l, "\t")[1] == "0" }
+    }
+    return false
+}
+
+fn pg_bindir() {
+    let given = system.getenv("YUMI_PG_BINDIR")
+    if given != null and given != "" and files.exists(given + "/initdb") { return given }
+    var versions = []
+    try { versions = files.list_dir("/usr/lib/postgresql") } catch e { }
+    var best = null
+    for v in versions {
+        if files.exists("/usr/lib/postgresql/" + v + "/bin/initdb") { best = "/usr/lib/postgresql/" + v + "/bin" }
+    }
+    return best
+}
+
+fn pg_user() {
+    let u = system.getenv("YUMI_PG_USER")
+    if u != null and u != "" { return u }
+    return "postgres"
+}
+
+fn user_exists(name) {
+    try {
+        for l in string.split(files.read_text("/etc/passwd"), "\n") {
+            if string.starts_with(l, name + ":") { return true }
+        }
+    } catch e { }
+    return false
+}
+
+fn need_pg() {
+    if pg_bindir() == null { mt.skip("PostgreSQL server binaries (initdb, pg_ctl) are not installed: YUMI_PG_BINDIR or /usr/lib/postgresql/*/bin (NOT MEASURED)") }
+    if uid_is_root() and not user_exists(pg_user()) { mt.skip("running as root and no OS user " + pg_user() + " exists: PostgreSQL refuses root (NOT MEASURED)") }
+}
+
+fn pg_env() {
+    var env = {"PATH": pg_bindir() + ":/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C.UTF-8"}
+    let lib = system.getenv("LD_LIBRARY_PATH")
+    if lib != null and lib != "" { env["LD_LIBRARY_PATH"] = lib }
+    return env
+}
+
+// a command as the PostgreSQL OS user (when this test runs as root)
+fn pg_run(argv, ms) {
+    var full = argv
+    if uid_is_root() { full = ["runuser", "-u", pg_user(), "--"] + argv }
+    return procs.run(full, {"env": pg_env(), "merge": true, "timeout_ms": ms})
+}
+
+fn free_port() {
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    net.close(l)
+    return port
+}
+
+var SERVERS = []
+
+// a throw-away cluster; hba = the text of pg_hba.conf or null (trust); tls = {"cert", "key"} names of files to make in the cluster directory, or null
+fn pg_start(hba, tls) {
+    var base = pl.scratch_base()
+    if uid_is_root() { base = "/tmp" }
+    let d = base + "/yumi-pg-" + crypto.token_hex(5)
+    let made = pg_run(["mkdir", "-m", "700", d], 60000)
+    mt.assert_equal(made["code"], 0, made["out"])
+    let init = pg_run([pg_bindir() + "/initdb", "-D", d + "/data", "-A", "trust", "-U", "postgres", "--no-sync", "-E", "UTF8"], 300000)
+    mt.assert_equal(init["code"], 0, init["out"])
+    if hba != null {
+        // the file has to belong to the server's OS user: it is copied by that user from a world-readable file
+        let staged = base + "/yumiscript-hba-" + crypto.token_hex(5)
+        files.write_text(staged, hba)
+        files.chmod(staged, 420)
+        let copied = pg_run(["cp", staged, d + "/data/pg_hba.conf"], 60000)
+        mt.assert_equal(copied["code"], 0, copied["out"])
+        files.remove(staged)
+    }
+    let port = free_port()
+    var options = "-p " + str(port) + " -c listen_addresses=127.0.0.1 -c unix_socket_directories=" + d + " -c fsync=off -c max_connections=60"
+    if tls != null {
+        let made_cert = pg_run([openssl_program(), "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", d + "/server.key", "-out", d + "/server.crt", "-days", "2", "-subj", "/CN=127.0.0.1",
+                                "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost"], 120000)
+        mt.assert_equal(made_cert["code"], 0, made_cert["out"])
+        options = options + " -c ssl=on -c ssl_cert_file=" + d + "/server.crt -c ssl_key_file=" + d + "/server.key"
+    }
+    let started = pg_run([pg_bindir() + "/pg_ctl", "-D", d + "/data", "-o", options, "-w", "-l", d + "/log", "start"], 300000)
+    if started["code"] != 0 {
+        var log = ""
+        if files.exists(d + "/log") { log = files.read_text(d + "/log") }
+        mt.fail("pg_ctl start failed: " + started["out"] + "\n" + log)
+    }
+    let s = {"dir": d, "port": port, "url": "postgresql://postgres@127.0.0.1:" + str(port) + "/postgres"}
+    SERVERS = SERVERS + [s]
+    return s
+}
+
+fn pg_stop(s) {
+    pg_run([pg_bindir() + "/pg_ctl", "-D", s["dir"] + "/data", "-m", "immediate", "-w", "stop"], 120000)
+    procs.rmtree(s["dir"])
+}
+
+var COUNT = 0
+var SERVER = null
+
+fn server() {
+    need_pg()
+    if SERVER == null { SERVER = pg_start(null, null) }
+    return SERVER
+}
+
+// a database of its own on the server (FrameworkTests: TempPostgres.create_database)
+fn open_db() {
+    let s = server()
+    COUNT = COUNT + 1
+    let admin = D.open(s["url"], 2)
+    D.execute(admin, "CREATE DATABASE d" + str(COUNT))
+    D.close(admin)
+    return D.open("postgresql://postgres@127.0.0.1:" + str(s["port"]) + "/d" + str(COUNT), 4)
+}
+
+fn test_pool_reconnects_and_reports_server_version() {
+    let db = open_db()
+    let version = D.query(db, "SELECT version() AS v")[0]["v"]
+    mt.assert_true(string.starts_with(version, "PostgreSQL ") and len(version) > 12, "version: " + version)
+    mt.assert_true(version[11] >= "0" and version[11] <= "9", "a number follows PostgreSQL: " + version)
+    D.execute(db, "CREATE TABLE j (id SERIAL PRIMARY KEY, doc JSONB, at TIMESTAMPTZ DEFAULT now(), amount NUMERIC(10,2))")
+    D.execute(db, "INSERT INTO j (doc, amount) VALUES (?::jsonb, ?)", ["{\"a\": [1, 2]}", "12.50"])
+    let row = D.query(db, "SELECT doc, amount, at FROM j")[0]
+    mt.assert_equal(row["doc"], {"a": [1, 2]})
+    mt.assert_equal(row["amount"], "12.50")
+    mt.assert_true(len(str(row["at"])) > 10 and collections.contains(str(row["at"]), "-"), "timestamps come back as ISO text: " + str(row["at"]))
+    mt.assert_equal(D.query(db, "SELECT doc ->> 'a' AS x FROM j WHERE amount > ?", ["1"]), [{"x": "[1, 2]"}])
+    mt.assert_equal(D.query(db, "SELECT doc ?? 'a' AS has FROM j"), [{"has": true}])
+    D.close(db)
+}
+
+fn test_numeric_sums_and_comparisons_run_in_the_database_exactly() {
+    let db = open_db()
+    D.execute(db, "CREATE TABLE n (amount NUMERIC(20,4))")
+    for text in ["0.1000", "0.2000", "0.3000"] { D.execute(db, "INSERT INTO n VALUES (?)", [M.parse(text)]) }
+    let total = D.query(db, "SELECT SUM(amount) AS s FROM n")[0]["s"]
+    mt.assert_equal(M.parse(total), M.parse("0.6"))
+    mt.assert_equal(len(D.query(db, "SELECT 1 FROM n WHERE amount > ?", [M.parse("0.15")])), 2)
+    mt.assert_equal(M.parse(D.query(db, "SELECT amount * ? AS x FROM n WHERE amount = ?", [M.parse("3"), M.parse("0.3")])[0]["x"]), M.parse("0.9"))
+    D.close(db)
+}
+
+fn test_a_value_beyond_the_column_precision_is_an_error_not_a_silent_change() {
+    let db = open_db()
+    D.execute(db, "CREATE TABLE n (amount NUMERIC(6,2))")
+    mt.assert_raises(fn() => D.execute(db, "INSERT INTO n VALUES (?)", [M.parse("12345678.12")]))
+    D.execute(db, "INSERT INTO n VALUES (?)", [M.parse("12.346")])
+    mt.assert_equal(D.query(db, "SELECT amount FROM n")[0]["amount"], "12.35")
+    D.close(db)
+}
+
+fn stop_all() {
+    for s in SERVERS { pg_stop(s) }
+}
+
+mt.test("test_pool_reconnects_and_reports_server_version", test_pool_reconnects_and_reports_server_version)
+mt.test("test_numeric_sums_and_comparisons_run_in_the_database_exactly", test_numeric_sums_and_comparisons_run_in_the_database_exactly)
+mt.test("test_a_value_beyond_the_column_precision_is_an_error_not_a_silent_change", test_a_value_beyond_the_column_precision_is_an_error_not_a_silent_change)
+let code = mt.run()
+stop_all()
+system.exit(code)

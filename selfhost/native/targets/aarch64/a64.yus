@@ -1,0 +1,550 @@
+// PROTOTYPE (stage I, not a supported target): AArch64 machine-code encoder written in YumiScript.
+//
+// Status: encodings are checked against LLVM's assembler (tests/platform/test_aarch64.py, clang + ld.lld + llvm-objcopy).  This module is the
+// assembler of the AArch64 backend codegen_a64.yus (stage I, PARTIAL: see docs/PLATFORMS.md for what that backend does and does not do).
+//
+// Only 64-bit forms (sf = 1), little-endian, fixed 4-byte instructions.  The v3 subset has no bitwise operators, so every instruction
+// word is built with + and *: the fields never overlap, so `+` is the same as `|` (each field is range-checked before use).
+// Same shape as x86.yus: reset(), labels, link_labels(), link_data(...), then words are turned into bytes by to_bytes().
+import std.collections as collections
+
+// registers: x0..x30; 31 is SP or XZR depending on the instruction (stated per function)
+let SP = 31
+let XZR = 31
+let LR = 30
+let FP = 29
+
+// condition codes
+let CC_EQ = 0
+let CC_NE = 1
+let CC_HS = 2
+let CC_LO = 3
+let CC_MI = 4
+let CC_PL = 5
+let CC_VS = 6
+let CC_VC = 7
+let CC_HI = 8
+let CC_LS = 9
+let CC_GE = 10
+let CC_LT = 11
+let CC_GT = 12
+let CC_LE = 13
+
+// Linux aarch64 system call numbers used by the demos (asm-generic/unistd.h)
+let P14 = 16384
+let P19 = 524288
+let P22 = 4194304
+let P31 = 2147483648
+let TWO16 = 65536
+let NR_WRITE = 64
+let NR_EXIT = 93
+
+// powers of two used as field shifts (field * 2^n replaces field << n)
+let P5 = 32
+let P10 = 1024
+let P12 = 4096
+let P15 = 32768
+let P16 = 65536
+let P21 = 2097152
+let P29 = 536870912
+let TOP = 4294967296      // 2^32: every instruction word is below it
+
+var words = collections.list_builder()
+var label_words = collections.list_builder()    // label -> index of the word it is bound to (-1 while unbound)
+var label_fixups = collections.list_builder()   // [word index, kind, label]   kind: 0 B/BL (imm26), 1 B.cond/CBZ/CBNZ (imm19)
+var data_fixups = collections.list_builder()    // [word index of the ADRP, segment (0 read-only, 1 bss), offset]; the ADD is the next word
+var addr_fixups = collections.list_builder()    // [word index of the ADRP, label]: address of a code label (ADRP + ADD)
+// position rows of runtime errors (selfhost/native/ir3.yus "RUNTIME-ERROR POSITIONS", as selfhost/native/x86.yus): while `note` is a packed (module, line,
+// column) of a user instruction, every BL / BLR records [byte offset of the return address, note]
+var note = 0
+var calls = 0                                    // how many calls so far (check_places.yus)
+var rows = collections.list_builder()
+
+fn set_note(n) { note = n }
+
+fn position_rows() { return rows.to_list() }
+
+fn note_call() {
+    if note != 0 {
+        rows.push(words.len() * 4)
+        rows.push(note)
+    }
+}
+
+fn reset() {
+    note = 0
+    rows = collections.list_builder()
+    words = collections.list_builder()
+    label_words = collections.list_builder()
+    label_fixups = collections.list_builder()
+    data_fixups = collections.list_builder()
+    addr_fixups = collections.list_builder()
+}
+
+fn emit(w) {
+    if w < 0 or w >= TOP { throw "a64: instruction word out of range: " + str(w) }
+    words.push(w)
+}
+
+fn here() { return words.len() * 4 }
+
+// ---------------------------------------------------------------------------------------------- field helpers
+
+fn chk(v, lo, hi, what) {
+    if v < lo or v > hi { throw "a64: " + what + " out of range: " + str(v) }
+    return v
+}
+
+fn r(n) { return chk(n, 0, 31, "register") }
+
+// two's complement of v in `bits` bits (Python-style % gives a non-negative result)
+fn tc(v, bits) {
+    var m = 1
+    var i = 0
+    while i < bits {
+        m = m * 2
+        i = i + 1
+    }
+    let half = int(m / 2)
+    chk(v, 0 - half, half - 1, "signed immediate")
+    return v % m
+}
+
+// ---------------------------------------------------------------------------------------------- instructions (each emits one word)
+
+// MOVZ / MOVK / MOVN Xd, #imm16, LSL #(16 * hw)
+fn movz(rd, imm16, hw) { emit(0xD2800000 + chk(hw, 0, 3, "shift") * P21 + chk(imm16, 0, 65535, "imm16") * P5 + r(rd)) }
+fn movk(rd, imm16, hw) { emit(0xF2800000 + chk(hw, 0, 3, "shift") * P21 + chk(imm16, 0, 65535, "imm16") * P5 + r(rd)) }
+fn movn(rd, imm16, hw) { emit(0x92800000 + chk(hw, 0, 3, "shift") * P21 + chk(imm16, 0, 65535, "imm16") * P5 + r(rd)) }
+
+// Load a constant: 0 <= v < 2^62 with MOVZ + MOVK (only the non-zero 16-bit groups), -65536 <= v < 0 with one MOVN.
+// (A full 64-bit range needs exact division of big values; the prototype does not need it.)
+fn mov_imm(rd, v) {
+    if v < 0 {
+        movn(rd, chk(0 - v - 1, 0, 65535, "negative constant"), 0)
+        return 0
+    }
+    chk(v, 0, 4611686018427387903, "constant")
+    var u = v
+    var hw = 0
+    var first = true
+    while hw < 4 {
+        let part = u % 65536
+        u = int((u - part) / 65536)
+        if part != 0 {
+            if first { movz(rd, part, hw) } else { movk(rd, part, hw) }
+            first = false
+        }
+        hw = hw + 1
+    }
+    if first { movz(rd, 0, 0) }
+}
+
+// MOV Xd, Xm  (ORR Xd, XZR, Xm)
+fn mov(rd, rm) { emit(0xAA0003E0 + r(rm) * P16 + r(rd)) }
+// ADD / SUB Xd, Xn, #imm12 (31 means SP for rd and rn)
+fn add_imm(rd, rn, imm12) { emit(0x91000000 + chk(imm12, 0, 4095, "imm12") * P10 + r(rn) * P5 + r(rd)) }
+fn sub_imm(rd, rn, imm12) { emit(0xD1000000 + chk(imm12, 0, 4095, "imm12") * P10 + r(rn) * P5 + r(rd)) }
+// CMP Xn, #imm12  (SUBS XZR, Xn, #imm12)
+fn cmp_imm(rn, imm12) { emit(0xF100001F + chk(imm12, 0, 4095, "imm12") * P10 + r(rn) * P5) }
+// register forms (31 means XZR)
+fn add(rd, rn, rm) { emit(0x8B000000 + r(rm) * P16 + r(rn) * P5 + r(rd)) }
+fn sub(rd, rn, rm) { emit(0xCB000000 + r(rm) * P16 + r(rn) * P5 + r(rd)) }
+fn cmp(rn, rm) { emit(0xEB00001F + r(rm) * P16 + r(rn) * P5) }
+fn and_(rd, rn, rm) { emit(0x8A000000 + r(rm) * P16 + r(rn) * P5 + r(rd)) }
+fn orr(rd, rn, rm) { emit(0xAA000000 + r(rm) * P16 + r(rn) * P5 + r(rd)) }
+fn eor(rd, rn, rm) { emit(0xCA000000 + r(rm) * P16 + r(rn) * P5 + r(rd)) }
+fn mul(rd, rn, rm) { emit(0x9B007C00 + r(rm) * P16 + r(rn) * P5 + r(rd)) }
+fn udiv(rd, rn, rm) { emit(0x9AC00800 + r(rm) * P16 + r(rn) * P5 + r(rd)) }
+fn sdiv(rd, rn, rm) { emit(0x9AC00C00 + r(rm) * P16 + r(rn) * P5 + r(rd)) }
+fn lsl(rd, rn, rm) { emit(0x9AC02000 + r(rm) * P16 + r(rn) * P5 + r(rd)) }
+fn lsr(rd, rn, rm) { emit(0x9AC02400 + r(rm) * P16 + r(rn) * P5 + r(rd)) }
+fn asr(rd, rn, rm) { emit(0x9AC02800 + r(rm) * P16 + r(rn) * P5 + r(rd)) }
+// CSET Xd, cc  (CSINC Xd, XZR, XZR, !cc; the inverse of a condition flips its lowest bit)
+fn cset(rd, cc) {
+    chk(cc, 0, 13, "condition")
+    var inv = cc + 1
+    if cc % 2 == 1 { inv = cc - 1 }
+    emit(0x9A9F07E0 + inv * P12 + r(rd))
+}
+
+// loads and stores with an unsigned scaled offset (31 means SP for rn); ldr/str: multiples of 8 up to 32760
+fn ldr(rt, rn, off) { emit(0xF9400000 + scaled8(off) * P10 + r(rn) * P5 + r(rt)) }
+fn strx(rt, rn, off) { emit(0xF9000000 + scaled8(off) * P10 + r(rn) * P5 + r(rt)) }
+fn ldrb(rt, rn, off) { emit(0x39400000 + chk(off, 0, 4095, "offset") * P10 + r(rn) * P5 + r(rt)) }
+fn strb(rt, rn, off) { emit(0x39000000 + chk(off, 0, 4095, "offset") * P10 + r(rn) * P5 + r(rt)) }
+// STP Xt1, Xt2, [Xn, #off]!   (pre-index; the function prologue)   and   LDP Xt1, Xt2, [Xn], #off   (post-index; the epilogue)
+fn stp_pre(rt, rt2, rn, off) { emit(0xA9800000 + tc(scaled8_signed(off), 7) * P15 + r(rt2) * P10 + r(rn) * P5 + r(rt)) }
+fn ldp_post(rt, rt2, rn, off) { emit(0xA8C00000 + tc(scaled8_signed(off), 7) * P15 + r(rt2) * P10 + r(rn) * P5 + r(rt)) }
+
+fn scaled8(off) {
+    chk(off, 0, 32760, "offset")
+    if off % 8 != 0 { throw "a64: offset not a multiple of 8: " + str(off) }
+    return int(off / 8)
+}
+
+fn scaled8_signed(off) {
+    chk(off, -512, 504, "offset")
+    if off % 8 != 0 { throw "a64: offset not a multiple of 8: " + str(off) }
+    return int(off / 8)
+}
+
+fn ret() { emit(0xD65F03C0) }
+fn br(rn) { emit(0xD61F0000 + r(rn) * P5) }
+fn blr(rn) {
+    calls = calls + 1
+    emit(0xD63F0000 + r(rn) * P5)
+    note_call()
+}
+fn svc(imm16) {
+    calls = calls + 1
+    emit(0xD4000001 + chk(imm16, 0, 65535, "imm16") * P5)
+}
+fn nop() { emit(0xD503201F) }
+
+// ---------------------------------------------------------------------------------------------- labels and branches
+
+fn new_label() {
+    label_words.push(-1)
+    return label_words.len() - 1
+}
+
+fn bind(label) { label_words.set(label, words.len()) }
+
+fn b(label) {
+    label_fixups.push([words.len(), 0, label])
+    emit(0x14000000)
+}
+
+fn bl(label) {
+    calls = calls + 1
+    label_fixups.push([words.len(), 0, label])
+    emit(0x94000000)
+    note_call()
+}
+
+fn b_cond(cc, label) {
+    label_fixups.push([words.len(), 1, label])
+    emit(0x54000000 + chk(cc, 0, 13, "condition"))
+}
+
+fn cbz(rt, label) {
+    label_fixups.push([words.len(), 1, label])
+    emit(0xB4000000 + r(rt))
+}
+
+fn cbnz(rt, label) {
+    label_fixups.push([words.len(), 1, label])
+    emit(0xB5000000 + r(rt))
+}
+
+// Address of read-only (segment 0) or bss (segment 1) data: ADRP Xd, page ; ADD Xd, Xd, #lo12.  Two words, patched by link_data().
+fn lea_data(rd, segment, offset) {
+    data_fixups.push([words.len(), segment, offset])
+    emit(0x90000000 + r(rd))
+    emit(0x91000000 + r(rd) * P5 + r(rd))
+}
+
+// ---- a function that was compiled before (selfhost/native/store.yus): what it refers to, and how it is put in
+fn places_now() { return [words.len(), label_fixups.len(), data_fixups.len(), addr_fixups.len()] }
+
+// the references between two such places: [[word, kind, label] ... (kind 4: the address of a label, two words)], [[word, segment, offset] ...]
+fn references(from, to) {
+    let jumps = collections.list_builder()
+    for i in range(from[1], to[1]) { jumps.push(label_fixups.get(i)) }
+    for i in range(from[3], to[3]) { jumps.push([addr_fixups.get(i)[0], 4, addr_fixups.get(i)[1]]) }
+    let data = collections.list_builder()
+    for i in range(from[2], to[2]) { data.push(data_fixups.get(i)) }
+    return [jumps.to_list(), data.to_list()]
+}
+
+fn label_word(label) { return label_words.get(label) }
+
+fn word_at(i) { return words.get(i) }
+
+// a branch of the kinds 0, 1, 3 to a word that is `delta` words away
+fn branch_to(word, kind, delta) { return word + (if kind == 0 { tc(delta, 26) } else if kind == 3 { tc(delta, 14) * P5 } else { tc(delta, 19) * P5 }) }
+
+fn append(bytes) {
+    var i = 0
+    while i < len(bytes) {
+        words.push(bytes[i] + 256 * bytes[i + 1] + 65536 * bytes[i + 2] + 16777216 * bytes[i + 3])
+        i = i + 4
+    }
+}
+
+fn bind_at(label, at) { label_words.set(label, at) }
+
+fn refer_to_label(at, kind, label) { if kind == 4 { addr_fixups.push([at, label]) } else { label_fixups.push([at, kind, label]) } }
+
+fn refer_to_data(at, segment, offset) { data_fixups.push([at, segment, offset]) }
+
+fn add_to_word(at, more) { words.set(at, words.get(at) + more) }
+
+// patch every branch to a label; every label must be bound
+fn link_labels() {
+    for f in label_fixups.to_list() {
+        let at = f[0]
+        let target = label_words.get(f[2])
+        if target < 0 { throw "a64: unbound label " + str(f[2]) }
+        let delta = target - at          // in words
+        let old = words.get(at)
+        if f[1] == 0 {
+            words.set(at, old + tc(delta, 26))
+        } else if f[1] == 3 {
+            words.set(at, old + tc(delta, 14) * P5)      // TBZ / TBNZ: +-32 KiB
+        } else {
+            words.set(at, old + tc(delta, 19) * P5)      // B.cond / CBZ / CBNZ: +-1 MiB
+        }
+    }
+    label_fixups = collections.list_builder()
+}
+
+// patch the ADRP/ADD pairs once the segment addresses are known; ADRP works in 4 KiB pages whatever the kernel's page size is
+fn link_data(code_vaddr, ro_vaddr, bss_vaddr) {
+    for f in data_fixups.to_list() {
+        let at = f[0]
+        var base = ro_vaddr
+        if f[1] == 1 { base = bss_vaddr }
+        let target = base + f[2]
+        let pc = code_vaddr + at * 4
+        let pages = int(target / 4096) - int(pc / 4096)
+        let imm = tc(pages, 21)
+        let lo = imm % 4
+        let hi = int(imm / 4)
+        words.set(at, words.get(at) + lo * P29 + hi * P5)
+        words.set(at + 1, words.get(at + 1) + (target % 4096) * P10)
+    }
+    data_fixups = collections.list_builder()
+    for f in addr_fixups.to_list() {
+        let at = f[0]
+        let target = code_vaddr + label_words.get(f[1]) * 4
+        let pc = code_vaddr + at * 4
+        let imm = tc(int(target / 4096) - int(pc / 4096), 21)
+        words.set(at, words.get(at) + (imm % 4) * P29 + int(imm / 4) * P5)
+        words.set(at + 1, words.get(at + 1) + (target % 4096) * P10)
+    }
+    addr_fixups = collections.list_builder()
+}
+
+fn to_bytes() {
+    let out = collections.byte_buffer()
+    for w in words.to_list() { out.put_u32_le(w) }
+    return out.to_list()
+}
+
+// ================================================================================================ additions for the code generator (codegen_a64.yus)
+// Everything below is checked byte for byte against LLVM by tests/platform/test_aarch64.py (encodings_main.yus).
+
+// condition: the inverse flips the lowest bit
+fn invert_cc(cc) {
+    if cc % 2 == 1 { return cc - 1 }
+    return cc + 1
+}
+
+// 64-bit constant of any value: MOVZ-based (zero halfwords skipped) or MOVN-based (0xFFFF halfwords skipped), whichever is shorter
+fn mov_imm64(rd, v) {
+    var u = v % 18446744073709551616
+    var halves = []
+    var i = 0
+    while i < 4 {
+        let part = u % 65536
+        halves = halves + [part]
+        u = int((u - part) / 65536)
+        i = i + 1
+    }
+    var zeros = 0
+    var ones = 0
+    for h in halves {
+        if h == 0 { zeros = zeros + 1 }
+        if h == 65535 { ones = ones + 1 }
+    }
+    if ones > zeros {
+        var first = true
+        var hw = 0
+        while hw < 4 {
+            let h = halves[hw]
+            if h != 65535 {
+                if first { movn(rd, 65535 - h, hw) } else { movk(rd, h, hw) }
+                first = false
+            }
+            hw = hw + 1
+        }
+        if first { movn(rd, 0, 0) }
+        return null
+    }
+    var first = true
+    var hw = 0
+    while hw < 4 {
+        let h = halves[hw]
+        if h != 0 {
+            if first { movz(rd, h, hw) } else { movk(rd, h, hw) }
+            first = false
+        }
+        hw = hw + 1
+    }
+    if first { movz(rd, 0, 0) }
+}
+
+// arithmetic that sets the flags
+fn adds(rd, rn, rm) { emit(0xAB000000 + r(rm) * P16 + r(rn) * P5 + r(rd)) }
+fn subs(rd, rn, rm) { emit(0xEB000000 + r(rm) * P16 + r(rn) * P5 + r(rd)) }
+fn adds_imm(rd, rn, imm12) { emit(0xB1000000 + chk(imm12, 0, 4095, "imm12") * P10 + r(rn) * P5 + r(rd)) }
+fn subs_imm(rd, rn, imm12) { emit(0xF1000000 + chk(imm12, 0, 4095, "imm12") * P10 + r(rn) * P5 + r(rd)) }
+fn cmn_imm(rn, imm12) { emit(0xB100001F + chk(imm12, 0, 4095, "imm12") * P10 + r(rn) * P5) }
+// ADD / SUB Xd, Xn, #imm12, LSL #12
+fn add_imm_hi(rd, rn, imm12) { emit(0x91400000 + chk(imm12, 0, 4095, "imm12") * P10 + r(rn) * P5 + r(rd)) }
+fn sub_imm_hi(rd, rn, imm12) { emit(0xD1400000 + chk(imm12, 0, 4095, "imm12") * P10 + r(rn) * P5 + r(rd)) }
+// ADD / SUB Xd, Xn, Xm, UXTX  (extended register form: 31 means SP for rd and rn, XZR is not allowed for rm... rm 31 is XZR)
+fn add_ext(rd, rn, rm) { emit(0x8B206000 + r(rm) * P16 + r(rn) * P5 + r(rd)) }
+fn sub_ext(rd, rn, rm) { emit(0xCB206000 + r(rm) * P16 + r(rn) * P5 + r(rd)) }
+fn neg(rd, rm) { sub(rd, XZR, rm) }
+fn mvn(rd, rm) { emit(0xAA2003E0 + r(rm) * P16 + r(rd)) }
+// MADD / MSUB Xd, Xn, Xm, Xa   (Xd = Xa +- Xn * Xm)
+fn madd(rd, rn, rm, ra) { emit(0x9B000000 + r(rm) * P16 + r(ra) * P10 + r(rn) * P5 + r(rd)) }
+fn msub(rd, rn, rm, ra) { emit(0x9B008000 + r(rm) * P16 + r(ra) * P10 + r(rn) * P5 + r(rd)) }
+fn smulh(rd, rn, rm) { emit(0x9B407C00 + r(rm) * P16 + r(rn) * P5 + r(rd)) }
+fn umulh(rd, rn, rm) { emit(0x9BC07C00 + r(rm) * P16 + r(rn) * P5 + r(rd)) }
+fn csel(rd, rn, rm, cc) { emit(0x9A800000 + r(rm) * P16 + chk(cc, 0, 13, "condition") * P12 + r(rn) * P5 + r(rd)) }
+// shifts by a constant 1..63 (UBFM / SBFM aliases)
+fn lsl_imm(rd, rn, n) { emit(0xD3400000 + ((64 - chk(n, 1, 63, "shift")) % 64) * P16 + (63 - n) * P10 + r(rn) * P5 + r(rd)) }
+fn lsr_imm(rd, rn, n) { emit(0xD340FC00 + chk(n, 1, 63, "shift") * P16 + r(rn) * P5 + r(rd)) }
+fn ror32_imm(rd, rn, n) { emit(0x13800000 + r(rn) * P16 + chk(n, 1, 31, "shift") * 1024 + r(rn) * P5 + r(rd)) }
+fn asr_imm(rd, rn, n) { emit(0x9340FC00 + chk(n, 1, 63, "shift") * P16 + r(rn) * P5 + r(rd)) }
+
+// Logical immediates: a 64-bit pattern that is ONE run of ones on the circle (rotated runs included).  Returns [immr, imms] or null.
+// The pattern is taken apart in 16-bit groups: exact division by a power of two is only exact for multiples, so no big shifts are needed.
+fn logical_fields(v) {
+    var u = v % 18446744073709551616
+    var bits = []
+    var i = 0
+    while i < 4 {
+        var part = u % 65536
+        u = int((u - part) / 65536)
+        var k = 0
+        while k < 16 {
+            bits = bits + [part % 2]
+            part = int(part / 2)
+            k = k + 1
+        }
+        i = i + 1
+    }
+    var count = 0
+    var starts = 0
+    var start = 0
+    i = 0
+    while i < 64 {
+        if bits[i] == 1 {
+            count = count + 1
+            if bits[(i + 63) % 64] == 0 {
+                starts = starts + 1
+                start = i
+            }
+        }
+        i = i + 1
+    }
+    if count == 0 or count == 64 or starts != 1 { return null }
+    return [(64 - start) % 64, count - 1]
+}
+
+fn logical_imm(base, rd, rn, v) {
+    let f = logical_fields(v)
+    if f == null { throw "a64: constant is not a logical immediate: " + str(v) }
+    emit(base + P22 + f[0] * P16 + f[1] * P10 + r(rn) * P5 + r(rd))
+}
+fn is_logical_imm(v) { return logical_fields(v) != null }
+fn and_imm(rd, rn, v) { logical_imm(0x92000000, rd, rn, v) }
+fn orr_imm(rd, rn, v) { logical_imm(0xB2000000, rd, rn, v) }
+fn eor_imm(rd, rn, v) { logical_imm(0xD2000000, rd, rn, v) }
+
+// 32-bit loads / stores (unsigned scaled offset, multiples of 4 up to 16380) and the unscaled forms (-256..255) of the 64-bit and byte accesses
+fn ldr_w(rt, rn, off) { emit(0xB9400000 + scaled4(off) * P10 + r(rn) * P5 + r(rt)) }
+fn str_w(rt, rn, off) { emit(0xB9000000 + scaled4(off) * P10 + r(rn) * P5 + r(rt)) }
+fn scaled4(off) {
+    chk(off, 0, 16380, "offset")
+    if off % 4 != 0 { throw "a64: offset not a multiple of 4: " + str(off) }
+    return int(off / 4)
+}
+fn ldur(rt, rn, off) { emit(0xF8400000 + tc(off, 9) * P12 + r(rn) * P5 + r(rt)) }
+fn stur(rt, rn, off) { emit(0xF8000000 + tc(off, 9) * P12 + r(rn) * P5 + r(rt)) }
+fn ldurb(rt, rn, off) { emit(0x38400000 + tc(off, 9) * P12 + r(rn) * P5 + r(rt)) }
+fn sturb(rt, rn, off) { emit(0x38000000 + tc(off, 9) * P12 + r(rn) * P5 + r(rt)) }
+// post-index: LDR / STR Xt, [Xn], #imm  and the byte forms
+fn ldr_post(rt, rn, imm) { emit(0xF8400400 + tc(imm, 9) * P12 + r(rn) * P5 + r(rt)) }
+fn str_post(rt, rn, imm) { emit(0xF8000400 + tc(imm, 9) * P12 + r(rn) * P5 + r(rt)) }
+fn ldrb_post(rt, rn, imm) { emit(0x38400400 + tc(imm, 9) * P12 + r(rn) * P5 + r(rt)) }
+fn strb_post(rt, rn, imm) { emit(0x38000400 + tc(imm, 9) * P12 + r(rn) * P5 + r(rt)) }
+// STP / LDP Xt1, Xt2, [Xn, #off]  (signed offset, multiples of 8 from -512 to 504; no write-back)
+fn stp(rt, rt2, rn, off) { emit(0xA9000000 + tc(scaled8_signed(off), 7) * P15 + r(rt2) * P10 + r(rn) * P5 + r(rt)) }
+fn ldp(rt, rt2, rn, off) { emit(0xA9400000 + tc(scaled8_signed(off), 7) * P15 + r(rt2) * P10 + r(rn) * P5 + r(rt)) }
+
+// double precision floating point on d0..d31 (a register number selects dN)
+fn fmov_dx(dd, xn) { emit(0x9E670000 + r(xn) * P5 + r(dd)) }
+fn fmov_xd(xd, dn) { emit(0x9E660000 + r(dn) * P5 + r(xd)) }
+fn fadd(dd, dn, dm) { emit(0x1E602800 + r(dm) * P16 + r(dn) * P5 + r(dd)) }
+fn fsub(dd, dn, dm) { emit(0x1E603800 + r(dm) * P16 + r(dn) * P5 + r(dd)) }
+fn fmul(dd, dn, dm) { emit(0x1E600800 + r(dm) * P16 + r(dn) * P5 + r(dd)) }
+fn fdiv(dd, dn, dm) { emit(0x1E601800 + r(dm) * P16 + r(dn) * P5 + r(dd)) }
+fn fsqrt(dd, dn) { emit(0x1E61C000 + r(dn) * P5 + r(dd)) }
+fn fcmp(dn, dm) { emit(0x1E602000 + r(dm) * P16 + r(dn) * P5) }
+fn scvtf(dd, xn) { emit(0x9E620000 + r(xn) * P5 + r(dd)) }
+fn fcvtzs(xd, dn) { emit(0x9E780000 + r(dn) * P5 + r(xd)) }
+
+// TBZ / TBNZ Xt, #bit, label  (bit 0..63; +-32 KiB)
+fn tbz(rt, bit, label) {
+    label_fixups.push([words.len(), 3, label])
+    chk(bit, 0, 63, "bit")
+    emit(0x36000000 + int(bit / 32) * P31 + (bit % 32) * P19 + r(rt))
+}
+
+fn tbnz(rt, bit, label) {
+    label_fixups.push([words.len(), 3, label])
+    chk(bit, 0, 63, "bit")
+    emit(0x37000000 + int(bit / 32) * P31 + (bit % 32) * P19 + r(rt))
+}
+
+// Address of a code label: ADRP Xd, page ; ADD Xd, Xd, #lo12 (two words, patched by link_data())
+fn lea_label(rd, label) {
+    addr_fixups.push([words.len(), label])
+    emit(0x90000000 + r(rd))
+    emit(0x91000000 + r(rd) * P5 + r(rd))
+}
+
+fn size_words() { return words.len() }
+
+// byte offset of a bound label from the start of the code
+fn label_offset(label) { return label_words.get(label) * 4 }
+
+// sign extension of a 32-bit result (macOS target: C functions that return int)
+fn sxtw(rd, rn) { emit(0x93407C00 + r(rn) * P5 + r(rd)) }
+
+// ---- for the code generator's expanded calls: doubles in memory, scaled indexes, shifted operands
+fn fcvt_sd(sd, dn) { emit(0x1E624000 + r(dn) * P5 + r(sd)) }          // a double to a float of 32 bits, and back
+fn fcvt_ds(dd, sn) { emit(0x1E22C000 + r(sn) * P5 + r(dd)) }
+fn fmov_dd(dd, dn) { emit(0x1E604000 + r(dn) * P5 + r(dd)) }
+fn fcmp_zero(dn) { emit(0x1E602008 + r(dn) * P5) }
+fn ldr_d(dt, rn, off) { emit(0xFD400000 + scaled8(off) * P10 + r(rn) * P5 + r(dt)) }
+fn str_d(dt, rn, off) { emit(0xFD000000 + scaled8(off) * P10 + r(rn) * P5 + r(dt)) }
+fn ldr_index(rt, rn, rm) { emit(0xF8607800 + r(rm) * P16 + r(rn) * P5 + r(rt)) }             // [rn, rm, lsl #3]
+fn str_index(rt, rn, rm) { emit(0xF8207800 + r(rm) * P16 + r(rn) * P5 + r(rt)) }
+fn ldr_d_index(dt, rn, rm) { emit(0xFC607800 + r(rm) * P16 + r(rn) * P5 + r(dt)) }
+fn str_d_index(dt, rn, rm) { emit(0xFC207800 + r(rm) * P16 + r(rn) * P5 + r(dt)) }
+fn ldr_sum(rt, rn, rm) { emit(0xF8606800 + r(rm) * P16 + r(rn) * P5 + r(rt)) }               // [rn, rm]
+fn str_sum(rt, rn, rm) { emit(0xF8206800 + r(rm) * P16 + r(rn) * P5 + r(rt)) }
+fn add_shifted(rd, rn, rm, n) { emit(0x8B000000 + r(rm) * P16 + chk(n, 0, 63, "shift") * P10 + r(rn) * P5 + r(rd)) }
+fn cmp_asr63(rn, rm) { emit(0xEB80FC1F + r(rm) * P16 + r(rn) * P5) }                          // rn compared with the sign of rm, repeated
+fn cmp_sp(rm) { emit(0xEB2063FF + r(rm) * P16) }                                             // sp compared with rm
+fn tst_imm(rn, v) { logical_imm(0xF2000000, XZR, rn, v) }
+
+// ---- 128-bit registers, for SHA-256
+fn ldr_q(qt, rn, off) { emit(0x3DC00000 + chk(int(off / 16), 0, 4095, "offset") * P10 + r(rn) * P5 + r(qt)) }
+fn str_q(qt, rn, off) { emit(0x3D800000 + chk(int(off / 16), 0, 4095, "offset") * P10 + r(rn) * P5 + r(qt)) }
+fn mov_q(vd, vn) { emit(0x4EA01C00 + r(vn) * P16 + r(vn) * P5 + r(vd)) }
+fn uzp1_4s(vd, vn, vm) { emit(0x4E801800 + r(vm) * P16 + r(vn) * P5 + r(vd)) }
+fn add_4s(vd, vn, vm) { emit(0x4EA08400 + r(vm) * P16 + r(vn) * P5 + r(vd)) }
+fn widen_low(vd, vn) { emit(0x2F20A400 + r(vn) * P5 + r(vd)) }                                // ushll vd.2d, vn.2s, #0
+fn widen_high(vd, vn) { emit(0x6F20A400 + r(vn) * P5 + r(vd)) }
+fn sha256h(qd, qn, vm) { emit(0x5E004000 + r(vm) * P16 + r(qn) * P5 + r(qd)) }
+fn sha256h2(qd, qn, vm) { emit(0x5E005000 + r(vm) * P16 + r(qn) * P5 + r(qd)) }
+fn sha256su0(vd, vn) { emit(0x5E282800 + r(vn) * P5 + r(vd)) }
+fn sha256su1(vd, vn, vm) { emit(0x5E006000 + r(vm) * P16 + r(vn) * P5 + r(vd)) }

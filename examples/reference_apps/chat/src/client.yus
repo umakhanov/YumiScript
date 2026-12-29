@@ -1,0 +1,257 @@
+// client: what the visitor sees and does.  It runs in the browser: main.yus serves it with web.program.  The room comes from the address (/r/ROOM), the nickname is remembered.
+// A message is shown at once (pale) and waits in the queue of the connection until the server has sent it back with its id: a lost connection loses nothing and doubles nothing,
+// because the server knows the id that the program gave to the message (store.yus).
+import std.ui as ui
+import std.json as json
+import std.crypto as crypto
+import std.encoding as encoding
+import std.http as http
+import "rules.yus" as rules
+
+let PROBLEMS = {"rate": "You are sending too fast.", "too_big": "That message is too long.", "empty": "Nothing to send.", "bad_json": "The server could not read that.", "bad_message": "The server could not read that."}
+let LABELS = {"connecting": "Connecting", "open": "Online", "reconnecting": "Reconnecting"}
+
+var nick = ui.kept("nick", "")
+var room = "lobby"
+var refused = ""              // why the visitor is not in the room
+var inside = false
+var line = null               // the live connection
+var state = "connecting"
+var welcomed = false          // the server let us in at least once
+var people = 0
+var most = 2000               // longest message, bytes
+var banner = ""
+var draft = ""
+var entries = []              // {"kind": "msg" | "sys", "key", "id", "nick", "text", "ts", "cid", "pending"}
+var seen = {}                 // ids of the messages in `entries`
+var newest = 0
+var oldest = 0
+var older = false             // the server has more than is shown
+var turn = 0                  // another number: the log goes to its end
+var said = 0
+
+let at = ui.page_address().split("/")
+if len(at) == 3 and at[1] == "r" and rules.room_ok(at[2]) { room = at[2] }
+
+fn flash(text) {
+    banner = text
+    ui.after(4, fn() { if banner == text { banner = "" } })
+}
+
+// ---------------------------------------------------------------- the log
+fn note(text) {
+    said = said + 1
+    entries = entries + [{"kind": "sys", "key": "s" + str(said), "text": text, "id": 0, "cid": "", "pending": false}]
+}
+fn known(m) {
+    seen[str(m["id"])] = true
+    if m["id"] > newest { newest = m["id"] }
+    if oldest == 0 or m["id"] < oldest { oldest = m["id"] }
+}
+fn entry(m) { return {"kind": "msg", "key": "m" + str(m["id"]), "id": m["id"], "nick": m["nick"], "text": m["text"], "ts": m["ts"], "cid": m["cid"], "pending": false} }
+fn receive(m) {
+    if m["cid"] != "" and m["cid"] in line.waiting() {
+        // one of ours has arrived
+        line.done(m["cid"])
+        var all = []
+        for e in entries {
+            var kept = e
+            if e["cid"] == m["cid"] {
+                kept["pending"] = false
+                kept["id"] = m["id"]
+                kept["ts"] = m["ts"]
+            }
+            all = all + [kept]
+        }
+        entries = all
+        known(m)
+        return null
+    }
+    if str(m["id"]) in seen { return null }
+    known(m)
+    entries = entries + [entry(m)]
+}
+
+fn history(before, then) {
+    var address = "/api/history/" + room + "?limit=50"
+    if before > 0 { address = address + "&before=" + str(before) }
+    ui.request("GET", address, fn(answer) {
+        if answer["status"] == 200 {
+            let page = json.parse(answer["body"])
+            var first = []
+            for m in page["messages"] {
+                if str(m["id"]) not in seen { first = first + [entry(m)] }
+                known(m)
+            }
+            entries = first + entries
+            older = page["more"]
+            if before == 0 { turn = turn + 1 }
+        } else { flash("Could not load the history.") }
+        if then != null { then() }
+    })
+}
+// more was missed than the server sends again: begin with the newest page, our waiting messages stay
+fn begin_again() {
+    var mine = []
+    for e in entries { if e["pending"] { mine = mine + [e] } }
+    entries = mine
+    seen = {}
+    newest = 0
+    oldest = 0
+    history(0, null)
+}
+
+// ---------------------------------------------------------------- the connection
+fn got(text) {
+    let m = json.parse(text)
+    let what = m["t"]
+    if what == "msg" { receive(m) } else if what == "hello" {
+        most = m["max_text"]
+        people = m["online"]
+        welcomed = true
+        state = "open"
+        banner = ""
+    } else if what == "replay" {
+        for one in m["messages"] { receive(one) }
+        if m["more"] { begin_again() }
+    } else if what == "join" or what == "leave" {
+        var did = " joined"
+        if what == "leave" { did = " left" }
+        note(m["nick"] + did)
+        people = m["online"]
+    } else if what == "error" {
+        var text = "Something went wrong."
+        if m["code"] in PROBLEMS { text = PROBLEMS[m["code"]] }
+        flash(text)
+    }
+}
+fn changed(now, code) {
+    if now != "waiting" { return null }
+    state = "connecting"
+    if welcomed { state = "reconnecting" }
+    if code == 4001 and not welcomed { leave("That nickname is already taken in this room.") }
+    if code == 4002 { leave("Bad nickname or room name.") }
+    if code == 4003 { leave("The server has too many rooms or this room is full.") }
+    if code == 4009 { flash("That message was too big for the server.") }
+    if code == 1008 { flash("You were sending too fast; reconnecting.") }
+}
+fn address() { return "/ws/" + room + "?nick=" + http.quote(nick) + "&after=" + str(newest) }
+
+fn enter(values) {
+    let name = rules.nick_clean(values["nick"])
+    let place = values["room"].trim().lower()
+    if name == null {
+        refused = "Nickname: 1 to 24 characters."
+        return null
+    }
+    if not rules.room_ok(place) {
+        refused = "Room: 1 to 32 of a-z, 0-9, _ and -."
+        return null
+    }
+    nick = name
+    room = place
+    refused = ""
+    inside = true
+    welcomed = false
+    state = "connecting"
+    entries = []
+    seen = {}
+    newest = 0
+    oldest = 0
+    older = false
+    people = 0
+    banner = ""
+    ui.keep("nick", nick)
+    ui.show_address("/r/" + room)
+    ui.window_title(room + " - YumiScript chat")
+    ui.focus("text")
+    history(0, fn() { if inside { line = ui.connect(address, got, changed, alive = json.encode({"t": "ping"})) } })
+}
+fn leave(reason) {
+    inside = false
+    refused = reason
+    if line != null { line.close() }
+    line = null
+}
+
+fn send(values) {
+    let text = values["text"].trim()
+    if text == "" or line == null { return null }
+    if len(encoding.utf8(text)) > most {
+        flash("That message is too long (limit " + str(most) + " bytes).")
+        return null
+    }
+    draft = ""
+    let id = crypto.token_hex(12)
+    entries = entries + [{"kind": "msg", "key": "p" + id, "id": 0, "nick": nick, "text": text, "ts": 0, "cid": id, "pending": true}]
+    turn = turn + 1
+    line.send(json.encode({"t": "msg", "text": text, "cid": id}), id)
+}
+
+// ---------------------------------------------------------------- what is on the screen
+let SOFT = {"color": "var(--muted)", "size": 13}
+let PLAIN = {"background": "transparent", "color": "var(--accent)", "padding": "0 10px"}
+let BUBBLE = {"padding": "6px 12px", "radius": 14, "border": "1px solid var(--line)", "background": "var(--surface)", "margin": "0 auto 8px 0", "max_width": "88%", "width": "fit-content"}
+let MINE = {"padding": "6px 12px", "radius": 14, "border": "1px solid var(--line)", "background": "color-mix(in srgb, var(--accent) 22%, var(--surface))", "margin": "0 0 8px auto", "max_width": "88%", "width": "fit-content"}
+let WAITING = {"padding": "6px 12px", "radius": 14, "border": "1px solid var(--line)", "background": "color-mix(in srgb, var(--accent) 22%, var(--surface))", "margin": "0 0 8px auto", "max_width": "88%", "width": "fit-content", "opacity": 0.55}
+
+fn shown(e) {
+    if e["kind"] == "sys" { return ui.keyed(e["key"], ui.mark(ui.item([e["text"]], {"color": "var(--muted)", "size": 13, "text_align": "center", "border": "0", "padding": "0 0 8px"}), "", "sys")) }
+    var look = BUBBLE
+    var names = "msg"
+    if e["nick"] == nick {
+        look = MINE
+        names = "msg me"
+    }
+    if e["pending"] {
+        look = WAITING
+        names = "msg me pending"
+    }
+    var when = ""
+    if e["ts"] > 0 { when = ui.clock(e["ts"] / 1000) }
+    return ui.keyed(e["key"], ui.mark(ui.item([
+        ui.row([ui.mark(ui.span(e["nick"], {"weight": 600, "min_width": 0}), "", "nick"), ui.span(when)], {"size": 12, "color": "var(--muted)", "justify": "space-between", "gap": 10}),
+        ui.text(e["text"], {"white_space": "pre-wrap"})
+    ], look), "", names))
+}
+
+fn door() {
+    var parts = [
+        ui.title("YumiScript chat", {"size": 24}),
+        ui.field("Nickname", nick, fn(text) { nick = text }, name = "nick", rules = {"max": 24, "complete": "nickname"}),
+        ui.field("Room", room, fn(text) { room = text }, name = "room", rules = {"max": 32}),
+        ui.submit("Join")
+    ]
+    if refused != "" { parts = parts + [ui.mark(ui.alert([refused], {"color": "#d14343", "size": 14}), "joinerr")] }
+    return ui.region("main", [ui.mark(ui.form("/", [ui.card(parts)], {"width": "100%", "max_width": 420, "margin": "auto", "padding": 16}, send = enter), "join")], {"min_height": "100dvh", "justify": "center"})
+}
+
+fn talk() {
+    var log = []
+    if older { log = [ui.keyed("older", ui.item([ui.mark(ui.button("Load older messages", fn() => history(oldest, null), PLAIN), "older")], {"text_align": "center", "border": "0"}))] } else { log = [ui.keyed("older", ui.item([], {"padding": 0, "border": "0"}))] }
+    for e in entries { log = log + [shown(e)] }
+    var here = str(people) + " people here"
+    if people == 1 { here = "1 person here" }
+    if people == 0 { here = "" }
+    var bar = [ui.row([
+        ui.mark(ui.button("‹ Leave", fn() => leave(""), PLAIN, spoken = "Leave the room"), "back"),
+        ui.column([ui.mark(ui.span("#" + room, {"weight": 600}), "title"), ui.mark(ui.span(here, SOFT), "online")], {"flex": "1", "min_width": 0, "gap": 0}),
+        ui.mark(ui.span(LABELS[state], {"size": 13, "padding": "2px 10px", "radius": 99, "border": "1px solid var(--line)", "color": {"open": "#1f9d57", "connecting": "#c47a12", "reconnecting": "#c47a12"}[state]}), "status", "", {"state": state})
+    ], {"wrap": "nowrap", "gap": 8, "padding": "8px 12px", "background": "var(--surface)"})]
+    if banner != "" { bar = bar + [ui.mark(ui.alert([banner], {"padding": "6px 12px", "size": 14, "background": "var(--line)"}, calm = true), "banner")] }
+    return ui.region("main", [ui.column(bar + [
+        ui.follow(ui.mark(ui.list(log, {"flex": "1", "min_height": 0, "overflow": "hidden auto", "padding": "10px 12px"}, lines = false), "log"), turn),
+        ui.mark(ui.form("/", [ui.row([
+            ui.field("Message", draft, fn(text) { draft = text }, name = "text", rules = {"quiet": true, "hint": "Message"}, style = {"flex": "1", "min_width": 0}),
+            ui.mark(ui.submit("Send"), "go")
+        ], {"wrap": "nowrap", "gap": 8})], {"padding": "8px 12px", "background": "var(--surface)"}, send = send), "send")
+    ], {"height": "100dvh", "max_width": 760, "margin": "0 auto", "gap": 0})])
+}
+
+fn view() {
+    if inside { return talk() }
+    return door()
+}
+
+ui.run("YumiScript chat", view, {"background": "#f4f5f8", "surface": "#ffffff", "text": "#14161c", "muted": "#6b7280", "accent": "#2563eb", "line": "#e3e5ea"}, language = "en",
+    dark = {"background": "#0f1115", "surface": "#181b22", "text": "#eceef3", "muted": "#9aa1ad", "accent": "#6ea2ff", "on_accent": "#0e1020", "line": "#2a2f3a"})

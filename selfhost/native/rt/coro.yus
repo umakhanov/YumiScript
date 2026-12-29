@@ -1,0 +1,806 @@
+// Profile v3 runtime, part 26: GREEN THREADS (coroutines with their own stacks), for std.async.gather, std.threading.map, std.time.sleep and, next, the
+// blocking calls of std.net (round 10).
+//
+//  * One OS thread.  Every coroutine owns a stack of CO_STACK bytes (2 MiB, mmap, MAP_NORESERVE, a PROT_NONE guard page below it); a switch is the code generator's
+//    pseudo system call sys(-5, save_at, new_sp, arg): push the resume address and rbp rbx r12..r15, store rsp, load the other rsp, pop, ret.  Nothing runs in
+//    parallel, so the allocator, the collector, the reference counts of nothing and every runtime global stay single-threaded; a switch happens only inside the
+//    functions below (yield, sleep, wait for a coroutine, wait for a descriptor, finish), never at an arbitrary instruction.
+//  * The collector (rt/mem.yus) scans the stack it runs on from rsp to mem_cur_top, and, through co_scan_others(), every other live coroutine from its saved rsp
+//    (the callee-saved registers were pushed by the switch) to its stack top.  The record table is a WORDS block held by a global, so results and everything
+//    reachable from them stay alive.
+//  * The handler chain (`try`) is the first global (handler_top): it is saved in the record and restored by the switcher, so a `try` that is open in one
+//    coroutine is never the target of a throw in another.
+//  * Record (CO_R words): 0 state (0 free, 1 ready, 2 running, 3 blocked, 4 finished, 5 finished by an exception), 1 saved rsp, 2 stack low address, 3 stack top,
+//    4 wake time (monotonic ns, 0 = none), 5 descriptor waited for (-1 = none), 6 poll events, 7 coroutine waited for (-1 = none), 8 result (a value),
+//    9 saved handler_top, 10 entry closure (rdi of the first switch), 11 recursion limit address of that stack, 12 finish sequence number (1, 2, ...: who finished first),
+//    13 poll set address, 14 poll set length, 15 park woken flag, 16 CANCEL flag (std.tasks), 17 DEADLINE (monotonic ns, 0 = none), 18 main program is in a sleep (shutdown ends it),
+//    19 ABSORB tag (handler_top + 1 of the try that absorbs cancel / deadline), 20 KIND of the pending cancel / deadline unwinding (0 none, 1 cancelled, 2 deadline), 21 bytes allocated since the heap pressure began (SEC-02: rt_mem_poll), 22 CPU budget in ns (0 = none, 0.6.2), 23 CPU time used under that budget (ns), 24 the deadline (word 17) interrupts computing code too (0.6.2).  Index 0 is the main program (its stack is the process stack, never freed).
+//  * CANCEL and DEADLINE (std.tasks, G.4): checked at every switch point (co_block, on entry and after the wait), like the reference's `waiting()`.  They unwind with an exception that
+//    `catch` clauses do NOT take (rt_catch_guard, called first in every catch block, rethrows it) while `finally` blocks run; only the try that called coro.absorb() takes it
+//    (coro.kind() then says which one it was).
+//  * A blocked coroutine is runnable again when the coroutine it waits for finished, or its descriptor is ready (any revents), or its wake time has come.  When
+//    nothing is runnable the scheduler sleeps in poll(2) until the nearest wake time (or a descriptor); when there is nothing to wait for it is a deadlock and
+//    the program stops with an error instead of hanging.
+//  * A stack is CO_STACK bytes (2 MiB): the recursion check of every function (rsp below the limit that sys(-6) sets at each switch: stack low + guard + CO_HEADROOM) ends a deeper
+//    recursion in a coroutine with the usual "maximum nesting or recursion depth exceeded" error; the process stack of the main program keeps its own (rlimit-based) limit.
+//  * The pseudo system call exists in the x86-64 code generator only; the AArch64 code generator reports it as unsupported (std.async / threading keep their one-after-another
+//    schedule there; see docs/PLATFORMS.md).
+
+let CO_R = 26
+let CO_STACK = 2097152
+let CO_HEADROOM = 131072
+let CO_GUARD = 4096
+let CO_FREE = 0
+let CO_READY = 1
+let CO_RUNNING = 2
+let CO_BLOCKED = 3
+let CO_DONE = 4
+let CO_FAILED = 5
+
+var co_tab = 0
+var co_cap = 0
+var co_n = 0                          // set to 1 (the main program) by co_init: a runtime global must start as 0
+var co_cur = 0
+var co_zombie = 0                     // the index of a finished coroutine whose stack is still to be freed (0 = none: the main program never finishes)
+var co_active = 0
+var co_seq = 0
+var co_scratch = 0
+// 0.6.2, CPU budgets and interrupting deadlines: while at least one live green thread has one (co_watch > 0) the CPU-time interval timer
+// (ITIMER_PROF, every TICK_US microseconds of process CPU time) sends SIGPROF; its handler (emitted by codegen) only sets rt_attn, which every loop round of the
+// program reads; rt_attn_poll (rt/mem.yus) then calls co_watch_check.  Only CPU time ticks, so a thread blocked in the kernel gets no signal
+// (blocking waits are covered by co_block's own deadline), and SA_RESTART restarts an interrupted read or write.
+let TICK_US = 10000
+var co_watch = 0
+var co_cpu_mark = 0
+var co_sig_ready = 0
+var co_alloc_mark = 0                // st_alloc when the running coroutine's allocation counter (record word 21) was last brought up to date
+var co_shutdown = 0                   // std.tasks.shutdown was called: a sleep of the main program ends at once (the reference's SHUTDOWN event)
+
+// The address of record i is good only until the next switch: rt_coro_start moves the table when it grows, so a function that waits
+// (co_block, co_schedule) must ask for its record again afterwards.  A write through an address taken before the wait goes to the old
+// table, which the collector has freed, and leaves the real record with the old wait in it (0.7.0, SEC-21).
+fn co_rec(i) { return co_tab + i * CO_R * 8 }
+
+fn co_init() {
+    if co_tab != 0 { return 0 }
+    co_cap = 8
+    co_tab = rt_alloc_words(co_cap * CO_R * 8)
+    co_scratch = rt_alloc_words(256)     // bytes: 0..15 the monotonic clock, 128 sigaction, 160 itimerval, 192 the CPU clock (0.6.2)
+    let m = co_rec(0)
+    st(m, 0, CO_RUNNING)
+    st(m, 24, mem_top)
+    st(m, 88, sys(-7))
+    st(m, 40, 0 - 1)
+    st(m, 56, 0 - 1)
+    co_n = 1
+    co_cur = 0
+    co_alloc_mark = st_alloc
+    return 0
+}
+
+fn co_now() {
+    sys(228, 1, co_scratch)
+    return ld(co_scratch, 0) * 1000000000 + ld(co_scratch, 8)
+}
+
+// free the stack of a coroutine that finished, once we are running on another stack
+fn co_reap() {
+    if co_zombie != 0 and co_zombie != co_cur {
+        let z = co_rec(co_zombie)
+        let lo = ld(z, 16)
+        if lo != 0 {
+            sys(11, lo, CO_STACK + CO_GUARD)
+            // No address of the freed stack stays in the record (word 1 the stack pointer, 2 and 3 the ends, 9 the handler, 11 the limit): the collector reads the table for addresses,
+            // and the kernel may give the same place to the heap.  One stale word then kept a list of 60 MB alive for ever (SEC-27).
+            st(z, 8, 0)
+            st(z, 16, 0)
+            st(z, 24, 0)
+            st(z, 72, 0)
+            st(z, 88, 0)
+        }
+        co_zombie = 0
+    }
+    return 0
+}
+
+// called by the collector: scan the stacks of every coroutine except the one the collector runs on
+fn co_scan_others() {
+    if co_tab == 0 { return 0 }
+    var i = 0
+    while i < co_n {
+        if i != co_cur {
+            let r = co_rec(i)
+            let s = ld(r, 0)
+            if s == CO_READY or s == CO_BLOCKED or s == CO_RUNNING {
+                mem_scan_roots(ld(r, 8), ld(r, 24))
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// the coroutine `i` can continue: it is ready, or what it waits for happened
+fn co_can_run(i, now) {
+    let r = co_rec(i)
+    let s = ld(r, 0)
+    if s == CO_READY { return 1 }
+    if s != CO_BLOCKED { return 0 }
+    let on = ld(r, 56)
+    if on >= 0 {
+        if ld(co_rec(on), 0) >= CO_DONE { return 1 }
+    }
+    let wake = ld(r, 32)
+    if wake != 0 and now >= wake { return 1 }
+    let fd = ld(r, 40)
+    if fd >= 0 {
+        let rev = rt_poll_one(fd, ld(r, 48), 0)
+        if rev != 0 { return 1 }
+    }
+    let ps = ld(r, 104)
+    if ps != 0 {
+        var pr = sys(7, ps, ld(r, 112), 0)
+        if pr != 0 { return 1 }
+    }
+    return 0
+}
+
+// nothing can run: sleep until the nearest wake time or until a waited descriptor is ready; a deadlock is an error
+fn co_idle(now) {
+    var nearest = 0
+    var nfds = 0
+    var nsets = 0
+    var i = 0
+    while i < co_n {
+        let r = co_rec(i)
+        if ld(r, 0) == CO_BLOCKED {
+            let wake = ld(r, 32)
+            if wake != 0 and (nearest == 0 or wake < nearest) { nearest = wake }
+            if ld(r, 40) >= 0 { nfds = nfds + 1 }
+            nsets = nsets + ld(r, 112)
+        }
+        i = i + 1
+    }
+    nfds = nfds + nsets
+    if nearest == 0 and nfds == 0 {
+        return rt_fail("deadlock: every green thread is waiting for another one")
+    }
+    var ms = 0 - 1
+    if nearest != 0 {
+        ms = wdiv(nearest - now + 999999, 1000000)
+        if ms < 0 { ms = 0 }
+    }
+    if nfds == 0 {
+        let req = alloc(16)
+        st(req, 0, wdiv(ms, 1000))
+        st(req, 8, wrem(ms, 1000) * 1000000)
+        sys(35, req, 0)
+        return 0
+    }
+    let arr = rt_blk_alloc_raw(nfds * 8, 1)
+    var k = 0
+    i = 0
+    while i < co_n {
+        let r = co_rec(i)
+        if ld(r, 0) == CO_BLOCKED and ld(r, 40) >= 0 {
+            st(arr, k * 8, band(ld(r, 40), 4294967295) + shl(ld(r, 48), 32))
+            k = k + 1
+        }
+        if ld(r, 0) == CO_BLOCKED and ld(r, 104) != 0 {
+            var j = 0
+            while j < ld(r, 112) {
+                st(arr, k * 8, ld(ld(r, 104), j * 8))
+                k = k + 1
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    var res = sys(7, arr, nfds, ms)
+    while res == 0 - 4 { res = sys(7, arr, nfds, ms) }
+    rt_blk_free(arr, nfds * 8)
+    return 0
+}
+
+// switch to the coroutine `to` (not the current one)
+// bring the running coroutine's allocation counter up to date
+fn co_alloc_flush() {
+    let r = co_rec(co_cur)
+    st(r, 168, ld(r, 168) + st_alloc - co_alloc_mark)
+    co_alloc_mark = st_alloc
+    return 0
+}
+
+fn co_alloc_reset() {
+    if co_tab == 0 { return 0 }
+    var i = 0
+    while i < co_n { st(co_rec(i), 168, 0); i = i + 1 }
+    co_alloc_mark = st_alloc
+    return 0
+}
+
+fn co_alloc_restart() {
+    if co_tab == 0 { return 0 }
+    st(co_rec(co_cur), 168, 0)
+    co_alloc_mark = st_alloc
+    return 0
+}
+
+// 1 when the running coroutine allocated something since the pressure began and no other live one allocated more
+fn co_heaviest() {
+    if co_tab == 0 { return 1 }
+    co_alloc_flush()
+    let mine = ld(co_rec(co_cur), 168)
+    if mine <= 0 { return 0 }
+    var i = 0
+    while i < co_n {
+        let s = ld(co_rec(i), 0)
+        if i != co_cur and s >= CO_READY and s <= CO_BLOCKED and ld(co_rec(i), 168) > mine { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// process CPU time in ns (clock_gettime CLOCK_PROCESS_CPUTIME_ID)
+fn co_cpu_now() {
+    sys(228, 2, co_scratch + 192)
+    return ld(co_scratch, 192) * 1000000000 + ld(co_scratch, 200)
+}
+
+// the CPU time since the last switch goes to the running green thread
+fn co_cpu_flush() {
+    let now = co_cpu_now()
+    let r = co_rec(co_cur)
+    st(r, 184, ld(r, 184) + now - co_cpu_mark)
+    co_cpu_mark = now
+    return 0
+}
+
+// count the live green threads with a CPU budget or an interrupting deadline; arm or disarm the tick timer to match
+fn co_watch_update() {
+    var n = 0
+    var i = 0
+    while i < co_n {
+        let r = co_rec(i)
+        let s = ld(r, 0)
+        if s >= CO_READY and s <= CO_BLOCKED and (ld(r, 176) != 0 or ld(r, 192) != 0) { n = n + 1 }
+        i = i + 1
+    }
+    if n > 0 and co_watch == 0 {
+        if co_sig_ready == 0 {
+            let handler = sys(-8)
+            if handler == 0 { return rt_fail("std.coro: this program has no tick handler") }
+            let act = co_scratch + 128
+            st(act, 0, handler)
+            st(act, 8, 335544320)        // SA_RESTORER 0x04000000 | SA_RESTART 0x10000000
+            st(act, 16, sys(-9))
+            st(act, 24, 0)
+            if sys(13, 27, act, 0, 8) < 0 { return rt_fail("std.coro: cannot install the CPU time signal handler") }
+            co_sig_ready = 1
+        }
+        co_cpu_mark = co_cpu_now()
+        let it = co_scratch + 160
+        st(it, 0, 0)
+        st(it, 8, TICK_US)
+        st(it, 16, 0)
+        st(it, 24, TICK_US)
+        if sys(38, 2, it, 0) < 0 { return rt_fail("std.coro: cannot start the CPU time timer") }   // setitimer(ITIMER_PROF)
+    }
+    if n == 0 and co_watch > 0 {
+        let it = co_scratch + 160
+        st(it, 0, 0)
+        st(it, 8, 0)
+        st(it, 16, 0)
+        st(it, 24, 0)
+        sys(38, 2, it, 0)
+    }
+    co_watch = n
+    return 0
+}
+
+// at a loop round after a tick: end the running green thread's work when its CPU budget is spent or its interrupting deadline has passed.
+// The unwinding is the deadline's (kind 2: `catch` does not take it, `finally` runs; only the try of coro.absorb() does)
+fn co_watch_check() {
+    if co_tab == 0 { return 0 }
+    co_cpu_flush()
+    let r = co_rec(co_cur)
+    let budget = ld(r, 176)
+    if budget != 0 and ld(r, 184) > budget {
+        st(r, 160, 2)
+        exc_user = 0
+        return rt_throw("CPU time limit exceeded")
+    }
+    let dl = ld(r, 136)
+    if ld(r, 192) != 0 and dl != 0 and co_now() >= dl {
+        st(r, 160, 2)
+        exc_user = 0
+        return rt_throw("operation timed out")
+    }
+    return 0
+}
+
+fn co_switch(to) {
+    co_alloc_flush()
+    if co_watch != 0 { co_cpu_flush() }
+    let from = co_cur
+    let fr = co_rec(from)
+    let tr = co_rec(to)
+    st(fr, 72, ld(sys(-1, 1), 0))
+    st(sys(-1, 1), 0, ld(tr, 72))
+    if ld(fr, 0) == CO_RUNNING { st(fr, 0, CO_READY) }
+    st(tr, 0, CO_RUNNING)
+    co_cur = to
+    mem_cur_top = ld(tr, 24)
+    sys(-6, ld(tr, 88))
+    sys(-5, fr + 8, ld(tr, 8), ld(tr, 80))
+    co_reap()
+    return 0
+}
+
+// the current coroutine has set its own state (ready, blocked or finished): run something else until it is runnable again
+fn co_schedule() {
+    co_reap()
+    var chosen = 0 - 1
+    while chosen < 0 {
+        let now = co_now()
+        var k = 1
+        while chosen < 0 and k <= co_n {
+            let i = wrem(co_cur + k, co_n)
+            if co_can_run(i, now) == 1 { chosen = i }
+            k = k + 1
+        }
+        if chosen < 0 { co_idle(now) }
+    }
+    if chosen == co_cur {
+        st(co_rec(co_cur), 0, CO_RUNNING)
+        return 0
+    }
+    return co_switch(chosen)
+}
+
+// switch-point check of std.tasks: this green thread was cancelled, or its deadline passed (the unwinding is not taken by `catch`, see rt_catch_guard)
+fn co_checkpoint() {
+    let r = co_rec(co_cur)
+    if ld(r, 128) != 0 {
+        st(r, 104, 0)                    // an unfinished co_poll: its descriptor set belongs to the frame that is unwound now
+        st(r, 112, 0)
+        st(r, 160, 1)
+        exc_user = 0
+        return rt_throw("task was cancelled")
+    }
+    let dl = ld(r, 136)
+    if dl != 0 and co_now() >= dl {
+        st(r, 104, 0)
+        st(r, 112, 0)
+        st(r, 160, 2)
+        exc_user = 0
+        return rt_throw("operation timed out")
+    }
+    return 0
+}
+
+fn co_block(wake, fd, events, on) {
+    co_checkpoint()
+    var r = co_rec(co_cur)
+    let dl = ld(r, 136)
+    var until = wake
+    if dl != 0 and (wake == 0 or dl < wake) { until = dl }
+    st(r, 0, CO_BLOCKED)
+    st(r, 32, until)
+    st(r, 40, fd)
+    st(r, 48, events)
+    st(r, 56, on)
+    co_schedule()
+    r = co_rec(co_cur)
+    st(r, 32, 0)
+    st(r, 40, 0 - 1)
+    st(r, 56, 0 - 1)
+    st(r, 104, 0)
+    st(r, 112, 0)
+    co_checkpoint()
+    return 0
+}
+
+// ---------------------------------------------------------------------------------------------- the interface of std (selfhost/std/_coro.yus)
+
+// start(entry): a new coroutine that will call the closure `entry` (no arguments) when it first runs; returns its index (an integer value)
+// over: the address of rt_coro_exit (ir3.yus puts it there), the place that `entry` returns to: a function that ends without coro.exit() ends its thread, too
+fn rt_coro_start(entry, over) {
+    co_init()
+    co_reap()
+    var idx = 1
+    while idx < co_n and ld(co_rec(idx), 0) != CO_FREE { idx = idx + 1 }
+    if idx == co_n {
+        if co_n == co_cap {
+            let bigger = rt_alloc_words(co_cap * 2 * CO_R * 8)
+            memcpy(bigger, co_tab, co_cap * CO_R * 8)
+            co_tab = bigger
+            co_cap = co_cap * 2
+        }
+        co_n = co_n + 1
+    }
+    let size = CO_STACK + CO_GUARD
+    let lo = sys(9, 0, size, 3, 16418, 0 - 1, 0)
+    if lo < 0 and lo > 0 - 4096 { return rt_fail("std.async: cannot allocate a stack for a green thread") }
+    sys(10, lo, CO_GUARD, 0)
+    let top = lo + size
+    let entry_at = rt_clos_entry(entry, 0)
+    let sp = top - 64
+    st(sp, 0, 0)
+    st(sp, 8, 0)
+    st(sp, 16, 0)
+    st(sp, 24, 0)
+    st(sp, 32, 0)
+    st(sp, 40, 0)
+    st(sp, 48, entry_at)
+    st(sp, 56, over)
+    let r = co_rec(idx)
+    st(r, 0, CO_READY)
+    st(r, 8, sp)
+    st(r, 16, lo)
+    st(r, 24, top)
+    st(r, 32, 0)
+    st(r, 40, 0 - 1)
+    st(r, 48, 0)
+    st(r, 56, 0 - 1)
+    st(r, 64, 0)
+    st(r, 72, 0)
+    st(r, 80, entry)
+    st(r, 88, lo + CO_GUARD + CO_HEADROOM)
+    st(r, 104, 0)
+    st(r, 112, 0)
+    st(r, 120, 0)
+    st(r, 128, 0)
+    st(r, 136, 0)
+    st(r, 144, 0)
+    st(r, 152, 0)
+    st(r, 160, 0)
+    st(r, 168, 0)
+    st(r, 176, 0)
+    st(r, 184, 0)
+    st(r, 192, 0)
+    co_active = co_active + 1
+    return shl(idx, 1) + 1
+}
+
+// finish(ok, value): the end of the current coroutine; never returns
+fn rt_coro_finish(ok, value) {
+    co_reap()          // a stack still to be freed from an earlier finish (a green thread that ran from its start to its end without a switch in between) is freed first: there is one zombie slot
+    let r = co_rec(co_cur)
+    st(r, 64, value)
+    co_seq = co_seq + 1
+    st(r, 96, co_seq)
+    if ok == TRUE { st(r, 0, CO_DONE) } else { st(r, 0, CO_FAILED) }
+    co_active = co_active - 1
+    co_zombie = co_cur
+    if co_watch != 0 { co_watch_update() }
+    co_schedule()
+    return rt_fail("internal error: a finished green thread was resumed")
+}
+
+// wait(index): blocks until that coroutine finished
+fn rt_coro_wait(v) {
+    co_init()
+    let idx = sar(v, 1)
+    if idx <= 0 or idx >= co_n or idx == co_cur { return rt_fail("std.async: invalid green thread") }
+    if ld(co_rec(idx), 0) < CO_DONE { co_block(0, 0 - 1, 0, idx) }
+    return NULL
+}
+
+// order(index): the finish sequence number of a finished coroutine (an integer value), 1 for the first one to finish
+fn rt_coro_order(v) {
+    let idx = sar(v, 1)
+    return shl(ld(co_rec(idx), 96), 1) + 1
+}
+
+fn rt_coro_failed(v) {
+    let idx = sar(v, 1)
+    if ld(co_rec(idx), 0) == CO_FAILED { return TRUE }
+    return FALSE
+}
+
+// result(index): the value (or the exception value) of a finished coroutine; frees its record
+fn rt_coro_result(v) {
+    let idx = sar(v, 1)
+    let r = co_rec(idx)
+    let value = ld(r, 64)
+    st(r, 64, 0)
+    st(r, 80, 0)
+    st(r, 0, CO_FREE)
+    return value
+}
+
+fn rt_coro_yield() {
+    if co_active == 0 { return NULL }
+    co_init()
+    st(co_rec(co_cur), 0, CO_READY)
+    co_schedule()
+    return NULL
+}
+
+// sleep for `ns` nanoseconds while other coroutines run; 0 = this is not a coroutine program (the caller sleeps itself)
+fn co_sleep(ns) {
+    if co_active == 0 {
+        if co_tab == 0 { return 0 }
+        if ld(co_rec(co_cur), 136) == 0 and co_shutdown == 0 { return 0 }
+    }
+    let r = co_rec(co_cur)
+    if co_cur == 0 and ld(r, 136) == 0 {
+        // the main program outside any std.tasks.timeout: a shutdown ends its sleeps (the reference: SHUTDOWN.wait in sleep)
+        if co_shutdown != 0 {
+            rt_coro_yield()
+            return 1
+        }
+        st(r, 144, 1)
+        co_block(co_now() + ns, 0 - 1, 0, 0 - 1)
+        st(co_rec(co_cur), 144, 0)
+        return 1
+    }
+    co_block(co_now() + ns, 0 - 1, 0, 0 - 1)
+    return 1
+}
+
+// wait until the descriptor `fd` is ready for `events` (poll(2) bits) or `ms` milliseconds passed (ms < 0: no limit); returns 1 when it is ready or the time passed
+// (the caller reads or writes, or looks at the clock); with no other coroutine it returns 0 and the caller blocks in the kernel as before
+fn co_wait_fd(fd, events, ms) {
+    if co_active == 0 { return 0 }
+    var wake = 0
+    if ms >= 0 { wake = co_now() + ms * 1000000 }
+    co_block(wake, fd, events, 0 - 1)
+    return 1
+}
+
+// ---------------------------------------------------------------------------------------------- cooperative descriptor waits (std.net, round 10)
+
+// before a blocking read or accept on the descriptor `fd`: while other green threads exist, wait for the descriptor in the scheduler instead of in the kernel, so
+// the others keep running.  The socket's own receive timeout (std.net.set_timeout, SO_RCVTIMEO) is honoured: 1 = readable (or at the end / in error: the caller's
+// read reports it), 0 = the timeout passed (the caller treats it like the kernel's EAGAIN).  Without other green threads: 1 at once (the caller blocks in the kernel as before).
+fn co_wait_io(fd, events) {
+    if co_active == 0 { return 1 }
+    let tv = alloc(24)
+    st(tv, 0, 0)
+    st(tv, 8, 0)
+    st(tv, 16, 16)
+    var opt = 20
+    if events != 1 { opt = 21 }
+    var ms = 0 - 1
+    if sys(55, fd, 1, opt, tv, tv + 16) == 0 {
+        let t = ld(tv, 0) * 1000 + wdiv(ld(tv, 8), 1000)
+        if t > 0 { ms = t }
+    }
+    var wake = 0
+    if ms >= 0 { wake = co_now() + ms * 1000000 }
+    co_block(wake, fd, events, 0 - 1)
+    if rt_poll_one(fd, events, 0) != 0 { return 1 }
+    return 0
+}
+
+// poll(2) for several descriptors that lets the other green threads run while nothing is ready: the answer of sys(7, fds, n, ms) (the number ready, 0 on timeout,
+// or -errno).  Without other green threads it is the plain system call.
+fn co_poll(fds, nfds, ms) {
+    if co_active == 0 { return sys(7, fds, nfds, ms) }
+    var r = sys(7, fds, nfds, 0)
+    if r != 0 or ms == 0 or nfds == 0 and ms < 0 { return r }
+    // nothing is ready: the whole set is a wait of this green thread in the scheduler (EVENT-DRIVEN: the scheduler's single poll(2) covers it together with
+    // every other waiter; no timer loop), until a descriptor of the set is ready, the time passes or another green thread wakes nothing of it
+    var wake = 0
+    if ms > 0 { wake = co_now() + ms * 1000000 }
+    let me = co_rec(co_cur)
+    st(me, 104, fds)
+    st(me, 112, nfds)
+    co_block(wake, 0 - 1, 0, 0 - 1)      // clears the set of the record
+    return sys(7, fds, nfds, 0)
+}
+
+// park(ms): this green thread waits until another one calls wake(its index) or ms milliseconds passed (ms < 0: no limit); the other green threads run.
+// Without other green threads there is nothing that could wake it: a limited park sleeps, an unlimited one is the deadlock error.  Returns 1 when woken, 0 on timeout.
+fn rt_coro_park(v) {
+    co_init()
+    let ms = sar(v, 1)
+    if co_active == 0 {
+        if ms < 0 { return rt_fail("deadlock: every green thread is waiting for another one") }
+        let req = alloc(16)
+        st(req, 0, wdiv(ms, 1000))
+        st(req, 8, wrem(ms, 1000) * 1000000)
+        sys(35, req, 0)
+        return shl(0, 1) + 1
+    }
+    var wake = 0
+    if ms >= 0 { wake = co_now() + ms * 1000000 }
+    let me = co_rec(co_cur)
+    st(me, 120, 0)
+    co_block(wake, 0 - 1, 0, 0 - 2)
+    return shl(ld(co_rec(co_cur), 120), 1) + 1
+}
+
+// wake(index): a green thread parked by park() becomes runnable (a no-op for any other state); returns 1 if it was parked
+fn rt_coro_wake(v) {
+    co_init()
+    let idx = sar(v, 1)
+    if idx < 0 or idx >= co_n { return shl(0, 1) + 1 }
+    let r = co_rec(idx)
+    if ld(r, 0) == CO_BLOCKED and ld(r, 56) == 0 - 2 {
+        st(r, 120, 1)
+        st(r, 0, CO_READY)
+        return shl(1, 1) + 1
+    }
+    return shl(0, 1) + 1
+}
+
+// self(): the index of the current green thread (0 = the main program)
+fn rt_coro_self() {
+    co_init()
+    return shl(co_cur, 1) + 1
+}
+
+// ---------------------------------------------------------------------------------------------- std.tasks support (G.4; selfhost/std/tasks.yus)
+
+// every catch block starts here (ir3.lower_try_catch): the cancel / deadline unwinding is not caught by user code, only by the try that called coro.absorb()
+fn rt_catch_guard(v) {
+    if co_tab == 0 { return 0 }
+    let r = co_rec(co_cur)
+    if ld(r, 160) == 0 { return 0 }
+    if handler_top + 1 == ld(r, 152) { return 0 }
+    return rt_throw(v)
+}
+
+// A finally block that runs because of an exception starts with rt_final_enter and ends with rt_final_again (ir3.lower_try).  The kind of a pending cancel / deadline is
+// taken out of the record while the block runs and put back for the rethrow: an ordinary error that the block throws and catches itself clears the word (co_clear_kind),
+// and without this the next `catch` further out took the cancellation (1.0).  An error that the block catches itself also takes the place of the throw; it is kept here too.
+// Returns [the kind, 0 for an ordinary exception; was it thrown by the program; the place of the throw].
+fn rt_final_enter() {
+    let kept = rt_walk(3)
+    let items = ld(kept, 24)
+    st(items, 0, 1)
+    if co_tab != 0 {
+        let r = co_rec(co_cur)
+        st(items, 0, rt_tagint(ld(r, 160)))
+        st(r, 160, 0)
+    }
+    st(items, 8, rt_tagint(exc_user))
+    st(items, 16, if uncaught_at == 0 { NULL } else { uncaught_at })
+    return kept
+}
+
+fn rt_final_again(v, kept) {
+    if told_end != 0 { return rt_end_through(told_end) }
+    let items = ld(kept, 24)
+    let kind = sar(ld(items, 0), 1)
+    if kind != 0 { st(co_rec(co_cur), 160, kind) }
+    exc_user = sar(ld(items, 8), 1)
+    uncaught_at = 0
+    if ld(items, 16) != NULL { uncaught_at = ld(items, 16) }
+    // (who called stays as it was written down the first time: rt_path_due)
+    exc_value = v
+    return rt_throw(v)
+}
+
+// a new throw (not a rethrow) replaces a pending cancel / deadline unwinding
+fn co_clear_kind() {
+    if co_tab != 0 { st(co_rec(co_cur), 160, 0) }
+    return 0
+}
+
+// absorb(): called INSIDE a try body: the catch of that try takes the cancel / deadline unwinding.  Returns the previous tag (give it to restore())
+fn rt_coro_absorb() {
+    co_init()
+    let r = co_rec(co_cur)
+    let old = ld(r, 152)
+    st(r, 152, ld(handler_top, 0) + 1)
+    return shl(old, 1) + 1
+}
+
+fn rt_coro_restore(v) {
+    co_init()
+    st(co_rec(co_cur), 152, sar(v, 1))
+    return NULL
+}
+
+// kind(): which unwinding the catch took (0 an ordinary exception, 1 cancelled, 2 deadline); clears it
+fn rt_coro_kind() {
+    co_init()
+    let r = co_rec(co_cur)
+    let k = ld(r, 160)
+    st(r, 160, 0)
+    return shl(k, 1) + 1
+}
+
+// user_thrown(): the exception just caught came from a `throw` of the program (the reference words it "uncaught exception: ...")
+// the position text ("FILE:LINE:COL: ") of the throw of the last user exception, or null (rt/core.yus rt_throw_user)
+fn rt_coro_thrown_at() { return uncaught_at }
+
+fn rt_coro_user_thrown() {
+    if exc_user == 1 { return TRUE }
+    return FALSE
+}
+
+// cancel(index): the green thread unwinds at its next switch point (now, when it is blocked); 1 while it is alive
+fn rt_coro_cancel(v) {
+    co_init()
+    let idx = sar(v, 1)
+    if idx <= 0 or idx >= co_n { return FALSE }
+    let r = co_rec(idx)
+    let s = ld(r, 0)
+    if s == CO_FREE or s >= CO_DONE { return FALSE }
+    st(r, 128, 1)
+    if s == CO_BLOCKED { st(r, 0, CO_READY) }
+    return TRUE
+}
+
+// limit(abs): sets the deadline of the current green thread (monotonic ns, 0 = none; a negative value changes nothing); returns the previous one
+fn rt_coro_limit(v) {
+    co_init()
+    let r = co_rec(co_cur)
+    let old = ld(r, 136)
+    let n = sar(v, 1)
+    if n >= 0 { st(r, 136, n) }
+    return shl(old, 1) + 1
+}
+
+// budget(ns): the CPU time the running green thread may still use (ns; 0 = no budget; a negative value only reads).  Returns the budget it had
+// before, minus what it used since (at least 1 when it had one), so a nested budget can restore the outer one
+fn rt_coro_budget(v) {
+    co_init()
+    let r = co_rec(co_cur)
+    let n = sar(v, 1)
+    var left = 0
+    if ld(r, 176) != 0 {
+        if co_watch != 0 { co_cpu_flush() }
+        left = ld(r, 176) - ld(r, 184)
+        if left < 1 { left = 1 }
+    }
+    if n >= 0 {
+        st(r, 176, n)
+        st(r, 184, 0)
+        co_watch_update()
+        if co_watch != 0 { co_cpu_mark = co_cpu_now() }
+    }
+    return shl(left, 1) + 1
+}
+
+// interrupt(flag): with flag true the deadline of the running green thread (limit) also ends computing code at a loop round, not only waits.
+// Returns the previous flag
+fn rt_coro_interrupt(v) {
+    co_init()
+    let r = co_rec(co_cur)
+    let old = ld(r, 192)
+    if v == TRUE { st(r, 192, 1) } else { st(r, 192, 0) }
+    co_watch_update()
+    if old == 1 { return TRUE }
+    return FALSE
+}
+
+fn rt_coro_now() {
+    co_init()
+    return shl(co_now(), 1) + 1
+}
+
+// check(): the explicit switch-point check (the reference's checkpoint())
+fn rt_coro_check() {
+    co_init()
+    co_checkpoint()
+    return NULL
+}
+
+// exit(): the end of the current green thread; its record is freed at once (nobody reads a result: std.tasks keeps its own outcome); never returns
+fn rt_coro_exit() {
+    co_reap()          // as in finish: the earlier zombie's stack is freed before this one becomes the zombie
+    let r = co_rec(co_cur)
+    st(r, 64, 0)
+    st(r, 80, 0)
+    co_active = co_active - 1
+    co_zombie = co_cur
+    st(r, 0, CO_FREE)
+    if co_watch != 0 { co_watch_update() }
+    co_schedule()
+    return rt_fail("internal error: a finished green thread was resumed")
+}
+
+// shutdown(): std.tasks.shutdown was called: the main program's sleeps end at once from now on
+fn rt_coro_shutdown() {
+    co_init()
+    co_shutdown = 1
+    let m = co_rec(0)
+    if ld(m, 0) == CO_BLOCKED and ld(m, 144) == 1 { st(m, 0, CO_READY) }
+    return NULL
+}

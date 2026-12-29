@@ -1,0 +1,428 @@
+// Profile v3 runtime: calls of C libraries for std.clib (selfhost/std/clib.yus, docs/yep/YEP-0019-c-libraries.md).  Linux x86-64, Linux ARM64, macOS ARM64, Windows x86-64.
+//
+// A program that uses this is linked with the C library of the system (elf.yus, build_dynamic): the loader brings dlopen, dlsym and dlerror (sys(-17, 0..2) are their addresses).
+// The call itself is sys(-16, function, 8 words, 8 doubles, 16 words for the stack, 2 words for the results).  sys(-18) says by which rules: 0 no C libraries, 6 System V (6 words
+// and 8 doubles in registers), 8 ARM64 (8 and 8), 9 the same on macOS, where
+// what stands on the stack takes only its own size, 4 Windows (4 places, each for a word or a double).
+//
+// Types of arguments and results, as numbers: 0 nothing, 1 int (64 bits), 2 int32, 3 uint32, 4 bool, 5 byte, 6 float (double), 7 float32, 8 text, 9 bytes, 10 buffer, 11 pointer, 12 uint64
+
+var c_running = 0               // the name of the C function that runs, or 0
+var c_flush = 0                 // fflush of the C library: what C printed appears in the right order with print
+
+fn rt_c_have() { return rt_bool(sys(-18) != 0) }
+
+// SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT while a C function runs: nothing can be saved, but the message says where
+fn rt_c_crashed(number) {
+    if c_running == 0 {
+        rt_write(2, "YumiScript error: internal error: signal ")
+        rt_write(2, rt_itos(number))
+        rt_write(2, "\n")
+        sys(231, 128 + number)
+    }
+    rt_write(2, "YumiScript error: the C function ")
+    rt_write(2, c_running)
+    rt_write(2, " crashed (signal ")
+    rt_write(2, rt_itos(number))
+    rt_write(2, "): are its name and the types of its arguments right?\n")
+    sys(231, 128 + number)
+    return 0
+}
+
+fn rt_c_watch() {
+    let act = rt_blk_alloc_raw(32, 1)
+    let handler = sys(-19)
+    if handler == 0 {                                   // no such signals here (Windows, macOS so far)
+        if c_running != 0 { return rt_c_crashed(0) }    // never: it keeps the handler in the program
+        return 0
+    }
+    st(act, 0, handler)
+    st(act, 8, 67108864)                                // SA_RESTORER, which the kernel wants; the handler does not return
+    st(act, 16, handler)
+    sys(13, 11, act, 0, 8)
+    sys(13, 7, act, 0, 8)
+    sys(13, 4, act, 0, 8)
+    sys(13, 8, act, 0, 8)
+    sys(13, 6, act, 0, 8)
+    rt_blk_free(act, 32)
+    return 0
+}
+
+let C_ROOM = 272                                        // 8 words, 8 doubles, 16 words of the stack, 2 results
+
+// a call with whole numbers and addresses only; its words stay for the next one
+var c_two = 0
+
+fn rt_c_plain(f, a, b, c) {
+    if c_two == 0 { c_two = rt_blk_alloc_raw(C_ROOM, 1) }
+    let args = c_two
+    st(args, 0, a)
+    st(args, 8, b)
+    st(args, 16, c)
+    sys(-16, f, args, args + 64, args + 128, args + 256)
+    return ld(args, 256)
+}
+
+fn rt_c_text(p) {
+    var n = 0
+    while ldb(p, n) != 0 { n = n + 1 }
+    return rt_str_from(p, n)
+}
+
+// Windows would look for a DLL by its name in the current folder and in PATH as well, where a stranger can put one.  A name alone is looked for in the system folder, then
+// beside the program and in the folders the program itself added; the DLLs that a DLL at a full path needs beside it and there.  A path from the current folder is taken as it is.
+fn rt_c_windows(path, n) {
+    var slash = 0
+    var i = 0
+    while i < n {
+        if ldb(path, i) == 47 { stb(path, i, 92) }
+        if ldb(path, i) == 92 { slash = 1 }
+        i = i + 1
+    }
+    let load = sys(-17, 0)
+    if slash == 0 {
+        let found = rt_c_plain(load, path, 0, 2048)     // LOAD_LIBRARY_SEARCH_SYSTEM32
+        if found != 0 { return found }
+        return rt_c_plain(load, path, 0, 4096)          // LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+    }
+    if ldb(path, 1) == 58 or (ldb(path, 0) == 92 and ldb(path, 1) == 92) { return rt_c_plain(load, path, 0, 4352) }      // and LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+    return rt_c_plain(load, path, 0, 0)
+}
+
+// a library by the name of its file: its handle, or the text of the error
+fn rt_c_open(name) {
+    if c_flush == 0 {
+        rt_c_watch()
+        let word = rt_cbytes("fflush" + 8, 6)
+        c_flush = rt_c_plain(sys(-17, 1), 0, word, 0)
+    }
+    let n = shr(ld(name, 0), 16)
+    let path = rt_cbytes(name + 8, n)
+    var handle = 0
+    if sys(-18) == 4 { handle = rt_c_windows(path, n) } else { handle = rt_c_plain(sys(-17, 0), path, 2, 0) }
+    if handle == 0 {
+        let word = sys(-17, 2)
+        if word == 0 { return rt_concat("cannot open the library ", name) }
+        return rt_c_text(rt_c_plain(word, 0, 0, 0))
+    }
+    return rt_tagint(handle)
+}
+
+// the address of a function or a variable of the library, 0 when it has none of this name
+fn rt_c_symbol(handle, name) { return rt_tagint(rt_c_plain(sys(-17, 1), rt_c_word(handle), rt_cbytes(name + 8, shr(ld(name, 0), 16)), 0)) }
+
+// an int of a program as 64 bits (-2 ** 63 .. 2 ** 64 - 1); c_bad: it does not fit or is no int
+var c_bad = 0
+
+fn rt_c_word(v) {
+    c_bad = 0
+    if band(v, 1) == 1 { return sar(v, 1) }
+    if rt_form(v) != T_BIGINT {
+        c_bad = 1
+        return 0
+    }
+    let n = shr(ld(v, 0), 16)
+    let negative = band(ld(v, 0), H_NEG)
+    if n > 3 or (n == 3 and ld(v, 24) > 3) {
+        c_bad = 2
+        return 0
+    }
+    var x = ld(v, 8) + shl(ld(v, 16), 31)
+    if n == 3 { x = x + shl(ld(v, 24), 62) }
+    if negative != 0 {
+        if n == 3 and (ld(v, 24) > 2 or (ld(v, 24) == 2 and x != -9223372036854775807 - 1)) { c_bad = 2 }
+        x = 0 - x
+    }
+    return x
+}
+
+fn rt_c_unsigned(x) {
+    if x >= 0 { return rt_tagint(x) }
+    let half = rt_tagint(shr(x, 1))
+    return rt_add(rt_add(half, half), band(x, 1) * 2 + 1)
+}
+
+// the memory of the call that is being prepared, made once: C_ROOM bytes of words, then the copies of texts and bytes ([address, size] in turn); c_made: how many copies
+let C_COPIES = 208                                      // for 13 arguments
+var c_words = 0
+var c_copies = 0
+var c_made = 0
+
+fn rt_c_keep(address, size) {
+    st(c_copies, c_made * 16, address)
+    st(c_copies, c_made * 16 + 8, size)
+    c_made = c_made + 1
+    return 0
+}
+
+fn rt_c_free() {
+    while c_made > 0 {
+        c_made = c_made - 1
+        rt_blk_free(ld(c_copies, c_made * 16), ld(c_copies, c_made * 16 + 8))
+    }
+    return 0
+}
+
+fn rt_c_wrong(label, k, what, v) {
+    rt_c_free()
+    var m = rt_concat(label, ": argument ")
+    m = rt_concat(m, rt_itos(k + 1))
+    m = rt_concat(m, rt_concat(" must be ", what))
+    // a number that is too large is shown itself
+    if c_bad == 2 { return rt_fail(rt_concat(m, rt_concat(", not ", rt_str(v)))) }
+    return rt_fail(rt_concat(m, rt_concat(", not ", rt_type_name(v))))
+}
+
+// the address in a Pointer (its only field), 0 for null
+fn rt_c_address(v) {
+    if v == NULL { return 0 }
+    return sar(ld(v, 16), 1)
+}
+
+fn rt_c_is_pointer(v) {
+    if v == NULL { return 1 }
+    if rt_form(v) != T_OBJ { return 0 }
+    return rt_str_eq(ld(ld(ld(v, 8), 24), 0), "Pointer")
+}
+
+// the bits of a whole number for one of the types 1..5 and 12; c_bad: it does not fit
+fn rt_c_whole(v, t) {
+    if t == 4 {
+        c_bad = band(v != TRUE and v != FALSE, 1)
+        return v == TRUE
+    }
+    let x = rt_c_word(v)
+    if c_bad == 0 {
+        // the 64 bits are the same for -1 and 2 ** 64 - 1: the sign of the value decides
+        var below = band(v, 1) == 1 and x < 0
+        if band(v, 1) == 0 { below = band(ld(v, 0), H_NEG) != 0 }
+        if t == 12 and below { c_bad = 2 }
+        if t == 1 and x < 0 and not below { c_bad = 2 }
+        if t == 2 and (x < -2147483648 or x > 2147483647) { c_bad = 2 }
+        if t == 3 and (x < 0 or x > 4294967295) { c_bad = 2 }
+        if t == 5 and (x < 0 or x > 255) { c_bad = 2 }
+    }
+    return x
+}
+
+fn rt_c_name(t) {
+    if t == 1 { return "an int from -2 ** 63 to 2 ** 63 - 1" }
+    if t == 12 { return "an int from 0 to 2 ** 64 - 1" }
+    if t == 2 { return "an int from -2147483648 to 2147483647" }
+    if t == 3 { return "an int from 0 to 4294967295" }
+    if t == 4 { return "true or false" }
+    return "an int from 0 to 255"
+}
+
+// a value read from 8 raw bytes
+fn rt_c_value(t, word) {
+    if t == 1 { return rt_tagint(word) }
+    if t == 2 { return rt_tagint(sar(shl(word, 32), 32)) }
+    if t == 3 { return rt_tagint(band(word, 4294967295)) }
+    if t == 4 { return rt_bool(band(word, 255)) }
+    if t == 5 { return rt_tagint(band(word, 255)) }
+    if t == 6 { return fl_box(word) }
+    if t == 7 { return fl_box(sys(-21, word)) }
+    if t == 12 { return rt_c_unsigned(word) }
+    if t == 8 {
+        if word == 0 { return NULL }
+        let s = rt_c_text(word)
+        if rt_bb_utf8_ok(s + 8, shr(ld(s, 0), 16)) == 0 { return rt_fail("the text that C gave back is not UTF-8: read it as a pointer") }
+        return s
+    }
+    // a pointer: its address, 0 for null (selfhost/std/clib.yus makes the object)
+    return rt_tagint(word)
+}
+
+// an argument on the stack, `at` bytes are taken: how many are taken now
+fn rt_c_stack(stack, at, word, t, rules) {
+    let size = rt_c_size(t)
+    if rules != 9 or size == 8 {
+        let place = band(at + 7, -8)
+        st(stack, place, word)
+        return place + 8
+    }
+    let place = band(at + size - 1, 0 - size)
+    var i = 0
+    while i < size {
+        stb(stack, place + i, band(shr(word, i * 8), 255))
+        i = i + 1
+    }
+    return place + size
+}
+
+fn rt_c_call(address, types, args, result, label) {
+    let n = ld(args, 8)
+    c_bad = 0
+    rt_c_free()                                         // of a call that ended with an error
+    if c_words == 0 {
+        c_words = rt_blk_alloc_raw(C_ROOM + C_COPIES, 1)
+        c_copies = c_words + C_ROOM
+    }
+    let words = c_words
+    let out = words + 256
+    let doubles = words + 64
+    let stack = words + 128
+    let rules = sys(-18)
+    var most = rules
+    if rules == 9 { most = 8 }
+    var most_doubles = 8
+    if most == 4 { most_doubles = 4 }
+    var ints = 0
+    var floats = 0
+    var more = 0
+    var prints = band(result != 13 and result != 15, 1)
+    var i = 0
+    while i < n {
+        let t = sar(ld(ld(types, 24), i * 8), 1)
+        let v = ld(ld(args, 24), i * 8)
+        var word = 0
+        if t == 6 or t == 7 {
+            if rt_nk(v) == 0 { return rt_c_wrong(label, i, "a number", v) }
+            word = rt_to_fbits(v)
+            if t == 7 { word = sys(-20, word) }
+            if floats < most_doubles {
+                st(doubles, floats * 8, word)
+                // Windows: a function with `...` looks for it among the words
+                if rules == 4 { st(words, floats * 8, word) }
+                floats = floats + 1
+            } else { more = rt_c_stack(stack, more, word, t, rules) }
+        } else {
+            prints = 1
+            if t == 8 {
+                if v != NULL {
+                    if rt_tag(v) != T_STR { return rt_c_wrong(label, i, "a text", v) }
+                    if rt_has_nul(v) == 1 { return rt_fail(rt_concat(label, ": a text for C cannot hold the character 0")) }
+                    let size = shr(ld(v, 0), 16)
+                    word = rt_blk_alloc_raw(size + 8, 1)
+                    memcpy(word, v + 8, size)
+                    rt_c_keep(word, size + 8)
+                }
+            } else if t == 9 {
+                if rt_form(v) == T_BB { word = ld(v, 24) } else {
+                    word = rt_kdf_bytes(v, label, ": bytes")
+                    rt_c_keep(word, kdf_len + 8)
+                }
+            } else if t == 10 {
+                if rt_form(v) != T_BB { return rt_c_wrong(label, i, "a buffer (clib.buffer)", v) }
+                word = ld(v, 24)
+            } else if t == 11 {
+                if rt_form(v) == T_BB { word = ld(v, 24) } else {
+                    if rt_c_is_pointer(v) == 0 { return rt_c_wrong(label, i, "a pointer or null", v) }
+                    word = rt_c_address(v)
+                }
+            } else {
+                word = rt_c_whole(v, t)
+                if c_bad != 0 { return rt_c_wrong(label, i, rt_c_name(t), v) }
+            }
+            if ints < most {
+                st(words, ints * 8, word)
+                ints = ints + 1
+            } else { more = rt_c_stack(stack, more, word, t, rules) }
+        }
+        // Windows: the place of an argument is the same in both kinds of registers
+        if rules == 4 {
+            if ints > floats { floats = ints } else { ints = floats }
+        }
+        if more > 112 { return rt_fail(rt_concat(label, ": too many arguments")) }
+        i = i + 1
+    }
+    c_running = label
+    sys(-16, rt_c_word(address), words, doubles, stack, out)
+    // what C printed is written now, unless the function has only numbers with a point
+    if prints == 1 and c_flush != 0 {
+        let kept = ld(out, 0)
+        rt_c_plain(c_flush, 0, 0, 0)
+        st(out, 0, kept)
+    }
+    c_running = 0
+    let t = sar(result, 1)
+    var word = ld(out, 0)
+    if t == 6 or t == 7 { word = ld(out, 8) }
+    rt_c_free()
+    if t == 0 { return NULL }
+    return rt_c_value(t, word)
+}
+
+// n zero bytes that C may write into: a byte_buffer
+fn rt_c_buffer(nv) {
+    if band(nv, 1) == 0 or nv < 1 or sar(nv, 1) > 1073741824 { return rt_fail("std.clib.buffer: the size must be an integer in 0..1073741824") }
+    let n = sar(nv, 1)
+    if rt_mem_can(n + 8) == 0 { return rt_fail("out of memory") }
+    let b = rt_bb_new()
+    let d = rt_blk_alloc_raw(n + 8, 1)
+    st(b, 24, d)
+    st(b, 16, n)
+    st(b, 8, n)
+    return b
+}
+
+fn rt_c_size(t) {
+    if t == 4 or t == 5 { return 1 }
+    if t == 2 or t == 3 or t == 7 { return 4 }
+    return 8
+}
+
+// the place of a value inside a buffer (checked) or behind a pointer (not checked)
+fn rt_c_place(where, t, offset, name) {
+    if band(offset, 1) == 0 { return rt_fail(rt_concat(name, ": the offset must be an integer")) }
+    let at = sar(offset, 1)
+    if rt_form(where) == T_BB {
+        if at < 0 or at + rt_c_size(t) > ld(where, 8) { return rt_fail(rt_concat(name, ": outside the buffer")) }
+        return ld(where, 24) + at
+    }
+    if where == NULL { return rt_fail(rt_concat(name, ": the pointer is null")) }
+    if rt_c_is_pointer(where) == 0 { return rt_fail(rt_concat(name, ": expected a buffer or a pointer")) }
+    return rt_c_address(where) + at
+}
+
+fn rt_c_read(where, kind, offset) {
+    let t = sar(kind, 1)
+    c_running = "std.clib.read"
+    let p = rt_c_place(where, t, offset, "std.clib.read")
+    let size = rt_c_size(t)
+    var word = 0
+    var i = 0
+    while i < size {
+        word = bor(word, shl(ldb(p, i), i * 8))
+        i = i + 1
+    }
+    let v = rt_c_value(t, word)
+    c_running = 0
+    return v
+}
+
+fn rt_c_write(where, kind, offset, v) {
+    let t = sar(kind, 1)
+    let p = rt_c_place(where, t, offset, "std.clib.write")
+    c_bad = 0
+    var word = 0
+    if t == 6 or t == 7 {
+        if rt_nk(v) == 0 { return rt_c_wrong("std.clib.write", 3, "a number", v) }
+        word = rt_to_fbits(v)
+        if t == 7 { word = sys(-20, word) }
+    } else if t == 11 {
+        if rt_c_is_pointer(v) == 0 { return rt_c_wrong("std.clib.write", 3, "a pointer or null", v) }
+        word = rt_c_address(v)
+    } else {
+        word = rt_c_whole(v, t)
+        if c_bad != 0 { return rt_c_wrong("std.clib.write", 3, rt_c_name(t), v) }
+    }
+    let size = rt_c_size(t)
+    var i = 0
+    while i < size {
+        stb(p, i, band(shr(word, i * 8), 255))
+        i = i + 1
+    }
+    return NULL
+}
+
+// n bytes from a pointer: a byte_buffer with a copy
+fn rt_c_copy(where, nv) {
+    if where == NULL or rt_c_is_pointer(where) == 0 { return rt_fail("std.clib.copy: expected a pointer") }
+    let b = rt_c_buffer(nv)
+    c_running = "std.clib.copy"
+    memcpy(ld(b, 24), rt_c_address(where), sar(nv, 1))
+    c_running = 0
+    return b
+}

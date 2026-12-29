@@ -1,0 +1,645 @@
+// Replay of the reference answers recorded by devtools/record_frontend_oracle.py --methods and devtools/record_analyzer_oracle.py --methods (tests/manifests/oracle_methods/*.json).
+// Not a test (the name does not start with test_).  Every recorded input goes through the NATIVE tools of this tree: the compiler of the seed (`compile`), the YumiScript VM
+// (selfhost/vm/yumiscript_vm.yus), the self-hosted compiler driver (selfhost/compile_main.yus) and the self-hosted analyzer (selfhost/analyze_main.yus), each built by the
+// seed; the answer must be the Python reference's.  A missing tool is a failure, never a skip (only a missing compiler is NOT MEASURED).
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.json as json
+import std.string as string
+
+var DIR = ""
+var DATA = {}
+var SERIAL = 0
+let CLEAN = {"PATH": "/nonexistent", "LANG": "C.UTF-8"}
+
+fn scratch() {
+    if DIR == "" { DIR = pl.scratch("oracle") }
+    return DIR
+}
+
+fn fresh(prefix) {
+    SERIAL = SERIAL + 1
+    let d = scratch() + "/" + prefix + str(SERIAL)
+    files.mkdir_p(d)
+    return d
+}
+
+fn seed() {
+    let cc = pl.compiler()
+    if cc == null { mt.skip("no compiler (NOT MEASURED)") }
+    return cc
+}
+
+fn tool(name) {
+    let rel = {"yumiscript-vm": "selfhost/vm/yumiscript_vm.yus", "analyzer": "selfhost/analyze_main.yus", "compile_main": "selfhost/compile_main.yus", "yumic": "selfhost/yumic.yus", "yumiscript": "selfhost/cli/yumiscript.yus", "yumiscript-edit": "selfhost/cli/edit.yus"}
+    seed()
+    // the command line finds its compiler and VM next to itself
+    if name == "yumiscript" {
+        tool("yumic")
+        tool("yumiscript-vm")
+    }
+    return pl.build_program(scratch(), rel[name], name)
+}
+
+fn data(group) {
+    if not collections.contains(DATA, group) {
+        let d = json.parse(files.read_text(pl.root() + "/tests/manifests/oracle_methods/" + group + ".json"))
+        mt.assert_equal(d["schema"], 1)
+        var more = DATA
+        more[group] = d
+        DATA = more
+    }
+    return DATA[group]
+}
+
+fn method(group, id) {
+    let all = data(group)["methods"]
+    mt.assert_true(collections.contains(all, id), "no recording for " + id)
+    return all[id]
+}
+
+fn head(text, n) {
+    if text == null { return "" }
+    if len(text) <= n { return text }
+    return string.slice(text, 0, n)
+}
+
+fn first_line(text) {
+    if text == null { return "" }
+    return string.split(text, "\n")[0]
+}
+
+// the seed's compiler: FILE (in dir) with the source name `name`; the bytes must be the reference's
+fn compile_in(dir, row) {
+    var file = row["name"]
+    if file == "" { file = "main.yus" }
+    if collections.contains(row, "files") {
+        for entry in collections.items(row["files"]) { files.write_text(dir + "/" + entry[0], entry[1]) }
+    }
+    files.write_text(dir + "/" + file, row["source"])
+    let out = dir + "/p.ybc"
+    let got = procs.run([seed(), "compile", dir + "/" + file, "-o", out, "--name=" + row["name"]], {"env": CLEAN, "cwd": dir, "merge": true, "timeout_ms": 600000})
+    mt.assert_equal(got["code"], 0, "compile: " + head(got["out"], 400) + " | " + head(row["source"], 200))
+    mt.assert_equal(crypto.sha256_file(out), row["sha256"], "bytecode differs from the reference: " + head(row["source"], 200))
+    return out
+}
+
+fn vm_run(dir, ybc, max_steps) {
+    var argv = [tool("yumiscript-vm")]
+    if max_steps != null { argv = argv + ["--max-steps", str(max_steps)] }
+    return procs.run(argv + [ybc], {"env": CLEAN, "cwd": dir, "timeout_ms": 600000})
+}
+
+// the reference's verifier reason -> the text of the same refusal made first by the Rust-port checks of the YumiScript VM loader (selfhost/vm/loader.yus)
+let RUST_FIRST = {"invalid magic, version or size": "unsupported magic or format version (v3 only)", "invalid operand for JUMP": "jump target out of range", "invalid operand for LOAD": "name must be text", "invalid operand for LIST": "count must be a number"}
+
+// one recorded row of the vm group
+fn vm_row(row) {
+    let dir = fresh("v")
+    if row["kind"] == "compile" {
+        compile_in(dir, row)
+        return "compile"
+    }
+    if row["kind"] == "blob" {
+        let ybc = dir + "/p.ybc"
+        files.write_bytes(ybc, encoding.unbase64(row["blob"]))
+        let got = vm_run(dir, ybc, null)
+        mt.assert_equal(got["out"], "", row["blob"])
+        let prefix = "YumiScript error: invalid YumiScript bytecode: "
+        mt.assert_true(string.starts_with(row["error"], prefix), row["error"])
+        let reason = string.slice(row["error"], len(prefix), len(row["error"]))
+        if reason == "unknown opcode" {
+            // the one kept divergence (selfhost/vm/loader.yus, verifier): an opcode nobody knows stops the program with status 3 when it runs, the Rust VM's contract
+            mt.assert_equal(got["code"], 3, "a malformed program was not refused: " + row["blob"])
+            mt.assert_true(string.starts_with(first_line(got["err"]), "yumiscript: not supported yet at "), head(got["err"], 300))
+            return "blob"
+        }
+        mt.assert_equal(got["code"], 1, "a malformed program was not refused: " + row["blob"])
+        let line = first_line(got["err"])
+        mt.assert_true(string.starts_with(line, "YumiScript error: invalid bytecode: "), row["blob"] + " " + head(got["err"], 300))
+        if row["exact"] {
+            // the YumiScript VM prints `invalid bytecode: REASON`; a check that the Rust loader (which the YumiScript VM ports) makes first keeps the Rust text
+            var want = reason
+            if collections.contains(RUST_FIRST, reason) { want = RUST_FIRST[reason] }
+            mt.assert_equal(line, "YumiScript error: invalid bytecode: " + want, row["blob"])
+        }
+        return "blob"
+    }
+    let ybc = compile_in(dir, row)
+    let got = vm_run(dir, ybc, row["max_steps"])
+    mt.assert_equal(got["out"], row["stdout"], head(row["source"], 300))
+    if row["error"] == null {
+        mt.assert_equal(got["code"], 0, head(row["source"], 300) + " " + head(got["err"], 400))
+    } else {
+        mt.assert_equal(got["code"], 1, head(row["source"], 300) + " " + head(got["err"], 400))
+        mt.assert_equal(first_line(got["err"]), row["error"], head(row["source"], 300))
+    }
+    return "run"
+}
+
+// every recorded row of a vm-group method; the counts of each kind
+fn replay_vm(id) {
+    let m = method("vm", id)
+    mt.assert_true(len(m["runs"]) > 0, id)
+    var counts = {"compile": 0, "run": 0, "blob": 0}
+    for row in m["runs"] {
+        let kind = vm_row(row)
+        counts[kind] = counts[kind] + 1
+    }
+    if collections.contains(m, "disassembly") {
+        let d = m["disassembly"]
+        let dir = fresh("d")
+        let ybc = compile_in(dir, {"name": "", "source": d["source"], "sha256": d["sha256"]})
+        let got = procs.run([tool("yumiscript-vm"), "--disasm", ybc], {"env": CLEAN, "cwd": dir, "timeout_ms": 600000})
+        mt.assert_equal(got["code"], 0, head(got["err"], 300))
+        mt.assert_equal(got["out"], d["text"] + "\n")
+        for word in d["contains"] { mt.assert_true(collections.contains(got["out"], word), word) }
+        for word in d["absent"] { mt.assert_false(collections.contains(got["out"], word), word) }
+    }
+    return counts
+}
+
+// ---- frontend group ------------------------------------------------------------------------------------------------------------------
+
+// the sources the recording names by a generator (test_large_sources.generate, the closure and statement limits)
+fn generated(gen) {
+    let parts = collections.list_builder()
+    if gen["kind"] == "closures" {
+        var i = 0
+        while i < gen["count"] {
+            parts.push("let f" + str(i) + " = fn() => " + str(i) + "\n")
+            i = i + 1
+        }
+        return string.join("", parts.to_list())
+    }
+    if gen["kind"] == "statements" {
+        var i = 0
+        while i < gen["count"] {
+            parts.push("x\n")
+            i = i + 1
+        }
+        return string.join("", parts.to_list())
+    }
+    mt.assert_equal(gen["kind"], "functions")
+    let size = gen["size"]
+    var count = 0
+    var total = 0
+    while total < size - 8000 {
+        let i = str(count)
+        let text = "fn calc_" + i + "(a, b) {\n    var total = 0\n    let items = [a, b, " + i + ", \"item_" + i + "\"]\n    for x in items {\n        if x != null { total = total + 1 }\n    }\n    return total * 2 + b\n}\n"
+        parts.push(text)
+        total = total + len(text)
+        count = count + 1
+    }
+    var step = count / 200
+    step = int(step)
+    if step < 1 { step = 1 }
+    parts.push("var acc = 0\n")
+    var k = 0
+    while k < count {
+        parts.push("acc = acc + calc_" + str(k) + "(1, 2)\n")
+        k = k + step
+    }
+    parts.push("print(acc)\n")
+    return string.join("", parts.to_list())
+}
+
+// the text of a recorded input: inline, a repository file (STALE when it changed since the recording), or generated; its sha-256 is checked
+fn source_of(row) {
+    if collections.contains(row, "source") { return row["source"] }
+    var text = ""
+    if collections.contains(row, "gen") {
+        text = generated(row["gen"])
+        mt.assert_equal(crypto.sha256(text), row["src_sha"], "the generated source differs from the recorded one: " + json.encode(row["gen"]))
+        return text
+    }
+    var rel = ""
+    if collections.contains(row, "path") { rel = row["path"] } else { rel = row["rel"] }
+    let file = pl.root() + "/" + rel
+    mt.assert_equal(crypto.sha256_file(file), row["src_sha"], "STALE: " + rel + " changed since the recording (python3 devtools/record_frontend_oracle.py --methods frontend)")
+    return files.read_text(file)
+}
+
+// the self-hosted compiler driver on one recorded input; "ok" or "error" (the reference's answer is required either way)
+fn driver_row(row, seed_too, run) {
+    let dir = fresh("c")
+    let input = dir + "/input.yus"
+    files.write_text(input, source_of(row))
+    let out = dir + "/out.ybc"
+    let got = procs.run([tool("compile_main"), input, out, "--name=" + row["name"]], {"env": CLEAN, "timeout_ms": 1800000})
+    mt.assert_equal(got["code"], 0, row["case"] + ": " + head(got["err"], 400))
+    let want = row["want"]
+    var outcome = "ok"
+    if collections.contains(want, "sha256") {
+        mt.assert_equal(string.trim(got["out"], " \n"), "ok", row["case"])
+        mt.assert_equal(crypto.sha256_file(out), want["sha256"], row["case"] + ": the bytes differ from the reference")
+    } else {
+        outcome = "error"
+        mt.assert_equal(json.parse(got["out"]), want, row["case"])
+    }
+    if seed_too {
+        let out2 = dir + "/seed.ybc"
+        let s = procs.run([seed(), "compile", input, "-o", out2, "--name=" + row["name"]], {"env": CLEAN, "merge": true, "timeout_ms": 1800000})
+        if outcome == "ok" {
+            mt.assert_equal(s["code"], 0, row["case"] + " (seed compile): " + head(s["out"], 300))
+            mt.assert_equal(crypto.sha256_file(out2), want["sha256"], row["case"] + " (seed compile): the bytes differ from the reference")
+        } else {
+            mt.assert_equal(s["code"], 1, row["case"] + " (seed compile)")
+            mt.assert_true(collections.contains(first_line(s["out"]), want["error"]["detail"]), row["case"] + " (seed compile): " + head(s["out"], 300))
+        }
+    }
+    if run and outcome == "ok" {
+        let r = procs.run([tool("yumiscript-vm"), "--max-steps", "4000000000", out], {"env": CLEAN, "timeout_ms": 1800000})
+        mt.assert_equal([r["code"], r["out"]], [0, row["stdout"]], row["case"] + " (run on the YumiScript VM): " + head(r["err"], 300))
+    }
+    return outcome
+}
+
+// `yumiscript compile` of the YumiScript command line on one recorded input: the bytes ({DIR} for the absolute directory) or the whole error text of the reference
+// every occurrence of the directory `path` that starts a path, not the tail of a longer one: with the tree at /src (the isolated root of the independence run)
+// ".../api_yumiscript/src/main.yus" keeps its "/src" (selfhost/build/replay_native.yus does the same)
+fn replace_path(text, path, token) {
+    let parts = string.split(text, path)
+    if len(parts) == 1 { return text }
+    var out = parts[0]
+    var i = 1
+    while i < len(parts) {
+        let left = parts[i - 1]
+        var c = ""
+        if len(left) > 0 { c = string.slice(left, len(left) - 1, len(left)) } else if i > 1 { c = string.slice(path, len(path) - 1, len(path)) }
+        let inside = c != "" and (string.is_alnum(c) or c == "_" or c == "-" or c == "." or c == "/")
+        if inside { out = out + path + parts[i] } else { out = out + token + parts[i] }
+        i = i + 1
+    }
+    return out
+}
+
+// the absolute paths of the tree that a compiled module names (the file, the modules it imports, the module a standard library file stands for) are quoted
+// strings "DIR/REL" of the compiled text; each is masked as "{DIR}/REL".  A quoted path that is a literal of the source itself stays as it is: with the tree at
+// /src (the isolated root of the independence run) "/src/selfhost/yumic.yus" in a source is text, not the place of the tree
+fn replace_tree_paths(text, dir, file) {
+    let source = files.read_text(file)
+    let parts = string.split(text, "\"" + dir + "/")
+    if len(parts) == 1 { return text }
+    var out = parts[0]
+    var i = 1
+    while i < len(parts) {
+        let p = parts[i]
+        let rest = string.split(p, "\"", 1)
+        let full = dir + "/" + rest[0]
+        if len(rest) == 2 and files.exists(full) and not collections.contains(source, "\"" + full + "\"") { out = out + "\"{DIR}/" + p } else { out = out + "\"" + dir + "/" + p }
+        i = i + 1
+    }
+    return out
+}
+
+fn cli_row(row) {
+    var dir = ""
+    var file = ""
+    if collections.contains(row, "source") {
+        dir = files.realpath(fresh("k"))
+        file = dir + "/" + row["rel"]
+        files.write_text(file, row["source"])
+    } else {
+        source_of(row)
+        dir = files.realpath(pl.root())
+        file = dir + "/" + row["rel"]
+    }
+    let out = fresh("o") + "/out.ybc"
+    let got = procs.run([tool("yumiscript"), "compile", file, "-o", out], {"env": CLEAN, "timeout_ms": 600000})
+    let want = row["want"]
+    if collections.contains(want, "sha256") {
+        mt.assert_equal(got["code"], 0, row["case"] + ": " + head(got["err"], 400))
+        var compiled = files.read_text(out)
+        // two modules of selfhost/std are symbolic links into ecosystem/: the reference compiled them through the link and names the target; the isolated root and an unpacked
+        // release hold a copy of the link's content as a plain file, which the compiler names itself.  The copy must equal the target for the compiled text to be the same.
+        let links = {"selfhost/std/_sqlite_client.yus": "/ecosystem/sqlite/sqlite.yus", "selfhost/std/secrets.yus": "/ecosystem/secrets/secret.yus"}
+        if collections.contains(links, row["rel"]) and files.lstat(file)["kind"] == "file" {
+            let target = dir + links[row["rel"]]
+            mt.assert_true(files.exists(target) and files.read_text(target) == files.read_text(file), row["case"] + ": the copy of the link is not its target")
+            compiled = string.replace(compiled, "\"" + file + "\"", "\"" + target + "\"", -1)
+        }
+        let text = replace_tree_paths(compiled, dir, file)
+        mt.assert_equal(crypto.sha256(text), want["sha256"], row["case"] + ": the bytes differ from the reference")
+        return "ok"
+    }
+    mt.assert_equal(got["code"], 1, row["case"] + ": " + head(got["err"], 300))
+    var err = got["err"]
+    while string.ends_with(err, "\n") { err = string.slice(err, 0, len(err) - 1) }
+    mt.assert_equal(replace_path(err, dir, "{DIR}"), want["stderr"], row["case"])
+    return "error"
+}
+
+// a frontend-group method: every row through its tool; the counts of each outcome
+fn replay_frontend(id) {
+    let m = method("frontend", id)
+    var counts = {"ok": 0, "error": 0, "rows": 0}
+    var outcomes = []
+    if collections.contains(m, "rows") {
+        var seed_too = false
+        if collections.contains(m, "seed_compile_too") { seed_too = m["seed_compile_too"] }
+        var run = false
+        if collections.contains(m, "run") { run = m["run"] }
+        for row in m["rows"] {
+            let o = driver_row(row, seed_too, run)
+            outcomes = append(outcomes, o)
+            counts[o] = counts[o] + 1
+            counts["rows"] = counts["rows"] + 1
+        }
+    }
+    if collections.contains(m, "cli") {
+        for row in m["cli"] {
+            let o = cli_row(row)
+            outcomes = append(outcomes, o)
+            counts[o] = counts[o] + 1
+            counts["rows"] = counts["rows"] + 1
+        }
+    }
+    if collections.contains(m, "outcomes") { mt.assert_equal(outcomes, m["outcomes"], id) }
+    if collections.contains(m, "all_ok") { mt.assert_equal(counts["error"], 0, id) }
+    if collections.contains(m, "min_rows") { mt.assert_true(counts["rows"] >= m["min_rows"], id) }
+    if collections.contains(m, "min_ok") { mt.assert_true(counts["ok"] >= m["min_ok"], id) }
+    if collections.contains(m, "min_errors") { mt.assert_true(counts["error"] >= m["min_errors"], id) }
+    if collections.contains(m, "max_errors") { mt.assert_true(counts["error"] <= m["max_errors"], id) }
+    return counts
+}
+
+// ---- analyzer group ------------------------------------------------------------------------------------------------------------------
+
+// the issues of the native analyzer for a file: [[code, message, line, col], ...]
+fn analyze_file(path, imports) {
+    var argv = [tool("analyzer"), path]
+    if imports { argv = argv + ["--imports"] }
+    let got = procs.run(argv, {"env": CLEAN, "timeout_ms": 600000})
+    mt.assert_equal(got["code"], 0, path + ": " + head(got["err"], 400))
+    return json.parse(got["out"])
+}
+
+fn analyze_text(text) {
+    let path = fresh("a") + "/input.yus"
+    files.write_text(path, text)
+    return analyze_file(path, false)
+}
+
+// [[line, col, message]] of one code, the shape of test_analyzer_names.codes()
+fn codes_of(issues, code) {
+    var out = []
+    for i in issues {
+        if i[0] == code { out = append(out, [i[2], i[3], i[1]]) }
+    }
+    return out
+}
+
+fn replay_codes(id) {
+    let rows = method("analyzer", id)["codes"]
+    mt.assert_true(len(rows) > 0, id)
+    for row in rows {
+        mt.assert_equal(codes_of(analyze_text(row["source"]), row["code"]), row["issues"], row["code"] + " of " + head(row["source"], 200))
+    }
+    return len(rows)
+}
+
+fn kind_of(p) {
+    try { return files.lstat(p)["kind"] } catch problem { return "missing" }
+}
+
+// every *.yus below dir (relative names, sorted), not entering linked directories (Path.rglob)
+fn yus_files(root, rel, found) {
+    var full = root
+    if rel != "" { full = root + "/" + rel }
+    for name in collections.sorted(files.list_dir(full)) {
+        var child = name
+        if rel != "" { child = rel + "/" + name }
+        let k = kind_of(root + "/" + child)
+        if k == "dir" {
+            yus_files(root, child, found)
+        } else if string.ends_with(name, ".yus") {
+            found.push(child)
+        }
+    }
+    return found
+}
+
+fn replay_repository(id) {
+    let r = method("analyzer", id)["repository"]
+    let root = files.realpath(pl.root())
+    let all = yus_files(root, "", collections.list_builder()).to_list()
+    var checked = 0
+    var seen = {}
+    for rel in all {
+        var skip = false
+        for part in r["skip_parts"] {
+            if collections.contains(rel, part) { skip = true }
+        }
+        if not skip {
+            checked = checked + 1
+            var mine = []
+            for i in analyze_file(root + "/" + rel, true) {
+                if collections.contains(r["codes"], i[0]) { mine = append(mine, i) }
+            }
+            if len(mine) > 0 { seen[rel] = mine }
+        }
+    }
+    mt.assert_true(checked >= r["min_files"], "files: " + str(checked))
+    mt.assert_equal(collections.sorted(collections.items(seen)), collections.sorted(collections.items(r["meant_to_fail"])))
+    return checked
+}
+
+fn replay_members(id) {
+    let m = method("analyzer", id)
+    var count = 0
+    for entry in collections.items(m["members"]) {
+        var lines = ["import std." + entry[0] + " as m"]
+        for member in entry[1] { lines = append(lines, "print(m." + member + ")") }
+        let issues = analyze_text(string.join("\n", lines) + "\n")
+        var bad = []
+        for i in issues {
+            if i[0] == "E104" or i[0] == "E107" { bad = append(bad, i) }
+        }
+        mt.assert_equal(bad, [], "std." + entry[0])
+        count = count + len(entry[1])
+    }
+    mt.assert_equal(analyze_text(m["unchecked"]["source"]), m["unchecked"]["issues"])
+    return count
+}
+
+// ---- std group -----------------------------------------------------------------------------------------------------------------------
+
+fn segments(p) {
+    var out = []
+    for part in string.split(p, "/") {
+        if part != "" and part != "." { out = append(out, part) }
+    }
+    return out
+}
+
+// the relative path from the directory `from` to the repository
+fn relative_to_repo(from) {
+    let a = segments(files.realpath(from))
+    let b = segments(files.realpath(pl.root()))
+    var common = 0
+    while common < len(a) and common < len(b) and a[common] == b[common] { common = common + 1 }
+    var parts = []
+    var i = common
+    while i < len(a) {
+        parts = append(parts, "..")
+        i = i + 1
+    }
+    i = common
+    while i < len(b) {
+        parts = append(parts, b[i])
+        i = i + 1
+    }
+    if len(parts) == 0 { return "." }
+    return string.join("/", parts)
+}
+
+fn with_std(dir, text) { return string.replace(text, "{STD}", relative_to_repo(dir) + "/selfhost/std", -1) }
+
+fn result_lines(out) {
+    var lines = string.split(out, "\n")
+    if len(lines) > 0 and lines[len(lines) - 1] == "" {
+        var kept = []
+        var i = 0
+        while i < len(lines) - 1 {
+            kept = append(kept, lines[i])
+            i = i + 1
+        }
+        lines = kept
+    }
+    return lines
+}
+
+fn all_digits(t) {
+    if len(t) == 0 { return false }
+    for c in string.chars(t) {
+        if not string.is_digit(c) { return false }
+    }
+    return true
+}
+
+// test_std_yumiscript.ERR_PREFIX `^\S+:\d+:\d+: `: a source position before the message
+fn strip_err_prefix(text) {
+    var cut = -1
+    var i = 0
+    for c in string.chars(text) {
+        if cut < 0 and (c == " " or c == "\t" or c == "\n") { cut = i }
+        i = i + 1
+    }
+    if cut < 2 { return text }
+    let token = string.slice(text, 0, cut)
+    if not string.ends_with(token, ":") { return text }
+    let parts = string.split(string.slice(token, 0, len(token) - 1), ":")
+    let n = len(parts)
+    if n < 3 or not all_digits(parts[n - 1]) or not all_digits(parts[n - 2]) or parts[0] == "" { return text }
+    return string.slice(text, cut + 1, len(text))
+}
+
+// the native build of a recorded program in a fresh directory (the files beside it written first); the path of the executable
+fn build_in(dir, text, extra) {
+    for entry in collections.items(extra) { files.write_text(dir + "/" + entry[0], entry[1]) }
+    files.write_text(dir + "/main.yus", with_std(dir, text))
+    let exe = dir + "/main"
+    let r = procs.run([seed(), "build", dir + "/main.yus", "-o", exe, "--profile=v3"], {"env": {"TMPDIR": pl.scratch_base()}, "merge": true, "timeout_ms": 1800000})
+    mt.assert_equal(r["code"], 0, "native build: " + head(r["out"], 600))
+    return exe
+}
+
+fn replay_programs(id) {
+    let m = method("std", id)
+    var cases = 0
+    for p in m["programs"] {
+        let dir = fresh("s")
+        let exe = build_in(dir, p["text"], {})
+        let got = procs.run([exe], {"env": {}, "cwd": dir, "timeout_ms": 1800000})
+        mt.assert_equal(got["code"], 0, head(got["err"], 600))
+        let lines = result_lines(got["out"])
+        mt.assert_equal(len(lines), len(p["expected"]), id)
+        var k = 0
+        for line in lines {
+            var g = line
+            if string.starts_with(g, "ERR ") { g = "ERR " + strip_err_prefix(string.slice(g, 4, len(g))) }
+            mt.assert_equal(g, p["expected"][k], id + " case " + str(cases + k))
+            k = k + 1
+        }
+        cases = cases + k
+    }
+    if collections.contains(m, "min_cases") { mt.assert_true(cases >= m["min_cases"], id) }
+    return cases
+}
+
+fn replay_config(id) {
+    let c = method("std", id)["config"]
+    let dir = fresh("g")
+    let exe = build_in(dir, c["text"], c["files"])
+    let got = procs.run([exe], {"env": {}, "cwd": dir, "timeout_ms": 600000})
+    mt.assert_equal(got["code"], 0, head(got["err"], 600))
+    let lines = result_lines(got["out"])
+    mt.assert_equal(len(lines), 3)
+    mt.assert_equal([lines[0], lines[1]], c["lines"])
+    mt.assert_true(string.starts_with(lines[2], c["third_prefix"]), lines[2])
+}
+
+// test_std_regex.unescape: a backslash and the next character; "\n" is a line break
+fn unescape(text) {
+    var out = []
+    var escaped = false
+    for ch in string.chars(text) {
+        if escaped {
+            if ch == "n" { out = append(out, "\n") } else { out = append(out, ch) }
+            escaped = false
+        } else if ch == "\\" {
+            escaped = true
+        } else {
+            out = append(out, ch)
+        }
+    }
+    if escaped { out = append(out, "\\") }
+    return string.join("", out)
+}
+
+// test_std_regex.POSITION `^(?:[^\s:]+:\d+:\d+: )?(?:uncaught exception: )?`
+fn strip_position(text) {
+    var t = text
+    let parts = string.split(t, ": ", 1)
+    if len(parts) == 2 {
+        let p = string.split(parts[0], ":")
+        if len(p) == 3 and p[0] != "" and all_digits(p[1]) and all_digits(p[2]) and not collections.contains(p[0], " ") and not collections.contains(p[0], "\t") and not collections.contains(p[0], "\n") { t = parts[1] }
+    }
+    if string.starts_with(t, "uncaught exception: ") { t = string.slice(t, 20, len(t)) }
+    return t
+}
+
+fn replay_regex(id) {
+    let programs = method("std", id)["regex"]
+    var calls = 0
+    for p in programs {
+        let dir = fresh("r")
+        files.write_text(dir + "/case.yus", with_std(dir, p["text"]))
+        let c = procs.run([seed(), "compile", dir + "/case.yus", "-o", dir + "/case.ybc"], {"env": CLEAN, "merge": true, "timeout_ms": 600000})
+        mt.assert_equal(c["code"], 0, head(c["out"], 400))
+        let got = procs.run([tool("yumiscript-vm"), "--max-steps", "4000000000", dir + "/case.ybc"], {"env": {}, "timeout_ms": 1800000})
+        mt.assert_equal(got["code"], 0, head(got["err"], 600))
+        var results = {}
+        for line in string.split(got["out"], "\n") {
+            if string.starts_with(line, "OK ") {
+                let f = string.split(line, " ", 2)
+                results[f[1]] = ["ok", json.parse(f[2])]
+            } else if string.starts_with(line, "ERR ") {
+                let f = string.split(line, " ", 2)
+                results[f[1]] = ["err", strip_position(unescape(f[2]))]
+            }
+        }
+        for entry in collections.items(p["expected"]) {
+            mt.assert_true(collections.contains(results, entry[0]), "no answer for call " + entry[0])
+            mt.assert_equal(results[entry[0]], entry[1], "call " + entry[0] + " of " + head(p["text"], 0))
+            calls = calls + 1
+        }
+    }
+    return calls
+}

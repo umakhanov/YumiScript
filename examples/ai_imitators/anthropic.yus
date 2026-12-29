@@ -1,0 +1,167 @@
+// A local imitator of the Anthropic Messages API (version header 2026-10-21; platform.claude.com/docs, read 2026-12-22) for tests.  Not the real service (see openai.yus).
+// Run:  yumiscript run examples/ai_imitators/anthropic.yus      then  ai.client("anthropic", "fake-key-0123456789", "any-model", "http://127.0.0.1:PORT/v1")
+import std.web as web
+import std.json as json
+import std.string as string
+import "common.yus" as im
+
+fn error(status, message, extra) {
+    let types = {"400": "invalid_request_error", "401": "authentication_error", "429": "rate_limit_error", "500": "api_error", "503": "api_error", "529": "overloaded_error"}
+    return web.headers(web.json({"type": "error", "error": {"type": types[str(status)], "message": message}, "request_id": "req_1"}, status), extra)
+}
+
+fn check_schema(s) {
+    // the documented limits: objects need "additionalProperties": false, no numeric limits
+    if im.has(s, "type") and s["type"] == "object" and (not im.has(s, "additionalProperties") or s["additionalProperties"] != false) { im.refuse("output_config.format.schema: For 'object' type, 'additionalProperties' must be explicitly set to false") }
+    for word in ["minimum", "maximum", "multipleOf", "oneOf", "not"] { if im.has(s, word) { im.refuse("output_config.format.schema: '" + word + "' is not supported") } }
+    if im.has(s, "properties") { for pair in s["properties"].items() { check_schema(pair[1]) } }
+    if im.has(s, "items") { check_schema(s["items"]) }
+}
+
+fn messages(req) {
+    let key = im.bearer(req)
+    if key != im.KEY { return error(401, "invalid x-api-key " + key, {}) }
+    if im.header(req, "anthropic-version") != "2026-10-21" { im.refuse("anthropic-version: header is required") }
+    let body = req["body"]
+    // temperature, top_p and top_k are not parameters of this version
+    im.strict(body, {"model": "str!", "max_tokens": "int!", "messages": "list!", "system": "any", "tools": "list", "tool_choice": "map", "stop_sequences": "list", "stream": "bool", "output_config": "map", "metadata": "map", "thinking": "map"}, "body")
+    let bad = im.fault(body["model"], key)
+    if bad != null { return error(bad[0], bad[1], bad[2]) }
+    if body["model"] == "fault-json" { return web.text("<html>proxy error</html>") }
+    if body["model"] == "fault-shape" { return web.json([1, 2]) }
+    var last = ""
+    var result = null
+    var expected = {}
+    var pictures = []
+    var signed = false
+    for m in body["messages"] {
+        im.strict(m, {"role": "str!", "content": "any!"}, "messages")
+        if m["role"] != "user" and m["role"] != "assistant" { im.refuse("messages: Unexpected role \"" + m["role"] + "\"") }
+        var blocks = m["content"]
+        if im.kind(blocks) == "str" { blocks = [{"type": "text", "text": blocks}] }
+        if len(blocks) == 0 { im.refuse("messages: content must not be empty") }
+        var text = ""
+        var others = false
+        for b in blocks {
+            if b["type"] == "text" {
+                im.strict(b, {"type": "str!", "text": "str!", "citations": "any"}, "text")
+                if b["text"] == "" { im.refuse("messages: text content blocks must be non-empty") }
+                text = text + b["text"]
+                others = true
+            } else if b["type"] == "image" {
+                im.strict(b["source"], {"type": "str!", "media_type": "str", "data": "str", "url": "str"}, "source")
+                if b["source"]["type"] == "base64" { pictures = pictures + [im.size_of(b["source"]["data"]) + " bytes, " + b["source"]["media_type"]] } else { pictures = pictures + [b["source"]["url"]] }
+                others = true
+            } else if b["type"] == "tool_use" and m["role"] == "assistant" {
+                im.strict(b, {"type": "str!", "id": "str!", "name": "str!", "input": "map!"}, "tool_use")
+                expected[b["id"]] = true
+            } else if b["type"] == "thinking" and m["role"] == "assistant" {
+                im.strict(b, {"type": "str!", "thinking": "str!", "signature": "str!"}, "thinking")
+                if b["signature"] != "SIGNATURE-1" { im.refuse("messages: Invalid `signature` in `thinking` block") }
+                signed = true
+            } else if b["type"] == "tool_result" and m["role"] == "user" {
+                im.strict(b, {"type": "str!", "tool_use_id": "str!", "content": "any", "is_error": "bool"}, "tool_result")
+                if others { im.refuse("messages: tool_result blocks must come first") }
+                if not im.has(expected, b["tool_use_id"]) { im.refuse("messages: unexpected `tool_use_id` found in `tool_result` blocks") }
+                expected = without(expected, b["tool_use_id"])
+                var shown = b["content"]
+                if im.has(b, "is_error") and b["is_error"] { shown = "error: " + shown }
+                if result == null { result = shown } else { result = result + ", " + shown }
+            } else {
+                im.refuse("messages: unexpected block type " + b["type"])
+            }
+        }
+        if m["role"] == "user" {
+            if len(expected) > 0 { im.refuse("messages: `tool_use` ids were found without `tool_result` blocks immediately after") }
+            if text != "" {
+                last = text
+                result = null
+            }
+        }
+    }
+    if result != null and not signed { im.refuse("the thinking block of the tool turn must be sent back unchanged") }
+    var names = []
+    if im.has(body, "tools") {
+        for t in body["tools"] {
+            im.strict(t, {"name": "str!", "description": "str", "input_schema": "map!", "strict": "bool"}, "tools")
+            names = names + [t["name"]]
+        }
+    }
+    if im.has(body, "tool_choice") {
+        im.strict(body["tool_choice"], {"type": "str!", "name": "str", "disable_parallel_tool_use": "bool"}, "tool_choice")
+        if body["tool_choice"]["type"] == "required" { im.refuse("tool_choice: unknown type") }
+    }
+    var schema = null
+    if im.has(body, "output_config") {
+        im.strict(body["output_config"], {"format": "map", "effort": "str"}, "output_config")
+        im.strict(body["output_config"]["format"], {"type": "str!", "schema": "map!"}, "format")
+        schema = body["output_config"]["format"]["schema"]
+        check_schema(schema)
+    }
+    var system = ""
+    if im.has(body, "system") { system = body["system"] }
+    let answer = im.think({"text": last, "system": system, "tools": names, "result": result, "schema": schema, "pictures": pictures, "sounds": []})
+    var blocks = []
+    if len(answer["calls"]) > 0 { blocks = [{"type": "thinking", "thinking": "I need a tool.", "signature": "SIGNATURE-1"}] }
+    if answer["text"] != "" { blocks = blocks + [{"type": "text", "text": answer["text"]}] }
+    var n = 0
+    for c in answer["calls"] {
+        n = n + 1
+        blocks = blocks + [{"type": "tool_use", "id": "toolu_" + str(n), "name": c[0], "input": c[1]}]
+    }
+    var stop = "end_turn"
+    if n > 0 { stop = "tool_use" }
+    if body["max_tokens"] < 5 { stop = "max_tokens" }
+    if last == "forbidden" { stop = "refusal" }
+    if im.has(body, "stream") and body["stream"] { return web.sse(fn(out) => stream(out, body["model"], blocks, stop)) }
+    return web.json({"id": "msg_1", "type": "message", "role": "assistant", "model": body["model"] + "-2026", "content": blocks, "stop_reason": stop, "stop_sequence": null, "stop_details": null, "usage": {"input_tokens": 9, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 2, "output_tokens": 5}})
+}
+
+fn without(m, key) {
+    var out = {}
+    for pair in m.items() { if pair[0] != key { out[pair[0]] = pair[1] } }
+    return out
+}
+
+fn say(out, value) { web.event(out, json.encode(value), value["type"]) }
+
+fn stream(out, model, blocks, stop) {
+    say(out, {"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "content": [], "model": model + "-2026", "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 9, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 2, "output_tokens": 1}}})
+    say(out, {"type": "ping"})
+    var i = 0
+    var n = 0
+    for b in blocks {
+        if b["type"] == "text" {
+            say(out, {"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": ""}})
+            for piece in im.pieces(b["text"]) {
+                say(out, {"type": "content_block_delta", "index": i, "delta": {"type": "text_delta", "text": piece}})
+                n = n + 1
+                if n == 1 {
+                    if model == "fault-cut" { im.cut(out) }
+                    if model == "fault-early" { return null }
+                    if model == "fault-late" {
+                        say(out, {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded " + im.KEY}})
+                        return null
+                    }
+                    if model == "timed" { web.pause(out, 0.4) }
+                }
+            }
+        } else if b["type"] == "thinking" {
+            say(out, {"type": "content_block_start", "index": i, "content_block": {"type": "thinking", "thinking": "", "signature": ""}})
+            say(out, {"type": "content_block_delta", "index": i, "delta": {"type": "thinking_delta", "thinking": b["thinking"]}})
+            say(out, {"type": "content_block_delta", "index": i, "delta": {"type": "signature_delta", "signature": b["signature"]}})
+        } else {
+            say(out, {"type": "content_block_start", "index": i, "content_block": {"type": "tool_use", "id": b["id"], "name": b["name"], "input": {}}})
+            for c in string.chars(json.encode(b["input"])) { say(out, {"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": c}}) }
+        }
+        say(out, {"type": "content_block_stop", "index": i})
+        i = i + 1
+    }
+    say(out, {"type": "an_event_type_of_the_future", "x": 1})
+    say(out, {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": null}, "usage": {"output_tokens": 5}})
+    say(out, {"type": "message_stop"})
+}
+
+let app = web.app()
+web.post(app, "/v1/messages", fn(req) => im.guarded(req, error, messages))
+im.start(app)

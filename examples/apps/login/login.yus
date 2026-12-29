@@ -1,0 +1,178 @@
+// login: signed-cookie session login/logout in one native ELF (ecosystem/http + ecosystem/session).
+//   login --secret SECRET --user NAME=RECORD [--user ...] [--ttl SECONDS] [--insecure-cookie] [--max-failures N] [--port N] [--timeout-ms N]
+//   login hash PASSWORD [ITERATIONS]        prints a password record (default 100000 iterations, ~0.16 s of native PBKDF2; OWASP 2023 says 600000, ~0.9 s)
+//   POST /login    {"username": "...", "password": "..."}  ->  200 {"ok": true, "user": ..., "csrf": ...} + Set-Cookie sid=...; 401 {"ok": false, "error": "invalid credentials"}; 429 after too many failures
+//   GET  /me       cookie sid  ->  200 {"user": ..., "csrf": ..., "expires": n}  or  401
+//   POST /logout   cookie sid + header X-CSRF-Token  ->  200 + expiring Set-Cookie; 403 without the token
+//   GET  /health
+// This minimal example checks passwords INLINE: every login blocks the loop for one derivation (~0.16 s at 100000 iterations, ~0.9 s at 600000).  examples/apps/support_bot is the
+// version for real counts: the derivation runs in worker processes (ecosystem/session/kdf.yus) and sessions are revocable on the server (SQLite).
+// Secrets (--secret, the password records) are private configuration of the service manager, never in the repository.  Tests use throw-away values.
+// Cookie: HttpOnly; SameSite=Lax; Path=/; Secure (unless --insecure-cookie, for plain-HTTP localhost tests).  Sessions are stateless: logout clears the browser cookie but a copied
+// cookie stays valid until it expires (no server-side revocation); keep --ttl short.
+import std.cli as cli
+import std.json as json
+import std.system as system
+import std.time as time
+import "../../../ecosystem/http/http.yus" as http
+import "../../../ecosystem/session/session.yus" as session
+
+var port = 8080
+var secret = ""
+var ttl = 3600
+var secure = true
+var max_failures = 5
+var users = {}
+var limits = http.default_limits()
+limits["max_body"] = 4096
+var failures = {}
+
+fn parse_args() {
+    let argv = cli.args()
+    if len(argv) >= 2 and argv[0] == "hash" {
+        var iters = 100000
+        if len(argv) >= 3 { iters = int(argv[2]) }
+        print(session.hash_password(argv[1], iters))
+        system.exit(0)
+    }
+    var i = 0
+    while i < len(argv) {
+        let a = argv[i]
+        if a == "--insecure-cookie" {
+            secure = false
+            i = i + 1
+        } else {
+            if i + 1 >= len(argv) {
+                print("login: missing value for " + a)
+                system.exit(2)
+            }
+            let v = argv[i + 1]
+            if a == "--port" { port = int(v) } else if a == "--secret" { secret = v } else if a == "--ttl" { ttl = int(v) } else if a == "--max-failures" { max_failures = int(v) } else if a == "--timeout-ms" { limits["timeout_ms"] = int(v) } else if a == "--user" {
+                let at = session.index_of(v, "=")
+                if at < 1 {
+                    print("login: --user expects NAME=RECORD")
+                    system.exit(2)
+                }
+                users[v[:at]] = v[at + 1:]
+            } else {
+                print("login: unknown option " + a)
+                system.exit(2)
+            }
+            i = i + 2
+        }
+    }
+    if len(secret) < 16 {
+        print("login: --secret (at least 16 characters) is required")
+        system.exit(2)
+    }
+}
+parse_args()
+
+// a record nobody can match, hashed with the same cost as the real ones, so unknown names take as long as wrong passwords
+var dummy_rounds = 1
+for name in users {
+    let known = session.record_params(users[name])
+    if known != null and known["iterations"] > dummy_rounds { dummy_rounds = known["iterations"] }
+}
+let dummy_record = session.make_record(dummy_rounds, session.new_salt_hex(), "0" * 64)
+
+fn too_many(name, now) {
+    if name not in failures { return false }
+    let f = failures[name]
+    if now - f[1] > 60 { return false }
+    return f[0] >= max_failures
+}
+
+fn note_failure(name, now) {
+    // names come from outside: those of an earlier minute are forgotten
+    if len(failures) >= 10000 {
+        var fresh = {}
+        for other in failures { if now - failures[other][1] <= 60 { fresh[other] = failures[other] } }
+        failures = fresh
+    }
+    if name in failures and now - failures[name][1] <= 60 {
+        failures[name] = [failures[name][0] + 1, failures[name][1]]
+    } else {
+        failures[name] = [1, now]
+    }
+}
+
+fn current(req, now) {
+    let jar = session.cookies(req["headers"])
+    if "sid" not in jar { return null }
+    return session.verify(secret, jar["sid"], now)
+}
+
+fn cookie_opts() {
+    return {"secure": secure}
+}
+
+fn login(req, now) {
+    var body = null
+    try {
+        body = json.parse(http.body_text(req))
+        let m: map[any, any] = body
+        let u: str = body["username"]
+        let p: str = body["password"]
+    } catch e {
+        return http.json_response(400, {"ok": false, "error": "send JSON {username, password}"})
+    }
+    let name = body["username"]
+    if too_many(name, now) { return http.response(429, {"Content-Type": "application/json", "Retry-After": "60"}, json.encode({"ok": false, "error": "too many failures, try later"})) }
+    var record = dummy_record
+    var known = false
+    if name in users {
+        record = users[name]
+        known = true
+    }
+    let good = session.check_password(body["password"], record)
+    if not (good and known) {
+        note_failure(name, now)
+        return http.json_response(401, {"ok": false, "error": "invalid credentials"})
+    }
+    var opts = cookie_opts()
+    opts["max_age"] = ttl
+    let value = session.sign(secret, {"user": name}, now, ttl)
+    let s = session.verify(secret, value, now)
+    return http.response(200, {"Content-Type": "application/json", "Set-Cookie": session.cookie("sid", value, opts)}, json.encode({"ok": true, "user": name, "csrf": session.csrf_token(secret, s)}))
+}
+
+fn route(req) {
+    let now = int(time.unix())
+    let p = req["path"]
+    let m = req["method"]
+    if p == "/health" { return http.json_response(200, {"ok": true}) }
+    if p == "/login" {
+        if m != "POST" { return http.response(405, {"Allow": "POST", "Content-Type": "text/plain"}, "method not allowed\n") }
+        return login(req, now)
+    }
+    if p == "/me" {
+        if m != "GET" { return http.response(405, {"Allow": "GET", "Content-Type": "text/plain"}, "method not allowed\n") }
+        let s = current(req, now)
+        if s == null { return http.json_response(401, {"ok": false, "error": "not logged in"}) }
+        return http.json_response(200, {"ok": true, "user": s["user"], "csrf": session.csrf_token(secret, s), "expires": s["exp"]})
+    }
+    if p == "/logout" {
+        if m != "POST" { return http.response(405, {"Allow": "POST", "Content-Type": "text/plain"}, "method not allowed\n") }
+        let s = current(req, now)
+        if s == null { return http.json_response(401, {"ok": false, "error": "not logged in"}) }
+        var sent = ""
+        if "x-csrf-token" in req["headers"] { sent = req["headers"]["x-csrf-token"] }
+        if not session.safe_equal(sent, session.csrf_token(secret, s)) { return http.json_response(403, {"ok": false, "error": "missing or wrong X-CSRF-Token"}) }
+        return http.response(200, {"Content-Type": "application/json", "Set-Cookie": session.clear_cookie("sid", cookie_opts())}, json.encode({"ok": true}))
+    }
+    return http.text(404, "not found\n")
+}
+
+let srv = http.server_new("127.0.0.1", port, limits)
+print("PORT " + str(srv["port"]))
+while true {
+    let ex = http.accept_request(srv)
+    var resp = null
+    try {
+        resp = route(ex["req"])
+    } catch e {
+        resp = http.json_response(500, {"ok": false, "error": "internal error"})
+    }
+    http.reply(ex, resp)
+}

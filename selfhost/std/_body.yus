@@ -1,0 +1,180 @@
+// The body of a request as an object of a class: web.post(app, "/books", fn(book: NewBook) => ...)  (docs/yep/YEP-0026-classes.md, "In a web handler").
+//
+//   refused(id)                    why a class cannot be a body ("" when it can): asked once, when the route is added
+//   Sheet().of(id)                 the description of the class for OpenAPI 3.0; sheet.schemas has every class that was met, by name
+//   read(id, body, form, scalar)   [object, null] or [null, {"pages": "expected int, got str"}]: the name of the field and never its value, which may be a password
+//
+// A body is no saved object: only what the class takes as an argument can be sent.  A key of a field from the body of the class is refused at every depth, otherwise
+// class User(name: str) { var admin = false } would let a visitor make himself an administrator.
+import std.string as string
+import std.collections as collections
+import "_py.yus" as py
+import "_shaped.yus" as shaped
+import "_class_rows.yus" as rows
+
+let _LONGEST = 100      // letters of a name that the visitor sent and the answer repeats
+
+fn kind(id) {
+    let info = rows.info(id)
+    return if info == null { "" } else { info["kind"] }
+}
+
+fn refused(id) { return _refused(id, []) }
+
+fn _refused(id, seen) {
+    if id in seen { return "" }
+    let info = rows.info(id)
+    let name = info["name"]
+    if info["kind"] == "enum" { return "" }
+    if info["kind"] == "abstract" or info["kind"] == "interface" { return name + " is " + (if info["kind"] == "abstract" { "abstract" } else { "an interface" }) + ", a body does not say which class to make" }
+    for f in info["fields"] {
+        if f[2] == 0 {
+            if f[0][0] == "_" {
+                if not f[3] { return name + " has the private field " + f[0] + " without a default value, so it cannot be made from a body" }
+            } else if f[1] != null {
+                let why = _no_place(f[1], seen + [id])
+                if why != "" { return "the field " + f[0] + " of " + name + ": " + why }
+            }
+        }
+    }
+    return ""
+}
+
+fn _no_place(spec, seen) {
+    let type = spec["type"]
+    if type == "nominal" { return _refused(spec["args"][1], seen) }
+    if type == "set" or type == "tuple" { return "a " + type + " cannot be made from a body" }
+    if type == "map" and not spec["args"][0]["type"] in ["str", "any"] { return "the keys of a body are texts" }
+    var classes = 0
+    for part in spec["args"] {
+        if type == "union" and part["type"] == "nominal" { if kind(part["args"][1]) != "enum" { classes = classes + 1 } }
+        let why = _no_place(part, seen)
+        if why != "" { return why }
+    }
+    if classes > 1 { return "the type " + shaped.text_of(spec) + " names two classes, a body does not say which" }
+    return ""
+}
+
+fn read(id, body, form, scalar) {
+    var value = body
+    if form and py.is_map(body) {
+        let made = _from_form(id, body, scalar)
+        if made[1] != null { return [null, made[1]] }
+        value = made[0]
+    }
+    // what goes wrong inside the class itself is no mistake of the visitor, so the shape is looked at first and the object is made afterwards
+    let tools = rows.tools()
+    try {
+        shaped.read(value, id, "body", {"info": tools["info"], "member": tools["member"], "make": fn(class, values) => null})
+    } catch problem {
+        return [null, _told(problem.message)]
+    }
+    try { return [shaped.read(value, id, "body", tools), null] } catch e {
+        if rows.own_error(e) { rows.again(e) }
+        throw e
+    }
+}
+
+// "$.tags[1]: expected str, got int" -> {"tags[1]": "expected str, got int"}
+fn _told(text) {
+    let parts = string.split(text, ": ", 1)
+    var place = string.slice(parts[0], 1, len(parts[0]))
+    if string.starts_with(place, ".") { place = string.slice(place, 1, len(place)) }
+    if place == "" { place = "_" }
+    if len(place) > _LONGEST { place = string.slice(place, 0, _LONGEST) + "..." }
+    var said = {}
+    said[place] = if len(parts) == 2 { _short(parts[1]) } else { "is not right" }
+    return said
+}
+fn _short(text) { return if len(text) > 3 * _LONGEST { string.slice(text, 0, 3 * _LONGEST) + "..." } else { text } }
+
+// a form has only texts, and a list of them for every name; `scalar(kind, text)`: the number or truth value that is written there, else the text
+fn _from_form(id, body, scalar) {
+    var specs = {}
+    for f in rows.info(id)["fields"] { if f[2] == 0 { specs[f[0]] = f[1] } }
+    var out = {}
+    for name, given in body {
+        let spec = if name in specs { specs[name] } else { null }
+        let members = if spec == null { [] } else { if spec["type"] == "union" { spec["args"] } else { [spec] } }
+        var item = null
+        for m in members { if m["type"] == "list" { item = m["args"][0] } }
+        if not py.is_list(given) { out[name] = given } else {
+            if item != null {
+                let all = collections.list_builder()
+                for text in given { all.push(_scalar(text, if item["type"] == "union" { item["args"] } else { [item] }, scalar)) }
+                out[name] = all.to_list()
+            } else if len(given) > 1 {
+                var said = {}
+                said[_place(name)] = "expected a single value"
+                return [null, said]
+            } else if len(given) == 1 { out[name] = _scalar(given[0], members, scalar) }
+        }
+    }
+    return [out, null]
+}
+fn _place(name) { return if len(name) > _LONGEST { string.slice(name, 0, _LONGEST) + "..." } else { name } }
+
+fn _scalar(text, members, scalar) {
+    for m in members {
+        if m["type"] == "int" or m["type"] == "float" or m["type"] == "bool" {
+            let made = scalar(m["type"], text)
+            if not py.is_str(made) { return made }
+        }
+        if m["type"] == "str" { return text }
+    }
+    return text
+}
+
+// Only what can be sent is described: the arguments of the class.  A field from the body of the class is refused, so nobody is told of it.
+class Sheet(_names = {}, schemas = {}) {
+    fn of(id) {
+        let key = str(id)
+        let info = rows.info(id)
+        if info["kind"] == "enum" { return {"type": "string", "enum": info["members"]} }
+        if key not in self._names {
+            // two classes of two files may have one name
+            var name = info["name"]
+            var n = 2
+            while name in self.schemas {
+                name = info["name"] + str(n)
+                n = n + 1
+            }
+            self._names[key] = name
+            self.schemas[name] = {}         // a class may hold itself: the name is taken before its fields are looked at
+            var fields = {}
+            var needed = []
+            for f in info["fields"] {
+                if f[2] == 0 and f[0][0] != "_" {
+                    fields[f[0]] = if f[1] == null { {} } else { self.type(f[1]) }
+                    if not f[3] and (f[1] == null or not shaped.takes_null(f[1])) { needed = needed + [f[0]] }
+                }
+            }
+            var made = {"type": "object", "properties": fields, "additionalProperties": false}
+            if len(needed) > 0 { made["required"] = needed }
+            self.schemas[name] = made
+        }
+        return {"$ref": "#/components/schemas/" + self._names[key]}
+    }
+    fn type(spec) {
+        let kind = spec["type"]
+        if kind == "nominal" { return self.of(spec["args"][1]) }
+        let plain = {"str": "string", "int": "integer", "float": "number", "bool": "boolean"}
+        if kind in plain { return {"type": plain[kind]} }
+        if kind == "list" { return {"type": "array", "items": if len(spec["args"]) == 1 { self.type(spec["args"][0]) } else { {} }} }
+        if kind == "map" { return {"type": "object", "additionalProperties": if len(spec["args"]) == 2 { self.type(spec["args"][1]) } else { true }} }
+        if kind == "union" {
+            var parts = []
+            for part in spec["args"] { if part["type"] != "null" { parts = parts + [self.type(part)] } }
+            let null_too = len(parts) < len(spec["args"])
+            if len(parts) == 1 and "$ref" not in parts[0] {
+                var one = parts[0]
+                if null_too { one["nullable"] = true }
+                return one
+            }
+            var any_of = if len(parts) == 1 { {"allOf": parts} } else { {"anyOf": parts} }
+            if null_too { any_of["nullable"] = true }
+            return any_of
+        }
+        return {}
+    }
+}

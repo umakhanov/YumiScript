@@ -1,0 +1,157 @@
+// std.compression in YumiScript: gzip(bytes) and gunzip(bytes) over selfhost/build/deflate.yus and gzip.yus' machinery (no zlib, no Python).
+//
+// gunzip follows the reader of the reference (Python's gzip module): members one after the other, FEXTRA / FNAME / FCOMMENT / FHCRC skipped (not checked),
+// reserved flag bits ignored, zero padding after a member ignored, CRC-32 and length checked, an empty input gives []; the error texts are Python's
+// ("Not a gzipped file (b'ab')", "CRC check failed 0x.. != 0x..", "Incorrect length of data produced", "Compressed file ended before the end-of-stream marker was
+// reached", "Error -3 while decompressing data: invalid block type" ...).  An output above 8 MiB is refused ("gzip output exceeds 8 MiB").
+// gzip: the header bytes are the reference's (mtime 0, XFL 2, OS 255), the trailer too; the DEFLATE body is NOT byte-equal to zlib's (deflate.yus uses its own
+// matching strategy): the bytes differ from the reference's, every gzip reader decodes them to the same data.
+import std.collections as collections
+import "_py.yus" as py
+import "../build/deflate.yus" as df
+import "../build/gzip.yus" as gz
+import "../build/zipwriter.yus" as zipw
+
+let _LIMIT = 8388608
+
+fn _check(values) {
+    if not py.is_list(values) { py.fail("compression.gzip", "expected list of bytes (integers in 0..255)") }
+    for v in values {
+        if not py.is_int(v) or v < 0 or v > 255 { py.fail("compression.gzip", "expected list of bytes (integers in 0..255)") }
+    }
+}
+
+fn gzip(values) {
+    _check(values)
+    let made = gz.gzip(values)
+    return [31, 139, 8, 0, 0, 0, 0, 0, 2, 255] + _tail(made, 10)
+}
+
+fn _tail(items, from) {
+    // a builder: `out = out + [x]` copied the whole result for every byte here (327 KB took 80 s)
+    let out = collections.list_builder()
+    var i = from
+    let n = len(items)
+    while i < n {
+        out.push(items[i])
+        i = i + 1
+    }
+    return out.take()
+}
+
+fn _bytes_repr(items) {
+    // repr of a bytes value as Python writes it
+    var out = ""
+    let hex = "0123456789abcdef"
+    for b in items {
+        if b == 92 { out = out + "\\\\" } else if b == 39 { out = out + "\\'" } else if b == 9 { out = out + "\\t" } else if b == 10 { out = out + "\\n" } else if b == 13 { out = out + "\\r" } else if b >= 32 and b < 127 { out = out + chr(b) } else {
+            out = out + "\\x" + hex[int(b / 16)] + hex[b % 16]
+        }
+    }
+    return "b'" + out + "'"
+}
+
+fn _hex(n) {
+    if n == 0 { return "0x0" }
+    let digits = "0123456789abcdef"
+    var out = ""
+    var x = n
+    while x > 0 {
+        out = digits[x % 16] + out
+        x = int((x - x % 16) / 16)
+    }
+    return "0x" + out
+}
+
+fn _eof() {
+    py.fail("compression.gunzip", "Compressed file ended before the end-of-stream marker was reached")
+}
+
+// the zlib message for a failure of the inflater
+fn _zlib(text) {
+    var detail = "invalid literal/lengths set"
+    if text == "inflate: invalid block type" { detail = "invalid block type" }
+    if text == "inflate: stored block length does not match its complement" { detail = "invalid stored block lengths" }
+    if text == "inflate: distance is too far back" { detail = "invalid distance too far back" }
+    if text == "inflate: too many length or distance codes" { detail = "too many length or distance symbols" }
+    if text == "inflate: repeat with no previous length" or text == "inflate: too many code lengths" { detail = "invalid bit length repeat" }
+    if text == "inflate: no end-of-block code" { detail = "invalid code -- missing end-of-block" }
+    if text == "inflate: invalid length code" or text == "inflate: invalid Huffman code" { detail = "invalid literal/length code" }
+    if text == "inflate: invalid distance code" { detail = "invalid distance code" }
+    py.fail("compression.gunzip", "Error -3 while decompressing data: " + detail)
+}
+
+fn gunzip(values) {
+    if not py.is_list(values) { py.fail("compression.gunzip", "expected list of bytes (integers in 0..255)") }
+    for v in values {
+        if not py.is_int(v) or v < 0 or v > 255 { py.fail("compression.gunzip", "expected list of bytes (integers in 0..255)") }
+    }
+    let data = values
+    let n = len(data)
+    var out = []
+    var members = null            // a list_builder from the second member on: `out + body` copied everything before it for each of thousands of tiny members
+    var total = 0
+    var at = 0
+    while at < n {
+        if at + 2 > n or data[at] != 31 or data[at + 1] != 139 {
+            var magic = []
+            var k = at
+            while k < n and k < at + 2 {
+                magic = magic + [data[k]]
+                k = k + 1
+            }
+            py.fail("compression.gunzip", "Not a gzipped file (" + _bytes_repr(magic) + ")")
+        }
+        if at + 10 > n { _eof() }
+        if data[at + 2] != 8 { py.fail("compression.gunzip", "Unknown compression method") }
+        let flags = data[at + 3]
+        var p = at + 10
+        if int(flags / 4) % 2 == 1 {
+            if p + 2 > n { _eof() }
+            p = p + 2 + data[p] + data[p + 1] * 256
+            if p > n { _eof() }
+        }
+        if int(flags / 8) % 2 == 1 {
+            while p < n and data[p] != 0 { p = p + 1 }
+            p = p + 1
+        }
+        if int(flags / 16) % 2 == 1 {
+            while p < n and data[p] != 0 { p = p + 1 }
+            p = p + 1
+        }
+        if int(flags / 2) % 2 == 1 {
+            if p + 2 > n { _eof() }
+            p = p + 2
+        }
+        if p > n { p = n }
+        var r = null
+        try {
+            r = df.inflate_at(data, p, _LIMIT + 1 - total)
+        } catch problem {
+            let text = py.strip_position(problem)
+            if text == "inflate: unexpected end of data" or text == "inflate: start is outside the data" { _eof() }
+            if text == "inflate: output is larger than the limit" { py.fail("compression.gunzip", "gzip output exceeds 8 MiB") }
+            _zlib(text)
+        }
+        let body = r[0]
+        let e = r[1]
+        if e + 8 > n { _eof() }
+        let crc = data[e] + data[e + 1] * 256 + data[e + 2] * 65536 + data[e + 3] * 16777216
+        let size = data[e + 4] + data[e + 5] * 256 + data[e + 6] * 65536 + data[e + 7] * 16777216
+        let have = zipw.crc32(body)
+        if crc != have { py.fail("compression.gunzip", "CRC check failed " + _hex(crc) + " != " + _hex(have)) }
+        if size != len(body) % 4294967296 { py.fail("compression.gunzip", "Incorrect length of data produced") }
+        total = total + len(body)
+        if total > _LIMIT { py.fail("compression.gunzip", "gzip output exceeds 8 MiB") }
+        if len(out) == 0 { out = body } else if len(body) > 0 {
+            if members == null {
+                members = collections.list_builder()
+                for b in out { members.push(b) }
+            }
+            for b in body { members.push(b) }
+        }
+        at = e + 8
+        while at < n and data[at] == 0 { at = at + 1 }
+    }
+    return if members == null { out } else { members.to_list() }
+}

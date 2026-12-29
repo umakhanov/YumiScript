@@ -1,0 +1,371 @@
+// chat: a realtime chat with rooms: WebSocket (std.web), history in SQLite (std.database), a browser client that reconnects, one native program.
+//   chat [--port N] [--db FILE] ...    (every option also as environment variable CHAT_<NAME>; --help lists them; --print-config shows the result)
+//   Prints  http://127.0.0.1:PORT  when it listens (the TLS and the public address belong to a reverse proxy or to web.https, see README.md).
+//   GET  /                     the page (join form, then the chat)         GET /r/ROOM   the same page with the room filled in
+//   GET  /api/history/ROOM?before=ID&limit=N    {"messages": [...oldest first], "more": bool}
+//   GET  /api/rooms            rooms with messages and people online       GET /health   GET /metrics
+//   WS   /ws/ROOM?nick=NAME&after=ID    JSON frames; protocol in README.md.  Close codes: 1000 normal, 1001 server stops, 1008 too many messages,
+//                                       4001 nickname taken, 4002 bad room or nickname, 4003 room full or too many rooms, 4009 message too big
+import std.cli as cli
+import std.json as json
+import std.system as system
+import std.time as time
+import std.web as web
+import "../../../../ecosystem/appconfig.yus" as appconfig
+import "rules.yus" as rules
+import "store.yus" as store
+
+let SPEC = [
+    {"name": "port", "kind": "int", "default": 8080, "min": 0, "max": 65535, "help": "TCP port on 127.0.0.1 (0 = any)"},
+    {"name": "db", "kind": "str", "default": "chat.db", "help": "SQLite file of the history"},
+    {"name": "max-text", "kind": "int", "default": 2000, "min": 1, "max": 60000, "help": "longest message, UTF-8 bytes"},
+    {"name": "rate", "kind": "int", "default": 5, "min": 1, "max": 1000, "help": "messages per second per connection (token bucket refill)"},
+    {"name": "burst", "kind": "int", "default": 10, "min": 1, "max": 1000, "help": "token bucket size per connection"},
+    {"name": "strikes", "kind": "int", "default": 5, "min": 1, "max": 1000, "help": "rejected messages in a row before the connection is closed with 1008"},
+    {"name": "idle-seconds", "kind": "int", "default": 90, "min": 5, "max": 3600, "help": "a connection that sends nothing (not even a ping) for this long is closed"},
+    {"name": "page-size", "kind": "int", "default": 50, "min": 1, "max": 200, "help": "largest page of the history API"},
+    {"name": "replay", "kind": "int", "default": 200, "min": 1, "max": 1000, "help": "most messages replayed to a browser that reconnects"},
+    {"name": "keep", "kind": "int", "default": 5000, "min": 10, "max": 1000000, "help": "messages kept per room"},
+    {"name": "max-rooms", "kind": "int", "default": 500, "min": 1, "max": 100000, "help": "rooms with somebody in them"},
+    {"name": "room-size", "kind": "int", "default": 2000, "min": 1, "max": 9000, "help": "connections per room"},
+    {"name": "max-conns", "kind": "int", "default": 2500, "min": 10, "max": 7680, "help": "open client connections"},
+    {"name": "no-deflate", "kind": "flag", "help": "do not offer permessage-deflate"},
+    {"name": "print-config", "kind": "flag", "help": "print the effective configuration and exit"},
+    {"name": "help", "kind": "flag", "help": "print this list and exit"}
+]
+
+var cfg = {}
+
+fn load_config() {
+    let r = appconfig.load(SPEC, cli.args(), "CHAT")
+    if "help" in r["values"] and r["values"]["help"] {
+        print("chat options (environment variable CHAT_<NAME> works too):")
+        print(appconfig.usage(SPEC, "CHAT"))
+        system.exit(0)
+    }
+    if len(r["errors"]) > 0 {
+        for e in r["errors"] { print("chat: " + e) }
+        print("chat: run with --help for the list of options")
+        system.exit(2)
+    }
+    cfg = r["values"]
+    if cfg["print-config"] {
+        print(json.encode(appconfig.redacted(SPEC, cfg)))
+        system.exit(0)
+    }
+    return null
+}
+
+// ---------------------------------------------------------------- state (module variables: a program has one thread, handlers run as green threads)
+var hubs = {}          // room -> hub
+var nicks = {}         // room -> {nick: true} of the connections that are open
+var counters = {"connections": 0, "open": 0, "messages": 0, "replayed": 0, "bad_json": 0, "too_big": 0, "rate_limited": 0, "closed_rate": 0, "nick_taken": 0, "bad_params": 0, "rejected_full": 0, "dups": 0}
+var started_at = 0
+
+fn bump(name) {
+    counters[name] = counters[name] + 1
+    return null
+}
+
+fn query_text(conn_or_req, name, fallback) {
+    let q = conn_or_req["query"]
+    if name in q and len(q[name]) > 0 { return q[name][0] }
+    return fallback
+}
+
+// a non-negative integer from a query value; the fallback for anything else
+fn digits_int(text, fallback) {
+    if not rules.is_str(text) or len(text) < 1 or len(text) > 12 { return fallback }
+    for c in text {
+        if ord(c) < 48 or ord(c) > 57 { return fallback }
+    }
+    return int(text)
+}
+
+fn nicks_of(room) {
+    if room in nicks { return nicks[room] }
+    return {}
+}
+
+fn online(room) {
+    if room not in hubs { return 0 }
+    return web.ws_count(hubs[room])
+}
+
+fn user_list(room, limit) {
+    var out = []
+    for pair in nicks_of(room).items() {
+        if len(out) >= limit { break }
+        out = out + [pair[0]]
+    }
+    return out.sort()
+}
+
+// ---------------------------------------------------------------- the WebSocket handler
+fn refuse(conn, code, reason, error) {
+    try {
+        web.ws_send(conn, {"t": "error", "code": error, "text": reason})
+        web.ws_close(conn, code, reason)
+    } catch e { }
+    return null
+}
+
+fn admit(conn, room, nick) {
+    // a hub exists while somebody is in the room
+    if room not in hubs {
+        if len(hubs) >= cfg["max-rooms"] {
+            bump("rejected_full")
+            refuse(conn, 4003, "too many rooms", "full")
+            return null
+        }
+        hubs[room] = web.hub()
+        nicks[room] = {}
+    }
+    let h = hubs[room]
+    if web.ws_count(h) >= cfg["room-size"] {
+        bump("rejected_full")
+        refuse(conn, 4003, "room is full", "full")
+        return null
+    }
+    if nick in nicks[room] {
+        bump("nick_taken")
+        refuse(conn, 4001, "nickname taken", "nick_taken")
+        return null
+    }
+    var m = nicks[room]
+    m[nick] = true
+    nicks[room] = m
+    web.ws_join(h, conn)
+    return h
+}
+
+fn leave(room, nick, conn) {
+    if room not in hubs { return null }
+    let h = hubs[room]
+    web.ws_leave(h, conn)
+    var m = nicks[room]
+    m = without(m, nick)
+    nicks[room] = m
+    if web.ws_count(h) == 0 {
+        hubs = without(hubs, room)
+        nicks = without(nicks, room)
+    } else {
+        web.ws_broadcast(h, {"t": "leave", "nick": nick, "online": web.ws_count(h)})
+    }
+    return null
+}
+
+fn without(m, key) {
+    var out = {}
+    for pair in m.items() {
+        if pair[0] != key { out[pair[0]] = pair[1] }
+    }
+    return out
+}
+
+fn chat(conn) {
+    let room = conn["params"]["room"]
+    let nick = rules.nick_clean(query_text(conn, "nick", ""))
+    if not rules.room_ok(room) or nick == null {
+        bump("bad_params")
+        refuse(conn, 4002, "bad room or nickname", "bad_params")
+        return null
+    }
+    // after=N: replay the messages with an id above N (also N = 0); no "after" or a value that is not a number: no replay
+    let after = digits_int(query_text(conn, "after", ""), -1)
+    bump("connections")
+    let h = admit(conn, room, nick)
+    if h == null { return null }
+    counters["open"] = counters["open"] + 1
+    try {
+        session(conn, h, room, nick, after)
+    } catch e {
+        // a failure of one connection (a database error, a send to a connection that went away) ends that connection only
+        print("chat: " + room + "/" + nick + ": " + str(e))
+    }
+    counters["open"] = counters["open"] - 1
+    leave(room, nick, conn)
+    return null
+}
+
+fn session(conn, h, room, nick, after) {
+    web.ws_send(conn, {"t": "hello", "room": room, "nick": nick, "online": web.ws_count(h), "users": user_list(room, 100), "max_text": cfg["max-text"]})
+    if after >= 0 {
+        let missed = store.after(room, after, cfg["replay"] + 1)
+        var more = false
+        if len(missed) > cfg["replay"] { more = true }
+        var shown = []
+        var i = 0
+        while i < len(missed) and i < cfg["replay"] {
+            shown = shown + [missed[i]]
+            i = i + 1
+        }
+        web.ws_send(conn, {"t": "replay", "messages": shown, "more": more})
+        counters["replayed"] = counters["replayed"] + len(shown)
+    }
+    web.ws_broadcast(h, {"t": "join", "nick": nick, "online": web.ws_count(h)}, conn)
+    var tokens = float(cfg["burst"])
+    var last = time.monotonic()
+    var strikes = 0
+    var idle_since = time.monotonic()
+    while web.ws_open(conn) {
+        let raw = web.ws_receive(conn, 5)
+        let now = time.monotonic()
+        if raw == null {
+            if not web.ws_open(conn) { break }
+            if now - idle_since > float(cfg["idle-seconds"]) {
+                web.ws_close(conn, 1000, "idle")
+                break
+            }
+            continue
+        }
+        idle_since = now
+        tokens = tokens + (now - last) * float(cfg["rate"])
+        last = now
+        if tokens > float(cfg["burst"]) { tokens = float(cfg["burst"]) }
+        // the frame itself: JSON of a message of at most max-text bytes plus a little for the envelope
+        if len(raw) > cfg["max-text"] * 2 + 512 {
+            bump("too_big")
+            web.ws_send(conn, {"t": "error", "code": "too_big"})
+            web.ws_close(conn, 4009, "message too big")
+            break
+        }
+        if tokens < 1.0 {
+            bump("rate_limited")
+            strikes = strikes + 1
+            if strikes >= cfg["strikes"] {
+                bump("closed_rate")
+                web.ws_send(conn, {"t": "error", "code": "rate"})
+                web.ws_close(conn, 1008, "too many messages")
+                break
+            }
+            web.ws_send(conn, {"t": "error", "code": "rate"})
+            continue
+        }
+        tokens = tokens - 1.0
+        let verdict = handle_frame(conn, h, room, nick, raw)
+        if verdict == "close" { break }
+        if verdict == "ok" and tokens > float(cfg["burst"]) / 2.0 { strikes = 0 }
+    }
+    return null
+}
+
+// one text frame of a client; "ok", "bad" or "close"
+fn handle_frame(conn, h, room, nick, raw) {
+    var msg = null
+    try {
+        msg = json.parse(raw)
+    } catch e {
+        bump("bad_json")
+        web.ws_send(conn, {"t": "error", "code": "bad_json"})
+        return "bad"
+    }
+    if not rules.is_map(msg) or "t" not in msg {
+        bump("bad_json")
+        web.ws_send(conn, {"t": "error", "code": "bad_message"})
+        return "bad"
+    }
+    if msg["t"] == "ping" {
+        web.ws_send(conn, {"t": "pong"})
+        return "ok"
+    }
+    if msg["t"] != "msg" {
+        web.ws_send(conn, {"t": "error", "code": "bad_message"})
+        return "bad"
+    }
+    var cid = ""
+    if "cid" in msg {
+        if not rules.cid_ok(msg["cid"]) {
+            web.ws_send(conn, {"t": "error", "code": "bad_message"})
+            return "bad"
+        }
+        cid = msg["cid"]
+    }
+    let cleaned = rules.text_clean(text_of(msg), cfg["max-text"])
+    if not cleaned["ok"] {
+        if cleaned["error"] == "too_big" {
+            bump("too_big")
+            web.ws_send(conn, {"t": "error", "code": "too_big"})
+            web.ws_close(conn, 4009, "message too big")
+            return "close"
+        }
+        web.ws_send(conn, {"t": "error", "code": cleaned["error"]})
+        return "bad"
+    }
+    let stored = store.add(room, nick, cleaned["text"], cid)
+    let m = stored["message"]
+    if stored["dup"] {
+        bump("dups")
+    } else {
+        bump("messages")
+        if m["id"] % 100 == 0 { store.prune(room, cfg["keep"]) }
+    }
+    // everybody in the room gets it, the sender too (the sender recognises it by cid)
+    web.ws_broadcast(h, {"t": "msg", "id": m["id"], "nick": m["nick"], "text": m["text"], "ts": m["ts"], "cid": m["cid"]})
+    return "ok"
+}
+
+fn text_of(msg) {
+    if "text" in msg { return msg["text"] }
+    return null
+}
+
+// ---------------------------------------------------------------- HTTP
+fn history(req) {
+    let room = req["params"]["room"]
+    if not rules.room_ok(room) { return web.json({"error": "bad room"}, 400) }
+    var limit = digits_int(query_text(req, "limit", ""), cfg["page-size"])
+    if limit < 1 { limit = 1 }
+    if limit > cfg["page-size"] { limit = cfg["page-size"] }
+    let before = digits_int(query_text(req, "before", "0"), 0)
+    return web.json(store.page(room, before, limit))
+}
+
+fn list_rooms(req) {
+    var out = []
+    for r in store.rooms() {
+        out = out + [{"room": r["room"], "messages": r["messages"], "online": online(r["room"])}]
+    }
+    return web.json({"rooms": out})
+}
+
+fn health(req) {
+    return web.json({"ok": true})
+}
+
+fn metrics(req) {
+    var out = counters
+    out["rooms_online"] = len(hubs)
+    out["uptime"] = int(time.unix()) - started_at
+    out["stored"] = store.total()
+    return web.json(out)
+}
+
+fn shutdown() {
+    store.close()
+    return null
+}
+
+fn build_app() {
+    let app = web.app()
+    web.max_connections(app, cfg["max-conns"])
+    var opts = {}
+    if not cfg["no-deflate"] { opts = {"deflate": true, "deflate_threshold": 128} }
+    if len(opts) > 0 { web.ws_defaults(app, opts) }
+    // the page adds the hashes of its own style and script; requests and WebSockets go to this server only, nothing may embed it
+    web.csp(app, "default-src 'none'; script-src 'none'; style-src 'none'; connect-src 'self' ws: wss:; img-src 'self' data:; base-uri 'none'; form-action 'none'")
+    web.program(app, "/", "client.yus", {"title": "YumiScript chat", "language": "en"})
+    web.program(app, "/r/:room", "client.yus", {"title": "YumiScript chat", "language": "en"})
+    web.get(app, "/api/history/:room", history)
+    web.get(app, "/api/rooms", list_rooms)
+    web.get(app, "/health", health)
+    web.get(app, "/metrics", metrics)
+    web.websocket(app, "/ws/:room", chat)
+    web.on_shutdown(app, shutdown)
+    return app
+}
+
+load_config()
+store.open(cfg["db"])
+started_at = int(time.unix())
+web.run(build_app(), cfg["port"])

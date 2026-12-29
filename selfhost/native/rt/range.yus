@@ -1,0 +1,155 @@
+// Profile v3 runtime, part 12: range objects (`let r = range(1, 10, 2)`), the value the reference's range() returns: print shows range(a, b) / range(a, b, step),
+// len, r[i], iteration (a list snapshot like every other iterable), == (the same sequence), truthiness (not empty).  Bounds and step are ints of any size
+// (tagged or big); `for x in range(...)` written in place is still compiled as a counting loop (ir3.lower_for) and keeps small-int bounds.
+//
+// Layout: [header: T_RANGE | 3 << 16][start][stop][step], every word a tagged int or a big int.  Immutable.  Iteration copies at most 50 million elements.
+
+fn rt_range_arg(v) {
+    if band(v, 1) == 1 { return v }
+    if v == FALSE or v == TRUE { return rt_tagint(rt_numval(v)) }
+    if rt_tag(v) == T_BIGINT { return v }
+    return rt_fail(rt_concat(rt_concat("'", rt_type_name(v)), "' object cannot be interpreted as an integer"))
+}
+
+// range with n (1..3) arguments a, b, c (the unused ones are ignored)
+fn rt_range_make(n, a, b, c) {
+    var start = 1
+    var stop = 1
+    var step = 3
+    if n == 1 {
+        stop = rt_range_arg(a)
+    } else if n == 2 {
+        start = rt_range_arg(a)
+        stop = rt_range_arg(b)
+    } else {
+        start = rt_range_arg(a)
+        stop = rt_range_arg(b)
+        step = rt_range_arg(c)
+        if step == 1 { return rt_fail("range() arg 3 must not be zero") }
+    }
+    let r = alloc(32)
+    st(r, 0, bor(T_RANGE, shl(3, 16)))
+    st(r, 8, start)
+    st(r, 16, stop)
+    st(r, 24, step)
+    return r
+}
+
+fn rt_range_count(n) {
+    if n == 0 { return rt_fail("range expected at least 1 argument, got 0") }
+    return rt_fail(rt_concat("range expected at most 3 arguments, got ", rt_itos(n)))
+}
+
+// the number of elements as a tagged / big int
+fn rt_range_len(r) {
+    let a = ld(r, 8)
+    let b = ld(r, 16)
+    let s = ld(r, 24)
+    if rt_num_cmp(s, 1) > 0 {
+        if rt_num_cmp(a, b) >= 0 { return 1 }
+        return rt_add(rt_big_div(rt_sub(rt_sub(b, a), 3), s), 3)
+    }
+    if rt_num_cmp(a, b) <= 0 { return 1 }
+    return rt_add(rt_big_div(rt_sub(rt_sub(a, b), 3), rt_neg(s)), 3)
+}
+
+// len(r): the count must fit a C ssize_t, like the reference's len()
+fn rt_range_len_checked(r) {
+    let n = rt_range_len(r)
+    if band(n, 1) == 0 and rt_big_fits64(n, 1) == 0 { return rt_fail("Python int too large to convert to C ssize_t") }
+    return n
+}
+
+fn rt_range_get(r, k) {
+    var i = k
+    if band(k, 1) == 0 {
+        if k == FALSE or k == TRUE {
+            i = rt_tagint(rt_numval(k))
+        } else if rt_tag(k) != T_BIGINT {
+            if rt_dec_is(k) { return rt_dec_refuse() }
+            return rt_fail(rt_concat("range indices must be integers or slices, not ", rt_type_name(k)))
+        }
+    }
+    let n = rt_range_len(r)
+    if rt_num_cmp(i, 1) < 0 { i = rt_add(i, n) }
+    if rt_num_cmp(i, 1) < 0 or rt_num_cmp(i, n) >= 0 { return rt_fail("range object index out of range") }
+    return rt_add(ld(r, 8), rt_mul(i, ld(r, 24)))
+}
+
+// the elements as a list (what iteration walks)
+fn rt_range_list(r) {
+    let n = rt_range_len(r)
+    if band(n, 1) == 0 { return rt_fail("range is too long to iterate in a native program (limit 50000000 elements)") }
+    let count = sar(n, 1)
+    if count > 50000000 { return rt_fail("range is too long to iterate in a native program (limit 50000000 elements)") }
+    let l = rt_list_new(count)
+    var v = ld(r, 8)
+    let step = ld(r, 24)
+    var i = 0
+    while i < count {
+        st(ld(l, 24), i * 8, v)
+        v = rt_add(v, step)
+        i = i + 1
+    }
+    return l
+}
+
+// 1 when the two ranges are the same sequence (Python: equal length and, unless empty, equal start and, unless of one element, equal step)
+fn rt_range_eq(a, b) {
+    let na = rt_range_len(a)
+    let nb = rt_range_len(b)
+    if rt_num_cmp(na, nb) != 0 { return 0 }
+    if na == 1 { return 1 }
+    if rt_num_cmp(ld(a, 8), ld(b, 8)) != 0 { return 0 }
+    if na == 3 { return 1 }
+    return rt_num_cmp(ld(a, 24), ld(b, 24)) == 0
+}
+
+// raw hash of a range (a dict key / set element): consistent with rt_range_eq, i.e. the hash of (len, start, step) where an empty
+// range ignores start and step and a one-element range ignores step (the reference's range hash does the same)
+fn rt_hash_range(r) {
+    let n = rt_range_len(r)
+    var h = 5381
+    if n != 1 {
+        h = bxor(h * 1000003, rt_hash(n))
+        h = bxor(h * 1000003, rt_hash(ld(r, 8)))
+        if n != 3 { h = bxor(h * 1000003, rt_hash(ld(r, 24))) }
+    }
+    return h
+}
+
+// x in r (collections.contains) for an int / bool / float x without walking the range: x is an element when (x - start) is a multiple of the
+// step and its quotient is below the length.  A float counts when it is an integer value (2.0 in range(5)); anything else is not an element.
+fn rt_range_has(r, x) {
+    var v = x
+    let k = rt_nk(x)
+    if k == 0 { return 0 }
+    if k == 3 {
+        let bits = ld(x, 8)
+        if band(bits, F_ABS) >= F_INF { return 0 }
+        v = fl_floor(bits)
+        if fl_frac == 1 { return 0 }
+    }
+    let n = rt_range_len(r)
+    if n == 1 { return 0 }
+    let d = rt_sub(rt_range_arg(v), ld(r, 8))
+    if rt_num_cmp(rt_mod(d, ld(r, 24)), 1) != 0 { return 0 }
+    let q = rt_idiv(d, ld(r, 24))
+    return rt_num_cmp(q, 1) >= 0 and rt_num_cmp(q, n) < 0
+}
+
+fn rt_range_nonempty(r) {
+    return rt_range_len(r) != 1
+}
+
+fn rt_disp_range(b, r) {
+    rt_disp_lit(b, "range(")
+    rt_disp_into(b, ld(r, 8))
+    rt_disp_lit(b, ", ")
+    rt_disp_into(b, ld(r, 16))
+    if ld(r, 24) != 3 {
+        rt_disp_lit(b, ", ")
+        rt_disp_into(b, ld(r, 24))
+    }
+    return rt_bytes_byte(b, 41)
+}

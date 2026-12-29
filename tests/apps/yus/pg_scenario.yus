@@ -1,0 +1,94 @@
+// argv: PORT USER PASSWORD DATABASE [ping|scenario]   (ping: connect and select 1, print "OK <server_version>"; failures print "ERROR text" and exit 1)
+import std.cli as cli
+import std.json as json
+import std.system as system
+import "../../../ecosystem/postgres/postgres.yus" as pg
+
+let a = cli.args()
+let mode = a[4]
+
+fn out(step, value) {
+    print(json.encode({"step": step, "value": value}))
+}
+
+fn failure(step, e) {
+    out(step, {"error": str(e), "code": pg.error_code(e)})
+}
+
+var c = null
+try {
+    c = pg.connect("127.0.0.1", int(a[0]), a[1], a[2], a[3], {"timeout_ms": 20000})
+} catch e {
+    print("ERROR " + str(e))
+    system.exit(1)
+}
+if mode == "ping" {
+    print("OK " + c["params"]["server_version"] + " " + str(pg.query(c, "select 41 + 1 as answer", [])["rows"]))
+    pg.close(c)
+    system.exit(0)
+}
+
+out("params", {"encoding": c["params"]["server_encoding"], "client": c["params"]["client_encoding"]})
+out("simple_multi", pg.simple(c, "create table t (id int primary key, name text, price float8, ok bool, data bytea, big bigint, n numeric, j jsonb); insert into t (id, name) values (1, 'one'), (2, 'two'); select id, name from t order by id"))
+out("exec", pg.exec(c, "insert into t (id, name, price, ok, data, big, n, j) values ($1, $2, $3, $4, $5, $6, $7, $8)", [3, "tab\there\nnew\\slash 'quote' \"dq\" é中😀", 0.1, true, [0, 255, 16, 10], 9223372036854775807, "12345678901234567890.123456789", "{\"a\": [1, 2, {\"b\": null}]}"]))
+out("exec_nulls", pg.exec(c, "insert into t (id, name, price, ok, data) values ($1, $2, $3, $4, $5)", [4, null, null, null, null]))
+out("typed", pg.query(c, "select id, name, price, ok, data, big, n, j from t where id >= $1 order by id", [3]))
+out("maps", pg.query_maps(c, "select id, name from t where id <= $1 order by id", [2]))
+out("one_none", pg.query_one(c, "select * from t where id = $1", [999]))
+out("one", pg.query_one(c, "select count(*) as n, max(id) as m from t", []))
+out("update", pg.exec(c, "update t set price = $1 where id < $2", [2.5, 3]))
+out("delete_none", pg.exec(c, "delete from t where id = $1", [12345]))
+out("empty_select", pg.query(c, "select id from t where false", []))
+out("no_columns_ddl", pg.exec(c, "create index t_name on t (name)", []))
+out("empty_query", pg.simple(c, ""))
+out("text_param_in_int_context", pg.query(c, "select $1 + 1 as r", ["41"]))
+out("injection", pg.query(c, "select count(*) as n from t where name = $1", ["x'; drop table t; --"]))
+try { pg.exec(c, "insert into t (id) values ($1)", [1]) } catch e { failure("unique", e) }
+try { pg.simple(c, "select from from") } catch e { failure("syntax", e) }
+try { pg.query(c, "select * from nosuch", []) } catch e { failure("no_table", e) }
+try { pg.query(c, "select 1 / $1", [0]) } catch e { failure("div0", e) }
+try { pg.simple(c, "select 1; select 1/0; select 2") } catch e { failure("multi_error", e) }
+try { pg.query(c, "select $1::int", ["abc"]) } catch e { failure("bad_cast", e) }
+try { pg.query(c, "select $1", [{"a": 1}]) } catch e { failure("bad_param", e) }
+out("after_errors", pg.query_one(c, "select count(*) as n from t", []))
+// transactions
+pg.begin(c)
+out("status_in_tx", pg.status(c))
+pg.exec(c, "insert into t (id, name) values ($1, $2)", [100, "rolled back"])
+pg.rollback(c)
+out("after_rollback", pg.query_one(c, "select count(*) as n from t where id = 100", []))
+pg.begin(c)
+pg.exec(c, "insert into t (id, name) values ($1, $2)", [101, "committed"])
+pg.commit(c)
+out("after_commit", pg.query_one(c, "select count(*) as n from t where id = 101", []))
+pg.begin(c)
+try { pg.exec(c, "insert into t (id) values ($1)", [1]) } catch e { failure("tx_error", e) }
+out("status_failed_tx", pg.status(c))
+try { pg.query(c, "select 1", []) } catch e { failure("in_failed_tx", e) }
+pg.rollback(c)
+out("status_idle", pg.status(c))
+// bulk and large values
+pg.begin(c)
+var i = 0
+while i < 300 {
+    pg.exec(c, "insert into t (id, name) values ($1, $2)", [1000 + i, "bulk" + str(i)])
+    i = i + 1
+}
+pg.commit(c)
+out("bulk", pg.query_one(c, "select count(*) as n, sum(id) as s from t where id >= 1000", []))
+let series = pg.query(c, "select g, repeat('x', 100) as pad from generate_series(1, 3000) g", [])
+out("series", [len(series["rows"]), series["rows"][2999][0], len(series["rows"][0][1]), series["tag"]])
+let big = "y" * 200000
+out("big_param", len(pg.query(c, "select $1::text as v", [big])["rows"][0][0]))
+var many = []
+var ph = ""
+i = 1
+while i <= 100 {
+    many = many + [i]
+    if i > 1 { ph = ph + " + " }
+    ph = ph + "$" + str(i) + "::int"
+    i = i + 1
+}
+out("many_params", pg.query_one(c, "select " + ph + " as s", many))
+out("floats_bools", pg.query(c, "select 1.5::float4, 'NaN'::float8 = 'NaN'::float8, true, false, null::int, 2147483647::int4, (-32768)::int2", []))
+out("close", pg.close(c))

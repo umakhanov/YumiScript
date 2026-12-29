@@ -1,0 +1,309 @@
+// HEIC (the photographs of an iPhone) for std.image: the box is read here (ISO/IEC 23008-12: which picture is meant, its tiles, how it is turned), the tiles themselves are HEVC, a format of
+// films that is too much for this library: ffmpeg unpacks them.  It gets nothing but the bare tiles, never the file of a stranger with its boxes, and it has a minute.
+// Without ffmpeg the programs of libheif (heif-dec, heif-convert) or of macOS (sips) are asked for the whole file.
+import std._image as raw
+import std._run as run
+import std.collections as collections
+import std.crypto as crypto
+import std.files as files
+import std.process as process
+import std.system as system
+
+let _TURN = 10
+let _COPY = 11
+let _MOVE = 21
+
+fn _no(why) { throw "this HEIC file cannot be read: " + why }
+
+fn _name(file, at) { return chr(file.get(at)) + chr(file.get(at + 1)) + chr(file.get(at + 2)) + chr(file.get(at + 3)) }
+
+// the boxes between two places: [name, first byte of its contents, end]
+fn _boxes(file, from, end) {
+    var out = []
+    var at = from
+    while at + 8 <= end {
+        var size = file.read_u32_be(at)
+        var head = 8
+        if size == 1 and at + 16 <= end {
+            size = file.read_u32_be(at + 8) * 4294967296 + file.read_u32_be(at + 12)
+            head = 16
+        }
+        if size == 0 { size = end - at }
+        if size < head or at + size > end or len(out) > 4096 { _no("it is damaged or ends in the middle") }
+        out.add([_name(file, at + 4), at + head, at + size])
+        at = at + size
+    }
+    return out
+}
+
+fn _box(boxes, name) {
+    for b in boxes { if b[0] == name { return b } }
+    _no("its part \"" + name + "\" is missing")
+}
+
+// a number of `size` bytes (0, 1, 2, 4, 8)
+fn _number(file, at, size) {
+    var v = 0
+    for i in range(size) { v = v * 256 + file.get(at + i) }
+    return v
+}
+
+fn is_one(file) {
+    if file.len() < 16 or _name(file, 4) != "ftyp" { return false }
+    let end = file.read_u32_be(0)
+    var at = 8
+    while at + 4 <= end and at + 4 <= file.len() and at < 200 {
+        if at != 12 and _name(file, at) in ["heic", "heix", "heim", "heis", "hevc", "mif1"] { return true }
+        at = at + 4
+    }
+    return false
+}
+
+// everything that is needed: {"width", "height", "turned", "tiles": [[first byte, how many]], "across", "tile": [width, height], "grid": [width, height], "code": hvcC, "ways"}
+fn facts(file) {
+    try { return _facts(file) } catch problem {
+        let words = if collections.contains(str(problem), "cannot be read") { problem } else { "this HEIC file cannot be read: it is damaged or ends in the middle" }
+        throw words
+    }
+}
+
+fn _facts(file) {
+    let meta = _box(_boxes(file, 0, file.len()), "meta")
+    let parts = _boxes(file, meta[1] + 4, meta[2])
+    let pitm = _box(parts, "pitm")
+    let main = _number(file, pitm[1] + 4, if file.get(pitm[1]) == 0 { 2 } else { 4 })
+    // the kinds of the items
+    let iinf = _box(parts, "iinf")
+    var kinds = {}
+    for b in _boxes(file, iinf[1] + (if file.get(iinf[1]) == 0 { 6 } else { 8 }), iinf[2]) {
+        let version = file.get(b[1])
+        if b[0] != "infe" or version < 2 { continue }
+        let wide = if version == 2 { 2 } else { 4 }
+        kinds[_number(file, b[1] + 4, wide)] = _name(file, b[1] + 6 + wide)
+    }
+    // where they are
+    let iloc = _box(parts, "iloc")
+    let version = file.get(iloc[1])
+    let sizes = file.get(iloc[1] + 4)
+    let base_size = file.get(iloc[1] + 5) div 16
+    let index_size = if version > 0 { file.get(iloc[1] + 5) % 16 } else { 0 }
+    let wide = if version < 2 { 2 } else { 4 }
+    let count = _number(file, iloc[1] + 6, wide)
+    var at = iloc[1] + 6 + wide
+    var places = {}
+    let inner = collections.list_builder()
+    for b in parts { if b[0] == "idat" { inner.push(b) } }
+    if count > 10000 { _no("it is damaged") }
+    for i in range(count) {
+        let id = _number(file, at, wide)
+        at = at + wide
+        var inside = false
+        if version > 0 {
+            inside = file.get(at + 1) % 16 == 1
+            at = at + 2
+        }
+        let base = _number(file, at + 2, base_size)
+        at = at + 2 + base_size
+        let pieces = file.read_u16_be(at)
+        at = at + 2
+        for k in range(pieces) {
+            at = at + index_size
+            var from = base + _number(file, at, sizes div 16)
+            at = at + sizes div 16
+            let size = _number(file, at, sizes % 16)
+            at = at + sizes % 16
+            var end = file.len()
+            if inside {
+                if inner.len() == 0 { _no("it is damaged") }
+                from = from + inner.get(0)[1]
+                end = inner.get(0)[2]
+            }
+            if from + size > end { _no("it ends in the middle") }
+            // an item in several pieces is not what cameras write
+            if k == 0 { places[id] = if pieces == 1 { [from, size] } else { null } }
+        }
+    }
+    // what is said about them
+    let iprp = _boxes(file, _box(parts, "iprp")[1], _box(parts, "iprp")[2])
+    let ipco = _box(iprp, "ipco")
+    let told = _boxes(file, ipco[1], ipco[2])
+    var about = {}
+    for b in iprp {
+        if b[0] != "ipma" { continue }
+        let two = file.get(b[1] + 3) % 2 == 1
+        let long = file.get(b[1]) > 0
+        var p = b[1] + 8
+        for i in range(file.read_u32_be(b[1] + 4)) {
+            if p >= b[2] { _no("it is damaged") }
+            let id = _number(file, p, if long { 4 } else { 2 })
+            p = p + (if long { 4 } else { 2 })
+            var list = []
+            for k in range(file.get(p)) {
+                let v = _number(file, p + 1 + k * (if two { 2 } else { 1 }), if two { 2 } else { 1 }) % (if two { 32768 } else { 128 })
+                if v > 0 and v <= len(told) { list.add(told[v - 1]) }
+            }
+            p = p + 1 + file.get(p) * (if two { 2 } else { 1 })
+            about[id] = list
+        }
+    }
+    fn size_of(id) {
+        let b = _box(about.get(id, []), "ispe")
+        let w = file.read_u32_be(b[1] + 4)
+        let h = file.read_u32_be(b[1] + 8)
+        if w < 1 or h < 1 or w > 65535 or h > 65535 { _no("it is damaged") }
+        return [w, h]
+    }
+    fn place_of(id) {
+        let p = places.get(id)
+        if p == null { _no("a part of it is missing") }
+        return p
+    }
+    var ways = []
+    for b in about.get(main, []) {
+        if b[0] == "irot" and file.get(b[1]) % 4 > 0 { ways.add([0, 8, 3, 6][file.get(b[1]) % 4]) }
+        if b[0] == "imir" { ways.add(if file.get(b[1]) % 2 == 0 { 2 } else { 4 }) }
+    }
+    var tiles = [main]
+    var across = 1
+    var grid = size_of(main)
+    let kind = kinds.get(main)
+    if kind == "grid" {
+        let g = place_of(main)
+        let step = if file.get(g[0] + 1) % 2 == 1 { 4 } else { 2 }
+        if g[1] < 4 + step * 2 { _no("it is damaged") }
+        let rows = file.get(g[0] + 2) + 1
+        across = file.get(g[0] + 3) + 1
+        grid = [_number(file, g[0] + 4, step), _number(file, g[0] + 4 + step, step)]
+        let iref = _box(parts, "iref")
+        let long = if file.get(iref[1]) == 0 { 2 } else { 4 }
+        tiles = []
+        for b in _boxes(file, iref[1] + 4, iref[2]) {
+            if b[0] != "dimg" or _number(file, b[1], long) != main { continue }
+            for i in range(file.read_u16_be(b[1] + long)) { tiles.add(_number(file, b[1] + long + 2 + i * long, long)) }
+        }
+        if len(tiles) != rows * across { _no("some of its tiles are missing") }
+    } else if kind != "hvc1" { _no("its picture is of the kind " + str(kind)) }
+    let tile = size_of(tiles[0])
+    let first = _box(about.get(tiles[0], []), "hvcC")
+    if grid[0] < 1 or grid[1] < 1 or grid[0] > tile[0] * across or grid[1] > tile[1] * (len(tiles) div across) { _no("it is damaged") }
+    for id in tiles { if kinds.get(id) != "hvc1" or size_of(id) != tile { _no("its tiles do not fit together") } }
+    var flat = grid
+    for way in ways { if way > 4 { flat = [flat[1], flat[0]] } }
+    return {"width": flat[0], "height": flat[1], "turned": 1, "tiles": tiles.map(fn(id) => place_of(id)), "across": across, "tile": tile, "grid": grid, "code": first, "ways": ways}
+}
+
+// the tiles as a bare stream: before each of them what the decoder has to know, and a mark before every piece
+fn _stream(file, known) {
+    let code = known["code"]
+    if code[2] - code[1] < 23 { _no("it is damaged") }
+    let head = collections.byte_buffer()
+    var at = code[1] + 23
+    for i in range(file.get(code[1] + 22)) {
+        let count = file.read_u16_be(at + 1)
+        at = at + 3
+        for k in range(count) {
+            let size = file.read_u16_be(at)
+            if at + 2 + size > code[2] { _no("it is damaged") }
+            head.extend([0, 0, 0, 1])
+            head.extend(file.slice(at + 2, at + 2 + size))
+            at = at + 2 + size
+        }
+    }
+    let wide = file.get(code[1] + 21) % 4 + 1
+    var total = 0
+    for t in known["tiles"] { total = total + t[1] + head.len() + 4096 }
+    let out = raw.room(total)
+    var to = 0
+    for t in known["tiles"] {
+        raw.do(_MOVE, [0, to, head.len()], [head, out])
+        to = to + head.len()
+        at = t[0]
+        let end = t[0] + t[1]
+        while at + wide < end {
+            let size = _number(file, at, wide)
+            at = at + wide
+            if at + size > end or to + size + 4 > total { _no("a tile of it is damaged") }
+            out.set(to + 3, 1)
+            raw.do(_MOVE, [at, to + 4, size], [file, out])
+            to = to + 4 + size
+            at = at + size
+        }
+    }
+    return [out, to]
+}
+
+fn _temporary() {
+    var base = system.getenv("TMPDIR", "")
+    if base == "" { base = system.getenv("TEMP", "") }
+    if base == "" { base = "/tmp" }
+    let folder = base + "/yumiscript-picture-" + crypto.token_hex(12)
+    if not run.folder(folder) { throw "std.image: no place for a while in " + base }
+    return folder
+}
+
+fn _asks(command) {
+    try { return process.run(command, 60)["code"] } catch problem { return -1 }
+}
+
+// [buffer, width, height, false] out of the programs of this system, or [path of a JPEG that another program made, folder]
+fn pixels(file, known, read) {
+    let folder = _temporary()
+    var result = null
+    var problem = null
+    try { result = _made(file, known, folder, read) } catch e { problem = e }
+    try {
+        for name in files.list_dir(folder) { files.remove(folder + "/" + name) }
+        files.remove_dir(folder)
+    } catch e { problem = problem ?? e }
+    if problem != null { throw problem }
+    return result
+}
+
+fn _made(file, known, folder, read) {
+    let tile = known["tile"]
+    let count = len(known["tiles"])
+    if tile[0] * tile[1] * count > 200000000 { _no("its tiles have more than 200 million pixels") }
+    let stream = _stream(file, known)
+    let in_file = folder + "/tiles.hevc"
+    let out_file = folder + "/tiles.rgba"
+    raw.write(in_file, stream[0], stream[1])
+    let code = _asks(["ffmpeg", "-v", "error", "-nostdin", "-f", "hevc", "-i", in_file, "-f", "rawvideo", "-pix_fmt", "rgba", out_file])
+    if code == 0 {
+        let each = tile[0] * tile[1] * 4
+        if not files.exists(out_file) or files.size(out_file) != each * count { _no("ffmpeg could not unpack its tiles") }
+        let grid = known["grid"]
+        var out = raw.room(grid[0] * grid[1] * 4)
+        let all = read(out_file)
+        let part = raw.room(each)
+        for i in range(count) {
+            let x = i % known["across"] * tile[0]
+            let y = i div known["across"] * tile[1]
+            let w = if x + tile[0] > grid[0] { grid[0] - x } else { tile[0] }
+            let h = if y + tile[1] > grid[1] { grid[1] - y } else { tile[1] }
+            if w < 1 or h < 1 { continue }
+            raw.do(_MOVE, [i * each, 0, each], [all, part])
+            raw.do(_COPY, [tile[0], tile[1], grid[0], grid[1], 0, 0, x, y, w, h], [part, out])
+        }
+        var w = grid[0]
+        var h = grid[1]
+        for way in known["ways"] {
+            let next = raw.room(w * h * 4)
+            raw.do(_TURN, [w, h, way], [out, next])
+            out = next
+            if way > 4 {
+                let x = w
+                w = h
+                h = x
+            }
+        }
+        return [out, w, h, false]
+    }
+    if code > 0 { _no("ffmpeg could not unpack its tiles") }
+    let whole = folder + "/photo.heic"
+    raw.write(whole, file, file.len())
+    let made = folder + "/photo.jpg"
+    for command in [["heif-dec", "-q", "95", whole, made], ["heif-convert", "-q", "95", whole, made], ["sips", "-s", "format", "jpeg", "-s", "formatOptions", "95", whole, "--out", made]] {
+        if _asks(command) == 0 and files.exists(made) { return [read(made)] }
+    }
+    throw "HEIC, the photographs of an iPhone, need the program ffmpeg on this computer (or heif-convert). On Ubuntu: sudo apt install ffmpeg, on a Mac: brew install ffmpeg"
+}

@@ -1,0 +1,147 @@
+// `yumiscript playground`: the loopback-only source editor of yumiscript_core/playground.py, written in YumiScript over std.net (one connection at a time, HTTP/1.0 answers).
+//   GET /                the page (webtarget.page()); the Host header must be exactly 127.0.0.1:PORT (a DNS-rebinding guard), anything else is 404 "Unknown page"
+//   POST /compile        the script a browser worker runs for the posted source (at most 8192 bytes of UTF-8), after the check of the X-YumiScript-Token header
+//                        (constant-time compare): 403 "Forbidden" without it, 413 "Maximum 8192 UTF-8 bytes", 400 and the compiler's message for a program outside the subset
+// Differences from the reference: the token is 48 hex characters (std.crypto.token_hex(24)) instead of 32 URL-safe characters; the browser is not opened (the URL is printed, as
+// the reference prints it before opening); other methods get 501; answers carry no Date / Server headers.
+import "webtarget.yus" as web
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.io as io
+import std.net as net
+import std.string as string
+import "../errtext.yus" as et
+
+let LIMIT = 8192
+let REASONS = {"200": "OK", "400": "Bad Request", "403": "Forbidden", "404": "Not Found", "413": "Content Too Large", "501": "Not Implemented"}
+
+fn send_body(c, status, body, content_type) {
+    let data = encoding.utf8(body)
+    let head = "HTTP/1.0 " + str(status) + " " + REASONS[str(status)] + "\r\nContent-Type: " + content_type + "; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: " + str(len(data)) + "\r\nConnection: close\r\n\r\n"
+    net.send(c, encoding.utf8(head) + data)
+}
+
+// the request: {"method", "path", "headers": {lower-case name: value}} or null when it is not HTTP
+fn read_head(c) {
+    let first = net.read_line(c)
+    if first == null { return null }
+    let parts = string.split(string.trim(first, "\r"), " ")
+    if len(parts) < 2 { return null }
+    var headers = {}
+    var count = 0
+    while true {
+        let line = net.read_line(c)
+        if line == null { return null }
+        let text = string.trim(line, "\r")
+        if text == "" { break }
+        count = count + 1
+        if count > 100 { return null }
+        let at = string.split(text, ":", 1)
+        if len(at) == 2 { headers[string.lower(at[0])] = string.trim(at[1], " \t") }
+    }
+    return {"method": parts[0], "path": parts[1], "headers": headers}
+}
+
+fn header(req, name) {
+    if collections.contains(req["headers"], name) { return req["headers"][name] }
+    return null
+}
+
+fn read_body(c, length) {
+    let out = collections.list_builder()
+    while out.len() < length {
+        let chunk = net.read_bytes(c, length - out.len())
+        if len(chunk) == 0 { break }
+        out.extend(chunk)
+    }
+    return out.to_list()
+}
+
+fn handle(c, authority, token) {
+    let req = read_head(c)
+    if req == null { return null }
+    let valid_host = header(req, "host") == authority
+    if req["method"] == "GET" {
+        if req["path"] != "/" or not valid_host {
+            send_body(c, 404, "Unknown page", "text/plain")
+        } else {
+            send_body(c, 200, web.page(), "text/html")
+        }
+        return null
+    }
+    if req["method"] != "POST" {
+        send_body(c, 501, "Unsupported method", "text/plain")
+        return null
+    }
+    var given = header(req, "x-yumiscript-token")
+    if given == null { given = "" }
+    if req["path"] != "/compile" or not valid_host or not crypto.equal(given, token) {
+        send_body(c, 403, "Forbidden", "text/plain")
+        return null
+    }
+    var length = -1
+    let raw = header(req, "content-length")
+    if raw != null {
+        var digits = string.trim(raw, " \t")
+        var sign = 1
+        if string.starts_with(digits, "-") {
+            sign = -1
+            digits = string.slice(digits, 1, len(digits))
+        } else if string.starts_with(digits, "+") {
+            digits = string.slice(digits, 1, len(digits))
+        }
+        var all = len(digits) > 0
+        for d in digits {
+            if d < "0" or d > "9" { all = false }
+        }
+        if not all {
+            // the reference's int() failure is a ValueError, answered 400 with its text
+            send_body(c, 400, "invalid literal for int() with base 10: '" + raw + "'", "text/plain")
+            return null
+        }
+        if len(digits) < 12 { length = sign * int(digits) } else if sign < 0 { length = -1 } else { length = LIMIT + 1 }
+    }
+    if length < 0 or length > LIMIT {
+        send_body(c, 413, "Maximum 8192 UTF-8 bytes", "text/plain")
+        return null
+    }
+    let bytes = read_body(c, length)
+    var source = ""
+    try {
+        source = encoding.text(bytes)
+    } catch e {
+        // "std.encoding.text: 'utf-8' codec can't decode ..." -> the codec's own message, as the reference's UnicodeDecodeError text
+        var message = et.plain(e)
+        if string.starts_with(message, "std.encoding.text: ") { message = string.slice(message, 19, len(message)) }
+        send_body(c, 400, message, "text/plain")
+        return null
+    }
+    try {
+        send_body(c, 200, web.worker_script(source), "text/plain")
+    } catch e {
+        send_body(c, 400, web.refusal_text(e), "text/plain")
+    }
+    return null
+}
+
+fn serve() {
+    let listener = net.listen("127.0.0.1", 0)
+    let port = net.local_port(listener)
+    let authority = "127.0.0.1:" + str(port)
+    let token = crypto.token_hex(24)
+    io.write_line("http://" + authority + "/#" + token)
+    while true {
+        var c = null
+        try {
+            c = net.accept(listener)
+        } catch e {
+            continue
+        }
+        try {
+            net.set_timeout(c, 10000)
+            handle(c, authority, token)
+        } catch e { }
+        try { net.close(c) } catch e { }
+    }
+}

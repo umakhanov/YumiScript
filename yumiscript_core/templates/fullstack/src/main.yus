@@ -1,0 +1,114 @@
+import "data.yus" as data
+import std.telegram as tg
+import std.web as web
+import std.system as sys
+import std.ui as ui
+import std.crypto as crypto
+
+fn client() {
+    return tg.bot(sys.getenv("TELEGRAM_BOT_TOKEN", ""), sys.getenv("TELEGRAM_API_URL", "https://api.telegram.org"), data.path)
+}
+fn start(ctx) { tg.reply(ctx, "Подписка на уведомления: /subscribe. Отписаться: /unsubscribe.") }
+fn subscribe(ctx) {
+    if ctx["user"] != ctx["chat"] { tg.reply(ctx, "Подписка доступна в личном чате."); return }
+    data.consent(ctx["chat"], 1)
+    tg.reply(ctx, "Подписка включена.")
+}
+fn unsubscribe(ctx) {
+    if ctx["user"] != ctx["chat"] { return }
+    data.consent(ctx["chat"], 0)
+    tg.reply(ctx, "Подписка выключена.")
+}
+let admin = sys.getenv("YUMI_ADMIN_TOKEN","")
+let login_guard = web.login_guard(5, 300, 900)  // 5 неверных ключей за 5 минут с одного адреса — блокировка на 15 минут
+fn admin_auth(req) {
+    if req["path"] == "/login" { return null }
+    if web.session_get(req,"admin",false) { return null }
+    if crypto.equal(req["headers"].get("authorization", ""),"Bearer " + admin) { return null }
+    if req["method"] == "GET" and req["path"] == "/" { return web.headers(web.page(login_page(), 401), {"WWW-Authenticate":"Bearer"}) }
+    return web.json({"error":"unauthorized"},401)
+}
+fn login_page() {
+    return ui.html("Вход", [ui.title("Вход"), ui.form("/login", [ui.field("Ключ администратора", name = "token", hidden = true, rules = {"required": true}), ui.submit("Войти")])])
+}
+fn login(req) {
+    if req["method"] == "GET" { return web.page(login_page()) }
+    if req["content_type"] != "application/x-www-form-urlencoded" { return web.text("Expected form",400) }
+    let client = req["client"]
+    let wait = web.login_blocked(login_guard, client)
+    if wait > 0 { return web.headers(web.text("Too many attempts",429), {"Retry-After": str(wait)}) }
+    try {
+        if crypto.equal(req["body"]["token"][0],admin) {
+            web.login_succeeded(login_guard, client)
+            web.session_set(req,"admin",true)
+            web.session_rotate(req)  // new session id after login: stops session fixation
+            return web.redirect("/")
+        }
+    } catch e { return web.text("Expected token",400) }
+    web.login_failed(login_guard, client)
+    return web.text("Access denied",403)
+}
+fn logout(req) { web.session_destroy(req); return web.redirect("/login") }
+fn panel(req) {
+    let title = data.title()
+    return web.page(ui.html(title, [
+        ui.title(title),
+        ui.text("Активных подписок: " + str(data.count())),
+        ui.form("/settings", [ui.field("Название", name = "title", rules = {"required": true}), ui.submit("Сохранить")]),
+        ui.form("/notify", [
+            ui.field("ID чата", name = "chat", rules = {"required": true, "kind": "number"}),
+            ui.field("Уведомление", name = "text", rules = {"required": true}),
+            ui.submit("Отправить подписчику")
+        ]),
+        ui.form("/logout", [ui.submit("Выйти")]),
+        ui.link("Журнал", "/audit")
+    ]))
+}
+fn settings(req) {
+    try {
+        var title = req["body"]["title"]
+        if req["content_type"] == "application/x-www-form-urlencoded" { title = title[0] }
+        let checked: str = title
+        if len(title) < 1 or len(title) > 80 { return web.json({"error":"invalid title"},400) }
+        data.set_title(title)
+        if req["content_type"] == "application/x-www-form-urlencoded" { return web.redirect("/") }
+        return web.json({"title":title})
+    } catch e { return web.json({"error":"invalid settings"},400) }
+}
+fn notify(req) {
+    var chat = 0
+    var text = ""
+    try {
+        if req["content_type"] == "application/x-www-form-urlencoded" { chat=int(req["body"]["chat"][0]); text=req["body"]["text"][0] }
+        else { let id: int = req["body"]["chat"]; let message: str = req["body"]["text"]; chat=id; text=message }
+    }
+    catch e { return web.json({"error":"expected chat and text"},400) }
+    if len(text) < 1 or len(text) > 1000 { return web.json({"error":"invalid text"},400) }
+    if not data.opted_in(chat) { return web.json({"error":"no consent"},403) }
+    try { tg.send(client(), chat, text) }
+    catch e { return web.json({"error":"Telegram delivery failed"},502) }
+    data.note(chat, "notification")
+    if req["content_type"] == "application/x-www-form-urlencoded" { return web.redirect("/") }
+    return web.json({"sent":true})
+}
+fn audit(req) { return web.json(data.log()) }
+let role = sys.getenv("YUMI_ROLE", "panel")
+if role == "bot" {
+    let bot = client()
+    tg.command(bot,"start",start)
+    tg.command(bot,"subscribe",subscribe)
+    tg.command(bot,"unsubscribe",unsubscribe)
+    tg.run(bot)
+} else {
+    let app = web.app()
+    if len(admin) < 24 { sys.exit("Set YUMI_ADMIN_TOKEN to a secret of 24 characters or more, for example: export YUMI_ADMIN_TOKEN=$(openssl rand -hex 24)") }
+    web.before(app,admin_auth)
+    web.get(app, "/login", login)
+    web.post(app, "/login", login)
+    web.post(app, "/logout", logout)
+    web.get(app, "/", panel)
+    web.post(app, "/settings", settings)
+    web.post(app, "/notify", notify)
+    web.get(app, "/audit", audit)
+    web.run(app, 8123)
+}

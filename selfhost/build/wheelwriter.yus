@@ -1,0 +1,357 @@
+// wheelwriter: the wheel (yumiscript_language-VERSION-py3-none-any.whl) of the reference package, written in YumiScript (native profile v3), used by release.yus (`release wheel`).
+//
+//   plan(root)               what the wheel holds, read from pyproject.toml of the root: {"name", "version", "file", "members": [[stored name, source path, mode, bytes?]...], "record": text}
+//   write(root, output)      writes the wheel (STORED members, zipwriter.yus), returns the number of bytes; write_deflated(root, output): deflated members
+//
+// What `pip wheel .` (setuptools) makes from pyproject.toml, with the same members and the same bytes of every source file: yumiscript.py (py-modules), the *.py of every listed
+// package (not of its sub-packages), the package-data files (Python glob rules: `*` does not match a name that starts with a dot), and the .dist-info directory: licenses/ with
+// every LICENSE*, LICENCE*, COPYING*, NOTICE* and AUTHORS* of ROOT, METADATA (Metadata-Version 2.4, the fields setuptools writes for this pyproject.toml), WHEEL, entry_points.txt, top_level.txt and RECORD (sha256 as
+// URL-safe base64 without padding, then the size; RECORD itself has no hash). What differs from the setuptools wheel, on purpose:
+//   - deterministic: every member has the time stamp 2026-01-01 00:00:00 and the mode 0644 (setuptools writes the build time and the umask of the builder, so two wheels built from one
+//     commit are never the same bytes), the order is fixed (source files by name, component by component, then the dist-info files), the Generator line of WHEEL names this tool;
+//   - STORED, not deflated (deflate is not implemented in YumiScript, see zipwriter.yus), so the file is larger;
+//   - a small, honest subset of pyproject.toml: `key = "text"` and one-line arrays of strings in [project], [project.scripts], [project.optional-dependencies], [build-system],
+//     [tool.setuptools] and [tool.setuptools.package-data]; any other [project] key (readme, license, authors, classifiers, urls ...) or value shape is refused with a message instead of
+//     being dropped; a dependency specifier is `NAME[extras]` followed by comma-separated comparisons (no markers, no URLs).
+// The version in pyproject.toml has to equal VERSION of yumiscript_core/version.py (the version that scripts/release.py names the archive after); otherwise the plan is refused.
+// Hashes: std.crypto only (sha256_file for files, sha256 of the UTF-8 text for the generated files). No cryptography is written here.
+import std.files as files
+import std.string as string
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+
+import "inventory.yus" as inv
+import "zipwriter.yus" as zipw
+import "../errtext.yus" as et
+
+let PROJECT_KEYS = ["name", "version", "description", "requires-python", "dependencies"]
+
+fn fail(text) {
+    throw "wheel: " + text
+}
+
+// ---- the subset of TOML --------------------------------------------------------------------------------------------------------------
+
+fn skip_space(text, at) {
+    var i = at
+    while i < len(text) and (text[i] == " " or text[i] == "\t") { i = i + 1 }
+    return i
+}
+
+// a basic string without escapes starting at text[at] == "\""; returns [value, index after the closing quote]
+fn read_string(text, at, number) {
+    var i = at + 1
+    let out = collections.string_builder()
+    while i < len(text) and text[i] != "\"" {
+        if text[i] == "\\" { fail("pyproject.toml line " + str(number) + ": escape sequences in strings are not supported") }
+        out.push(text[i])
+        i = i + 1
+    }
+    if i >= len(text) { fail("pyproject.toml line " + str(number) + ": unterminated string") }
+    return [out.to_string(), i + 1]
+}
+
+fn parse_value(text, number) {
+    var i = skip_space(text, 0)
+    if i >= len(text) { fail("pyproject.toml line " + str(number) + ": no value") }
+    var value = null
+    var kind = "s"
+    if text[i] == "\"" {
+        let r = read_string(text, i, number)
+        value = r[0]
+        i = r[1]
+    } else if text[i] == "[" {
+        value = []
+        kind = "l"
+        i = i + 1
+        var closed = false
+        while i < len(text) and not closed {
+            i = skip_space(text, i)
+            if i >= len(text) { break }
+            if text[i] == "]" {
+                closed = true
+                i = i + 1
+            } else if text[i] == "," {
+                i = i + 1
+            } else if text[i] == "\"" {
+                let r = read_string(text, i, number)
+                value = value + [r[0]]
+                i = r[1]
+            } else {
+                fail("pyproject.toml line " + str(number) + ": only arrays of strings are supported")
+            }
+        }
+        if not closed { fail("pyproject.toml line " + str(number) + ": multi-line arrays are not supported") }
+    } else {
+        fail("pyproject.toml line " + str(number) + ": only strings and arrays of strings are supported")
+    }
+    i = skip_space(text, i)
+    if i < len(text) and text[i] != "#" { fail("pyproject.toml line " + str(number) + ": unexpected text after the value") }
+    return [kind, value]
+}
+
+// {section: {key: [kind, value]}} (kind "s" for a string, "l" for an array) plus the order of the keys of each section: [sections, {section: [keys]}]
+fn parse_toml(raw) {
+    var tables = {}
+    var order = {}
+    var current = ""
+    var number = 0
+    for line in string.split(raw, "\n") {
+        number = number + 1
+        let t = string.trim(line, " \t\r")
+        if t == "" or string.starts_with(t, "#") { continue }
+        if string.starts_with(t, "[") {
+            if not string.ends_with(t, "]") or string.starts_with(t, "[[") { fail("pyproject.toml line " + str(number) + ": unsupported table header") }
+            current = string.trim(string.slice(t, 1, len(t) - 1), " ")
+            if collections.contains(tables, current) { fail("pyproject.toml line " + str(number) + ": duplicate table " + current) }
+            tables[current] = {}
+            order[current] = []
+            continue
+        }
+        let eq = inv.find_from(t, "=", 0)
+        if eq < 1 { fail("pyproject.toml line " + str(number) + ": not a key = value line") }
+        let key = string.trim(string.slice(t, 0, eq), " \t")
+        let value = parse_value(string.slice(t, eq + 1, len(t)), number)
+        if not collections.contains(tables, current) {
+            tables[current] = {}
+            order[current] = []
+        }
+        if collections.contains(tables[current], key) { fail("pyproject.toml line " + str(number) + ": duplicate key " + key) }
+        tables[current][key] = value
+        order[current] = order[current] + [key]
+    }
+    return [tables, order]
+}
+
+// ---- helpers -------------------------------------------------------------------------------------------------------------------------
+
+fn version_of_source(root) {
+    let name = root + "yumiscript_core/version.py"
+    var raw = ""
+    try {
+        raw = files.read_text(name)
+    } catch problem {
+        fail(name + ": " + et.plain(problem))
+    }
+    for line in string.split(raw, "\n") {
+        if string.starts_with(line, "VERSION = \"") and string.ends_with(line, "\"") { return string.slice(line, 11, len(line) - 1) }
+    }
+    fail(name + ": no VERSION = \"...\" line")
+}
+
+// PEP 440 spelling of a version for the wheel file name and METADATA: "0.6.0-dev.4" -> "0.6.0.dev4", "1.0.0-rc.1" -> "1.0.0rc1"
+// (pip refuses "-dev.4" in a wheel name: "Invalid build number"). Other versions are returned as they are.
+fn pep440(version) {
+    for pair in [["-dev.", ".dev"], ["-rc.", "rc"], ["-a.", "a"], ["-b.", "b"]] {
+        let parts = string.split(version, pair[0])
+        if len(parts) == 2 and parts[0] != "" and parts[1] != "" and string.is_digit(parts[1]) { return parts[0] + pair[1] + parts[1] }
+    }
+    return version
+}
+
+fn normalized(name) {
+    var out = string.lower(name)
+    out = string.replace(out, "-", "_")
+    return string.replace(out, ".", "_")
+}
+
+// Python glob rules for the package-data patterns and the *.py of a package: `*` never matches a name that starts with a dot; only files are returned
+// the file as the public copy of the tree has it: governance/public/NAME stands there in the place of NAME (scripts/export_public.py), so both trees give the same bytes
+fn published(root, name) {
+    if inv.kind_of(root + "governance/public/" + name) == "file" { return root + "governance/public/" + name }
+    return root + name
+}
+
+fn glob_files(root, pattern) {
+    let found = collections.list_builder()
+    glob_walk(root, "", string.split(pattern, "/"), 0, found)
+    return found.to_list()
+}
+
+fn glob_walk(root, dir, comps, at, found) {
+    if at == len(comps) {
+        if inv.kind_of(root + dir) == "file" { found.push(dir) }
+        return null
+    }
+    let comp = comps[at]
+    if collections.contains(comp, "*") {
+        for name in inv.names_of(root, dir) {
+            if string.starts_with(name, ".") and not string.starts_with(comp, ".") { continue }
+            if inv.match_name(comp, name) { glob_walk(root, inv.join(dir, name), comps, at + 1, found) }
+        }
+    } else {
+        let child = inv.join(dir, comp)
+        if inv.kind_of(root + child) != "missing" { glob_walk(root, child, comps, at + 1, found) }
+    }
+    return null
+}
+
+// "NAME[extras]>=1,<2" -> "NAME[extras]<2,>=1": the specifiers sorted as text, the way the packaging library prints a SpecifierSet
+fn requirement(text) {
+    var cut = len(text)
+    var i = 0
+    while i < len(text) {
+        let c = text[i]
+        if c == "<" or c == ">" or c == "=" or c == "!" or c == "~" or c == " " or c == ";" or c == "@" or c == "(" {
+            cut = i
+            break
+        }
+        i = i + 1
+    }
+    let name = string.slice(text, 0, cut)
+    let rest = string.trim(string.slice(text, cut, len(text)), " ")
+    if name == "" or collections.contains(rest, ";") or collections.contains(rest, "@") or collections.contains(rest, "(") { fail("unsupported dependency specifier " + text) }
+    var specs = []
+    for part in string.split(rest, ",") {
+        let p = string.replace(string.trim(part, " "), " ", "")
+        if p != "" { specs = specs + [p] }
+    }
+    return name + string.join(",", collections.sorted(specs))
+}
+
+// the value of section.key, or null when it is not there; a value of the other kind than `kind` ("s" or "l") is refused
+fn tuple_of(tables, section, key, kind) {
+    if not collections.contains(tables, section) { return null }
+    if not collections.contains(tables[section], key) { return null }
+    let entry = tables[section][key]
+    if entry[0] != kind { fail("pyproject.toml: " + section + "." + key + " has the wrong kind of value") }
+    return entry[1]
+}
+
+fn need_text(value, what) {
+    if value == null { fail("pyproject.toml: " + what + " is missing") }
+    return value
+}
+
+// ---- the plan ------------------------------------------------------------------------------------------------------------------------
+
+fn plan(root) {
+    var raw = ""
+    try {
+        raw = files.read_text(root + "pyproject.toml")
+    } catch problem {
+        fail(root + "pyproject.toml: " + et.plain(problem))
+    }
+    let parsed = parse_toml(raw)
+    let tables = parsed[0]
+    let order = parsed[1]
+    if not collections.contains(tables, "project") { fail("pyproject.toml has no [project] table") }
+    for key in order["project"] {
+        if not collections.contains(PROJECT_KEYS, key) { fail("pyproject.toml: [project] key \"" + key + "\" is not supported by this writer (it would be dropped from METADATA)") }
+    }
+    for section in tables {
+        if section != "project" and section != "project.scripts" and section != "project.optional-dependencies" and section != "build-system" and section != "tool.setuptools" and section != "tool.setuptools.package-data" and section != "" {
+            fail("pyproject.toml: table [" + section + "] is not supported by this writer")
+        }
+    }
+    if collections.contains(tables, "") and len(order[""]) > 0 { fail("pyproject.toml: keys outside a table are not supported") }
+    let name = need_text(tuple_of(tables, "project", "name", "s"), "project.name")
+    let version = need_text(tuple_of(tables, "project", "version", "s"), "project.version")
+    let source_version = version_of_source(root)
+    if version != source_version { fail("pyproject.toml version " + version + " differs from VERSION " + source_version + " in yumiscript_core/version.py") }
+    var modules = tuple_of(tables, "tool.setuptools", "py-modules", "l")
+    var packages = tuple_of(tables, "tool.setuptools", "packages", "l")
+    if modules == null { modules = [] }
+    if packages == null { packages = [] }
+    if len(modules) + len(packages) == 0 { fail("pyproject.toml lists no py-modules and no packages") }
+    for key in order["tool.setuptools"] {
+        if key != "py-modules" and key != "packages" { fail("pyproject.toml: [tool.setuptools] key \"" + key + "\" is not supported by this writer") }
+    }
+
+    // the files that go into the wheel proper
+    var names = []
+    var seen = {}
+    for module in modules {
+        if inv.kind_of(root + module + ".py") != "file" { fail("py-module " + module + ": " + module + ".py does not exist") }
+        names = names + [module + ".py"]
+    }
+    for package in packages {
+        if inv.kind_of(root + package) != "dir" { fail("package " + package + " is not a directory") }
+        var patterns = [package + "/*.py"]
+        let data = tuple_of(tables, "tool.setuptools.package-data", package, "l")
+        if data != null {
+            for pattern in data { patterns = patterns + [package + "/" + pattern] }
+        }
+        for pattern in patterns { names = names + glob_files(root, pattern) }
+    }
+    var keys = []
+    for n in names {
+        if collections.contains(seen, n) { continue }
+        seen[n] = true
+        let parts = string.split(n, "/")
+        if collections.contains(parts, "__pycache__") { continue }
+        keys = keys + [[parts, n]]
+    }
+    var members = []
+    var record = collections.string_builder()
+    for pair in collections.sorted(keys) {
+        let n = pair[1]
+        members = members + [[n, root + n, 33188]]
+        record.push(n + ",sha256=" + zipw.b64url_of_hex(crypto.sha256_file(root + n)) + "," + str(files.size(root + n)) + "\n")
+    }
+
+    // the .dist-info directory
+    let wheel_version = pep440(version)
+    let dist = normalized(name) + "-" + wheel_version + ".dist-info"
+    var generated = []
+    // the files of the licences: the patterns that setuptools takes when pyproject.toml names none, in its order for METADATA; as members they stand by name
+    var licences = []
+    for pattern in ["LICENSE*", "LICENCE*", "COPYING*", "NOTICE*", "AUTHORS*"] { licences = licences + collections.sorted(glob_files(root, pattern)) }
+    for file in collections.sorted(licences) { members = members + [[dist + "/licenses/" + file, published(root, file), 33188]] }
+    let md = collections.string_builder()
+    md.push("Metadata-Version: 2.4\nName: " + name + "\nVersion: " + wheel_version + "\n")
+    let summary = tuple_of(tables, "project", "description", "s")
+    if summary != null { md.push("Summary: " + need_text(summary, "project.description") + "\n") }
+    let python = tuple_of(tables, "project", "requires-python", "s")
+    if python != null { md.push("Requires-Python: " + string.replace(need_text(python, "project.requires-python"), " ", "") + "\n") }
+    for file in licences { md.push("License-File: " + file + "\n") }
+    let deps = tuple_of(tables, "project", "dependencies", "l")
+    if deps != null {
+        for d in deps { md.push("Requires-Dist: " + requirement(d) + "\n") }
+    }
+    if collections.contains(tables, "project.optional-dependencies") {
+        for extra in order["project.optional-dependencies"] {
+            md.push("Provides-Extra: " + extra + "\n")
+            for d in tables["project.optional-dependencies"][extra][1] { md.push("Requires-Dist: " + requirement(d) + "; extra == \"" + extra + "\"\n") }
+        }
+    }
+    if len(licences) > 0 { md.push("Dynamic: license-file\n") }
+    generated = generated + [[dist + "/METADATA", md.to_string()]]
+    generated = generated + [[dist + "/WHEEL", "Wheel-Version: 1.0\nGenerator: yumiscript release (selfhost/build/wheelwriter.yus)\nRoot-Is-Purelib: true\nTag: py3-none-any\n\n"]]
+    if collections.contains(tables, "project.scripts") and len(order["project.scripts"]) > 0 {
+        let ep = collections.string_builder()
+        ep.push("[console_scripts]\n")
+        for script in order["project.scripts"] { ep.push(script + " = " + tables["project.scripts"][script][1] + "\n") }
+        generated = generated + [[dist + "/entry_points.txt", ep.to_string()]]
+    }
+    var tops = []
+    for module in modules { tops = tops + [module] }
+    for package in packages { tops = tops + [package] }
+    generated = generated + [[dist + "/top_level.txt", string.join("\n", collections.sorted(tops)) + "\n"]]
+
+    // the files of the licences sort before METADATA (as in the setuptools wheel); RECORD comes last
+    for item in members {
+        if string.starts_with(item[0], dist + "/") {
+            record.push(item[0] + ",sha256=" + zipw.b64url_of_hex(crypto.sha256_file(item[1])) + "," + str(files.size(item[1])) + "\n")
+        }
+    }
+    for g in generated {
+        record.push(g[0] + ",sha256=" + zipw.b64url_of_hex(crypto.sha256(g[1])) + "," + str(len(encoding.utf8(g[1]))) + "\n")
+        members = members + [[g[0], "", 33188, encoding.utf8(g[1])]]
+    }
+    record.push(dist + "/RECORD,,\n")
+    members = members + [[dist + "/RECORD", "", 33188, encoding.utf8(record.to_string())]]
+    return {"name": name, "version": version, "file": normalized(name) + "-" + wheel_version + "-py3-none-any.whl", "members": members, "record": record.to_string()}
+}
+
+fn write(root, output) {
+    let p = plan(root)
+    return zipw.write(output, p["members"])
+}
+
+// the same wheel with deflated members (method 8; a member stays STORED when deflating does not shrink it)
+fn write_deflated(root, output) {
+    let p = plan(root)
+    return zipw.write_deflated(output, p["members"])
+}

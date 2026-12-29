@@ -1,0 +1,478 @@
+// std.video in YumiScript for native programs: films, over the programs ffmpeg and ffprobe of the computer (https://ffmpeg.org).
+//
+//   info(file)                                what it is: {"width", "height", "seconds", "sound", "codec", "rate"}
+//   convert(file, out)                        an .mp4 that every phone and browser plays (H.264, AAC, the beginning first, at most 1920 pixels)
+//   cut(file, out, start, end)                a piece, in seconds
+//   join(files, out)                          one after the other; the size is that of the first
+//   from_pictures(pictures, out, seconds)     a film of pictures
+//   resize(file, out, width, height, fill)    inside this size, or with fill = true exactly this size with the edges cut off
+//   sound(file, audio, out, keep, volume)     other sound, or with keep = true both together;  mute(file, out)
+//   caption(file, out, text)                  words in the picture
+//   poster(file, out, at)                     one picture (.jpg .png .webp);  frames(file, folder, every) many of them
+//
+// Every one that writes takes progress = fn(share): 0.0 to 1.0, about twice a second; an answer `false` stops the work, and limit = seconds (600).  They wait like a request does: the other
+// green threads (a web server, a bot) go on.  A finished file appears at once under its name; a failure or a stop leaves nothing behind.
+//
+// Files of visitors.  No shell; a name is given with "file:" and its whole path, so it never becomes an option or an address of the network; only the forms of real films are read, never
+// a playlist, which could name other files of the server; the words of caption go through a file.  What a phone writes beside the picture (the place, the owner) is left out.
+import std._par as par
+import std.collections as collections
+import std.coro as coro
+import std.crypto as crypto
+import std.files as files
+import std.json as jsonlib
+import std.path as path
+import std.process as process
+import std.string as string
+import std.system as system
+import std.time as time
+import "_py.yus" as py
+
+let _FILMS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,flv,mpegts,mpeg,asf,gif"
+let _SOUNDS = "mp3,wav,ogg,flac,aac,mov,mp4,m4a,matroska,webm"
+let _INSTALL = "this needs the program ffmpeg.  Ubuntu: sudo apt install ffmpeg.  Mac: brew install ffmpeg.  Windows: winget install ffmpeg.  Or name its folder in YUMI_FFMPEG"
+let _MOST_PIXELS = 40000000
+let _LONG = 1920
+
+var _at_once = 2
+var _megabytes = 2048
+var _longest = 14400
+var _running = 0
+var _deep = 0
+
+class _Work(process = null, over = false, why = "") {
+    fn set_process(h) { self.process = h }
+    fn end() { self.over = true }
+    fn stop(why) { self.why = why }
+}
+
+fn _fail(where, text) { py.fail("video." + where, text) }
+fn _number(v) { return py.is_int(v) or py.is_float(v) }
+
+// how many films at once in this program (the others wait), how large a result and how long a film may be
+fn limits(at_once = 2, megabytes = 2048, seconds = 14400) {
+    for pair in [["at_once", at_once, 64], ["megabytes", megabytes, 1000000], ["seconds", seconds, 1000000]] {
+        if not py.is_int(pair[1]) or pair[1] < 1 or pair[1] > pair[2] { _fail("limits", pair[0] + " must be a whole number from 1 to " + str(pair[2])) }
+    }
+    _at_once = at_once
+    _megabytes = megabytes
+    _longest = seconds
+}
+
+// ---------------------------------------------------------------- files
+fn _source(where, name) {
+    if not py.is_str(name) or name == "" { _fail(where, "expected the name of a file") }
+    var kind = ""
+    try { kind = files.stat(name)["kind"] } catch problem { _fail(where, "there is no file \"" + name + "\"") }
+    if kind != "file" { _fail(where, "\"" + name + "\" is not a file") }
+    return "file:" + files.realpath(name)
+}
+
+fn _target(where, name, endings) {
+    if not py.is_str(name) or name == "" { _fail(where, "expected the name of the new file") }
+    if not (string.lower(path.suffix(name)) in endings) { _fail(where, "the new file must end with " + string.join(" or ", endings) + ", not \"" + name + "\"") }
+    var folder = path.parent(name)
+    if folder == "" { folder = "." }
+    var there = false
+    try { there = files.stat(folder)["kind"] in ["dir", "directory"] } catch problem { there = false }
+    if not there { _fail(where, "there is no folder \"" + folder + "\"") }
+    return files.realpath(folder)
+}
+
+// a folder of its own beside the result: a rename inside one disk is one step
+fn _with_folder(parent, work) {
+    let folder = path.join(parent, ".video-" + crypto.token_hex(12))
+    files.mkdir(folder)
+    try { files.chmod(folder, 448) } catch problem { }
+    try { return work(folder) } finally {
+        for name in files.list_dir(folder) { try { files.remove(path.join(folder, name)) } catch problem { } }
+        try { files.remove_dir(folder) } catch problem { }
+    }
+}
+
+// what the first bytes say: the reader of pictures by name would take "%d" in it for a row of files
+fn _picture_form(where, name) {
+    let source = _source(where, name)
+    let head = files.read_chunk(name, 0, 12)
+    if len(head) >= 12 {
+        if head[0] == 137 and head[1] == 80 and head[2] == 78 { return ["png_pipe", source] }
+        if head[0] == 255 and head[1] == 216 { return ["jpeg_pipe", source] }
+        if head[0] == 82 and head[1] == 73 and head[8] == 87 and head[9] == 69 { return ["webp_pipe", source] }
+    }
+    _fail(where, "\"" + name + "\" is not a picture: expected JPEG, PNG or WebP")
+}
+
+// ---------------------------------------------------------------- the two programs
+fn _tool(name) {
+    let folder = system.getenv("YUMI_FFMPEG")
+    return if folder == null or folder == "" { name } else { path.join(folder, name) }
+}
+
+fn _watch(work, limit) {
+    let until = time.monotonic() + limit
+    while not work.over and work.why == "" {
+        if time.monotonic() > until { work.stop("it took longer than " + str(limit) + " seconds (limit = ...)") }
+        time.sleep(0.1)
+    }
+    if not work.over { try { process.kill(work.process, 9) } catch problem { } }
+    coro.exit()
+}
+
+// runs one of them; hears(line) for every line, `false` stops.  -> [code, why it was stopped]
+fn _start(where, argv, folder, limit, hears) {
+    if not _number(limit) or limit <= 0 or limit > 86400 { _fail(where, "limit must be seconds, from 1 to 86400") }
+    if _deep != par.deep() {
+        // a worker of parallel.map: what the program had running is not its own
+        _deep = par.deep()
+        _running = 0
+    }
+    while _running >= _at_once { time.sleep(0.05) }
+    _running = _running + 1
+    let work = _Work()
+    var code = null
+    try {
+        try {
+            work.set_process(process.spawn(argv, {"stdin": "null", "stderr": "stdout", "cwd": folder, "new_session": true, "die_with_parent": true}))
+        } catch problem {
+            if "Errno 2]" in str(problem) or "ENOENT" in str(problem) { _fail(where, _INSTALL) }
+            _fail(where, "ffmpeg did not start: " + str(problem))
+        }
+        coro.start(fn() => _watch(work, limit))
+        try {
+            while true {
+                let line = process.read_line(work.process, 1, 1048576)
+                if line == null { break }
+                if work.why == "" and hears(string.trim(line)) == false { work.stop("stopped") }
+            }
+        } catch problem {
+            if work.why == "" { work.stop(str(problem)) }
+        }
+        if work.why != "" { try { process.kill(work.process, 9) } catch problem { } }
+        code = process.poll(work.process)
+        while code == null {
+            time.sleep(0.01)
+            code = process.poll(work.process)
+        }
+    } finally {
+        work.end()
+        _running = _running - 1
+    }
+    return [code, work.why]
+}
+
+fn info(file, limit = 60) { return _info("info", file, _FILMS, limit) }
+
+fn _info(where, file, forms, limit = 60) {
+    let source = _source(where, file)
+    let out = collections.string_builder()
+    let done = _start(where, [_tool("ffprobe"), "-v", "error", "-of", "json", "-protocol_whitelist", "file", "-format_whitelist", forms, "-max_pixels", str(_MOST_PIXELS), "-show_entries",
+        "format=duration:stream=codec_type,codec_name,pix_fmt,width,height,avg_frame_rate,duration:stream_side_data=rotation:stream_disposition=attached_pic", "-i", source], null, limit, fn(line) {
+            if out.len() < 1000000 { out.push(line + "\n") }
+            return true
+        })
+    if done[1] != "" { _fail(where, done[1]) }
+    var said = null
+    // errors stand between the lines of the answer: from the first bracket on
+    let text = out.take()
+    let parts = string.split("\n" + text, "\n{\n", 1)
+    try { said = jsonlib.parse("{" + parts[len(parts) - 1]) } catch problem { said = null }
+    if done[0] != 0 or said == null or not collections.contains(said, "streams") { _fail(where, "\"" + path.name(file) + "\" is not a film that can be read") }
+    var film = null
+    var sound = false
+    for one in said["streams"] {
+        if one.get("codec_type") == "audio" { sound = true }
+        if one.get("codec_type") == "video" and film == null and one.get("disposition", {}).get("attached_pic", 0) == 0 { film = one }
+    }
+    if film == null and forms == _FILMS { _fail(where, "\"" + path.name(file) + "\" has no picture, only sound") }
+    var seconds = 0.0
+    try { seconds = float(said.get("format", {}).get("duration", "0")) } catch problem { }
+    if film == null { return {"seconds": seconds, "sound": sound} }
+    var width = film.get("width", 0)
+    var height = film.get("height", 0)
+    // ffprobe unpacks the first picture itself; a too large one it leaves alone and says 0
+    if width < 1 or height < 1 { _fail(where, "\"" + path.name(file) + "\" has a picture without a size or one of more than " + str(_MOST_PIXELS) + " pixels") }
+    if width * height > _MOST_PIXELS { _fail(where, "a film of " + str(width) + "x" + str(height) + " is not read, " + str(_MOST_PIXELS) + " pixels are the most") }
+    for one in film.get("side_data_list", []) {
+        if collections.contains(one, "rotation") and int(one["rotation"]) % 180 != 0 { width, height = height, width }          // a phone keeps the film lying and says how to turn it
+    }
+    var rate = 0.0
+    let two = string.split(film.get("avg_frame_rate", "0/0"), "/")
+    try { if len(two) == 2 and int(two[1]) > 0 { rate = int(two[0]) / int(two[1]) } } catch problem { }
+    return {"width": width, "height": height, "seconds": seconds, "sound": sound, "codec": film.get("codec_name", ""), "rate": rate, "pixels": film.get("pix_fmt", "")}
+}
+
+fn _film(where, file) {
+    let known = _info(where, file, _FILMS)
+    if known["seconds"] > _longest { _fail(where, "the film is longer than " + str(_longest) + " seconds (video.limits)") }
+    return known
+}
+
+fn _input(source, forms = _FILMS) { return ["-protocol_whitelist", "file", "-format_whitelist", forms, "-max_pixels", str(_MOST_PIXELS), "-i", source] }
+
+// before the first input, and before the result
+let _FIRST = ["-hide_banner", "-nostdin", "-nostats", "-v", "error", "-progress", "pipe:1", "-y"]
+fn _last() { return ["-map_metadata", "-1", "-map_chapters", "-1", "-dn", "-sn", "-fs", str(_megabytes * 1048576)] }
+let _PICTURE = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-fpsmax", "60"]
+let _SOUND = ["-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "44100"]
+let _FAST = ["-movflags", "+faststart"]
+let _SIZE = "scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:out_range=limited,setsar=1"
+let _PROGRESS = ["frame", "fps", "bitrate", "total_size", "out_time_us", "out_time_ms", "out_time", "dup_frames", "drop_frames", "speed", "progress"]
+
+fn _make(where, folder, args, seconds, progress, limit) {
+    let words = collections.list_builder()
+    let done = _start(where, [_tool("ffmpeg")] + _FIRST + args, folder, limit, fn(line) {
+        let pair = string.split(line, "=", 1)
+        if len(pair) == 2 and (pair[0] in _PROGRESS or string.starts_with(pair[0], "stream_")) {
+            if progress == null or pair[0] != "out_time_us" { return true }
+            var share = 0.0
+            try { share = float(pair[1]) / 1000000.0 / max(seconds, 0.001) } catch problem { return true }
+            return progress(max(0.0, min(1.0, share)))
+        }
+        if line != "" and words.len() < 200 { words.push(line) }
+        return true
+    })
+    if done[1] != "" { _fail(where, done[1]) }
+    if done[0] != 0 {
+        let all = words.take()
+        // the way to the file on this computer is nobody's business
+        var said = if len(all) == 0 { "code " + str(done[0]) } else { all[len(all) - 1] }
+        for one in args { if string.starts_with(one, "file:") { said = string.replace(said, one, path.name(one)) } }
+        _fail(where, "ffmpeg could not do it: " + said[0:min(len(said), 300)])
+    }
+}
+
+// makes the file in the folder and gives it its name
+fn _write(where, out, args, seconds, progress, limit, prepare = null, endings = [".mp4"]) {
+    let parent = _target(where, out, endings)
+    let name = "out" + string.lower(path.suffix(out))
+    _with_folder(parent, fn(folder) {
+        if prepare != null { prepare(folder) }
+        // the program works in this folder: "%d" in its name would be read as a number
+        _make(where, folder, args + ["file:" + name], seconds, progress, limit)
+        var size = 0
+        try { size = files.size(path.join(folder, name)) } catch problem { size = 0 }
+        if size == 0 { _fail(where, "nothing came out: is this place inside the film?") }
+        if size >= _megabytes * 1048576 { _fail(where, "the result is larger than " + str(_megabytes) + " megabytes (video.limits)") }
+        files.rename(path.join(folder, name), out)
+    })
+    if progress != null { progress(1.0) }
+    return out
+}
+
+// ---------------------------------------------------------------- films
+fn convert(file, out, progress = null, limit = 600) {
+    let known = _film("convert", file)
+    return _write("convert", out, _input(_source("convert", file)) + ["-map", "0:v:0", "-map", "0:a:0?", "-vf", _SIZE] + _PICTURE + _SOUND + _FAST + _last(), known["seconds"], progress, limit)
+}
+
+fn cut(file, out, start, end, progress = null, limit = 600) {
+    if not _number(start) or not _number(end) or start < 0 or end <= start { _fail("cut", "expected the seconds of the beginning and of the end, for example 5 and 12.5") }
+    let known = _film("cut", file)
+    if known["seconds"] > 0 and start >= known["seconds"] { _fail("cut", "the film has only " + str(round(known["seconds"], 1)) + " seconds") }
+    return _write("cut", out, ["-ss", str(start)] + _input(_source("cut", file)) + ["-t", str(end - start), "-map", "0:v:0", "-map", "0:a:0?", "-vf", _SIZE] + _PICTURE + _SOUND + _FAST + _last(), end - start, progress, limit)
+}
+
+fn _even(n) { return max(2, int(n / 2) * 2) }
+fn _check_size(where, width, height) {
+    if not py.is_int(width) or not py.is_int(height) or width < 16 or height < 16 or width > 7680 or height > 7680 or width * height > _MOST_PIXELS { _fail(where, "the size must be whole numbers from 16 to 7680") }
+}
+
+fn resize(file, out, width, height, fill = false, progress = null, limit = 600) {
+    _check_size("resize", width, height)
+    let known = _film("resize", file)
+    let w = str(_even(width))
+    let h = str(_even(height))
+    let how = if fill { "scale=" + w + ":" + h + ":force_original_aspect_ratio=increase:force_divisible_by=2:out_range=limited,crop=" + w + ":" + h + ",setsar=1" } else { "scale=" + w + ":" + h + ":force_original_aspect_ratio=decrease:force_divisible_by=2:out_range=limited,setsar=1" }
+    return _write("resize", out, _input(_source("resize", file)) + ["-map", "0:v:0", "-map", "0:a:0?", "-vf", how] + _PICTURE + _SOUND + _FAST + _last(), known["seconds"], progress, limit)
+}
+
+// the first film gives the size, the edges of the others stay black
+fn _room(width, height) {
+    let most = max(width, height)
+    if most <= _LONG { return [_even(width), _even(height)] }
+    return [_even(width * _LONG / most), _even(height * _LONG / most)]
+}
+fn _into(size, rate) {
+    let w = str(size[0])
+    let h = str(size[1])
+    return "scale=" + w + ":" + h + ":force_original_aspect_ratio=decrease:out_range=limited,pad=" + w + ":" + h + ":(ow-iw)/2:(oh-ih)/2,setsar=1,fps=" + str(rate) + ",format=yuv420p"
+}
+
+fn join(sources, out, progress = null, limit = 600) {
+    if not py.is_list(sources) or len(sources) < 1 or len(sources) > 100 { _fail("join", "expected a list of 1 to 100 films") }
+    var args = []
+    var plan = ""
+    var ends = ""
+    var size = null
+    var total = 0.0
+    for i, file in sources {
+        let known = _film("join", file)
+        if size == null { size = _room(known["width"], known["height"]) }
+        if known["seconds"] <= 0 { _fail("join", "\"" + path.name(file) + "\" does not say how long it is: video.convert first") }
+        total = total + known["seconds"]
+        args = args + _input(_source("join", file))
+        let n = str(i)
+        let long = str(known["seconds"])
+        plan = plan + "[" + n + ":v:0]" + _into(size, 30) + ",tpad=stop_mode=clone:stop_duration=1,trim=duration=" + long + ",setpts=PTS-STARTPTS[v" + n + "];"
+        plan = plan + (if known["sound"] { "[" + n + ":a:0]aresample=44100,aformat=channel_layouts=stereo,apad,atrim=duration=" + long + ",asetpts=PTS-STARTPTS" } else { "anullsrc=r=44100:cl=stereo,atrim=duration=" + long }) + "[a" + n + "];"
+        ends = ends + "[v" + n + "][a" + n + "]"
+    }
+    if total > _longest { _fail("join", "together they are longer than " + str(_longest) + " seconds (video.limits)") }
+    return _write("join", out, args + ["-filter_complex", plan + ends + "concat=n=" + str(len(sources)) + ":v=1:a=1[v][a]", "-map", "[v]", "-map", "[a]"] + _PICTURE + _SOUND + _FAST + _last(), total, progress, limit)
+}
+
+// audio: a file with sound for the whole film, begun again when it is shorter.  Without a size the first picture gives it
+fn from_pictures(pictures, out, seconds = 3, width = null, height = null, audio = null, progress = null, limit = 600) {
+    if not py.is_list(pictures) or len(pictures) < 1 or len(pictures) > 200 { _fail("from_pictures", "expected a list of 1 to 200 pictures") }
+    if not _number(seconds) or seconds < 0.04 or seconds > 600 { _fail("from_pictures", "seconds for one picture: from 0.04 to 600") }
+    if (width == null) != (height == null) { _fail("from_pictures", "give width and height together") }
+    var args = []
+    var plan = ""
+    var ends = ""
+    var size = null
+    if width != null {
+        _check_size("from_pictures", width, height)
+        size = [_even(width), _even(height)]
+    }
+    for i, name in pictures {
+        let form = _picture_form("from_pictures", name)
+        if size == null {
+            let known = _picture_size("from_pictures", form)
+            size = _room(known[0], known[1])
+        }
+        args = args + ["-f", form[0], "-protocol_whitelist", "file", "-max_pixels", str(_MOST_PIXELS), "-i", form[1]]
+        plan = plan + "[" + str(i) + ":v:0]" + _into(size, 25) + ",tpad=stop_mode=clone:stop_duration=" + str(seconds) + ",trim=duration=" + str(seconds) + ",setpts=PTS-STARTPTS[v" + str(i) + "];"
+        ends = ends + "[v" + str(i) + "]"
+    }
+    let total = len(pictures) * seconds
+    if total > _longest { _fail("from_pictures", "the film would be longer than " + str(_longest) + " seconds (video.limits)") }
+    var extra = []
+    if audio != null {
+        _sound_of("from_pictures", audio)
+        args = args + ["-stream_loop", "-1"] + _input(_source("from_pictures", audio), _SOUNDS)
+        extra = ["-map", str(len(pictures)) + ":a:0", "-t", str(total)] + _SOUND
+    }
+    return _write("from_pictures", out, args + ["-filter_complex", plan + ends + "concat=n=" + str(len(pictures)) + ":v=1:a=0[v]", "-map", "[v]"] + extra + _PICTURE + _FAST + _last(), total, progress, limit)
+}
+
+fn _picture_size(where, form) {
+    let out = collections.list_builder()
+    let done = _start(where, [_tool("ffprobe"), "-v", "error", "-of", "csv=p=0:s=x", "-f", form[0], "-protocol_whitelist", "file", "-max_pixels", str(_MOST_PIXELS), "-show_entries", "stream=width,height", "-i", form[1]], null, 60, fn(line) {
+        if out.len() < 100 { out.push(line) }
+        return true
+    })
+    for line in out.take() {
+        let two = string.split(line, "x")
+        if done[0] == 0 and len(two) >= 2 and string.is_digit(two[0]) and string.is_digit(two[1]) and int(two[0]) > 0 and int(two[1]) > 0 { return [int(two[0]), int(two[1])] }
+    }
+    _fail(where, "\"" + path.name(form[1]) + "\" is not a picture that can be read")
+}
+
+fn _sound_of(where, audio) {
+    if not _info(where, audio, _SOUNDS)["sound"] { _fail(where, "\"" + path.name(audio) + "\" has no sound") }
+}
+
+// the picture is not made anew when phones play it as it is
+fn _same_picture(known) { return if known["codec"] == "h264" and known["pixels"] == "yuv420p" { ["-c:v", "copy"] } else { ["-vf", _SIZE] + _PICTURE } }
+
+fn sound(file, audio, out, keep = false, volume = 1.0, progress = null, limit = 600) {
+    if not _number(volume) or volume < 0 or volume > 10 { _fail("sound", "volume must be from 0 to 10, 1 is as it is") }
+    let known = _film("sound", file)
+    if known["seconds"] <= 0 { _fail("sound", "the film does not say how long it is: video.convert first") }
+    _sound_of("sound", audio)
+    let louder = "[1:a:0]volume=" + str(volume)
+    let plan = if keep and known["sound"] { louder + "[b];[0:a:0][b]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]" } else { louder + "[a]" }
+    return _write("sound", out, _input(_source("sound", file)) + ["-stream_loop", "-1"] + _input(_source("sound", audio), _SOUNDS) + ["-filter_complex", plan, "-map", "0:v:0", "-map", "[a]", "-t", str(known["seconds"])] + _same_picture(known) + _SOUND + _FAST + _last(), known["seconds"], progress, limit)
+}
+
+fn mute(file, out, progress = null, limit = 600) {
+    let known = _film("mute", file)
+    return _write("mute", out, _input(_source("mute", file)) + ["-map", "0:v:0", "-an"] + _same_picture(known) + _FAST + _last(), known["seconds"], progress, limit)
+}
+
+// lines of at most `most` letters
+fn _lines(text, most) {
+    let out = collections.list_builder()
+    for part in string.split(text, "\n") {
+        var line = ""
+        for word in string.split(part) {
+            var rest = word
+            if line != "" and len(line) + 1 + len(rest) > most {
+                out.push(line)
+                line = ""
+            }
+            while len(rest) > most {
+                out.push(rest[0:most])
+                rest = rest[most:]
+            }
+            line = if line == "" { rest } else { line + " " + rest }
+        }
+        if line != "" { out.push(line) }
+    }
+    return out.take()
+}
+
+// place: "top", "middle" or "bottom".  size: the height of the letters in pixels, 0 fits the film.  start, end: seconds, else the whole film.  font: a file .ttf or .otf, else that of the system
+fn caption(file, out, text, place = "bottom", size = 0, color = "#ffffff", start = null, end = null, font = null, progress = null, limit = 600) {
+    if not py.is_str(text) or string.trim(text) == "" or len(text) > 1000 { _fail("caption", "expected a text of 1 to 1000 letters") }
+    if not (place in ["top", "middle", "bottom"]) { _fail("caption", "place is \"top\", \"middle\" or \"bottom\"") }
+    var good = py.is_str(color) and len(color) == 7 and color[0] == "#"
+    if good { for c in string.lower(color[1:]) { if not (c in "0123456789abcdef") { good = false } } }
+    if not good { _fail("caption", "color is written like \"#ffcc00\"") }
+    if not py.is_int(size) or size < 0 or size > 1000 { _fail("caption", "size is a whole number of pixels up to 1000, or 0") }
+    for v in [start, end] { if v != null and (not _number(v) or v < 0) { _fail("caption", "start and end are seconds") } }
+    let known = _film("caption", file)
+    let room = _room(known["width"], known["height"])
+    let high = if size == 0 { max(14, int(min(room[0], room[1]) / 16)) } else { size }
+    var clean = ""
+    for c in text { clean = clean + (if ord(c) >= 32 or c == "\n" { c } else { " " }) }
+    let lines = _lines(clean, max(4, int(room[0] * 0.9 / (high * 0.58))))
+    if len(lines) > 20 { _fail("caption", "that is " + str(len(lines)) + " lines in this film: a shorter text or a smaller size") }
+    let step = int(high * 1.4)
+    let top = if place == "top" { int(high * 0.9) } else if place == "middle" { int((room[1] - step * len(lines)) / 2) } else { room[1] - step * len(lines) - int(high * 0.9) }
+    var when = ""
+    if start != null or end != null { when = ":enable='between(t," + str(start ?? 0) + "," + str(end ?? 1000000) + ")'" }
+    var how = _SIZE
+    for i in range(len(lines)) {
+        how = how + ",drawtext=textfile=" + str(i) + ".txt:expansion=none:" + (if font == null { "font=Sans" } else { "fontfile=letters" }) + ":fontsize=" + str(high) + ":fontcolor=0x" + color[1:] + ":borderw=" + str(max(1, int(high / 14))) + ":bordercolor=0x000000@0.75:x=(w-text_w)/2:y=" + str(top + i * step) + when
+    }
+    let letters = if font == null { "" } else { _source("caption", font) }
+    return _write("caption", out, _input(_source("caption", file)) + ["-map", "0:v:0", "-map", "0:a:0?", "-vf", how] + _PICTURE + _SOUND + _FAST + _last(), known["seconds"], progress, limit, fn(folder) {
+        for i, line in lines { files.write_text(path.join(folder, str(i) + ".txt"), line) }
+        if letters != "" { files.write_bytes(path.join(folder, "letters"), files.read_bytes(letters[5:])) }
+    })
+}
+
+// ---------------------------------------------------------------- pictures of a film
+fn _narrow(where, width) {
+    if width == null { return "setsar=1" }
+    _check_size(where, width, 16)
+    return "scale=w='min(" + str(width) + ",iw)':h=-2,setsar=1"
+}
+
+fn poster(file, out, at = 0, width = null, limit = 60) {
+    if not _number(at) or at < 0 { _fail("poster", "at is the second of the film") }
+    let known = _film("poster", file)
+    let place = if known["seconds"] > 0 and at > known["seconds"] - 0.1 { max(0.0, known["seconds"] - 0.1) } else { at }
+    return _write("poster", out, ["-ss", str(place)] + _input(_source("poster", file)) + ["-map", "0:v:0", "-frames:v", "1", "-vf", _narrow("poster", width), "-q:v", "3"] + _last(), 1, null, limit, null, [".jpg", ".jpeg", ".png", ".webp"])
+}
+
+// a picture every so many seconds, "frame-00001.jpg" and so on; the answer is the list of their names
+fn frames(file, folder, every = 1, width = null, most = 1000, progress = null, limit = 600) {
+    if not _number(every) or every < 0.01 or every > 86400 { _fail("frames", "every is seconds, from 0.01") }
+    if not py.is_int(most) or most < 1 or most > 100000 { _fail("frames", "most is a whole number from 1 to 100000") }
+    let known = _film("frames", file)
+    if not py.is_str(folder) or folder == "" { _fail("frames", "expected the name of a folder") }
+    files.mkdir_p(folder)
+    let source = _source("frames", file)
+    let names = collections.list_builder()
+    _with_folder(files.realpath(folder), fn(place) {
+        _make("frames", place, _input(source) + ["-map", "0:v:0", "-vf", "fps=1/" + str(every) + ":round=up," + _narrow("frames", width), "-frames:v", str(most), "-q:v", "3"] + _last() + ["frame-%05d.jpg"], known["seconds"], progress, limit)
+        for name in collections.sorted(files.list_dir(place)) {
+            files.rename(path.join(place, name), path.join(folder, name))
+            names.push(path.join(folder, name))
+        }
+    })
+    if progress != null { progress(1.0) }
+    return names.take()
+}

@@ -1,0 +1,81 @@
+// Reports, charts, import and export, on a small year of trade with fixed days.
+import std.testing as test
+import "common.yus" as common
+import "../src/data/db.yus" as db
+import "../src/products/products.yus" as products
+import "../src/sales/orders.yus" as orders
+import "../src/sales/invoices.yus" as invoices
+import "../src/reports/trade.yus" as trade
+import "../src/reports/debts.yus" as debts
+import "../src/reports/warehouse.yus" as warehouse
+import "../src/reports/charts.yus" as charts
+import "../src/exchange/imports.yus" as imports
+import "../src/exchange/exports.yus" as exports
+
+let file = common.fresh()
+let boss = common.person("ann", "owner")
+
+// import: everything or nothing
+let table = "sku,name,category,price,cost,vat,low_stock\nMUG,Mug,Kitchen,10,4,21,5\nBOOK,Book,,20,9,9,0\nLAMP,Lamp,Light,50,30,21,1\n"
+test.equal(imports.run(boss, "products", table), {"made": 3, "changed": 0, "same": 0})
+test.equal(imports.run(boss, "products", table), {"made": 0, "changed": 0, "same": 3})
+test.equal(imports.run(boss, "products", "sku,name,price\nmug,Mug,11\n"), {"made": 0, "changed": 1, "same": 0})
+let mug = products.by_sku("MUG")
+test.equal([mug["price"], mug["vat"], mug["category"]], [1100, 2100, "Kitchen"])      // columns that are not in the file stay
+products.change(boss, mug["id"], {"price": 1000})
+common.refuses(fn() => imports.run(boss, "products", "sku,name,price,vat\nNEW,New,1,21\nBAD,,x,21\n"), "refused", "1 of 2 lines are wrong, nothing was changed\nline 3: name is required")
+test.equal(products.by_sku("NEW"), null)
+common.refuses(fn() => imports.run(boss, "products", "name\nx\n"), "refused", "columns are missing: sku, price")
+test.equal(imports.run(boss, "customers", "name,price_list\nOak,partner\nElm,standard\n")["made"], 2)
+test.equal(imports.run(boss, "counts", "sku,count\nMUG,50\nBOOK,20\nLAMP,3\n")["changed"], 3)
+common.refuses(fn() => imports.run(boss, "counts", "sku,count\nNOPE,1\n"), "refused", "sku is unknown")
+
+// trade: [customer, product, pieces, day]
+let oak = db.get("customers", {"name": "Oak"})["id"]
+let elm = db.get("customers", {"name": "Elm"})["id"]
+let book = products.by_sku("BOOK")["id"]
+fn sell(customer: int, product: int, count: int, day: str) -> int {
+    let order = orders.create(boss, customer)
+    orders.set_line(order, product, count)
+    orders.confirm(boss, order)
+    let id = orders.ship(boss, order)
+    db.update("invoices", {"day": day, "due": day}, {"id": id})
+    return id
+}
+let one = sell(oak, mug["id"], 10, "2026-01-10")
+let two = sell(oak, book, 2, "2026-03-05")
+let three = sell(elm, mug["id"], 5, "2026-03-20")
+let back = invoices.credit(boss, three, true)
+db.update("invoices", {"day": "2026-03-25", "due": "2026-03-25"}, {"id": back})
+invoices.pay(boss, one, 2000, "bank", "2026-01-20")
+
+let months = trade.by_month("2026-03-31", 3)
+test.equal(months.map(fn(m) => [m["month"], m["net"], m["profit"], m["documents"]]), [["2026-01", 10000, 6000, 1], ["2026-02", 0, 0, 0], ["2026-03", 4000, 2200, 3]])
+test.equal(trade.by_customer("2026-01-01", "2027-01-01").map(fn(c) => [c["name"], c["net"], c["profit"]]), [["Oak", 14000, 8200], ["Elm", 0, 0]])
+test.equal(trade.by_product("2026-01-01", "2027-01-01").map(fn(p) => [p["sku"], p["pieces"], p["net"]]), [["MUG", 10, 10000], ["BOOK", 2, 4000]])
+test.equal(trade.margin(months[0]), 60.0)
+test.equal(trade.margin(months[1]), 0.0)
+test.equal(trade.vat("2026-03"), [{"rate": 900, "net": 4000, "tax": 360}, {"rate": 2100, "net": 0, "tax": 0}])
+
+// debts: 121.00 - 20.00 since 10 January, 43.60 since 5 March
+let owed = debts.by_age("2026-03-31")
+test.equal(owed.map(fn(d) => [d["name"], d["total"], d["ages"]]), [["Oak", 14460, {"61-90": 10100, "1-30": 4360}]])
+test.equal(debts.sums(owed)["61-90"], 10100)
+test.equal(debts.late("2026-01-11").map(fn(i) => i["id"]), [one])
+
+// the warehouse
+let shelf = warehouse.worth()
+test.equal(shelf.map(fn(r) => [r["sku"], r["on_hand"], r["worth"]]), [["BOOK", 18, 16200], ["MUG", 40, 16000], ["LAMP", 3, 9000]])
+test.equal(warehouse.by_category(shelf), {"other": 16200, "Kitchen": 16000, "Light": 9000})
+test.equal(warehouse.sleeping("2026-12-31", 9999).map(fn(r) => r["sku"]), ["LAMP"])
+for picture in [charts.months(months), charts.stock(warehouse.by_category(shelf))] { test.require(picture.starts("<svg "), "a picture") }
+
+// export, and what was exported can be read again
+test.equal(exports.run("invoices", "2026-03-01", "2026-03-31").lines()[1], db.get("invoices", {"id": two})["number"] + ",2026-03-05,2026-03-05,Oak,,40.00,3.60,43.60")
+test.equal(len(exports.run("payments").trim().lines()), 4)
+test.equal(imports.run(boss, "products", exports.run("products"))["same"], 3)
+test.equal(imports.run(boss, "customers", exports.run("customers"))["same"], 2)
+test.require("LAMP,Lamp,3,30.00,90.00" in exports.run("stock"), "the stock file")
+common.refuses(fn() => exports.run("secrets"), "refused", "unknown kind")
+
+common.finish(file, "reports")

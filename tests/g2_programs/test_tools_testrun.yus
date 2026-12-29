@@ -1,0 +1,229 @@
+// Direct YumiScript port of the remaining methods of tests/test_testrun_native.py (G.3): the native test format (selfhost/build/mtest.yus) on the VM path and through
+// testrun, and the CPU / peak-RSS measurement of selfhost/build/measure.yus and `testrun --measure`.  The tools are built from this tree by the seed (tools_lib.yus).
+// The workload of the measurement tests (burn.py of the Python test: allocate N MiB, touch every page, burn S seconds of CPU, print the child's own peak RSS and CPU
+// time) is the YumiScript program BURN below, built by the seed; the child reads its own numbers from /proc/self (VmHWM, utime + stime): the counters that getrusage
+// reports.  The oracle of the measured numbers is a second, unmeasured run of the same program reporting its own counters.
+// One YumiScript test per Python method, with the same name.   Run: testrun --yus tests/g2_programs/test_tools_testrun.yus
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.files as files
+import std.json as json
+import std.regex as regex
+import std.string as string
+import std.system as system
+import std.time as time
+
+let BURN = "import std.cli as cli\nimport std.collections as collections\nimport std.files as files\nimport std.string as string\nfn ticks() {\n    let text = files.read_text(\"/proc/self/stat\")\n    let parts = string.split(text, \") \")\n    let f = string.split(parts[len(parts) - 1], \" \")\n    return int(f[11]) + int(f[12])\n}\nfn hwm() {\n    for line in string.split(files.read_text(\"/proc/self/status\"), \"\\n\") {\n        if string.starts_with(line, \"VmHWM:\") { return int(string.trim(string.replace(string.slice(line, 6, len(line)), \"kB\", \"\"))) }\n    }\n    return -1\n}\nlet args = cli.args()\nlet n = int(args[0]) * 131072\nlet b = collections.list_builder()\nvar i = 0\nwhile i < n {\n    b.push(i)\n    i = i + 1\n}\nlet x = b.to_list()\nlet want = int(float(args[1]) * 100)\nlet t = ticks()\nvar spin = 0\nwhile ticks() - t < want { spin = spin + 1 }\nprint(str(hwm()) + \" \" + str(ticks() * 10 + len(x) - n))\n"
+
+fn env() {
+    tl.tools(["yumic", "yumiscript-vm", "yumiscript", "testrun", "measure"])
+    let t = tl.tools_dir()
+    return {"PATH": "/usr/bin:/bin:/usr/local/bin", "YUMI_VM": t + "/yumiscript-vm", "YUMI_YUMIC": t + "/yumic"}
+}
+
+fn run(argv, timeout_ms = 300000) { return procs.run(argv, {"env": env(), "timeout_ms": timeout_ms}) }
+
+fn vm(file) { return run([tl.tool("yumiscript"), "run", "--vm", file]) }
+
+fn testrun(out, args) { return run([tl.tool("testrun"), "--yumiscript", tl.tool("yumiscript"), "--out", out] + args) }
+
+fn fixtures() { return pl.root() + "/tests/g2_programs/testrun" }
+
+fn summary(out) { return files.read_text(out + "/SUMMARY") }
+
+// the import path of selfhost/build/mtest.yus as seen from the directory dir (imports are relative paths)
+fn mtest_from(dir) {
+    let a = string.split(files.realpath(pl.root() + "/selfhost/build/mtest.yus"), "/")
+    let b = string.split(files.realpath(dir), "/")
+    var common = 0
+    while common < len(a) - 1 and common < len(b) and a[common] == b[common] { common = common + 1 }
+    var parts = []
+    var i = common
+    while i < len(b) {
+        parts = parts + [".."]
+        i = i + 1
+    }
+    i = common
+    while i < len(a) {
+        parts = parts + [a[i]]
+        i = i + 1
+    }
+    return string.join("/", parts)
+}
+
+// ------------------------------------------------------------------------------------------------ NativeFormatTests
+
+fn test_a_program_that_imports_std_net_is_refused_by_the_vm_and_runs_natively() {
+    let fixture = fixtures() + "/vmrefused_net_import.yus"
+    let done = vm(fixture)
+    mt.assert_not_equal(done["code"], 0)
+    mt.assert_in("unknown standard module: net", done["out"] + done["err"])
+    let out = tl.fresh("nt-") + "/out"
+    let r = testrun(out, ["--yus", fixture])
+    let s = summary(out)
+    mt.assert_equal(tl.verdicts(s), {"vmrefused_net_import": "PASS"}, s)
+    mt.assert_in("1 jobs were refused by the VM path and ran as native executables", s)
+    mt.assert_equal(r["code"], 0)
+}
+
+fn test_an_unknown_module_that_is_not_std_net_stays_a_failure() {
+    let base = tl.fresh("nt-")
+    let bad = base + "/bad.yus"
+    files.write_text(bad, "import \"" + mtest_from(base) + "\" as mt\nimport std.nosuchmodule as nope\nimport std.system as system\nsystem.exit(mt.run())\n")
+    testrun(base + "/out", ["--yus", bad])
+    let s = summary(base + "/out")
+    mt.assert_equal(tl.verdicts(s), {"bad": "FAIL"}, s)
+    mt.assert_equal(len(string.split(s, "1 jobs were refused by the VM path")), 1, s)
+}
+
+fn test_two_tests_with_one_name_are_refused() {
+    let base = tl.fresh("nt-")
+    let src = base + "/dup.yus"
+    files.write_text(src, "import \"" + mtest_from(base) + "\" as mt\nimport std.system as system\nfn t() { }\nmt.test(\"a\", t)\nmt.test(\"a\", t)\nsystem.exit(mt.run())\n")
+    let done = vm(src)
+    mt.assert_not_equal(done["code"], 0)
+    mt.assert_in("two tests are called a", done["out"] + done["err"])
+}
+
+fn test_tear_down_runs_after_a_failure_too() {
+    let base = tl.fresh("nt-")
+    let src = base + "/hooks.yus"
+    files.write_text(src, "import \"" + mtest_from(base) + "\" as mt\nimport std.system as system\nimport std.io as io\nfn down() { io.write(\"DOWN\\n\") }\nfn bad() { mt.fail(\"boom\") }\nfn ok() { }\nmt.tear_down(down)\nmt.test(\"bad\", bad)\nmt.test(\"ok\", ok)\nsystem.exit(mt.run())\n")
+    let done = vm(src)
+    mt.assert_equal(tl.count_of(done["out"], "DOWN"), 2, done["out"])
+    mt.assert_equal(done["code"], 1)
+    mt.assert_equal(tl.inner_counts(done["out"]), [2, 1, 0, 0])
+}
+
+// ------------------------------------------------------------------------------------------------ MeasureTests
+
+var BURNER = ""
+
+fn burn() {
+    if BURNER == "" { BURNER = pl.build_text(tl.scratch(), "burn", BURN) }
+    return BURNER
+}
+
+fn measure(args, timeout_ms = 120000) {
+    let done = run([tl.tool("measure"), "--json", "--"] + args, timeout_ms)
+    let ls = string.split(string.trim(done["err"]), "\n")
+    var got = null
+    if len(ls) > 0 and string.starts_with(ls[len(ls) - 1], "{") { got = json.parse(ls[len(ls) - 1]) }
+    return [done, got]
+}
+
+fn abs(x) {
+    if x < 0 { return 0 - x }
+    return x
+}
+
+fn test_cpu_and_peak_rss_agree_with_the_kernel() {
+    // the CPU time and the peak RSS are read from /proc (selfhost/build/procstat.yus)
+    tl.need_proc()
+    let m = measure([burn(), "120", "0.6"])
+    let done = m[0]
+    let got = m[1]
+    mt.assert_equal(done["code"], 0, done["err"])
+    // the oracle is the SAME run: the program prints the kernel's numbers for itself just before it ends (measure passes its stdout through).  A second run
+    // is not an oracle for CPU time: under load two runs of the same program differ by more than the tolerance (seen: 1360 ms measured vs 1090 ms in another run)
+    let f = string.split(string.trim(done["out"]), " ")
+    let want = [int(f[0]), int(f[1])]
+    // the child's own maximum and the sampled VmHWM are the same kernel counter; sampling can only miss growth after the last sample
+    mt.assert_true(got["hwm_kb"] > 120 * 1024, json.encode(got))
+    var tol = int(want[0] * 0.08)
+    if tol < 6000 { tol = 6000 }
+    mt.assert_true(abs(got["hwm_kb"] - want[0]) <= tol, json.encode(got) + " vs " + str(want[0]))
+    mt.assert_true(got["cpu_ms"] >= 500, json.encode(got))
+    mt.assert_true(abs(got["cpu_ms"] - want[1]) <= 150, json.encode(got) + " vs " + str(want[1]))
+    mt.assert_true(got["wall_ms"] >= got["cpu_ms"] - 50)
+    mt.assert_true(got["samples"] > 5)
+    mt.assert_equal(got["exit"], 0)
+}
+
+fn test_the_text_line() {
+    tl.need_proc()
+    let done = run([tl.tool("measure"), "--", burn(), "40", "0.2"])
+    mt.assert_true(len(regex.find("measure: wall \\d+\\.\\d\\d s, cpu \\d+\\.\\d\\d s, peak RSS \\d+ KiB, samples \\d+, exit 0\\n", done["err"])) > 0, done["err"])
+    mt.assert_true(regex.matches("\\d+ \\d+\\n", done["out"]), "the program's own stdout passes through: " + done["out"])
+}
+
+fn test_descendants_are_counted() {
+    tl.need_proc()
+    tl.need_file("/bin/sh", "a shell")
+    let m = measure(["/bin/sh", "-c", burn() + " 60 0.4"])
+    let done = m[0]
+    let got = m[1]
+    mt.assert_equal(done["code"], 0, done["err"])
+    mt.assert_true(got["procs"] >= 2, json.encode(got))
+    mt.assert_true(got["hwm_kb"] > 60 * 1024)
+    mt.assert_true(got["tree_kb"] >= got["hwm_kb"])
+    mt.assert_true(got["cpu_ms"] >= 350, "cpu of a grandchild the shell waited for is included (cutime)")
+}
+
+fn test_exit_status_timeout_and_missing_program() {
+    tl.need_file("/bin/sh", "a shell")
+    tl.need_file("/bin/sleep", "sleep(1)")
+    let m = measure(["/bin/sh", "-c", "exit 7"])
+    mt.assert_equal([m[0]["code"], m[1]["exit"]], [7, 7])
+    let t = tl.now_ms()
+    let slow = run([tl.tool("measure"), "--timeout", "1", "--json", "--", "/bin/sleep", "30"])
+    mt.assert_equal(slow["code"], 124)
+    mt.assert_true(tl.now_ms() - t < 25000, "the sleep was killed, not waited for")
+    let missing = run([tl.tool("measure"), "--", "/no/such/program"])
+    mt.assert_equal(missing["code"], 127)
+    mt.assert_in("cannot start", missing["err"])
+    mt.assert_equal(run([tl.tool("measure")])["code"], 2)
+}
+
+fn test_testrun_measure() {
+    tl.need_proc()
+    let base = tl.fresh("trm-")
+    let plain = testrun(base + "/plain", ["--cmd", "burn", "--", burn(), "100", "0.3"])
+    mt.assert_equal(len(string.split(plain["out"], "peak RSS")), 1, "no measurement without --measure")
+    mt.assert_in("MEASURE NOT MEASURED (run with --measure for CPU time and memory)", plain["out"], "the summary says it was not measured, with no numbers")
+    let done = testrun(base + "/out", ["--measure", "--cmd", "burn", "--", burn(), "100", "0.3"])
+    mt.assert_equal(done["code"], 0, done["out"] + done["err"])
+    var line = ""
+    for l in string.split(done["out"], "\n") {
+        if line == "" and regex.matches("PASS burn \\(.*cpu \\d+\\.\\d\\d s, peak RSS \\d+ KiB.*", l) { line = l }
+    }
+    mt.assert_not_equal(line, "", done["out"])
+    let cpu = string.split(string.split(line, "cpu ", 1)[1], " s")[0]
+    let rss = string.split(string.split(line, "peak RSS ", 1)[1], " KiB")[0]
+    mt.assert_true(int(rss) > 100 * 1024, line)
+    let cs = string.split(cpu, ".")
+    mt.assert_true(int(cs[0]) * 100 + int(cs[1]) >= 25, line)
+    let s = summary(base + "/out")
+    mt.assert_true(len(regex.find("MEASURE cpu \\d+\\.\\d\\d s in all jobs, the largest peak RSS \\d+ KiB \\(burn\\)", s)) > 0, s)
+    let log = files.read_text(base + "/out/logs/burn.log")
+    mt.assert_true(len(regex.find("--- PASS in [\\d.]+ s, cpu [\\d.]+ s, peak RSS \\d+ KiB", log)) > 0, log)
+}
+
+// not a port of a Python method: the per-program limit of testrun (`// testrun-timeout: SECONDS` in the header of a test program, selfhost/build/testrun.yus) used by
+// the long tool tests (test_tools_independence_full.yus, test_tools_bootstrap_quick.yus): the declared limit replaces a smaller --timeout, a program without it is killed
+fn test_a_declared_timeout_raises_the_limit_of_one_program() {
+    let base = tl.fresh("declared-")
+    let body = "import std.time as time\ntime.sleep(4)\nprint(\"done\")\n"
+    files.write_text(base + "/test_declared.yus", "// a program that needs more than the command line gives\n// testrun-timeout: 120\n" + body)
+    files.write_text(base + "/test_plain.yus", "// the same program without a declared limit\n" + body)
+    let done = testrun(base + "/out", ["--timeout", "2", "--yus", base + "/test_declared.yus", "--yus", base + "/test_plain.yus"])
+    let v = tl.verdicts(summary(base + "/out"))
+    mt.assert_equal(v["test_declared"], "PASS", summary(base + "/out"))
+    mt.assert_equal(v["test_plain"], "TIMEOUT", summary(base + "/out"))
+    mt.assert_equal(done["code"], 1)
+}
+
+mt.test("test_a_declared_timeout_raises_the_limit_of_one_program", test_a_declared_timeout_raises_the_limit_of_one_program)
+mt.test("test_a_program_that_imports_std_net_is_refused_by_the_vm_and_runs_natively", test_a_program_that_imports_std_net_is_refused_by_the_vm_and_runs_natively)
+mt.test("test_an_unknown_module_that_is_not_std_net_stays_a_failure", test_an_unknown_module_that_is_not_std_net_stays_a_failure)
+mt.test("test_two_tests_with_one_name_are_refused", test_two_tests_with_one_name_are_refused)
+mt.test("test_tear_down_runs_after_a_failure_too", test_tear_down_runs_after_a_failure_too)
+mt.test("test_cpu_and_peak_rss_agree_with_the_kernel", test_cpu_and_peak_rss_agree_with_the_kernel)
+mt.test("test_the_text_line", test_the_text_line)
+mt.test("test_descendants_are_counted", test_descendants_are_counted)
+mt.test("test_exit_status_timeout_and_missing_program", test_exit_status_timeout_and_missing_program)
+mt.test("test_testrun_measure", test_testrun_measure)
+system.exit(mt.run())

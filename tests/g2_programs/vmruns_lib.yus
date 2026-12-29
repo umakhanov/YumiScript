@@ -1,0 +1,130 @@
+// Replay of the runs recorded by devtools/record_vmruns.py (not a test: the name does not start with test_).  A run is a YumiScript program that a Python test ran on the Rust runtime
+// (`yumiscript run FILE ARGS`) while the Python reference was its oracle.  Here the program is built NATIVELY by the compiler of the tree and run (same arguments, same standard input);
+// the exit status and the sha256 of the whole standard output must be the recorded ones.  A program that the native backend refuses is a failure, never a skip.
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.crypto as crypto
+import std.files as files
+import std.json as json
+import std.string as string
+
+var DIR = ""
+var MANIFESTS = {}
+var EXES = {}
+
+// the file of a method's recording (devtools/record_*.py manifest_name): the id, or for a long id its first 70 characters and 12 hex digits of its sha-256
+fn manifest_name(method) {
+    if len(method) <= 90 { return method }
+    return string.slice(method, 0, 70) + "." + string.slice(crypto.sha256(method), 0, 12)
+}
+
+fn scratch() {
+    if DIR == "" { DIR = pl.scratch("vmruns") }
+    return DIR
+}
+
+fn manifest(dir, method) {
+    let key = dir + "/" + method
+    if not collections.contains(MANIFESTS, key) {
+        let data = json.parse(files.read_text(pl.root() + "/" + dir + "/" + manifest_name(method) + ".json"))
+        mt.assert_equal(data["schema"], 1)
+        mt.assert_equal(data["method"], method)
+        var more = MANIFESTS
+        more[key] = data
+        MANIFESTS = more
+    }
+    return MANIFESTS[key]
+}
+
+fn head(text, n) {
+    if len(text) <= n { return text }
+    return string.slice(text, 0, n)
+}
+
+fn segments(path) {
+    var out = []
+    for part in string.split(path, "/") {
+        if part != "" and part != "." { out = out + [part] }
+    }
+    return out
+}
+
+// the relative path from the directory `from` to the repository (both absolute and without links)
+fn relative_to_repo(from) {
+    let a = segments(files.realpath(from))
+    let b = segments(files.realpath(pl.root()))
+    var common = 0
+    while common < len(a) and common < len(b) and a[common] == b[common] { common = common + 1 }
+    var parts = []
+    var i = common
+    while i < len(a) {
+        parts = parts + [".."]
+        i = i + 1
+    }
+    i = common
+    while i < len(b) {
+        parts = parts + [b[i]]
+        i = i + 1
+    }
+    if len(parts) == 0 { return "." }
+    return string.join("/", parts)
+}
+
+fn build(id, row) {
+    if collections.contains(EXES, id) { return EXES[id] }
+    var source = ""
+    if row["path"] != null {
+        source = pl.root() + "/" + row["path"]
+    } else {
+        let d = scratch() + "/r" + id
+        files.mkdir_p(d)
+        let prefix = relative_to_repo(d)
+        for entry in collections.items(row["files"]) {
+            files.write_text(d + "/" + entry[0], string.replace(entry[1], "{REPO}", prefix, -1))
+        }
+        source = d + "/" + row["main"]
+    }
+    let exe = scratch() + "/x" + id
+    let r = procs.run([pl.compiler(), "build", source, "-o", exe, "--profile=v3"], {"env": {"TMPDIR": pl.scratch_base()}, "merge": true, "timeout_ms": 900000})
+    if r["code"] != 0 { mt.fail("native build of the recorded program " + id + " failed: " + head(r["out"], 600)) }
+    var more = EXES
+    more[id] = exe
+    EXES = more
+    return exe
+}
+
+// one Python method: every recorded run of it, in order
+fn replay(dir, method) {
+    if pl.compiler() == null { mt.skip("no compiler (NOT MEASURED)") }
+    let rows = manifest(dir, method)["runs"]
+    mt.assert_true(len(rows) > 0, method)
+    var number = 0
+    for row in rows {
+        number = number + 1
+        let id = string.slice(crypto.sha256(method), 0, 8) + "_" + str(number)
+        let exe = build(id, row)
+        var options = {"env": row["env"], "timeout_ms": 900000}
+        // the working directory of the recorded run: the repository, or the directory of the program
+        var where = null
+        if collections.contains(row, "cwd") { where = row["cwd"] }
+        if where == "repo" { options["cwd"] = pl.root() }
+        if where == "dir" { options["cwd"] = scratch() + "/r" + id }
+        if row["stdin"] != null { options["stdin"] = row["stdin"] }
+        // `yumiscript run FILE -- ARGS` hands ARGS to the program; the executable gets them directly
+        var args = row["args"]
+        if len(args) > 0 and args[0] == "--" {
+            var rest = []
+            var k = 1
+            while k < len(args) {
+                rest = rest + [args[k]]
+                k = k + 1
+            }
+            args = rest
+        }
+        let got = procs.run([exe] + args, options)
+        mt.assert_equal(got["code"], row["code"], method + " run " + id + ": " + head(got["err"], 400))
+        mt.assert_equal(crypto.sha256(got["out"]), row["out_sha"], method + " run " + id)
+    }
+}

@@ -1,0 +1,143 @@
+// The formatter shared by `yumiscript-edit fmt` (selfhost/cli/edit.yus) and the language server (editors/lsp/lsp_core.yus).
+//   format_source(source)   the reference's yumiscript_core.tooling.format_source: indent by token nesting; throws the lexer's / parser's
+//                           problem on a syntax error and returns `source` unchanged if the token stream would change
+import "lexer.yus" as lexer
+import "parser.yus" as parser
+import std.collections as collections
+import std.string as string
+
+// the positions of the tokens of one line, for the formatter
+fn is_close(kind) { return kind == ")" or kind == "]" or kind == "}" }
+fn is_open(kind) { return kind == "(" or kind == "[" or kind == "{" }
+
+fn significant(tokens) {
+    let out = collections.list_builder()
+    for t in tokens {
+        if t[0] != "NL" and t[0] != "EOF" { out.push([t[0], t[1]]) }
+    }
+    return out.to_list()
+}
+
+fn same_tokens(a, b) {
+    if len(a) != len(b) { return false }
+    var i = 0
+    while i < len(a) {
+        if a[i][0] != b[i][0] or a[i][1] != b[i][1] { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// yumiscript_core.tooling.format_source: indent by token nesting, return the source unchanged if the token stream would change
+// a line that ends with one of these goes on in the next one
+let CONTINUES = {"+": 1, "-": 1, "*": 1, "/": 1, "%": 1, "**": 1, "==": 1, "!=": 1, "<": 1, ">": 1, "<=": 1, ">=": 1, "and": 1, "or": 1, ":": 1}
+
+// how many spaces and tabs a line begins with
+fn left_of(line) {
+    var n = 0
+    while n < len(line) and (line[n] == " " or line[n] == "\t") { n = n + 1 }
+    return n
+}
+
+// a line inside of a text, `by` characters to the right (to the left when it is negative); null: every character of it belongs to the text
+fn moved(line, by) {
+    if by == null or by == 0 { return line }
+    if string.trim(line, " \t\r") == "" { return "" }
+    if by > 0 { return " " * by + line }
+    return string.slice(line, 0 - by, len(line))
+}
+
+fn format_source(source) {
+    let tokens = lexer.lex(source)
+    parser.parse_shape(tokens)
+    // the lines of a text over several lines move with the line where it begins
+    var moves = {}
+    for one in lexer.texts_over_lines() { moves[str(one[0])] = one }
+    var moving = null
+    var by_line = {}
+    for t in tokens {
+        if t[0] != "NL" and t[0] != "EOF" {
+            let key = str(t[2])
+            // a builder per line, not `xs = xs + [t]`: a line of tens of thousands of tokens must format in linear time (KL-28)
+            if not collections.contains(by_line, key) { by_line[key] = collections.list_builder() }
+            by_line[key].push(t)
+        }
+    }
+    // one entry per open bracket: the level of the lines inside, and its kind.  What stands inside is one step to the right of the line where the bracket was opened, however many brackets that
+    // line opens, and the line with the closing bracket stands under the line with the opening one.  A line after a binary operator or the `:` of a map moves by one step.
+    let kinds = collections.list_builder()
+    let inside = collections.list_builder()
+    var unfinished = false
+    var i = 1
+    var any_line = false
+    let rows = collections.list_builder()
+    for line in string.split(source, "\n") {
+        var row = []
+        let key = str(i)
+        if collections.contains(by_line, key) { row = by_line[key].to_list() }
+        var close = 0
+        var scanning = true
+        for t in row {
+            if scanning {
+                if is_close(t[0]) { close = close + 1 } else { scanning = false }
+            }
+        }
+        if close > inside.len() { close = inside.len() }
+        let goes_on = if unfinished and close == 0 { 1 } else { 0 }
+        let around_line = if inside.len() > 0 { inside.last() } else { 0 }
+        let level = if close > 0 { inside.get(inside.len() - close) - 1 } else { around_line + goes_on }
+        let stripped = string.trim(line, " \t\r")
+        var by = level * 4 - left_of(line)
+        if moving != null {
+            by = moving[1] ?? 0
+            rows.push(moved(line, moving[1]))
+            any_line = true
+            if i >= moving[0] { moving = null }
+        } else if stripped == "" {
+            rows.push("")
+        } else {
+            var pad = collections.string_builder()
+            var k = 0
+            while k < level {
+                pad.push("    ")
+                k = k + 1
+            }
+            rows.push(pad.to_string() + stripped)
+            any_line = true
+        }
+        if collections.contains(moves, key) {
+            let one = moves[key]
+            moving = [one[1], if one[2] < 0 { null } else { max(by, 0 - one[2]) }]
+        }
+        var place = 0
+        for t in row {
+            place = place + 1
+            if is_open(t[0]) {
+                var around = if inside.len() > 0 { inside.last() } else { 0 }
+                // `if a and` / `b {`: the block belongs to the statement, not to its second line
+                if t[0] != "{" or place == 1 { around = around + goes_on }
+                inside.push((if around < level { around } else { level }) + 1)
+                kinds.push(t[0])
+            } else if is_close(t[0]) {
+                if inside.len() > 0 {
+                    inside.pop()
+                    kinds.pop()
+                }
+            }
+        }
+        if len(row) > 0 {
+            unfinished = collections.contains(CONTINUES, row[len(row) - 1][0])
+            if unfinished and kinds.len() > 0 { unfinished = kinds.last() == "{" }
+        }
+        i = i + 1
+    }
+    var text = string.join("\n", rows.to_list())
+    var end = len(text)
+    while end > 0 and string.slice(text, end - 1, end) == "\n" { end = end - 1 }
+    text = string.slice(text, 0, end)
+    if any_line { text = text + "\n" }
+    let again = lexer.lex(text)
+    parser.parse_shape(again)
+    if not same_tokens(significant(again), significant(tokens)) { return source }
+    return text
+}

@@ -1,0 +1,991 @@
+// YumiScript VM written in YumiScript, part 1: the YBC loader (S1).  Port of `load` in native_runtime/src/vm.rs (same checks in the
+// same order, same error texts), producing the decoded program that yumiscript_vm.yus executes.
+//
+// Decoded program:  {"source": text, "chunks": [chunk, ...]}  and a chunk is
+//   {"name": text, "params": [name ids], "ptypes": [type or null], "result": type or null, "region": bool,
+//    "ops": [opcode ints], "args": [decoded operands], "lns": [lines], "cols": [columns], "first_param": bool}
+// A type is null (no annotation) or a list [code, ...]: see decode_type.  Names are interned into small ints
+// (intern / name_of); chunk references inside operands (CLOSURE, TRY, RECORD) are already global chunk ids (index + base).
+import std.json as json
+import std.collections as collections
+import std.string as string
+import std.encoding as encoding
+
+let MAX_BYTES = 16777216
+let MAX_INSNS = 500000
+let MAX_CHUNKS = 16384
+
+var NAME_IDS = {}
+var NAME_LIST = collections.list_builder()
+
+fn intern(s) {
+    if collections.contains(NAME_IDS, s) { return NAME_IDS[s] }
+    let id = NAME_LIST.len()
+    NAME_LIST.push(s)
+    NAME_IDS[s] = id
+    return id
+}
+
+// does the loaded program read a member of this name anywhere (X.NAME)?  A variable or function of the program's own with that name says nothing about a library
+var READ_MEMBERS = {}
+fn mentioned(s) { return collections.contains(READ_MEMBERS, s) }
+
+fn name_of(id) { return NAME_LIST.get(id) }
+
+// ---------------------------------------------------------------------------------------------- type probes
+fn nullprobe(x: null) { return 0 }
+fn intprobe(x: int) { return 0 }
+fn strprobe(x: str) { return 0 }
+fn boolprobe(x: bool) { return 0 }
+fn listprobe(x: list[any]) { return 0 }
+fn mapprobe(x: map[any, any]) { return 0 }
+
+// the probe's failure reads "[FILE:LINE:COL: ]x expects null, incompatible value of type KIND" (the position: a native build, a reference-like caught message)
+let PROBE_MARK = ", incompatible value of type "
+
+// called through a function value: a native build gives a direct call's contract error the call site (a path of this source) and this text needs none
+let NULL_PROBE = nullprobe
+
+// the type name of a value as the reference's messages spell it: int, bool, str, float, list, tuple, dict, null, ...
+fn tname(v) {
+    try {
+        NULL_PROBE(v)
+        return "null"
+    } catch e {
+        let parts = string.split(e, PROBE_MARK)
+        return parts[len(parts) - 1]
+    }
+}
+
+fn is_int(v) {
+    try {
+        intprobe(v)
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_str(v) {
+    try {
+        strprobe(v)
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_bool(v) {
+    try {
+        boolprobe(v)
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_list(v) {
+    try {
+        listprobe(v)
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_float(v) { return v is float }
+
+fn is_map(v) {
+    try {
+        mapprobe(v)
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_null(v) { return v == null }
+
+fn is_true(v) { return is_bool(v) and v == true }
+
+// ---------------------------------------------------------------------------------------------- opcodes
+// ids are the positions in this list, starting at 1; the interpreter's dispatch uses the numbers.
+let OPNAMES = ["CONST", "LOAD", "BINARY", "JFALSE", "JUMP", "STORE", "CALL", "DECLARE", "RETURN", "ENTER", "LEAVE", "CHECK_CALL", "DROP", "PARAM", "CLOSURE", "MEMBER", "INDEX", "UPDATE", "MUTABLE", "ADD_STORE", "LIST", "TEXT", "JOIN", "AND", "OR", "BOOL", "UNARY", "ITER", "NEXT_BIND", "NEXT", "MAP", "PAIR", "TUPLE", "SET", "DUP", "HALT", "NAMED", "CHECK_NAMED", "SET_MEMBER", "CHECK_INSTANCE", "RECORD", "ENUM", "THROW", "SIGNAL", "TRY", "FILE", "PACKAGE", "STANDARD", "IS", "KIND", "SUPER", "WRITTEN"]
+let OP_UNSUPPORTED = 53
+var OPIDS = {}
+var opi = 0
+while opi < len(OPNAMES) {
+    OPIDS[OPNAMES[opi]] = opi + 1
+    opi = opi + 1
+}
+
+let BINOPS = {"+": 1, "-": 2, "*": 3, "/": 4, "%": 5, "**": 6, "==": 7, "!=": 8, "<": 9, ">": 10, "<=": 11, ">=": 12, "in": 13, "not in": 14, "case": 15}
+let BINTEXT = ["", "+", "-", "*", "/", "%", "**", "==", "!=", "<", ">", "<=", ">="]
+let UNOPS = {"+": 1, "-": 2, "!": 3, "not": 3}
+
+// ---------------------------------------------------------------------------------------------- helpers (errors are thrown as text)
+fn text(j, what) {
+    if not is_str(j) { throw what + " must be text" }
+    return j
+}
+
+fn getkey(m, key) {
+    // the object member `key`, or null when m is not an object or has no such member
+    if not is_map(m) { return null }
+    if collections.contains(m, key) { return m[key] }
+    return null
+}
+
+fn has_key(m, key) {
+    if not is_map(m) { return false }
+    return collections.contains(m, key)
+}
+
+// what WRITTEN says about the lists and maps inside of one (yumiscript_core/contracts.py written_shape)
+fn written_shape(x) {
+    if is_bool(x) { return x }
+    if not is_list(x) { throw "invalid WRITTEN" }
+    if len(x) % 2 == 0 { throw "invalid WRITTEN" }
+    let out = collections.list_builder()
+    out.push(index(x[0], "number of items", 65536))
+    var last = -1
+    for i in range(1, len(x), 2) {
+        let at = index(x[i], "item", 65536)
+        if at <= last or at >= x[0] { throw "invalid WRITTEN" }
+        last = at
+        out.push(at)
+        out.push(written_shape(x[i + 1]))
+    }
+    return out.to_list()
+}
+
+// a JSON number that is a non-negative integer not above `limit`
+fn index(j, what, limit) {
+    if is_bool(j) { throw what + " must be a number" }
+    if is_int(j) {
+        if j >= 0 and j <= limit { return j }
+        throw what + " out of range"
+    }
+    if is_float(j) { throw what + " out of range" }
+    throw what + " must be a number"
+}
+
+fn constant(j) {
+    if j == null { return null }
+    if is_bool(j) or is_str(j) or is_int(j) or is_float(j) { return j }
+    throw "constant must be a scalar"
+}
+
+fn reference(j, chunks, base) {
+    if j == null { return null }
+    if is_bool(j) { throw "chunk reference must be a number" }
+    if is_int(j) {
+        if j > 0 and j < chunks { return j + base }
+        throw "chunk reference out of range"
+    }
+    if is_float(j) { throw "chunk reference out of range" }
+    throw "chunk reference must be a number"
+}
+
+// the Rust loader measures names in bytes
+fn utf8_len(s) { return len(encoding.utf8(s)) }
+
+fn names(j, what) {
+    if not is_list(j) { throw what + " must be a list" }
+    var out = []
+    for x in j {
+        let t = text(x, what)
+        if t == "" or utf8_len(t) > 8192 { throw "invalid " + what }
+        out = out + [intern(t)]
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------------------------- types
+// [1] int  [2] float  [3] str  [4] bool  [5] null  [6] any  [7, T] list  [8, T] tuple  [9, T] set  [10, K, V] map
+// [11, T...] union  [12, name id] nominal
+let KIND_CODES = {"int": [1], "float": [2], "str": [3], "bool": [4], "list": [7, [6]], "tuple": [8, [6]], "set": [9, [6]], "map": [10, [6], [6]]}
+
+fn decode_type_inner(j, depth) {
+    if depth >= 64 { throw "malformed type" }
+    if not is_list(j) or len(j) != 2 { throw "malformed type" }
+    let name = j[0]
+    let args = j[1]
+    if not is_str(name) or not is_list(args) { throw "malformed type operands" }
+    if name == "nominal" {
+        if len(args) == 1 and is_str(args[0]) and args[0] != "" and utf8_len(args[0]) <= 8192 { return [12, intern(args[0])] }
+        throw "malformed nominal type"
+    }
+    if name == "union" {
+        if len(args) < 2 { throw "union needs at least two alternatives" }
+        var alts = [11]
+        for a in args { alts = alts + [decode_type_inner(a, depth + 1)] }
+        return alts
+    }
+    var code = 0
+    var arity = 0
+    if name == "int" { code = 1 }
+    else if name == "float" { code = 2 }
+    else if name == "str" { code = 3 }
+    else if name == "bool" { code = 4 }
+    else if name == "null" { code = 5 }
+    else if name == "any" { code = 6 }
+    else if name == "list" {
+        code = 7
+        arity = 1
+    } else if name == "tuple" {
+        code = 8
+        arity = 1
+    } else if name == "set" {
+        code = 9
+        arity = 1
+    } else if name == "map" {
+        code = 10
+        arity = 2
+    } else { throw "unsupported type " + name }
+    if len(args) != arity { throw "unsupported type " + name }
+    if arity == 0 { return [code] }
+    if arity == 1 { return [code, decode_type_inner(args[0], depth + 1)] }
+    return [code, decode_type_inner(args[0], depth + 1), decode_type_inner(args[1], depth + 1)]
+}
+
+fn decode_type(j) {
+    if j == null { return null }
+    return decode_type_inner(j, 0)
+}
+
+// text form, as in the reference's messages
+fn type_text(t) {
+    let c = t[0]
+    if c == 1 { return "int" }
+    if c == 2 { return "float" }
+    if c == 3 { return "str" }
+    if c == 4 { return "bool" }
+    if c == 5 { return "null" }
+    if c == 6 { return "any" }
+    if c == 7 { return "list[" + type_text(t[1]) + "]" }
+    if c == 8 { return "tuple[" + type_text(t[1]) + "]" }
+    if c == 9 { return "set[" + type_text(t[1]) + "]" }
+    if c == 10 { return "map[" + type_text(t[1]) + ", " + type_text(t[2]) + "]" }
+    if c == 11 {
+        var parts = []
+        var i = 1
+        while i < len(t) {
+            parts = parts + [type_text(t[i])]
+            i = i + 1
+        }
+        return string.join(" | ", parts)
+    }
+    return name_of(t[1])
+}
+
+// ---------------------------------------------------------------------------------------------- RECORD
+fn record_spec(arg, chunks, base) {
+    if not is_list(arg) or len(arg) < 6 or len(arg) > 7 { throw "invalid RECORD" }
+    let kindname = arg[0]
+    var kind = 0
+    if kindname == "class" { kind = 1 }
+    else if kindname == "abstract" { kind = 2 }
+    else if kindname == "struct" { kind = 3 }
+    else if kindname == "interface" { kind = 4 }
+    else { throw "invalid record kind" }
+    let name = text(arg[1], "record name")
+    var parent = null
+    if arg[3] != null { parent = intern(text(arg[3], "parent name")) }
+    var fields = []
+    if not is_list(arg[2]) { throw "record fields must be a list" }
+    for f in arg[2] {
+        if not is_list(f) or len(f) != 3 { throw "invalid field" }
+        let fname = text(f[0], "field name")
+        let ftype = decode_type(f[1])
+        let fref = reference(f[2], chunks, base)
+        fields = fields + [[intern(fname), ftype, fref]]
+    }
+    var methods = []
+    if not is_list(arg[5]) { throw "record methods must be a list" }
+    for m in arg[5] {
+        if not is_list(m) or len(m) != 5 { throw "invalid method" }
+        var params = []
+        if not is_list(m[1]) { throw "method parameters must be a list" }
+        for p in m[1] {
+            if not is_list(p) or len(p) != 2 { throw "invalid method parameter" }
+            let pname = text(p[0], "parameter name")
+            params = params + [[intern(pname), decode_type(p[1])]]
+        }
+        let key = text(m[0], "method name")
+        let optional = names(m[2], "optional parameters")
+        let result = decode_type(m[3])
+        let body = reference(m[4], chunks, base)
+        methods = methods + [[intern(key), params, optional, result, body]]
+    }
+    let interfaces = names(arg[4], "interfaces")
+    var own = []
+    if len(arg) == 7 {
+        if not is_list(arg[6]) { throw "own fields must be a list" }
+        for f in arg[6] {
+            if not is_list(f) or len(f) != 4 or not is_bool(f[1]) or f[3] == null { throw "invalid own field" }
+            own = own + [[intern(text(f[0], "field name")), f[1], decode_type(f[2]), reference(f[3], chunks, base)]]
+        }
+    }
+    return [kind, intern(name), name, fields, parent, interfaces, methods, own]
+}
+
+// ---------------------------------------------------------------------------------------------- instructions
+fn decode_instruction(ins, rawlen, count, base, nparams) {
+    // returns [opcode, operand, line, col]
+    if not is_list(ins) or len(ins) != 4 { throw "invalid instruction" }
+    let opname = text(ins[0], "opcode")
+    let arg = ins[1]
+    let line = index(ins[2], "line", 4294967295)
+    let col = index(ins[3], "column", 4294967295)
+    var op = 0
+    var out = null
+    if collections.contains(OPIDS, opname) { op = OPIDS[opname] } else { op = OP_UNSUPPORTED }
+    if op == 1 { out = constant(arg) }
+    else if op == 2 or op == 6 or op == 16 or op == 39 or op == 19 {
+        out = intern(text(arg, "name"))
+        if op == 16 { READ_MEMBERS[arg] = true }
+    }
+    else if op == 8 {
+        if not is_list(arg) or len(arg) != 3 { throw "invalid DECLARE" }
+        let n = intern(text(arg[0], "name"))
+        out = [n, is_true(arg[1]), decode_type(arg[2])]
+    }
+    else if op == 49 {
+        out = decode_type(arg)
+        if out == null { throw "malformed type" }
+    }
+    else if op == 50 {
+        let k = text(arg, "kind")
+        if not collections.contains(KIND_CODES, k) { throw "unknown kind " + k }
+        out = [intern(k), KIND_CODES[k]]
+    }
+    else if op == 51 { out = intern(text(arg, "name")) }
+    else if op == 52 {
+        if not is_list(arg) or len(arg) == 0 { throw "invalid WRITTEN" }
+        out = []
+        for x in arg {
+            var inside = false
+            var deep = x
+            if is_list(x) {
+                if len(x) != 2 { throw "invalid WRITTEN" }
+                deep = x[0]
+                inside = written_shape(x[1])
+                if inside == false { throw "invalid WRITTEN" }
+            }
+            let place = index(deep, "place on the stack", 65536)
+            if place == 0 { throw "invalid WRITTEN" }
+            if len(out) > 0 { if out[len(out) - 1][0] <= place { throw "invalid WRITTEN" } }
+            out = out + [[place, inside]]
+        }
+    }
+    else if op == 41 { out = record_spec(arg, count, base) }
+    else if op == 42 {
+        if not is_list(arg) or len(arg) != 2 { throw "invalid ENUM" }
+        if not is_list(arg[1]) { throw "invalid ENUM members" }
+        let en = text(arg[0], "enum name")
+        var members = []
+        for m in arg[1] { members = members + [text(m, "enum member")] }
+        out = [intern(en), en, members]
+    }
+    else if op == 23 or op == 21 or op == 33 or op == 34 { out = index(arg, "count", 1048576) }
+    else if op == 27 {
+        let t = text(arg, "operator")
+        if collections.contains(UNOPS, t) { out = UNOPS[t] } else {
+            return [OP_UNSUPPORTED, "unary operator " + t, line, col]
+        }
+    }
+    else if op == 3 {
+        let t = text(arg, "operator")
+        if collections.contains(BINOPS, t) { out = BINOPS[t] } else { out = 0 }
+    }
+    else if op == 5 or op == 4 or op == 24 or op == 25 or op == 30 { out = index(arg, "jump target", rawlen - 1) }
+    else if op == 29 {
+        if not is_list(arg) or len(arg) < 2 or len(arg) > 3 { throw "invalid NEXT_BIND" }
+        let target = index(arg[0], "jump target", rawlen - 1)
+        out = [target, intern(text(arg[1], "name"))]
+        if len(arg) == 3 { out = out + [intern(text(arg[2], "name"))] }
+    }
+    else if op == 28 { out = arg == true }
+    else if op == 15 { out = index(arg, "chunk", count - 1) + base }
+    else if op == 38 { out = index(arg, "argument count", 65536) }
+    else if op == 37 {
+        if not is_list(arg) or len(arg) != 2 { throw "invalid NAMED" }
+        if not is_list(arg[1]) { throw "invalid NAMED" }
+        var argnames = []
+        for n in arg[1] { argnames = argnames + [text(n, "argument name")] }
+        out = [index(arg[0], "argument count", 65536), argnames]
+    }
+    else if op == 14 {
+        if not is_list(arg) or len(arg) != 3 { throw "invalid PARAM" }
+        var plimit = nparams - 1
+        if plimit < 0 { plimit = 0 }
+        let pi = index(arg[0], "parameter", plimit)
+        let jump = index(arg[1], "jump target", rawlen - 1)
+        out = [pi, jump, is_true(arg[2])]
+    }
+    else if op == 7 { out = index(arg, "argument count", 65536) }
+    else if op == 18 {
+        if not is_list(arg) or len(arg) != 2 { throw "invalid UPDATE" }
+        out = [intern(text(arg[0], "name")), index(arg[1], "count", 65536)]
+    }
+    else if op == 20 {
+        if not is_list(arg) or len(arg) != 8 { throw "invalid ADD_STORE" }
+        out = [intern(text(arg[0], "name")), intern(text(arg[1], "name"))]
+    }
+    else if op == 46 or op == 47 or op == 48 { out = text(arg, "module path") }
+    else if op == 44 {
+        if arg == "return" { out = 1 }
+        else if arg == "break" { out = 2 }
+        else if arg == "continue" { out = 3 }
+        else { throw "invalid SIGNAL" }
+    }
+    else if op == 45 {
+        if not is_list(arg) or len(arg) != 5 { throw "invalid TRY" }
+        var name = null
+        if arg[1] != null { name = intern(text(arg[1], "catch variable")) }
+        var handler = null
+        if arg[2] != null { handler = index(arg[2], "handler region", count - 1) + base }
+        if handler != null and name == null { throw "TRY with a handler needs a catch variable" }
+        var targets = null
+        if arg[4] != null {
+            if is_list(arg[4]) and len(arg[4]) == 3 {
+                targets = [index(arg[4][0], "jump target", rawlen - 1), index(arg[4][1], "jump target", rawlen - 1), index(arg[4][2], "scope count", 1048576)]
+            } else { throw "invalid TRY loop targets" }
+        }
+        let body = index(arg[0], "protected region", count - 1) + base
+        var fin = null
+        if arg[3] != null { fin = index(arg[3], "finally region", count - 1) + base }
+        out = [body, name, handler, fin, targets]
+    }
+    else if op == OP_UNSUPPORTED { out = "instruction " + opname }
+    return [op, out, line, col]
+}
+
+// `text` of the .ybc after the magic -> decoded program.  `base` is the number of chunks already registered.
+fn load_payload(payload, base) {
+    var root = null
+    try {
+        root = json.parse(payload)
+    } catch e {
+        throw json_error(payload)
+    }
+    if not is_list(root) or len(root) != 2 { throw "invalid payload" }
+    let source = text(root[0], "source")
+    let chunk_list = root[1]
+    if not is_list(chunk_list) or len(chunk_list) == 0 or len(chunk_list) > MAX_CHUNKS { throw "invalid chunk table" }
+    let count = len(chunk_list)
+    var total = 0
+    var chunks = []
+    var regions = []
+    for chunk in chunk_list {
+        if not has_key(chunk, "name") { throw "chunk without name" }
+        let name = text(chunk["name"], "chunk name")
+        var result = null
+        if has_key(chunk, "result") { result = decode_type(chunk["result"]) }
+        if not has_key(chunk, "params") or not is_list(chunk["params"]) { throw "chunk without params" }
+        var params = []
+        var ptypes = []
+        for p in chunk["params"] {
+            if not is_list(p) or len(p) != 2 { throw "invalid parameter" }
+            params = params + [intern(text(p[0], "parameter name"))]
+            ptypes = ptypes + [decode_type(p[1])]
+        }
+        let region = has_key(chunk, "region") and is_true(chunk["region"])
+        if not has_key(chunk, "code") or not is_list(chunk["code"]) { throw "chunk without code" }
+        let raw = chunk["code"]
+        if len(raw) == 0 { throw "empty code" }
+        total = total + len(raw)
+        if total > MAX_INSNS { throw "instruction limit exceeded" }
+        var ops = collections.list_builder()
+        var args = collections.list_builder()
+        var lns = collections.list_builder()
+        var cols = collections.list_builder()
+        for ins in raw {
+            let d = decode_instruction(ins, len(raw), count, base, len(params))
+            ops.push(d[0])
+            args.push(d[1])
+            lns.push(d[2])
+            cols.push(d[3])
+        }
+        let opl = ops.to_list()
+        var first_param = false
+        if opl[0] == 14 { first_param = true }
+        chunks = chunks + [{"name": name, "params": params, "ptypes": ptypes, "result": result, "region": region, "ops": opl, "args": args.to_list(), "lns": lns.to_list(), "cols": cols.to_list(), "first_param": first_param}]
+    }
+    // protected regions are reachable only through TRY, and TRY only names regions
+    for chunk in chunks {
+        var i = 0
+        let opl = chunk["ops"]
+        let argl = chunk["args"]
+        while i < len(opl) {
+            let op = opl[i]
+            if op == 45 {
+                let t = argl[i]
+                let parts = [t[0], t[2], t[3]]
+                for part in parts {
+                    if part != null and not chunks[part - base]["region"] { throw "TRY names a chunk that is not a protected region" }
+                }
+            } else if op == 15 {
+                if chunks[argl[i] - base]["region"] { throw "a protected region is not callable" }
+            } else if op == 44 and not chunk["region"] {
+                throw "invalid terminator: SIGNAL outside a protected region"
+            }
+            i = i + 1
+        }
+    }
+    verify_chunks(chunk_list)
+    return {"source": source, "chunks": chunks}
+}
+
+// ---------------------------------------------------------------------------------------------- JSON diagnostics
+// The Rust reader's own error texts, computed only after the native parser refused the text.  Byte offsets, like Rust.
+var jb = []
+var jpos = 0
+var jdepth = 0
+
+fn j_ws() {
+    while jpos < len(jb) {
+        let c = jb[jpos]
+        if c == 32 or c == 9 or c == 10 or c == 13 { jpos = jpos + 1 } else { return 0 }
+    }
+    return 0
+}
+
+fn j_peek() {
+    if jpos < len(jb) { return jb[jpos] }
+    return 0 - 1
+}
+
+fn j_expect(lit) {
+    let bs = encoding.utf8(lit)
+    var i = 0
+    while i < len(bs) {
+        if jpos + i >= len(jb) or jb[jpos + i] != bs[i] { throw "invalid JSON at byte " + str(jpos) }
+        i = i + 1
+    }
+    jpos = jpos + len(bs)
+    return 0
+}
+
+fn j_hex4() {
+    if jpos + 4 > len(jb) { throw "invalid \\u escape" }
+    var v = 0
+    var i = 0
+    while i < 4 {
+        let c = jb[jpos + i]
+        var d = 0 - 1
+        if c >= 48 and c <= 57 { d = c - 48 }
+        else if c >= 97 and c <= 102 { d = c - 87 }
+        else if c >= 65 and c <= 70 { d = c - 55 }
+        if d < 0 { throw "invalid \\u escape" }
+        v = v * 16 + d
+        i = i + 1
+    }
+    jpos = jpos + 4
+    return v
+}
+
+fn j_string() {
+    if j_peek() != 34 { throw "expected string at byte " + str(jpos) }
+    jpos = jpos + 1
+    var out = collections.list_builder()
+    while true {
+        if jpos >= len(jb) { throw "unterminated string" }
+        let c = jb[jpos]
+        jpos = jpos + 1
+        if c == 34 { break }
+        if c == 92 {
+            if jpos >= len(jb) { throw "unterminated string" }
+            let e = jb[jpos]
+            jpos = jpos + 1
+            if e == 34 or e == 92 or e == 47 or e == 98 or e == 102 or e == 110 or e == 114 or e == 116 { out.push(0) }
+            else if e == 117 {
+                let cp = j_hex4()
+                if cp >= 55296 and cp < 56320 and jpos + 1 < len(jb) and jb[jpos] == 92 and jb[jpos + 1] == 117 {
+                    jpos = jpos + 2
+                    j_hex4()
+                }
+            } else { throw "invalid escape" }
+        } else if c < 32 { throw "control character in string" }
+        else { out.push(c) }
+    }
+    return 0
+}
+
+fn j_value() {
+    j_ws()
+    jdepth = jdepth + 1
+    if jdepth > 200 { throw "JSON nesting too deep" }
+    let c = j_peek()
+    if c == 110 { j_expect("null") }
+    else if c == 116 { j_expect("true") }
+    else if c == 102 { j_expect("false") }
+    else if c == 34 { j_string() }
+    else if c == 91 {
+        jpos = jpos + 1
+        j_ws()
+        if j_peek() == 93 { jpos = jpos + 1 }
+        else {
+            while true {
+                j_value()
+                j_ws()
+                let d = j_peek()
+                if d == 44 { jpos = jpos + 1 }
+                else if d == 93 {
+                    jpos = jpos + 1
+                    break
+                } else { throw "invalid JSON array at byte " + str(jpos) }
+            }
+        }
+    } else if c == 123 {
+        jpos = jpos + 1
+        j_ws()
+        if j_peek() == 125 { jpos = jpos + 1 }
+        else {
+            while true {
+                j_ws()
+                j_string()
+                j_ws()
+                if j_peek() != 58 { throw "invalid JSON object at byte " + str(jpos) }
+                jpos = jpos + 1
+                j_value()
+                j_ws()
+                let d = j_peek()
+                if d == 44 { jpos = jpos + 1 }
+                else if d == 125 {
+                    jpos = jpos + 1
+                    break
+                } else { throw "invalid JSON object at byte " + str(jpos) }
+            }
+        }
+    } else if c == 45 or (c >= 48 and c <= 57) {
+        while jpos < len(jb) {
+            let d = jb[jpos]
+            if d == 45 or d == 43 or d == 46 or d == 101 or d == 69 or (d >= 48 and d <= 57) { jpos = jpos + 1 } else { break }
+        }
+    } else { throw "invalid JSON at byte " + str(jpos) }
+    jdepth = jdepth - 1
+    return 0
+}
+
+// the message of the Rust JSON reader for `payload`; used only when json.parse refused it
+fn json_error(payload) {
+    jb = encoding.utf8(payload)
+    jpos = 0
+    jdepth = 0
+    try {
+        j_value()
+        j_ws()
+        if jpos != len(jb) { return "trailing data after JSON" }
+    } catch e {
+        return e
+    }
+    return "invalid JSON"
+}
+
+// ---------------------------------------------------------------------------------------------- verifier (port of yumiscript_core/bytecode.py verify)
+// Runs after the Rust-port decoding above accepted the program (so every refusal the Rust loader makes keeps its Rust text), and refuses
+// what the Python reference's verifier refuses, with its texts: signatures, operands, terminators and the operand-stack / lexical-scope flow
+// of every chunk (verify_flow: same breadth-first walk, so the first refusal is the reference's).  One divergence is kept on purpose: an
+// opcode that no implementation knows stays "not supported yet" when it runs (status 3), the contract of the Rust VM that test_vm_yumiscript records.
+let MAX_OPERAND = 100000
+let EFFECT_IN = {"SUPER": 0, "STANDARD": 0, "FILE": 0, "PACKAGE": 0, "MEMBER": 1, "MUTABLE": 0, "CONST": 0, "LOAD": 0, "STORE": 1, "DECLARE": 1, "DROP": 1, "UNARY": 1, "BOOL": 1, "BINARY": 2, "TEXT": 1, "INDEX": 2, "MAP": 0, "PAIR": 3, "CLOSURE": 0, "ADD_STORE": 0, "RECORD": 0, "ENUM": 0, "DUP": 1, "CHECK_INSTANCE": 1, "SET_MEMBER": 2, "CHECK_CALL": 1, "ITER": 1, "ENTER": 0, "LEAVE": 0, "IS": 1, "KIND": 1}
+let EFFECT_OUT = {"SUPER": 1, "STANDARD": 1, "FILE": 1, "PACKAGE": 1, "MEMBER": 1, "MUTABLE": 0, "CONST": 1, "LOAD": 1, "STORE": 0, "DECLARE": 0, "DROP": 0, "UNARY": 1, "BOOL": 1, "BINARY": 1, "TEXT": 1, "INDEX": 1, "MAP": 1, "PAIR": 1, "CLOSURE": 1, "ADD_STORE": 0, "RECORD": 0, "ENUM": 0, "DUP": 2, "CHECK_INSTANCE": 1, "SET_MEMBER": 0, "CHECK_CALL": 1, "ITER": 1, "ENTER": 0, "LEAVE": 0, "IS": 1, "KIND": 1}
+let JUMP_NAMES = {"JUMP": 1, "JFALSE": 1, "NEXT": 1, "AND": 1, "OR": 1}
+// FILE, PACKAGE and STANDARD keep the Rust loader's check only (a text): the reference RUNS `import "" as m` and reports the path when the import executes,
+// so the compilers emit such an operand and the YumiScript VM must report it the same way (the Python verifier is not on that path of the reference)
+let NAME_OPS = {"SUPER": 1, "LOAD": 1, "STORE": 1, "MUTABLE": 1, "MEMBER": 1, "SET_MEMBER": 1}
+let PATH_OPS = {"STANDARD": 1, "FILE": 1, "PACKAGE": 1}
+let COUNT_OPS = {"LIST": 1, "TUPLE": 1, "SET": 1, "JOIN": 1, "CALL": 1, "CHECK_NAMED": 1}
+let RECORD_KINDS = {"class": 1, "abstract": 1, "struct": 1, "interface": 1}
+
+fn v_int(x) { return is_int(x) and not is_bool(x) }
+fn v_ident(x) { return is_str(x) and x != "" and len(x) <= 8192 }
+fn v_idents(xs) {
+    if not is_list(xs) { return false }
+    for x in xs {
+        if not v_ident(x) { return false }
+    }
+    return true
+}
+fn v_range(x, low, high) { return v_int(x) and x >= low and x < high }
+
+fn v_shape(x) {
+    if is_bool(x) { return true }
+    if not is_list(x) { return false }
+    if len(x) % 2 == 0 { return false }
+    if not v_range(x[0], 0, MAX_OPERAND + 1) { return false }
+    var last = -1
+    for i in range(1, len(x), 2) {
+        if not v_range(x[i], last + 1, x[0]) or not v_shape(x[i + 1]) { return false }
+        last = x[i]
+    }
+    return true
+}
+
+fn v_ref(x, chunks) { return x == null or v_range(x, 1, chunks) }
+
+fn v_record(arg, chunks) {
+    if not is_list(arg) or len(arg) < 6 or len(arg) > 7 { return false }
+    if len(arg) == 7 {
+        if not is_list(arg[6]) or len(arg[6]) == 0 { return false }
+        for field in arg[6] { if not is_list(field) or len(field) != 4 or not v_ident(field[0]) or not is_bool(field[1]) or field[3] == null or not v_ref(field[3], chunks) { return false } }
+    }
+    if not is_str(arg[0]) or not collections.contains(RECORD_KINDS, arg[0]) or not v_ident(arg[1]) { return false }
+    if not (arg[3] == null or v_ident(arg[3])) or not v_idents(arg[4]) or not is_list(arg[2]) or not is_list(arg[5]) { return false }
+    for field in arg[2] {
+        if not is_list(field) or len(field) != 3 or not v_ident(field[0]) or not v_ref(field[2], chunks) { return false }
+    }
+    for method in arg[5] {
+        if not is_list(method) or len(method) != 5 { return false }
+        if not v_ident(method[0]) or not is_list(method[1]) or not v_idents(method[2]) or not v_ref(method[4], chunks) { return false }
+        for param in method[1] {
+            if not is_list(param) or len(param) != 2 or not v_ident(param[0]) { return false }
+        }
+    }
+    return true
+}
+
+fn v_operand(op, arg, size, chunks) {
+    if op == "ADD_STORE" {
+        if not is_list(arg) or len(arg) != 8 or not v_ident(arg[0]) or not v_ident(arg[1]) { return false }
+        var k = 2
+        while k < 8 {
+            if not v_int(arg[k]) or arg[k] < 1 { return false }
+            k = k + 1
+        }
+        return true
+    }
+    if op == "NEXT_BIND" { return is_list(arg) and (len(arg) == 2 or (len(arg) == 3 and v_ident(arg[2]))) and v_range(arg[0], 0, size) and v_ident(arg[1]) }
+    if op == "ITER" { return arg == null or (is_bool(arg) and arg) }
+    if op == "RECORD" { return v_record(arg, chunks) }
+    if op == "ENUM" { return is_list(arg) and len(arg) == 2 and v_ident(arg[0]) and v_idents(arg[1]) }
+    if op == "TRY" {
+        if not is_list(arg) or len(arg) != 5 { return false }
+        let handler = arg[2]
+        let fin = arg[3]
+        if not v_range(arg[0], 1, chunks) or (handler == null and fin == null) { return false }
+        if handler == null {
+            if arg[1] != null { return false }
+        } else if not v_ident(arg[1]) { return false }
+        if not v_ref(handler, chunks) or not v_ref(fin, chunks) { return false }
+        let targets = arg[4]
+        if targets == null { return true }
+        return is_list(targets) and len(targets) == 3 and v_range(targets[0], 0, size) and v_range(targets[1], 0, size) and v_int(targets[2]) and targets[2] >= 0
+    }
+    if op == "SIGNAL" { return arg == "return" or arg == "break" or arg == "continue" }
+    if op == "PARAM" { return is_list(arg) and len(arg) == 3 and v_int(arg[0]) and arg[0] >= 0 and v_range(arg[1], 0, size) and is_bool(arg[2]) }
+    if op == "NAMED" {
+        if not is_list(arg) or len(arg) != 2 or not v_range(arg[0], 0, MAX_OPERAND + 1) or not v_idents(arg[1]) { return false }
+        if len(arg[1]) > MAX_OPERAND { return false }
+        var seen = {}
+        for key in arg[1] {
+            if collections.contains(seen, key) { return false }
+            seen[key] = true
+        }
+        return true
+    }
+    if op == "WRITTEN" {
+        if not is_list(arg) or len(arg) == 0 { return false }
+        var above = MAX_OPERAND + 1
+        for x in arg {
+            var deep = x
+            if is_list(x) {
+                if len(x) != 2 { return false }
+                if x[1] == false or not v_shape(x[1]) { return false }
+                deep = x[0]
+            }
+            if not v_range(deep, 1, above) { return false }
+            above = deep
+        }
+        return true
+    }
+    if collections.contains(JUMP_NAMES, op) { return v_range(arg, 0, size) }
+    if collections.contains(COUNT_OPS, op) { return v_range(arg, 0, MAX_OPERAND + 1) }
+    if op == "CLOSURE" { return v_range(arg, 1, chunks) }
+    if op == "CONST" { return arg == null or is_str(arg) or is_bool(arg) or is_int(arg) or is_float(arg) }
+    if op == "UPDATE" { return is_list(arg) and len(arg) == 2 and v_ident(arg[0]) and v_range(arg[1], 1, MAX_OPERAND + 1) }
+    if collections.contains(NAME_OPS, op) { return v_ident(arg) }
+    if collections.contains(PATH_OPS, op) { return is_str(arg) }
+    if op == "DECLARE" { return is_list(arg) and len(arg) == 3 and v_ident(arg[0]) and is_bool(arg[1]) }
+    if op == "BINARY" { return is_str(arg) and collections.contains(BINOPS, arg) }
+    if op == "IS" { return is_list(arg) }
+    if op == "KIND" { return is_str(arg) and collections.contains(KIND_CODES, arg) }
+    if op == "UNARY" { return arg == "+" or arg == "-" or arg == "!" or arg == "not" }
+    return arg == null
+}
+
+fn is_region(chunk) { return has_key(chunk, "region") and chunk["region"] == true }
+
+fn verify_chunks(chunk_list) {
+    let count = len(chunk_list)
+    var index = 0
+    while index < count {
+        let chunk = chunk_list[index]
+        if not is_map(chunk) { throw "invalid chunk" }
+        for entry in collections.items(chunk) {
+            let key = entry[0]
+            if key != "name" and key != "params" and key != "result" and key != "code" and key != "region" { throw "invalid chunk" }
+        }
+        if not has_key(chunk, "result") { throw "invalid chunk" }
+        if has_key(chunk, "region") and (not is_true(chunk["region"]) or index == 0) { throw "invalid protected chunk" }
+        let region = is_region(chunk)
+        if region and (len(chunk["params"]) > 0 or chunk["result"] != null) { throw "invalid chunk" }
+        if not v_ident(chunk["name"]) { throw "invalid signature" }
+        var seen = {}
+        for param in chunk["params"] {
+            if not v_ident(param[0]) or collections.contains(seen, param[0]) { throw "invalid parameter" }
+            seen[param[0]] = true
+        }
+        if index == 0 and (len(chunk["params"]) > 0 or chunk["result"] != null) { throw "invalid main signature" }
+        let code = chunk["code"]
+        let size = len(code)
+        for ins in code {
+            let op = ins[0]
+            let arg = ins[1]
+            // an opcode no implementation knows: left to the run (see the note above)
+            if collections.contains(OPIDS, op) {
+                if not v_int(ins[2]) or ins[2] < 1 or not v_int(ins[3]) or ins[3] < 1 { throw "invalid source position" }
+                if not v_operand(op, arg, size, count) { throw "invalid operand for " + op }
+                if op == "PARAM" and (index == 0 or arg[0] >= len(chunk["params"])) { throw "invalid parameter index" }
+                if op == "TRY" {
+                    for ref in [arg[0], arg[2], arg[3]] {
+                        if ref != null and (ref <= index or not is_region(chunk_list[ref])) { throw "invalid protected region reference" }
+                    }
+                }
+                if op == "RECORD" {
+                    var refs = []
+                    for field in arg[2] { refs = refs + [field[2]] }
+                    for method in arg[5] { refs = refs + [method[4]] }
+                    for ref in refs {
+                        if ref != null and (ref <= index or is_region(chunk_list[ref])) { throw "invalid record code reference" }
+                    }
+                }
+                if op == "CLOSURE" and is_region(chunk_list[arg]) { throw "protected region is not callable" }
+                if (op == "HALT" and index != 0 and not region) or (op == "RETURN" and (index == 0 or region)) or (op == "SIGNAL" and not region) { throw "invalid terminator" }
+            } else if not v_int(ins[2]) or ins[2] < 1 or not v_int(ins[3]) or ins[3] < 1 { throw "invalid source position" }
+        }
+        verify_flow(code)
+        index = index + 1
+    }
+    return 0
+}
+
+// the reference's verify_flow: a breadth-first walk over (instruction, stack height, open scopes)
+fn verify_flow(code) {
+    let n = len(code)
+    var heights = collections.list_builder()
+    var scopes = collections.list_builder()
+    var k = 0
+    while k < n {
+        heights.push(-1)
+        scopes.push(-1)
+        k = k + 1
+    }
+    var qi = collections.list_builder()
+    var qh = collections.list_builder()
+    var qs = collections.list_builder()
+    qi.push(0)
+    qh.push(0)
+    qs.push(0)
+    var head = 0
+    while head < qi.len() {
+        let i = qi.get(head)
+        let h = qh.get(head)
+        let s = qs.get(head)
+        head = head + 1
+        if i < 0 or i >= n { throw "fallthrough outside code" }
+        if h < 0 or s < 0 { throw "stack or lexical scope underflow" }
+        if heights.get(i) >= 0 {
+            if heights.get(i) != h or scopes.get(i) != s { throw "inconsistent join" }
+        } else {
+            heights.set(i, h)
+            scopes.set(i, s)
+            let op = code[i][0]
+            let arg = code[i][1]
+            if op == "HALT" {
+                if h != 0 or s != 0 { throw "unbalanced exit" }
+            } else if op == "RETURN" or op == "THROW" or op == "SIGNAL" {
+                if h < 1 and (op != "SIGNAL" or arg == "return") { throw "missing return value" }
+            } else if collections.contains(JUMP_NAMES, op) {
+                if op == "JUMP" {
+                    qi.push(arg)
+                    qh.push(h)
+                    qs.push(s)
+                } else {
+                    if h < 1 { throw "branch stack underflow" }
+                    var jd = -1
+                    if op == "AND" or op == "OR" { jd = 0 }
+                    qi.push(arg)
+                    qh.push(h + jd)
+                    qs.push(s)
+                    var d = -1
+                    if op == "NEXT" { d = 1 }
+                    qi.push(i + 1)
+                    qh.push(h + d)
+                    qs.push(s)
+                }
+            } else if op == "NEXT_BIND" {
+                if h < 1 { throw "iterator stack underflow" }
+                qi.push(arg[0])
+                qh.push(h - 1)
+                qs.push(s)
+                qi.push(i + 1)
+                qh.push(h)
+                qs.push(s + 1)
+            } else if op == "TRY" {
+                let targets = arg[4]
+                if targets != null and len(targets) > 0 {
+                    qi.push(targets[0])
+                    qh.push(h)
+                    qs.push(s - targets[2])
+                    qi.push(targets[1])
+                    qh.push(h)
+                    qs.push(s - targets[2])
+                }
+                qi.push(i + 1)
+                qh.push(h)
+                qs.push(s)
+            } else if op == "PARAM" {
+                qi.push(arg[1])
+                qh.push(h)
+                qs.push(s)
+                if arg[2] {
+                    qi.push(i + 1)
+                    qh.push(h)
+                    qs.push(s)
+                }
+            } else if collections.contains(OPIDS, op) {
+                var consumed = 0
+                var produced = 1
+                if op == "NAMED" { consumed = arg[0] + len(arg[1]) + 1 }
+                else if op == "WRITTEN" {
+                    consumed = if is_list(arg[0]) { arg[0][0] } else { arg[0] }
+                    produced = consumed
+                }
+                else if op == "CHECK_NAMED" {
+                    consumed = arg + 1
+                    produced = arg + 1
+                } else if op == "UPDATE" {
+                    consumed = arg[1] + 1
+                    produced = 0
+                } else if op == "CALL" { consumed = arg + 1 }
+                else if op == "JOIN" or op == "LIST" or op == "TUPLE" or op == "SET" { consumed = arg }
+                else {
+                    consumed = EFFECT_IN[op]
+                    produced = EFFECT_OUT[op]
+                }
+                if h < consumed { throw "operand stack underflow" }
+                var ds = 0
+                if op == "ENTER" { ds = 1 }
+                if op == "LEAVE" { ds = -1 }
+                qi.push(i + 1)
+                qh.push(h - consumed + produced)
+                qs.push(s + ds)
+            }
+            // an unknown opcode ends the walk of its path: it stops the program when it runs
+        }
+    }
+    return 0
+}

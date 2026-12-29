@@ -1,0 +1,321 @@
+// miniapp: a Telegram Mini App (task list with points) in one native program: the page, initData validation, sessions, JSON API, SQLite.
+//   TELEGRAM_BOT_TOKEN=... MINIAPP_SESSION_SECRET=... miniapp [--port N] [--db FILE] ...     (--help lists the options, each also as MINIAPP_<NAME>)
+//   Prints  http://127.0.0.1:PORT  when it listens (put an HTTPS reverse proxy in front: Telegram opens only https:// pages).
+//   GET  /                      the page
+//   POST /api/session           header  Authorization: tma <initData>   -> {"token", "expires_in", "user", "start_param"}   (401 {"error": "missing" | "invalid" | "expired"})
+//   everything below needs      Authorization: Bearer <token>           (401 {"error": "unauthorized"})
+//   GET  /api/me                the user, points, counts                GET /api/tasks   {"tasks": [...], "points": n}
+//   POST /api/tasks {"title"}   201 {"task", "points"}  (422 bad title, 409 {"error": "limit"})
+//   POST /api/tasks/ID/toggle   {"task", "awarded", "points"}           DELETE /api/tasks/ID   {"ok": true}
+//   POST /api/bonus             once a day: {"awarded", "points"}  (409 {"error": "already_claimed"})       POST /api/logout   revokes the token
+//   GET  /health   GET /metrics
+// initData is checked exactly as Telegram documents it: HMAC-SHA256 over the sorted key=value lines with the key HMAC("WebAppData", bot token), compared in constant time,
+// auth_date no older than --init-max-age and not in the future.  The bot token and the session secret are never printed.
+import std.cli as cli
+import std.json as json
+import std.system as system
+import std.telegram as tg
+import std.time as time
+import std.web as web
+import "../../../../ecosystem/appconfig.yus" as appconfig
+import "store.yus" as store
+
+let SPEC = [
+    {"name": "port", "kind": "int", "default": 8082, "min": 0, "max": 65535, "help": "TCP port on 127.0.0.1 (0 = any)"},
+    {"name": "db", "kind": "str", "default": "miniapp.db", "help": "SQLite file"},
+    {"name": "session-secret", "kind": "str", "required": true, "secret": true, "minlen": 16, "help": "key of the session tokens (at least 16 characters)"},
+    {"name": "init-max-age", "kind": "int", "default": 86400, "min": 1, "max": 604800, "help": "how old initData may be, seconds (Telegram stamps it when the app is opened)"},
+    {"name": "ttl", "kind": "int", "default": 3600, "min": 1, "max": 2592000, "help": "lifetime of a session token, seconds (the page signs in again by itself)"},
+    {"name": "max-open", "kind": "int", "default": 50, "min": 1, "max": 500, "help": "open tasks per user"},
+    {"name": "reward", "kind": "int", "default": 10, "min": 0, "max": 1000, "help": "points for finishing a task (the first time)"},
+    {"name": "bonus", "kind": "int", "default": 5, "min": 0, "max": 1000, "help": "points of the daily bonus"},
+    {"name": "api-rate", "kind": "int", "default": 600, "min": 1, "max": 1000000, "help": "API requests per minute per client address"},
+    {"name": "max-conns", "kind": "int", "default": 500, "min": 10, "max": 7680, "help": "open client connections"},
+    {"name": "print-config", "kind": "flag", "help": "print the effective configuration (secrets as ***) and exit"},
+    {"name": "help", "kind": "flag", "help": "print this list and exit"}
+]
+
+// Telegram Web opens Mini Apps in a frame of these pages (the other clients use a webview)
+let FRAMES = ["https://web.telegram.org", "https://webk.telegram.org", "https://webz.telegram.org"]
+
+var cfg = {}
+var bot_token = ""
+var auths = null
+var started = 0
+var counters = {"sessions": 0, "bad_init": 0, "expired_init": 0, "missing_init": 0, "unauthorized": 0, "tasks_added": 0, "toggles": 0, "bonuses": 0, "logouts": 0}
+
+fn bump(name) {
+    counters[name] = counters[name] + 1
+    return null
+}
+
+fn fatal(text, code) {
+    print("miniapp: " + text)
+    system.exit(code)
+}
+
+fn load_config() {
+    let r = appconfig.load(SPEC, cli.args(), "MINIAPP")
+    if "help" in r["values"] and r["values"]["help"] {
+        print("miniapp options (environment variable MINIAPP_<NAME> works too; the bot token is read from TELEGRAM_BOT_TOKEN):")
+        print(appconfig.usage(SPEC, "MINIAPP"))
+        system.exit(0)
+    }
+    var errors = r["errors"]
+    var token = system.getenv("TELEGRAM_BOT_TOKEN")
+    if token == null { token = "" }
+    if not token_ok(token) { errors = errors + ["set TELEGRAM_BOT_TOKEN to the bot token (digits, a colon, letters and digits)"] }
+    if len(errors) > 0 {
+        // the session secret is the one option that may be absent when only --help or --print-config is asked for: still reported like any other problem
+        for e in errors { print("miniapp: " + e) }
+        print("miniapp: run with --help for the list of options")
+        system.exit(2)
+    }
+    cfg = r["values"]
+    bot_token = token
+    if cfg["print-config"] {
+        print(json.encode(appconfig.redacted(SPEC, cfg)))
+        system.exit(0)
+    }
+    return null
+}
+
+fn token_ok(t) {
+    let at = t.split(":")
+    if len(at) != 2 or len(at[0]) < 1 or len(at[1]) < 10 { return false }
+    for c in at[0] {
+        if ord(c) < 48 or ord(c) > 57 { return false }
+    }
+    for c in at[1] {
+        let o = ord(c)
+        if not ((o >= 97 and o <= 122) or (o >= 65 and o <= 90) or (o >= 48 and o <= 57) or c == "_" or c == "-") { return false }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------- sign-in and sessions
+fn has_text(s, part) {
+    return part in s
+}
+
+fn header(req, name) {
+    if name in req["headers"] { return req["headers"][name] }
+    return ""
+}
+
+// the part of "Authorization: SCHEME value" after the scheme, or null
+fn credentials(req, scheme) {
+    let h = header(req, "authorization")
+    let prefix = scheme + " "
+    if not h.starts(prefix) { return null }
+    return h[len(prefix):]
+}
+
+fn error(code, status) {
+    return web.json({"error": code}, status)
+}
+
+fn session_start(req) {
+    let init = credentials(req, "tma")
+    if init == null or init == "" {
+        bump("missing_init")
+        return error("missing", 401)
+    }
+    var info = null
+    try {
+        info = tg.verify_init_data(init, bot_token, cfg["init-max-age"], null)
+    } catch e {
+        // the library's texts (with a source position in front): "initData expired; reopen the Mini App" for a good signature that is too old (or from the future), "invalid initData" for everything else
+        if has_text(str(e), "initData expired") {
+            bump("expired_init")
+            return error("expired", 401)
+        }
+        bump("bad_init")
+        return error("invalid", 401)
+    }
+    let user = info["user"]
+    // Telegram user ids are positive integers; the library checks the type, a zero or negative id is not a Telegram user
+    if user["id"] < 1 {
+        bump("bad_init")
+        return error("invalid", 401)
+    }
+    var first = ""
+    var username = ""
+    if "first_name" in user { first = user["first_name"] }
+    if "username" in user { username = user["username"] }
+    store.touch_user(user["id"], first, username)
+    let token = tg.session_token(cfg["session-secret"], user["id"], cfg["ttl"])
+    bump("sessions")
+    return web.json({"token": token, "expires_in": cfg["ttl"], "user": {"id": user["id"], "first_name": store.clip(first, 64), "username": store.clip(username, 64)}, "start_param": info["start_param"]})
+}
+
+// the user id of a valid, unexpired, unrevoked session token, or null
+fn session_user(req) {
+    let token = credentials(req, "Bearer")
+    if token == null { return null }
+    try {
+        return tg.check_session(cfg["session-secret"], token, auths)
+    } catch e {
+        return null
+    }
+}
+
+fn logout(req) {
+    let token = credentials(req, "Bearer")
+    var done = false
+    if token != null and session_user(req) != null {
+        done = tg.revoke_session(cfg["session-secret"], token, auths)
+    }
+    if not done {
+        bump("unauthorized")
+        return error("unauthorized", 401)
+    }
+    bump("logouts")
+    return web.json({"ok": true})
+}
+
+// wraps a handler that needs a signed-in user: handler(req, user_id)
+fn authed(handler) {
+    fn run(req) {
+        let uid = session_user(req)
+        if uid == null {
+            bump("unauthorized")
+            return error("unauthorized", 401)
+        }
+        return handler(req, uid)
+    }
+    return run
+}
+
+// ---------------------------------------------------------------- the API
+fn body_map(req) {
+    let b = req["body"]
+    try {
+        let m: map[any, any] = b
+        return m
+    } catch e {
+        return null
+    }
+}
+
+fn is_str(v) {
+    try {
+        let x: str = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+// a task title: trimmed, 1..100 characters, no control characters; null when it is not acceptable
+fn title_clean(v) {
+    if not is_str(v) { return null }
+    var kept = []
+    for c in v {
+        let o = ord(c)
+        if o >= 32 and not (o >= 127 and o <= 159) and not (o >= 8232 and o <= 8238) and not (o >= 8203 and o <= 8207) and o != 65279 { kept = kept + [c] }
+    }
+    let t = kept.join("").trim()
+    if len(t) < 1 or len(t) > 100 { return null }
+    return t
+}
+
+fn id_of(req) {
+    let t = req["params"]["id"]
+    if len(t) < 1 or len(t) > 12 { return -1 }
+    for c in t {
+        if ord(c) < 48 or ord(c) > 57 { return -1 }
+    }
+    return int(t)
+}
+
+fn me(req, uid) {
+    let u = store.user(uid)
+    let c = store.counts(uid)
+    return web.json({"user": {"id": u["id"], "first_name": u["first_name"], "username": u["username"]}, "points": u["points"], "open": c["open"], "done": c["done"]})
+}
+
+fn list_tasks(req, uid) {
+    return web.json({"tasks": store.tasks(uid), "points": store.points(uid)})
+}
+
+fn add_task(req, uid) {
+    let m = body_map(req)
+    if m == null or "title" not in m { return error("bad_title", 422) }
+    let title = title_clean(m["title"])
+    if title == null { return error("bad_title", 422) }
+    let t = store.add_task(uid, title, cfg["max-open"])
+    if t == null { return error("limit", 409) }
+    bump("tasks_added")
+    return web.json({"task": t, "points": store.points(uid)}, 201)
+}
+
+fn toggle_task(req, uid) {
+    let id = id_of(req)
+    if id < 0 { return error("not_found", 404) }
+    let r = store.toggle(uid, id, cfg["reward"])
+    if r == null { return error("not_found", 404) }
+    bump("toggles")
+    return web.json({"task": r["task"], "awarded": r["awarded"], "points": store.points(uid)})
+}
+
+fn delete_task(req, uid) {
+    let id = id_of(req)
+    if id < 0 or not store.delete_task(uid, id) { return error("not_found", 404) }
+    return web.json({"ok": true})
+}
+
+fn claim_bonus(req, uid) {
+    let n = store.claim_bonus(uid, cfg["bonus"])
+    if n == 0 { return error("already_claimed", 409) }
+    bump("bonuses")
+    return web.json({"awarded": n, "points": store.points(uid)})
+}
+
+// ---------------------------------------------------------------- the rest
+fn health(req) {
+    return web.json({"ok": true})
+}
+
+fn metrics(req) {
+    var out = counters
+    out["uptime"] = int(time.unix()) - started
+    let t = store.totals()
+    out["users"] = t["users"]
+    out["tasks"] = t["tasks"]
+    return web.json(out)
+}
+
+fn shutdown() {
+    store.close()
+    return null
+}
+
+fn build_app() {
+    let app = web.app()
+    web.max_connections(app, cfg["max-conns"])
+    // the page adds the hashes of its own style and script and Telegram's bridge; requests go to this server only.  Who may frame it: web.embed
+    web.csp(app, "default-src 'none'; script-src 'none'; style-src 'none'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'")
+    web.embed(app, FRAMES)
+    web.program(app, "/", "client.yus", {"title": "Tasks", "language": "en", "telegram": true})
+    web.get(app, "/health", health)
+    web.get(app, "/metrics", metrics)
+    let api = web.group(app, "/api")
+    web.rate_limit(api, cfg["api-rate"], 60)
+    web.post(api, "/session", session_start)
+    web.post(api, "/logout", logout)
+    web.get(api, "/me", authed(me))
+    web.get(api, "/tasks", authed(list_tasks))
+    web.post(api, "/tasks", authed(add_task))
+    web.post(api, "/tasks/:id/toggle", authed(toggle_task))
+    web.delete(api, "/tasks/:id", authed(delete_task))
+    web.post(api, "/bonus", authed(claim_bonus))
+    web.on_shutdown(app, shutdown)
+    return app
+}
+
+load_config()
+started = int(time.unix())
+store.open(cfg["db"])
+auths = tg.auth_store(cfg["db"])
+web.run(build_app(), cfg["port"])

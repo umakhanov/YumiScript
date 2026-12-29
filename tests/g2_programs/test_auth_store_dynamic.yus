@@ -1,0 +1,269 @@
+// tests/test_auth_store.py ported to YumiScript (no recording, no Python): revocable Mini App session tokens and one-time initData with the NATIVE std.telegram
+// (session_token, check_session, revoke_session, revoke_user_sessions, sign_init_data, verify_init_data, auth_store in memory and in a SQLite file).  Tokens
+// and initData are made at run time by the native functions (the Python recording could not hold them: they carry the time and random bytes), the
+// assertions are the Python test's, method by method; StoreCases runs once per store kind like the Python mixin (Memory_ / Sqlite_ prefixes).
+// The SQLite store needs the yhp-sqlite helper: built from this tree into helpers/ next to the test executable (the runtime's documented lookup).
+// the Python store's private `used` set and `claim_once` are not reachable (a private member of a module is refused natively): the tests go through verify_init_data (auth_date + max_age + 61 s is how long a record lives, so the expiry tests wait 64 s).
+// Run: testrun --yus tests/g2_programs
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "cliruns_lib.yus" as cl
+import std.telegram as tg
+import "../../ecosystem/codec.yus" as codec
+import std.collections as collections
+import std.crypto as crypto
+import std.files as files
+import std.string as string
+import std.system as system
+import std.threading as threading
+import std.time as time
+
+let BOT = "123456:TEST_TOKEN_NOT_REAL"
+let SECRET = "0123456789abcdef0123"
+var KIND = "memory"
+var SERIAL = 0
+var LAST_PATH = ""
+
+fn make() {
+    if KIND == "memory" { return tg.auth_store(null) }
+    return tg.auth_store(LAST_PATH)
+}
+
+// the SQLite store talks to the yhp-sqlite helper, which the runtime finds in helpers/ next to the running executable: built there once
+var HELPER_READY = false
+
+fn helper_next_to_me() {
+    if HELPER_READY { return 0 }
+    // the helper is looked up next to the running executable, which only /proc/self/exe names; the isolated root file system of the independence run has no /proc (and no static SQLite library to build the helper)
+    if not pl.have_proc() { mt.skip("the SQLite store needs /proc/self/exe (to place the yhp-sqlite helper next to this executable), which this root file system does not have: NOT MEASURED") }
+    let me = files.realpath("/proc/self/exe")
+    let parts = string.split(me, "/")
+    var dirparts = []
+    var i = 0
+    while i < len(parts) - 1 {
+        dirparts = dirparts + [parts[i]]
+        i = i + 1
+    }
+    let helpers = string.join("/", dirparts) + "/helpers"
+    files.mkdir_p(helpers)
+    if not files.exists(helpers + "/yhp-sqlite") { pl.build_program(helpers, "selfhost/helpers/yhp_sqlite.yus", "yhp-sqlite") }
+    HELPER_READY = true
+    return 0
+}
+
+fn fresh_path() {
+    helper_next_to_me()
+    SERIAL = SERIAL + 1
+    let d = pl.scratch("auth-store") + "/s" + str(SERIAL)
+    files.mkdir_p(d)
+    LAST_PATH = d + "/auth.sqlite"
+    return LAST_PATH
+}
+
+// std.telegram's private _session_key (the native backend refuses a private member of a module, like the reference's modules under the public-member rule): the same derivation
+fn session_key(secret) { return codec.from_hex(crypto.sha256("yumiscript-miniapp-session-v1:" + secret)) }
+
+// a verify_init_data that is accepted and recorded for `max_age` seconds: its replay record lives until auth_date + max_age + 61 s
+fn claim(store, id, max_age) {
+    let signed = tg.sign_init_data(BOT, {"id": id})
+    tg.verify_init_data(signed, BOT, max_age, store)
+    return signed
+}
+
+fn user_of(data) { return data["user"]["id"] }
+
+fn valid_token_until_revoked() {
+    let store = make()
+    let mine = tg.session_token(SECRET, 7)
+    let other = tg.session_token(SECRET, 7)
+    mt.assert_equal(tg.check_session(SECRET, mine, store), 7)
+    mt.assert_true(tg.revoke_session(SECRET, store, mine))
+    mt.assert_raises(fn() => tg.check_session(SECRET, mine, store))
+    mt.assert_equal(tg.check_session(SECRET, other, store), 7)
+    mt.assert_equal(tg.check_session(SECRET, mine), 7)
+}
+
+fn revoking_garbage() {
+    let store = make()
+    let good = tg.session_token(SECRET, 7)
+    var last = "0"
+    if string.slice(good, len(good) - 1, len(good)) == "0" { last = "1" }
+    let bads = ["", "garbage", string.slice(good, 0, len(good) - 1) + last, string.replace(good, "v2.7", "v2.8", 1)]
+    for bad in bads { mt.assert_false(tg.revoke_session(SECRET, store, bad), bad) }
+    mt.assert_equal(tg.check_session(SECRET, good, store), 7)
+    mt.assert_false(tg.revoke_session("another-secret-0123456789", store, good))
+}
+
+fn ending_all_sessions() {
+    let store = make()
+    let old_a = tg.session_token(SECRET, 7)
+    let old_b = tg.session_token(SECRET, 7)
+    let stranger = tg.session_token(SECRET, 8)
+    tg.revoke_user_sessions(store, 7)
+    let fresh = tg.session_token(SECRET, 7)
+    for token in [old_a, old_b] { mt.assert_raises(fn() => tg.check_session(SECRET, token, store)) }
+    mt.assert_equal(tg.check_session(SECRET, fresh, store), 7)
+    mt.assert_equal(tg.check_session(SECRET, stranger, store), 8)
+}
+
+fn old_v1_tokens() {
+    let body = "v1.7." + str(int(time.unix()) + 600)
+    let v1 = body + "." + crypto.hmac_sha256(session_key(SECRET), body)
+    mt.assert_equal(tg.check_session(SECRET, v1), 7)
+    mt.assert_raises(fn() => tg.check_session(SECRET, v1, make()))
+    mt.assert_raises(fn() => tg.revoke_session(SECRET, make(), v1))
+}
+
+fn init_data_once() {
+    let store = make()
+    let signed = tg.sign_init_data(BOT, {"id": 7, "first_name": "Ann"})
+    mt.assert_equal(user_of(tg.verify_init_data(signed, BOT, 60, store)), 7)
+    mt.assert_raises_with(fn() => tg.verify_init_data(signed, BOT, 60, store), "already used")
+    let again = tg.sign_init_data(BOT, {"id": 7, "first_name": "Ann"}, extra = {"query_id": "fresh"})
+    mt.assert_equal(user_of(tg.verify_init_data(again, BOT, 60, store)), 7)
+}
+
+fn failed_verification() {
+    let store = make()
+    let signed = tg.sign_init_data(BOT, {"id": 7})
+    for bad in [signed + "0", string.replace(signed, "hash=", "hash=0", -1), "garbage"] { mt.assert_raises(fn() => tg.verify_init_data(bad, BOT, 60, store)) }
+    let stale = tg.sign_init_data(BOT, {"id": 7}, auth_date = int(time.unix()) - 500)
+    mt.assert_raises(fn() => tg.verify_init_data(stale, BOT, 60, store))
+    mt.assert_equal(user_of(tg.verify_init_data(signed, BOT, 60, store)), 7)
+    // the failed attempts were not recorded: a memory store that holds only one entry takes the good one and then refuses a different one as full
+    if KIND == "memory" {
+        let tiny = tg.auth_store(null, limit = 1)
+        for bad in [signed + "0", "garbage"] { mt.assert_raises(fn() => tg.verify_init_data(bad, BOT, 60, tiny)) }
+        mt.assert_equal(user_of(tg.verify_init_data(signed, BOT, 60, tiny)), 7)
+        mt.assert_raises(fn() => claim(tiny, 8, 60))
+    }
+}
+
+fn parallel_replays() {
+    let store = make()
+    let signed = tg.sign_init_data(BOT, {"id": 7})
+    fn attempt(n) {
+        try {
+            tg.verify_init_data(signed, BOT, 60, store)
+            return 1
+        } catch e {
+            return 0
+        }
+    }
+    var items = []
+    for i in range(32) { items = items + [i] }
+    var total = 0
+    for x in threading.map(attempt, items, workers = 16) { total = total + x }
+    mt.assert_equal(total, 1)
+}
+
+fn wrong_kind() {
+    let signed = tg.sign_init_data(BOT, {"id": 7})
+    for wrong in [{}, "store", 5] {
+        mt.assert_raises(fn() => tg.verify_init_data(signed, BOT, 60, wrong))
+        mt.assert_raises(fn() => tg.check_session(SECRET, tg.session_token(SECRET, 7), wrong))
+    }
+}
+
+fn as_memory(f) {
+    KIND = "memory"
+    f()
+}
+
+fn as_sqlite(f) {
+    KIND = "sqlite"
+    fresh_path()
+    f()
+}
+
+fn test_memory_forgets_expired_entries_but_fails_closed_when_full_of_valid_ones() {
+    // the public path of the replay guard: verify_init_data records its data until auth_date + max_age + 61 s (the Python test calls claim_once with times in the past)
+    let store = tg.auth_store(null, limit = 4)
+    let live0 = claim(store, 10, 600)
+    claim(store, 11, 600)
+    claim(store, 1, 2)
+    claim(store, 2, 2)
+    time.sleep(64.0)
+    claim(store, 12, 600)
+    claim(store, 13, 600)
+    mt.assert_raises(fn() => claim(store, 14, 600))
+    mt.assert_raises(fn() => tg.verify_init_data(live0, BOT, 600, store))
+}
+
+fn test_revocations_and_used_data_survive_a_restart_and_are_shared_between_processes() {
+    let path = fresh_path()
+    let first = tg.auth_store(path)
+    let token = tg.session_token(SECRET, 7)
+    tg.revoke_session(SECRET, first, token)
+    let signed = tg.sign_init_data(BOT, {"id": 7})
+    tg.verify_init_data(signed, BOT, 60, first)
+    tg.revoke_user_sessions(first, 9)
+    let second = tg.auth_store(path)
+    mt.assert_raises(fn() => tg.check_session(SECRET, token, second))
+    mt.assert_raises(fn() => tg.verify_init_data(signed, BOT, 60, second))
+    mt.assert_equal(tg.check_session(SECRET, tg.session_token(SECRET, 9), second), 9)
+}
+
+// the table of the file through the system's sqlite3 (the Python test reads it with its sqlite3 module)
+fn test_expired_entries_are_removed_from_the_file() {
+    if not files.exists("/usr/bin/sqlite3") { mt.skip("no sqlite3 program to read the file (NOT MEASURED)") }
+    let path = fresh_path()
+    let store = tg.auth_store(path)
+    claim(store, 1, 2)
+    time.sleep(64.0)
+    claim(store, 2, 600)
+    let got = procs.run(["/usr/bin/sqlite3", path, "SELECT key FROM auth_replay"], {"env": {}, "timeout_ms": 30000})
+    mt.assert_equal(got["code"], 0, got["err"])
+    mt.assert_true(string.starts_with(string.trim(got["out"]), "init:") and len(string.split(string.trim(got["out"]), "\n")) == 1, got["out"])
+}
+
+// the program of the Python test run by the native `yumiscript run` and `yumiscript run --vm`
+fn test_the_functions_are_available_in_the_language() {
+    let d = pl.scratch("auth-store-lang")
+    files.write_text(d + "/t.yus", "import std.telegram as tg\nlet store = tg.auth_store(null)\nlet token = tg.session_token(\"0123456789abcdef0123\", 7, 60)\nprint(tg.check_session(\"0123456789abcdef0123\", token, store))\ntg.revoke_session(\"0123456789abcdef0123\", store, token)\nvar refused = false\ntry { tg.check_session(\"0123456789abcdef0123\", token, store) } catch e { refused = true }\nprint(refused)\nlet signed = tg.sign_init_data(\"123456:TEST_TOKEN_NOT_REAL\", {\"id\": 7})\ntg.verify_init_data(signed, \"123456:TEST_TOKEN_NOT_REAL\", 60, store)\nvar replayed = false\ntry { tg.verify_init_data(signed, \"123456:TEST_TOKEN_NOT_REAL\", 60, store) } catch e { replayed = true }\nprint(replayed)\ntg.revoke_user_sessions(store, 7)\n")
+    let env = {"PATH": "/usr/bin:/bin", "HOME": d, "YUMI_HELPER_DIR": cl.tools(), "YUMI_HOME": cl.tools()}
+    for extra in [[], ["--vm"]] {
+        let got = procs.run([cl.tools() + "/yumiscript", "run"] + extra + ["t.yus"], {"cwd": d, "env": env, "timeout_ms": 120000})
+        mt.assert_equal(string.split(string.trim(got["out"]), "\n"), ["7", "true", "true"], string.join(" ", extra) + " " + got["err"])
+    }
+}
+
+fn MemoryStore_test_a_valid_token_works_until_it_is_revoked_and_then_never_again() { as_memory(valid_token_until_revoked) }
+fn MemoryStore_test_revoking_garbage_or_a_forged_token_does_nothing() { as_memory(revoking_garbage) }
+fn MemoryStore_test_ending_all_sessions_of_a_user_spares_other_users_and_later_logins() { as_memory(ending_all_sessions) }
+fn MemoryStore_test_old_v1_tokens_cannot_be_revoked_so_a_store_refuses_them() { as_memory(old_v1_tokens) }
+fn MemoryStore_test_init_data_works_once_and_a_captured_copy_is_refused() { as_memory(init_data_once) }
+fn MemoryStore_test_failed_verification_does_not_use_up_the_data_or_fill_the_store() { as_memory(failed_verification) }
+fn MemoryStore_test_parallel_replays_let_exactly_one_through() { as_memory(parallel_replays) }
+fn MemoryStore_test_a_store_of_the_wrong_kind_is_rejected() { as_memory(wrong_kind) }
+fn SqliteStore_test_a_valid_token_works_until_it_is_revoked_and_then_never_again() { as_sqlite(valid_token_until_revoked) }
+fn SqliteStore_test_revoking_garbage_or_a_forged_token_does_nothing() { as_sqlite(revoking_garbage) }
+fn SqliteStore_test_ending_all_sessions_of_a_user_spares_other_users_and_later_logins() { as_sqlite(ending_all_sessions) }
+fn SqliteStore_test_old_v1_tokens_cannot_be_revoked_so_a_store_refuses_them() { as_sqlite(old_v1_tokens) }
+fn SqliteStore_test_init_data_works_once_and_a_captured_copy_is_refused() { as_sqlite(init_data_once) }
+fn SqliteStore_test_failed_verification_does_not_use_up_the_data_or_fill_the_store() { as_sqlite(failed_verification) }
+fn SqliteStore_test_parallel_replays_let_exactly_one_through() { as_sqlite(parallel_replays) }
+fn SqliteStore_test_a_store_of_the_wrong_kind_is_rejected() { as_sqlite(wrong_kind) }
+
+mt.test("MemoryStore_test_a_valid_token_works_until_it_is_revoked_and_then_never_again", MemoryStore_test_a_valid_token_works_until_it_is_revoked_and_then_never_again)
+mt.test("MemoryStore_test_revoking_garbage_or_a_forged_token_does_nothing", MemoryStore_test_revoking_garbage_or_a_forged_token_does_nothing)
+mt.test("MemoryStore_test_ending_all_sessions_of_a_user_spares_other_users_and_later_logins", MemoryStore_test_ending_all_sessions_of_a_user_spares_other_users_and_later_logins)
+mt.test("MemoryStore_test_old_v1_tokens_cannot_be_revoked_so_a_store_refuses_them", MemoryStore_test_old_v1_tokens_cannot_be_revoked_so_a_store_refuses_them)
+mt.test("MemoryStore_test_init_data_works_once_and_a_captured_copy_is_refused", MemoryStore_test_init_data_works_once_and_a_captured_copy_is_refused)
+mt.test("MemoryStore_test_failed_verification_does_not_use_up_the_data_or_fill_the_store", MemoryStore_test_failed_verification_does_not_use_up_the_data_or_fill_the_store)
+mt.test("MemoryStore_test_parallel_replays_let_exactly_one_through", MemoryStore_test_parallel_replays_let_exactly_one_through)
+mt.test("MemoryStore_test_a_store_of_the_wrong_kind_is_rejected", MemoryStore_test_a_store_of_the_wrong_kind_is_rejected)
+mt.test("SqliteStore_test_a_valid_token_works_until_it_is_revoked_and_then_never_again", SqliteStore_test_a_valid_token_works_until_it_is_revoked_and_then_never_again)
+mt.test("SqliteStore_test_revoking_garbage_or_a_forged_token_does_nothing", SqliteStore_test_revoking_garbage_or_a_forged_token_does_nothing)
+mt.test("SqliteStore_test_ending_all_sessions_of_a_user_spares_other_users_and_later_logins", SqliteStore_test_ending_all_sessions_of_a_user_spares_other_users_and_later_logins)
+mt.test("SqliteStore_test_old_v1_tokens_cannot_be_revoked_so_a_store_refuses_them", SqliteStore_test_old_v1_tokens_cannot_be_revoked_so_a_store_refuses_them)
+mt.test("SqliteStore_test_init_data_works_once_and_a_captured_copy_is_refused", SqliteStore_test_init_data_works_once_and_a_captured_copy_is_refused)
+mt.test("SqliteStore_test_failed_verification_does_not_use_up_the_data_or_fill_the_store", SqliteStore_test_failed_verification_does_not_use_up_the_data_or_fill_the_store)
+mt.test("SqliteStore_test_parallel_replays_let_exactly_one_through", SqliteStore_test_parallel_replays_let_exactly_one_through)
+mt.test("SqliteStore_test_a_store_of_the_wrong_kind_is_rejected", SqliteStore_test_a_store_of_the_wrong_kind_is_rejected)
+mt.test("test_memory_forgets_expired_entries_but_fails_closed_when_full_of_valid_ones", test_memory_forgets_expired_entries_but_fails_closed_when_full_of_valid_ones)
+mt.test("test_revocations_and_used_data_survive_a_restart_and_are_shared_between_processes", test_revocations_and_used_data_survive_a_restart_and_are_shared_between_processes)
+mt.test("test_expired_entries_are_removed_from_the_file", test_expired_entries_are_removed_from_the_file)
+mt.test("test_the_functions_are_available_in_the_language", test_the_functions_are_available_in_the_language)
+system.exit(mt.run())

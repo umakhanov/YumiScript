@@ -1,0 +1,1802 @@
+// replay_net: replays a manifest of recorded NETWORK SESSIONS (devtools/record_net.py, format 3) with YumiScript tools only: no Python.  Every session is one test in the mtest
+// format (`NAME ... ok|FAIL|skipped 'reason'`, `Ran N tests`, `OK|FAILED (...)`, exit 0 / 1 / 77 / 5 as mtest.yus).
+//
+//   replay_net MANIFEST [MANIFEST ...] --compiler YUMIC [--root DIR] [--filter TEXT] [--limit N] [--ceiling-ms N]
+//
+// A session is a YumiScript program and the PEER'S side of every connection it had.  The replay
+//   * builds the program natively (`YUMIC build SRC -o BIN --profile=v3`), writes the files of a temporary program to a scratch directory, spawns BIN with the recorded
+//     arguments / environment / working directory / standard input (std.process.spawn: no shell);
+//   * replaces every port token {PORT:i} by a port of its own: the peer's listeners are opened here (port 0), a port that the recording passed as an argument is picked free
+//     first, a port that the program announced on its first output line is read from that line (the test did the same);
+//   * plays every connection with REAL sockets (std.net): `send` writes the recorded bytes, `expect` reads and compares them (exact bytes; an HTTP date and a port are rules),
+//     `eof`, `shutdown` and `close` are the stream events, `stall` waits for the program's close (a logical event, never a time), `pause` waits that long;
+//     connections that overlapped in the recording run at the same time (one event loop over std.net.poll), the others start when the ones before them are done;
+//   * checks the program's end: the exit status, the standard output and the first line of standard error (for a program that the test ended with a signal: that the
+//     output the test read is a prefix).
+// Waiting is by events (poll, connect retried until the program listens): a session fails only after --ceiling-ms (default 300000) without any progress, and the speed of
+// the machine changes nothing else.  A session whose manifest entry is "unsupported" or "replay": false is reported as SKIPPED with the reason (a skip is never a pass).
+// Build: ./bootstrap/yumic-seed build selfhost/build/replay_net.yus -o replay_net --profile=v3
+import "mtest.yus" as mt
+import "procs.yus" as procs
+import std.cli as cli
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.io as io
+import std.json as json
+import std.net as net
+import std.process as process
+import std.regex as regex
+import std.string as string
+import std.system as system
+import std.time as time
+import "../errtext.yus" as et
+
+let POSITION = "[^\\s:\\[\\](){},]+\\.yus:[0-9]+:[0-9]+: "
+let HTTP_DATE = "[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT"
+let PEAK = "max_conns [0-9]+"
+let PRINTABLE = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+let HEX = "0123456789abcdef"
+let WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+let MARK = encoding.text([1])
+
+var COMPILER = ""
+var ROOT = "."
+var WORK = ""
+var CEILING_MS = 300000
+var BUILT = {}
+// the session being replayed (function parameters are read-only in the native profile, so the state lives here)
+var S = {}
+// a GROUP of programs (devtools/record_net.py "with"): the first program is replayed here, every other one by a child replay_net in the same directory; they share
+// the group ports (GPORTS), the captured values (files v-SESSION-ID in SHARED) and two marks: ready-SESSION (the program serves) and root-done (the first program's
+// scenario is over: the others may now get their recorded signal)
+var SHARED = ""
+var SID = ""
+var RUN_BASE = 0        // a run chained to the session (a second start of the bot) publishes its threads as RUN_BASE + t (10 * its number), so the other programs can wait for it ("xdeps")
+var GPORTS = []
+var GROUP_ROOT = false
+var READY_DONE = false
+var GROUP_DIR = ""
+var WAIT_ROOT = false
+
+fn usage() {
+    io.write_err("usage: replay_net MANIFEST [MANIFEST ...] --compiler YUMIC [--root DIR] [--filter TEXT] [--limit N] [--ceiling-ms N]\n")
+    system.exit(2)
+}
+
+fn now_ms() { return int(time.monotonic() * 1000) }
+
+fn cget(n, key) { return S["conns"][n][key] }
+fn cset(n, key, value) { S["conns"][n][key] = value }
+
+// ---------------------------------------------------------------- bytes and texts
+fn show_bytes(data, from, count) {
+    var out = ""
+    var i = from
+    while i < len(data) and i < from + count {
+        let b = data[i]
+        if b >= 32 and b <= 126 {
+            out = out + string.slice(PRINTABLE, b - 32, b - 31)
+        } else if b == 10 {
+            out = out + "\\n"
+        } else if b == 13 {
+            out = out + "\\r"
+        } else {
+            out = out + "\\x" + string.slice(HEX, int(b / 16), int(b / 16) + 1) + string.slice(HEX, b % 16, b % 16 + 1)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn index_of(text, sub) {
+    var i = 0
+    while i + len(sub) <= len(text) {
+        if string.slice(text, i, i + len(sub)) == sub { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn hex_to_bytes(text) {
+    let out = collections.list_builder()
+    var i = 0
+    while i < len(text) {
+        out.push(index_of(HEX, string.slice(text, i, i + 1)) * 16 + index_of(HEX, string.slice(text, i + 1, i + 2)))
+        i = i + 2
+    }
+    return out.to_list()
+}
+
+fn take(data, n) {
+    let out = collections.list_builder()
+    var i = 0
+    while i < n and i < len(data) {
+        out.push(data[i])
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+fn drop(data, n) {
+    let out = collections.list_builder()
+    var i = n
+    while i < len(data) {
+        out.push(data[i])
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+fn bytes_of(text) { return encoding.utf8(text) }
+
+fn strip_positions(text) {
+    var out = []
+    for line in string.split(text, "\n") {
+        if collections.contains(line, ".yus:") and len(line) < 20000 { out = out + [regex.replace(POSITION, "", line)] } else { out = out + [line] }
+    }
+    return string.replace(string.join("\n", out), "integer division or modulo by zero", "integer modulo by zero")
+}
+
+// the recording read the output as Python text (universal newlines: CRLF and CR became LF)
+fn normal(text) {
+    // max_conns is the peak of simultaneous connections the program saw: a timing figure (the Python test only matches it by regex)
+    return regex.replace(PEAK, "max_conns #", regex.replace(HTTP_DATE, "DATE", strip_positions(string.replace(string.replace(text, "\r\n", "\n"), "\r", "\n"))))
+}
+
+fn first_line(text) {
+    if len(text) == 0 { return "" }
+    return string.split(text, "\n")[0]
+}
+
+fn expand_text(text) {
+    var out = text
+    var i = 0
+    while i < len(S["ports"]) {
+        if S["ports"][i] != null { out = string.replace(out, "{PORT:" + str(i) + "}", str(S["ports"][i])) }
+        i = i + 1
+    }
+    var g = 0
+    while g < len(GPORTS) {
+        out = string.replace(out, "{GPORT:" + str(g) + "}", str(GPORTS[g]))
+        g = g + 1
+    }
+    out = string.replace(string.replace(string.replace(out, "{DIR}", S["dir"]), "{ROOT}", ROOT), "{TOOLS}", WORK + "/tools")
+    // values of the program's output that change from run to run (record_net.py --twice "outcaps"), once they were read
+    if collections.contains(out, "{VAR:") {
+        for pair in collections.items(S["vars"]) {
+            if string.starts_with(pair[0], "o") { out = string.replace(out, "{VAR:" + pair[0] + "}", encoding.text(pair[1])) }
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- items of a step: literal bytes, runs, a port, an HTTP date, a derived WebSocket accept key
+fn decode_items(raw) {
+    var out = []
+    for it in raw {
+        if it[0] == "b" { out = out + [{"t": "b", "d": encoding.unbase64(it[1])}] }
+        else if it[0] == "r" { out = out + [{"t": "r", "b": it[1], "n": it[2]}] }
+        else if it[0] == "p" { out = out + [{"t": "p", "i": it[1]}] }
+        else if it[0] == "v" { out = out + [{"t": "v", "max": it[1], "n": it[2]}] }
+        else if it[0] == "x" { out = out + [{"t": "x", "d": encoding.unbase64(it[1]), "n": it[2]}] }
+        else if it[0] == "f" { out = out + [{"t": "f", "b0": it[1], "payload": encoding.unbase64(it[2])}] }
+        else if it[0] == "g" { out = out + [class_item(it)] }
+        else if it[0] == "u" { out = out + [{"t": "u", "id": str(it[1])}] }
+        else if it[0] == "c" { out = out + [{"t": "c", "off": it[1]}] }
+        else if it[0] == "U" { out = out + [{"t": "U", "sid": it[1], "id": str(it[2])}] }
+        else if it[0] == "S" { out = out + [{"t": "S", "secret": encoding.text(encoding.unbase64(it[1])), "off": it[2]}] }
+        else if it[0] == "T" { out = out + [{"t": "T", "out": encoding.text(encoding.unbase64(it[1])), "check": encoding.text(encoding.unbase64(it[2])), "off": it[3], "token": encoding.text(encoding.unbase64(it[4]))}] }
+        else { out = out + [{"t": it[0]}] }
+    }
+    return out
+}
+
+// a value that changed between the two recorded runs (devtools/record_net.py --twice): ["g", id, "set", CHARS] is any run of those bytes, ["g", id, "until", BYTE] any bytes
+// up to that one; the value that arrives is captured as id and sent back where the peer sent it (["u", id])
+fn class_item(it) {
+    var allowed = []
+    var k = 0
+    while k < 256 {
+        allowed = allowed + [false]
+        k = k + 1
+    }
+    var stop = -1
+    if it[2] == "set" {
+        for b in bytes_of(it[3]) { allowed[b] = true }
+    } else {
+        stop = it[3]
+    }
+    return {"t": "g", "id": str(it[1]), "allowed": allowed, "stop": stop}
+}
+
+fn in_class(it, b) {
+    if it["stop"] >= 0 { return b != it["stop"] }
+    return it["allowed"][b]
+}
+
+fn has_item(raw, kind) {
+    for it in raw { if it[0] == kind { return true } }
+    return false
+}
+
+fn is_digit_byte(b) { return b >= 48 and b <= 57 }
+fn is_upper_byte(b) { return b >= 65 and b <= 90 }
+fn is_lower_byte(b) { return b >= 97 and b <= 122 }
+
+// "Www, dd Mmm yyyy hh:mm:ss GMT" at data[p]
+fn date_at(data, p) {
+    let shape = "ull, dd ull dddd dd:dd:dd GMT"
+    var i = 0
+    while i < 29 {
+        let b = data[p + i]
+        let k = string.slice(shape, i, i + 1)
+        if k == "u" { if not is_upper_byte(b) { return false } }
+        else if k == "l" { if not is_lower_byte(b) { return false } }
+        else if k == "d" { if not is_digit_byte(b) { return false } }
+        else { if b != bytes_of(k)[0] { return false } }
+        i = i + 1
+    }
+    return true
+}
+
+fn xor8(a, b) {
+    var r = 0
+    var bit = 1
+    var x = a
+    var y = b
+    var i = 0
+    while i < 8 {
+        if x % 2 != y % 2 { r = r + bit }
+        x = int(x / 2)
+        y = int(y / 2)
+        bit = bit * 2
+        i = i + 1
+    }
+    return r
+}
+
+// a masked (client) WebSocket frame at data[p]: the number of bytes it takes when all of it is there, 0 when more is needed, or a text "!..." for a mismatch
+fn frame_at(data, p, size, b0, payload) {
+    if size - p < 2 { return 0 }
+    if data[p] != b0 { return "!expected the first frame byte " + str(b0) + ", got " + str(data[p]) }
+    let b1 = data[p + 1]
+    if b1 < 128 { return "!expected a masked frame (client frames are masked)" }
+    var n = b1 - 128
+    var at = p + 2
+    if n == 126 {
+        if size - at < 2 { return 0 }
+        n = data[at] * 256 + data[at + 1]
+        at = at + 2
+    } else if n == 127 {
+        if size - at < 8 { return 0 }
+        n = 0
+        var k = 0
+        while k < 8 {
+            n = n * 256 + data[at + k]
+            k = k + 1
+        }
+        at = at + 8
+    }
+    if size - at < 4 + n { return 0 }
+    if n != len(payload) { return "!expected a frame payload of " + str(len(payload)) + " bytes, got " + str(n) }
+    var i = 0
+    while i < n {
+        if xor8(data[at + 4 + i], data[at + i % 4]) != payload[i] { return "!the frame payload differs at byte " + str(i) + " of " + str(n) }
+        i = i + 1
+    }
+    return at + 4 + n - p
+}
+
+// the peer's receive: compare what arrived (the stash of connection n) with the items from the position (mi, mo).  "done" | "more" | a text that starts with "!" (the mismatch)
+fn match_items(n, items) {
+    let data = cget(n, "stash")
+    let size = len(data)
+    var p = 0
+    var mi = cget(n, "mi")
+    var mo = cget(n, "mo")
+    var result = "done"
+    while mi < len(items) {
+        let it = items[mi]
+        if it["t"] == "d" {
+            if size - p < 29 { result = "more"; break }
+            if not date_at(data, p) { return "!expected an HTTP date, got: " + show_bytes(data, p, 40) }
+            p = p + 29
+            mi = mi + 1
+            mo = 0
+        } else if it["t"] == "k" {
+            if size - p < 24 { result = "more"; break }
+            var j = 0
+            while j < 22 {
+                let b = data[p + j]
+                if not (is_upper_byte(b) or is_lower_byte(b) or is_digit_byte(b) or b == 43 or b == 47) { return "!expected a base64 Sec-WebSocket-Key, got: " + show_bytes(data, p, 30) }
+                j = j + 1
+            }
+            if data[p + 22] != 61 or data[p + 23] != 61 { return "!expected a base64 Sec-WebSocket-Key, got: " + show_bytes(data, p, 30) }
+            p = p + 24
+            mi = mi + 1
+            mo = 0
+        } else if it["t"] == "i" {
+            if size - p < 12 { result = "more"; break }
+            var j = 0
+            while j < 12 {
+                let b = data[p + j]
+                if not (is_digit_byte(b) or (b >= 97 and b <= 102)) { return "!expected a 12 character request id, got: " + show_bytes(data, p, 30) }
+                j = j + 1
+            }
+            p = p + 12
+            mi = mi + 1
+            mo = 0
+        } else if it["t"] == "v" {
+            // a number that depends on how the network cut the bytes (pieces of a body): any digits, at most `max` when a bound is given.
+            // n is the number of digits recorded; 0 stands for any length (the figure also changes the Content-Length): it ends at the first other byte, or at the end of the data when nothing follows it.
+            var j = 0
+            var value = 0
+            if it["n"] > 0 {
+                if size - p < it["n"] { result = "more"; break }
+                while j < it["n"] {
+                    if not is_digit_byte(data[p + j]) { return "!expected a number of " + str(it["n"]) + " digits, got: " + show_bytes(data, p, 30) }
+                    value = value * 10 + (data[p + j] - 48)
+                    j = j + 1
+                }
+            } else {
+                while p + j < size and is_digit_byte(data[p + j]) {
+                    value = value * 10 + (data[p + j] - 48)
+                    j = j + 1
+                }
+                if p + j >= size and mi < len(items) - 1 { result = "more"; break }
+                if j == 0 {
+                    if p >= size { result = "more"; break }
+                    return "!expected a number, got: " + show_bytes(data, p, 30)
+                }
+            }
+            if it["max"] > 0 and value > it["max"] { return "!the number " + str(value) + " is over its bound " + str(it["max"]) }
+            p = p + j
+            mi = mi + 1
+            mo = 0
+        } else if it["t"] == "g" {
+            var j = 0
+            while p + j < size and in_class(it, data[p + j]) { j = j + 1 }
+            // the byte after the value has to be there: the value ends there (the recording never ends a read with a captured value)
+            if p + j >= size { result = "more"; break }
+            if j == 0 { return "!expected a value that changes from run to run, got: " + show_bytes(data, p, 40) }
+            S["vars"][it["id"]] = take(drop(data, p), j)
+            share_var(it["id"], S["vars"][it["id"]])
+            p = p + j
+            mi = mi + 1
+            mo = 0
+        } else if it["t"] == "f" {
+            let took = frame_at(data, p, size, it["b0"], it["payload"])
+            if took == 0 { result = "more"; break }
+            if string.starts_with(str(took), "!") { return took }
+            p = p + took
+            mi = mi + 1
+            mo = 0
+        } else if it["t"] == "x" {
+            let ulen = len(it["d"])
+            let total = ulen * it["n"]
+            while mo < total and p < size {
+                if data[p] != it["d"][mo % ulen] { return "!expected a repeated block, got a different byte after " + str(mo) + " bytes of it: " + show_bytes(data, p, 40) }
+                p = p + 1
+                mo = mo + 1
+            }
+            if mo < total { result = "more"; break }
+            mi = mi + 1
+            mo = 0
+        } else if it["t"] == "r" {
+            while mo < it["n"] and p < size {
+                if data[p] != it["b"] { return "!expected a run of byte " + str(it["b"]) + " (" + str(it["n"]) + " long), got: " + show_bytes(data, p, 40) + " after " + str(mo) + " bytes of the run" }
+                p = p + 1
+                mo = mo + 1
+            }
+            if mo < it["n"] { result = "more"; break }
+            mi = mi + 1
+            mo = 0
+        } else {
+            var literal = []
+            if it["t"] == "b" { literal = it["d"] } else { literal = bytes_of(str(S["ports"][it["i"]])) }
+            while mo < len(literal) and p < size {
+                if data[p] != literal[mo] {
+                    return "!expected " + show_bytes(literal, mo, 60) + " but got " + show_bytes(data, p, 60) + " (item " + str(mi) + ", byte " + str(mo) + " of it)"
+                }
+                p = p + 1
+                mo = mo + 1
+            }
+            if mo < len(literal) { result = "more"; break }
+            mi = mi + 1
+            mo = 0
+        }
+    }
+    cset(n, "stash", drop(data, p))
+    cset(n, "mi", mi)
+    cset(n, "mo", mo)
+    return result
+}
+
+// the WebSocket accept key for the key the program sent on this connection
+fn ws_accept(n) {
+    let key = cget(n, "wskey")
+    if key == null { return null }
+    let digest = hex_to_bytes(crypto.sha1_bytes(bytes_of(key + WS_GUID)))
+    return bytes_of(encoding.base64(digest))
+}
+
+fn note_key(n, chunk) {
+    var text = ""
+    try { text = encoding.text(chunk) } catch problem { return null }
+    let at = index_of(string.lower(text), "sec-websocket-key:")
+    if at >= 0 {
+        let rest = string.slice(text, at + 18, len(text))
+        cset(n, "wskey", string.trim(first_line(string.replace(rest, "\r", ""))))
+    }
+    return null
+}
+
+// send the items of a step.  A send into a connection the program has already closed fails with a broken pipe or a reset: the recording's own send may have gone through
+// (TCP lets the first bytes after a close pass), so this is not a failure of the program; the rest of the step is dropped and the connection reads as closed.
+fn send_bytes(n, data) {
+    if cget(n, "broken") { return null }
+    try {
+        net.send(cget(n, "h"), data)
+    } catch problem {
+        cset(n, "broken", true)
+    }
+    return null
+}
+
+// Telegram Mini App initData signed again with the replay's clock (the same age as recorded), with the bot token of the program, as a Telegram client signs it:
+// hash = HMAC-SHA256(key = HMAC-SHA256("WebAppData", token), the sorted "key=value" lines).  The same recorded initData is signed once per session (a test that sends it
+// twice on purpose still sends the same bytes twice).
+fn signed_init_data(it) {
+    let key = "T:" + it["out"]
+    if collections.contains(S["vars"], key) { return S["vars"][key] }
+    let auth = str(int(time.unix()) + it["off"])
+    let secret = hex_to_bytes(crypto.hmac_sha256("WebAppData", it["token"]))
+    let digest = crypto.hmac_sha256(secret, string.replace(it["check"], MARK + "A" + MARK, auth))
+    let text = string.replace(string.replace(it["out"], MARK + "A" + MARK, auth), MARK + "H" + MARK, digest)
+    S["vars"][key] = text
+    return text
+}
+
+// a webhook signature of the body ("t=UNIX,v1=HEX", HMAC-SHA256 of "UNIX.BODY" with the program's secret, devtools/record_net.py "S"): made again with the replay's clock
+// and the same age as in the recording, over the body as it is sent now
+fn share_var(id, value) {
+    if SHARED != "" { files.write_bytes(SHARED + "/v-" + SID + "-" + id, value) }
+    return null
+}
+
+fn shared_value(sid, id) {
+    if SHARED == "" { return null }
+    let path = SHARED + "/v-" + sid + "-" + id
+    if not files.exists(path) { return null }
+    return files.read_bytes(path)
+}
+
+// [relative path, statement, parameters] -> the statement with its parameters as SQL literals, run by /usr/bin/sqlite3 on the database of the program's directory
+fn run_test_sql(text) {
+    let spec = json.parse(text)
+    var sql = ""
+    var rest = spec[1]
+    for v in spec[2] {
+        var lit = "NULL"
+        if v == null { lit = "NULL" } else if v == true { lit = "1" } else if v == false { lit = "0" } else if collections.contains(["int", "float"], kind_of(v)) { lit = str(v) } else { lit = "'" + string.replace(str(v), "'", "''") + "'" }
+        let at = index_of(rest, "?")
+        if at < 0 { break }
+        sql = sql + string.slice(rest, 0, at) + lit
+        rest = string.slice(rest, at + 1, len(rest))
+    }
+    sql = sql + rest
+    let done = procs.run(["/usr/bin/sqlite3", S["dir"] + "/" + spec[0], sql], {"timeout_ms": 30000, "merge": true})
+    if done["code"] != 0 { mt.fail("the test's SQL statement failed: " + sql + ": " + done["out"]) }
+    return null
+}
+
+fn kind_of(v) {
+    let t = str(v)
+    if regex.matches("^-?[0-9]+$", t) and not is_text(v) { return "int" }
+    if regex.matches("^-?[0-9]+\\.[0-9]+(e[-+]?[0-9]+)?$", t) and not is_text(v) { return "float" }
+    return "text"
+}
+
+fn is_text(v) {
+    // a text value stays a text: "5" + "" is "5" for both, but only a text has a length
+    try {
+        let n = len(v)
+        return true
+    } catch problem { return false }
+}
+
+fn shared_pos(sid, t) {
+    let path = SHARED + "/pos-" + sid + "-" + str(t)
+    if not files.exists(path) { return 0 }
+    var v = 0
+    try { v = int(files.read_text(path)) } catch problem { v = 0 }
+    return v
+}
+
+fn mark_ready() {
+    if SHARED != "" and not READY_DONE {
+        files.write_text(SHARED + "/ready-" + SID, "1")
+        READY_DONE = true
+    }
+    return null
+}
+
+fn signed_body(data, it) {
+    let at = find_seq(data, [13, 10, 13, 10], 0)
+    var body = []
+    if at >= 0 { body = drop(data, at + 4) }
+    let ts = str(int(time.unix()) + it["off"])
+    let mac = crypto.hmac_sha256(it["secret"], ts + "." + encoding.text(body))
+    let place = bytes_of(MARK + "S" + MARK)
+    let p = find_seq(data, place, 0)
+    if p < 0 { return data }
+    return take(data, p) + bytes_of("t=" + ts + ",v1=" + mac) + drop(data, p + len(place))
+}
+
+// the bytes of a step that carries a captured value back: assembled first, so that the Content-Length of a request still counts its body
+fn step_bytes(n, items) {
+    let out = collections.list_builder()
+    var starts = []
+    var sig = null
+    for it in items {
+        if it["t"] == "u" or it["t"] == "c" or it["t"] == "T" or it["t"] == "U" { starts = starts + [len(out.to_list())] }
+        if it["t"] == "S" { sig = it }
+        if it["t"] == "b" { out.extend(it["d"]) }
+        else if it["t"] == "p" { out.extend(bytes_of(str(S["ports"][it["i"]]))) }
+        else if it["t"] == "u" {
+            if not collections.contains(S["vars"], it["id"]) { mt.fail("a captured value is sent back before the program sent it (value " + it["id"] + ")") }
+            out.extend(S["vars"][it["id"]])
+        } else if it["t"] == "r" {
+            var k = 0
+            while k < it["n"] {
+                out.push(it["b"])
+                k = k + 1
+            }
+        } else if it["t"] == "x" {
+            var k = 0
+            while k < it["n"] {
+                out.extend(it["d"])
+                k = k + 1
+            }
+        } else if it["t"] == "w" {
+            let a = ws_accept(n)
+            if a == null { mt.fail("a derived WebSocket accept key, but the program sent no Sec-WebSocket-Key on this connection") }
+            out.extend(a)
+        } else if it["t"] == "c" {
+            // the peer's clock: now, with the offset the recorded value had from the moment it was sent
+            out.extend(bytes_of(str(int(time.unix()) + it["off"])))
+        } else if it["t"] == "T" {
+            out.extend(bytes_of(signed_init_data(it)))
+        } else if it["t"] == "U" {
+            let v = shared_value(it["sid"], it["id"])
+            if v == null { mt.fail("a value of program " + it["sid"] + " is sent before that program had it (value " + it["id"] + ")") }
+            out.extend(v)
+        } else if it["t"] == "S" {
+            out.extend(bytes_of(MARK + "S" + MARK))     // the signature of the body, made below once the body is complete
+        } else {
+            mt.fail("an HTTP date in a send step is not supported")
+        }
+    }
+    var data = out.to_list()
+    if sig != null { data = signed_body(data, sig) }
+    let at = find_seq(data, [13, 10, 13, 10], 0)
+    if at < 0 or request_method(data) == null { return data }
+    // only a value in the BODY can change its length (a token in a header leaves the Content-Length as recorded, also a deliberately wrong one)
+    var in_body = false
+    for p in starts { if p > at { in_body = true } }
+    if not in_body { return data }
+    let head = encoding.text(take(data, at))
+    let body = drop(data, at + 4)
+    var lines = []
+    for line in string.split(head, "\r\n") {
+        if string.starts_with(string.lower(line), "content-length:") and regex.matches("^[0-9]+$", string.trim(string.slice(line, index_of(line, ":") + 1, len(line)))) {
+            lines = lines + [string.slice(line, 0, index_of(line, ":")) + ": " + str(len(body))]
+        } else {
+            lines = lines + [line]
+        }
+    }
+    return bytes_of(string.join("\r\n", lines) + "\r\n\r\n") + body
+}
+
+fn send_items(n, items) {
+    if cget(n, "http") == true {
+        // the request methods, in order: the answer to a HEAD request has no body
+        var method = null
+        if len(items) > 0 and items[0]["t"] == "b" { method = request_method(items[0]["d"]) }
+        if method != null { cset(n, "methods", cget(n, "methods") + [method]) }
+    }
+    var carries = false
+    for it in items { if it["t"] == "u" or it["t"] == "c" or it["t"] == "T" or it["t"] == "S" or it["t"] == "U" { carries = true } }
+    if carries {
+        send_bytes(n, step_bytes(n, items))
+        return null
+    }
+    for it in items {
+        if it["t"] == "b" { if len(it["d"]) > 0 { send_bytes(n, it["d"]) } }
+        else if it["t"] == "p" { send_bytes(n, bytes_of(str(S["ports"][it["i"]]))) }
+        else if it["t"] == "w" {
+            let a = ws_accept(n)
+            if a == null { mt.fail("a derived WebSocket accept key, but the program sent no Sec-WebSocket-Key on this connection") }
+            send_bytes(n, a)
+        } else if it["t"] == "x" {
+            var reps = 1
+            while len(it["d"]) * reps < 65536 { reps = reps + 1 }
+            let block = collections.list_builder()
+            var k = 0
+            while k < reps {
+                block.extend(it["d"])
+                k = k + 1
+            }
+            let chunk = block.to_list()
+            var left = len(it["d"]) * it["n"]
+            while left > 0 {
+                if left >= len(chunk) {
+                    send_bytes(n, chunk)
+                    left = left - len(chunk)
+                } else {
+                    send_bytes(n, take(chunk, left))
+                    left = 0
+                }
+            }
+        } else if it["t"] == "r" {
+            var left = it["n"]
+            let block = collections.list_builder()
+            var k = 0
+            while k < 65536 and k < left {
+                block.push(it["b"])
+                k = k + 1
+            }
+            let chunk = block.to_list()
+            while left > 0 {
+                if left >= len(chunk) {
+                    send_bytes(n, chunk)
+                    left = left - len(chunk)
+                } else {
+                    send_bytes(n, take(chunk, left))
+                    left = 0
+                }
+            }
+        } else {
+            mt.fail("an HTTP date in a send step is not supported")
+        }
+    }
+    return null
+}
+
+// ---------------------------------------------------------------- HTTP answers in canonical form (devtools/record_net.py --twice does the same to the recording)
+// The status line, the header lines with lower-case names sorted by name (stably) without DROP_HEADERS, then the body without its framing (chunked is decoded,
+// Content-Length is implied by the body); 101 switches the connection to raw bytes; a body that has neither framing runs to the end of the stream.
+let DROP_HEADERS = ["server", "date", "connection", "keep-alive", "content-length", "transfer-encoding"]
+
+fn find_seq(data, seq, from) {
+    var i = from
+    let last = len(data) - len(seq)
+    while i <= last {
+        var k = 0
+        while k < len(seq) and data[i + k] == seq[k] { k = k + 1 }
+        if k == len(seq) { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+// "GET" for bytes that start with a request line ("GET /...", "POST http://..."), else null
+fn request_method(data) {
+    var i = 0
+    while i < len(data) and is_upper_byte(data[i]) { i = i + 1 }
+    if i == 0 or i + 2 > len(data) or data[i] != 32 { return null }
+    if data[i + 1] == 47 or (i + 5 <= len(data) and data[i + 1] == 104 and data[i + 2] == 116 and data[i + 3] == 116 and data[i + 4] == 112) { return encoding.text(take(data, i)) }
+    return null
+}
+
+fn hex_value(text) {
+    var v = 0
+    for b in bytes_of(string.lower(string.trim(text))) {
+        if is_digit_byte(b) { v = v * 16 + (b - 48) } else if b >= 97 and b <= 102 { v = v * 16 + (b - 87) } else { return v }
+    }
+    return v
+}
+
+// a stable insertion sort of [name, value] pairs by name (a header list is short)
+fn sort_by_name(pairs) {
+    var out = []
+    for h in pairs {
+        var at = len(out)
+        while at > 0 and out[at - 1][0] > h[0] { at = at - 1 }
+        var next = []
+        var k = 0
+        while k < len(out) {
+            if k == at { next = next + [h] }
+            next = next + [out[k]]
+            k = k + 1
+        }
+        if at == len(out) { next = next + [h] }
+        out = next
+    }
+    return out
+}
+
+// a request of the program to a peer that serves (the conn's "http" is "requests"): the request line, the sorted headers without DROP_REQUEST_HEADERS, the body
+let DROP_REQUEST_HEADERS = ["server", "date", "connection", "keep-alive", "content-length", "transfer-encoding", "user-agent", "accept-encoding"]
+
+// a JSON request body without the white space between its tokens; strings byte for byte (record_net.py Canon.body)
+fn json_body(n, data) {
+    if not cget(n, "json") { return data }
+    let out = collections.list_builder()
+    var instr = cget(n, "instr")
+    var esc = cget(n, "esc")
+    for b in data {
+        if instr {
+            out.push(b)
+            if esc { esc = false } else if b == 92 { esc = true } else if b == 34 { instr = false }
+        } else if b == 32 or b == 9 or b == 10 or b == 13 {
+        } else {
+            out.push(b)
+            if b == 34 { instr = true }
+        }
+    }
+    cset(n, "instr", instr)
+    cset(n, "esc", esc)
+    return out.to_list()
+}
+
+fn canon_request_head(n, text) {
+    let lines = string.split(text, "\r\n")
+    var keep = []
+    var chunked = false
+    var length = -1
+    var upgrade = false
+    var i = 1
+    while i < len(lines) {
+        let line = lines[i]
+        let at = index_of(line, ":")
+        var name = ""
+        var value = ""
+        if at < 0 { name = string.lower(string.trim(line)) } else {
+            name = string.lower(string.trim(string.slice(line, 0, at)))
+            value = string.trim(string.slice(line, at + 1, len(line)))
+        }
+        if name == "transfer-encoding" and collections.contains(string.lower(value), "chunked") { chunked = true }
+        if name == "content-length" and length < 0 { length = int(value) }
+        if name == "upgrade" { upgrade = true }
+        if not collections.contains(DROP_REQUEST_HEADERS, name) { keep = keep + [[name, value]] }
+        i = i + 1
+    }
+    var out = lines[0] + "\r\n"
+    for h in sort_by_name(keep) { out = out + h[0] + ": " + h[1] + "\r\n" }
+    out = out + "\r\n"
+    cset(n, "json", false)
+    cset(n, "instr", false)
+    cset(n, "esc", false)
+    for h in keep { if h[0] == "content-type" and collections.contains(string.lower(h[1]), "json") { cset(n, "json", true) } }
+    if upgrade { cset(n, "hmode", "raw") }
+    else if chunked { cset(n, "hmode", "size") }
+    else if length > 0 {
+        cset(n, "hmode", "len")
+        cset(n, "hrem", length)
+    } else { cset(n, "hmode", "head") }
+    return bytes_of(out)
+}
+
+fn canon_head(n, head) {
+    var text = ""
+    try { text = encoding.text(head) } catch problem {
+        cset(n, "hmode", "raw")
+        return head + [13, 10, 13, 10]
+    }
+    if cget(n, "http") == "requests" { return canon_request_head(n, text) }
+    let lines = string.split(text, "\r\n")
+    var code = 0
+    try { code = int(string.split(lines[0], " ")[1]) } catch problem {
+        cset(n, "hmode", "raw")
+        return head + [13, 10, 13, 10]
+    }
+    var keep = []
+    var chunked = false
+    var length = -1
+    var i = 1
+    while i < len(lines) {
+        let line = lines[i]
+        var at = index_of(line, ":")
+        var name = ""
+        var value = ""
+        if at < 0 { name = string.lower(string.trim(line)) } else {
+            name = string.lower(string.trim(string.slice(line, 0, at)))
+            value = string.trim(string.slice(line, at + 1, len(line)))
+        }
+        if name == "transfer-encoding" and collections.contains(string.lower(value), "chunked") { chunked = true }
+        if name == "content-length" and length < 0 { length = int(value) }
+        if not collections.contains(DROP_HEADERS, name) { keep = keep + [[name, value]] }
+        i = i + 1
+    }
+    let status = string.split(lines[0], " ")
+    var out = status[0] + " " + status[1] + "\r\n"
+    for h in sort_by_name(keep) { out = out + h[0] + ": " + h[1] + "\r\n" }
+    out = out + "\r\n"
+    if code >= 100 and code < 200 and code != 101 {
+        cset(n, "hmode", "head")
+        return bytes_of(out)
+    }
+    var method = "GET"
+    let methods = cget(n, "methods")
+    if len(methods) > 0 {
+        method = methods[0]
+        cset(n, "methods", drop(methods, 1))
+    }
+    if code == 101 { cset(n, "hmode", "raw") }
+    else if method == "HEAD" or code == 204 or code == 304 { cset(n, "hmode", "head") }
+    else if chunked { cset(n, "hmode", "size") }
+    else if length > 0 {
+        cset(n, "hmode", "len")
+        cset(n, "hrem", length)
+    } else if length == 0 { cset(n, "hmode", "head") }
+    else { cset(n, "hmode", "eof") }
+    return bytes_of(out)
+}
+
+fn canon_feed(n, chunk) {
+    var buf = cget(n, "hbuf") + chunk
+    let out = collections.list_builder()
+    var going = true
+    while going and len(buf) > 0 {
+        let mode = cget(n, "hmode")
+        if mode == "raw" or mode == "eof" {
+            out.extend(buf)
+            buf = []
+        } else if mode == "head" {
+            let lead = bytes_of("HTTP/")
+            var k = 0
+            var http = true
+            if cget(n, "http") == "requests" {
+                // a request line: upper-case letters, then " /" or " http"
+                while k < len(buf) and k < 8 and is_upper_byte(buf[k]) { k = k + 1 }
+                if k >= 8 or (k < len(buf) and len(buf) >= k + 2) { http = request_method(buf) != null }
+            } else {
+                while k < 5 and k < len(buf) {
+                    if buf[k] != lead[k] { http = false }
+                    k = k + 1
+                }
+            }
+            if not http { cset(n, "hmode", "raw") } else {
+                let at = find_seq(buf, [13, 10, 13, 10], 0)
+                if at < 0 { going = false } else {
+                    let head = take(buf, at)
+                    buf = drop(buf, at + 4)
+                    out.extend(canon_head(n, head))
+                }
+            }
+        } else if mode == "len" or mode == "data" {
+            let rem = cget(n, "hrem")
+            let requests = cget(n, "http") == "requests"
+            if len(buf) <= rem {
+                if requests { out.extend(json_body(n, buf)) } else { out.extend(buf) }
+                cset(n, "hrem", rem - len(buf))
+                buf = []
+            } else {
+                if requests { out.extend(json_body(n, take(buf, rem))) } else { out.extend(take(buf, rem)) }
+                buf = drop(buf, rem)
+                cset(n, "hrem", 0)
+            }
+            if cget(n, "hrem") == 0 {
+                if mode == "len" { cset(n, "hmode", "head") } else { cset(n, "hmode", "crlf") }
+            }
+        } else if mode == "size" {
+            let at = find_seq(buf, [13, 10], 0)
+            if at < 0 { going = false } else {
+                let size = hex_value(string.split(encoding.text(take(buf, at)), ";")[0])
+                buf = drop(buf, at + 2)
+                if size == 0 { cset(n, "hmode", "trailer") } else {
+                    cset(n, "hmode", "data")
+                    cset(n, "hrem", size)
+                }
+            }
+        } else if mode == "crlf" {
+            if len(buf) < 2 { going = false } else {
+                buf = drop(buf, 2)
+                cset(n, "hmode", "size")
+            }
+        } else if mode == "trailer" {
+            let at = find_seq(buf, [13, 10], 0)
+            if at < 0 { going = false } else {
+                buf = drop(buf, at + 2)
+                if at == 0 { cset(n, "hmode", "head") }
+            }
+        }
+    }
+    cset(n, "hbuf", buf)
+    return out.to_list()
+}
+
+// ---------------------------------------------------------------- building the program
+fn relroot(dir) {
+    var up = ""
+    var n = len(string.split(dir, "/")) - 1
+    while n > 0 {
+        up = up + "../"
+        n = n - 1
+    }
+    return up + string.slice(ROOT, 1, len(ROOT))
+}
+
+fn path_parent(p) {
+    let parts = string.split(p, "/")
+    return string.join("/", take(parts, len(parts) - 1))
+}
+
+fn write_tree(tree, dir) {
+    files.mkdir_p(dir)
+    for d in collections.get(tree, "dirs", []) { files.mkdir_p(dir + "/" + d) }
+    for pair in collections.items(collections.get(tree, "bfiles", {})) {
+        files.mkdir_p(path_parent(dir + "/" + pair[0]))
+        files.write_bytes(dir + "/" + pair[0], encoding.unbase64(pair[1]))
+    }
+    for pair in collections.items(collections.get(tree, "files", {})) {
+        files.mkdir_p(path_parent(dir + "/" + pair[0]))
+        files.write_text(dir + "/" + pair[0], expand_text(pair[1]))
+    }
+    return null
+}
+
+fn materialize(m, dir) {
+    if collections.contains(m["program"], "path") {
+        // a tool of the native set: the files of the test's directory that it was given (a scenario, a project)
+        if collections.contains(m["program"], "tree") { write_tree(m["program"]["tree"], dir) }
+        return ROOT + "/" + m["program"]["path"]
+    }
+    files.mkdir_p(dir)
+    for d in collections.get(m["program"], "dirs", []) { files.mkdir_p(dir + "/" + d) }
+    for pair in collections.items(collections.get(m["program"], "bfiles", {})) {
+        files.mkdir_p(path_parent(dir + "/" + pair[0]))
+        files.write_bytes(dir + "/" + pair[0], encoding.unbase64(pair[1]))
+    }
+    for pair in collections.items(m["program"]["files"]) {
+        let target = dir + "/" + pair[0]
+        files.mkdir_p(path_parent(target))
+        files.write_text(target, expand_text(string.replace(pair[1], "{RELROOT}", relroot(dir))))
+    }
+    return dir + "/" + m["program"]["main"]
+}
+
+// the helpers of the syslib mechanism (selfhost/helpers/*.yus: YumiScript programs over the system sqlite3 / openssl) stand next to the binaries, as in `yumiscript dist`
+var HELPERS = {}
+
+fn ensure_helper(name) {
+    if collections.contains(HELPERS, name) { return null }
+    let source = ROOT + "/selfhost/helpers/" + string.replace(name, "-", "_") + ".yus"
+    let built = procs.run([COMPILER, "build", source, "-o", WORK + "/" + name, "--profile=v3"], {"cwd": ROOT, "merge": true, "timeout_ms": 600000})
+    if built["code"] != 0 { mt.fail("building the helper " + name + " failed: " + first_line(built["out"])) }
+    HELPERS[name] = true
+    return null
+}
+
+// the native tool set, as `yumiscript dist` lays it out (selfhost/cli/yumiscript.yus DIST_TOOLS): a session of one tool runs it from that directory, so it finds its siblings
+let DIST_TOOLS = [["yumic", "selfhost/yumic.yus"], ["yumiscript-vm", "selfhost/vm/yumiscript_vm.yus"], ["yumiscript-ypm", "selfhost/ypm/main.yus"], ["yumiscript-edit", "selfhost/cli/edit.yus"], ["yumiscript-sim", "selfhost/cli/sim.yus"], ["yumiscript", "selfhost/cli/yumiscript.yus"]]
+var TOOLSET = ""
+
+// builds the tools the recording had in its tool directory (and only those: a tool behaves differently when a sibling is missing) into WORK/tools
+fn ensure_toolset(names) {
+    let key = string.join(",", names)
+    if TOOLSET == key { return null }
+    procs.rmtree(WORK + "/tools")
+    files.mkdir_p(WORK + "/tools")
+    for name in names {
+        if string.starts_with(name, "yhp-") {
+            let source = ROOT + "/selfhost/helpers/" + string.replace(name, "-", "_") + ".yus"
+            let hb = procs.run([COMPILER, "build", source, "-o", WORK + "/tools/" + name, "--profile=v3"], {"cwd": ROOT, "merge": true, "timeout_ms": 600000})
+            if hb["code"] != 0 { mt.fail("building the helper " + name + " failed: " + first_line(hb["out"])) }
+        }
+    }
+    for pair in DIST_TOOLS {
+        if not collections.contains(names, pair[0]) { continue }
+        let built = procs.run([COMPILER, "build", ROOT + "/" + pair[1], "-o", WORK + "/tools/" + pair[0], "--profile=v3"], {"cwd": ROOT, "merge": true, "timeout_ms": 600000})
+        if built["code"] != 0 { mt.fail("building the tool " + pair[0] + " failed: " + first_line(built["out"])) }
+    }
+    TOOLSET = key
+    return null
+}
+
+var BUILD_TAG = ""        // a chained run builds its program again (its sources may have changed between the two starts)
+
+// paths: the session's program["paths"]: "absolute" when the test built it with real module paths in its error positions (the driver run by the reference,
+// or `yumic build --absolute-paths`); otherwise the default of `yumic build` (paths relative to the main program)
+fn build_program(program, id, paths = "") {
+    let key = program + BUILD_TAG + "|" + paths
+    if collections.contains(BUILT, key) { return BUILT[key] }
+    let binary = WORK + "/bin-" + id
+    var argv = [COMPILER, "build", program, "-o", binary, "--profile=v3"]
+    if paths == "absolute" { argv = argv + ["--absolute-paths"] }
+    let built = procs.run(argv, {"cwd": ROOT, "merge": true, "timeout_ms": 600000})
+    if built["code"] != 0 {
+        if collections.contains(built["out"], "unsupported") { mt.skip("the native compiler refuses it: " + first_line(built["out"])) }
+        mt.fail("compile failed (" + str(built["code"]) + "): " + first_line(built["out"]))
+    }
+    BUILT[key] = binary
+    return binary
+}
+
+// ---------------------------------------------------------------- ports
+// A port for the program under test.  Not a port of the range the system gives to outgoing connections (32768 and up): between this check and the start of
+// the program another process of the machine would take such a port for a connection of its own ("Address already in use")
+fn free_port() {
+    var attempt = 0
+    while attempt < 200 {
+        let b = crypto.random_bytes(2)
+        let p = 10240 + (b[0] * 256 + b[1]) % 22528
+        try {
+            net.close(net.listen("127.0.0.1", p))
+            return p
+        } catch busy { attempt = attempt + 1 }
+    }
+    mt.fail("no free port below 32768")
+}
+
+fn banner_port(text) {
+    let b = S["banner"]
+    let template = expand_text(b["line"])
+    let token = "{PORT:" + str(b["port"]) + "}"
+    let at = index_of(template, token)
+    let prefix = string.slice(template, 0, at)
+    var suffix = string.slice(template, at + len(token), len(template))
+    // a value of the line that changes from run to run (a token) is not part of the match: only what comes before it
+    var open = false
+    let cut = index_of(suffix, "{VAR:")
+    if cut >= 0 {
+        suffix = string.slice(suffix, 0, cut)
+        open = true
+    }
+    for line in string.split(text, "\n") {
+        if string.starts_with(line, prefix) and len(line) > len(prefix) {
+            var j = len(prefix)
+            while j < len(line) and is_digit_byte(bytes_of(string.slice(line, j, j + 1))[0]) { j = j + 1 }
+            if j > len(prefix) {
+                let rest = string.slice(line, j, len(line))
+                if (open and string.starts_with(rest, suffix)) or (not open and rest == suffix) { return int(string.slice(line, len(prefix), j)) }
+            }
+        }
+    }
+    return null
+}
+
+// the values of the output that the recording marked (outcaps: [id, the text before it on its line, the bytes it is made of])
+fn capture_output(m) {
+    let caps = collections.get(m, "outcaps", [])
+    if len(caps) == 0 { return false }
+    var moved = false
+    let text = text_of(S["out"])
+    for cap in caps {
+        if collections.contains(S["vars"], cap[0]) { continue }
+        let prefix = expand_text(cap[1])
+        let at = index_of(text, prefix)
+        if at < 0 { continue }
+        let rest = bytes_of(string.slice(text, at + len(prefix), len(text)))
+        let allowed = bytes_of(cap[2])
+        var j = 0
+        while j < len(rest) and collections.contains(allowed, rest[j]) { j = j + 1 }
+        if j > 0 and j < len(rest) {
+            S["vars"][cap[0]] = take(rest, j)
+            moved = true
+        }
+    }
+    return moved
+}
+
+// ---------------------------------------------------------------- one session
+// The peer's side is a set of THREAD SCRIPTS (what each thread of the Python test did, in its own order): connect / accept a connection, send, expect, eof, shutdown, close,
+// stall, pause, and the signal that ended the program.  The scripts run side by side in one event loop; an event that cannot go on yet (no data, the connection is not made
+// yet, the program does not listen yet) waits and is tried again when std.net.poll reports something.
+fn fail_state(why) {
+    var lines = []
+    var t = 0
+    for th in S["threads"] {
+        var what = "done"
+        if th["pos"] < len(th["events"]) {
+            let ev = th["events"][th["pos"]]
+            what = ev[0]
+            if len(ev) > 1 and ev[1] != null and ev[0] != "signal" { what = what + " on connection " + str(ev[1]) }
+        }
+        lines = lines + ["  thread " + str(t) + ": event " + str(th["pos"]) + "/" + str(len(th["events"])) + " (" + what + ")"]
+        t = t + 1
+    }
+    mt.fail(why + "\n" + string.join("\n", lines))
+}
+
+// non-blocking read into the stash: "data" | "none" | "eof"
+fn read_more(n) {
+    if cget(n, "eof") { return "eof" }
+    var chunk = null
+    try {
+        chunk = net.read_some(cget(n, "h"), 65536)
+    } catch problem {
+        cset(n, "eof", true)
+        return "eof"
+    }
+    if chunk == null {
+        cset(n, "eof", true)
+        return "eof"
+    }
+    if len(chunk) == 0 { return "none" }
+    return taken_in(n, chunk)
+}
+
+// bytes of the program that have come on connection n
+fn taken_in(n, chunk) {
+    if cget(n, "ws") { note_key(n, chunk) }
+    var got = chunk
+    if cget(n, "http") {
+        got = canon_feed(n, chunk)
+        if len(got) == 0 { return "none" }
+    }
+    cset(n, "stash", cget(n, "stash") + got)
+    return "data"
+}
+
+// ---- a bot that answers several chats at once (record_net --chats).  What it asks for one chat goes in the recorded order; what belongs to different chats, and the question for news,
+// may come in any order.  So a connection of the program is given to the place of the recording that waits for this chat, and there the bytes are compared as always:
+// two messages of one chat that changed their places are red
+fn chat_of(request) {
+    let method = regex.groups("^[A-Z]+ /bot[^/ ]+/(\\w+)", request)
+    let chat = regex.groups("\"chat_id\": ?(-?[0-9]+|\"[^\"]*\")", request)
+    return if len(chat) > 0 { "chat " + chat[0][0] } else if len(method) > 0 { method[0][0] } else { "?" }
+}
+
+// the first request that connection n has to bring
+fn first_expected(n) {
+    for events in S["threads"] {
+        for ev in events["events"] {
+            if ev[0] == "expect" and ev[1] == n {
+                var text = ""
+                for it in ev[2] { if it[0] == "b" { text = text + encoding.text(encoding.unbase64(it[1])) } }
+                return text
+            }
+        }
+    }
+    return ""
+}
+
+fn offset_of(request) {
+    let found = regex.groups("\"offset\": ?([0-9]+)", request)
+    return if len(found) > 0 { int(found[0][0]) } else { -1 }
+}
+
+// How often such a bot asks for news while it still answers depends on the moment.  A question that comes before the recorded one (it confirms less) gets the answer of a server without news;
+// one that confirms as much or more is the recorded one, and is compared with it
+fn no_news(port, k) {
+    let h = S["pending"][port][k]["h"]
+    try {
+        net.send(h, bytes_of("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"ok\":true,\"result\":[]}"))
+        net.close(h)
+    } catch problem { }
+    S["pending"][port] = take(S["pending"][port], k) + drop(S["pending"][port], k + 1)
+}
+
+// the place in the queue of the first connection with a whole request for this chat, or -1
+fn of_the_chat(port, wanted) {
+    for k in range(len(S["pending"][port])) {
+        if not S["pending"][port][k]["end"] {
+            var chunk = null
+            try { chunk = net.read_some(S["pending"][port][k]["h"], 65536) } catch problem { chunk = null }
+            if chunk == null { S["pending"][port][k]["end"] = true } else { S["pending"][port][k]["got"] = S["pending"][port][k]["got"] + chunk }
+        }
+        let one = S["pending"][port][k]
+        let at = find_seq(one["got"], [13, 10, 13, 10], 0)
+        if at < 0 { continue }
+        let text = text_of_bytes(one["got"])
+        let size = regex.groups("(?i)\r\ncontent-length: *([0-9]+)", text)
+        if len(one["got"]) < at + 4 + (if len(size) > 0 { int(size[0][0]) } else { 0 }) { continue }
+        if chat_of(text) != chat_of(wanted) { continue }
+        if chat_of(text) == "getUpdates" and offset_of(text) < offset_of(wanted) {
+            no_news(port, k)
+            return -1
+        }
+        return k
+    }
+    return -1
+}
+
+fn tset(t, key, value) { S["threads"][t][key] = value }
+
+fn where(t, kind) {
+    return "thread " + str(t) + ", event " + str(S["threads"][t]["pos"]) + " (" + kind + "): "
+}
+
+// plays the events of thread t as far as they go; true when something happened
+fn advance(t) {
+    var moved = false
+    while S["threads"][t]["pos"] < len(S["threads"][t]["events"]) {
+        let th = S["threads"][t]
+        let ev = th["events"][th["pos"]]
+        let kind = ev[0]
+        var done = false
+        // the order of the recording (--twice): what the other threads had completed before this event started
+        if S["deps"] != null {
+            var ready = true
+            for dep in S["deps"][t][th["pos"]] { if S["threads"][dep[0]]["pos"] < dep[1] { ready = false } }
+            if not ready { break }
+        }
+        // the order between the programs of a group (record_net "xdeps"): the other programs' replays publish how far each thread got
+        if SHARED != "" and S["xdeps"] != null and t < len(S["xdeps"]) and th["pos"] < len(S["xdeps"][t]) {
+            var ready = true
+            for dep in S["xdeps"][t][th["pos"]] { if shared_pos(dep[0], dep[1]) < dep[2] { ready = false } }
+            if not ready { break }
+        }
+        if kind == "sql" {
+            // the test's own write into the program's database (record_net "sql"): run on the file in the program's directory by the sqlite3 program
+            var ready = true
+            if len(ev) > 2 {
+                for dep in ev[2] { if S["threads"][dep[0]]["pos"] < dep[1] { ready = false } }
+            }
+            if ready {
+                run_test_sql(ev[1])
+                done = true
+            }
+        } else if kind == "signal" {
+            var sig = 15
+            if ev[1] == "kill" { sig = 9 } else if ev[1] == "interrupt" { sig = 2 }
+            var ready = true
+            if len(ev) > 2 {
+                for dep in ev[2] { if S["threads"][dep[0]]["pos"] < dep[1] { ready = false } }
+            }
+            // a program that announces its port is signalled only after it did (it serves by then, as in the recording)
+            var k = 0
+            while k < len(S["ports"]) {
+                if S["kinds"][k] == "banner" and S["ports"][k] == null { ready = false }
+                k = k + 1
+            }
+            // a program of a group (not the first one) gets its signal only when the first program's scenario is over
+            // (a program the test talked to has its place in the order of the group: its "xdeps"; only a program nobody talked to waits for the first one's end)
+            if ready and SHARED != "" and not GROUP_ROOT and len(S["conns"]) == 0 and not files.exists(SHARED + "/root-done") {
+                ready = false
+                WAIT_ROOT = true        // waiting for the first program is not a lack of progress (its own ceiling applies there)
+            }
+            if ready {
+                if GROUP_ROOT { files.write_text(SHARED + "/root-done", "1") }
+                process.kill(S["proc"], sig)
+                done = true
+            }
+        } else if kind == "connect" {
+            let spec = S["specs"][ev[1]]
+            let port = S["ports"][spec["port"]]
+            var joined = true
+            if len(ev) > 2 {
+                for dep in ev[2] { if S["threads"][dep[0]]["pos"] < dep[1] { joined = false } }
+            }
+            if port != null and joined {
+                try {
+                    cset(ev[1], "h", net.connect("127.0.0.1", port, 5))
+                    cset(ev[1], "open", true)
+                    done = true
+                } catch problem {
+                    // not listening yet: tried again until the program has ended
+                    S["retrying"] = true
+                }
+            }
+        } else if kind == "accept" {
+            let port = str(S["specs"][ev[1]]["port"])
+            let k = if S["chats"] { of_the_chat(port, first_expected(ev[1])) } else if len(S["pending"][port]) > 0 { 0 } else { -1 }
+            let q = S["pending"][port]
+            if k >= 0 {
+                cset(ev[1], "h", q[k]["h"])
+                cset(ev[1], "open", true)
+                if len(q[k]["got"]) > 0 { taken_in(ev[1], q[k]["got"]) }
+                S["pending"][port] = take(q, k) + drop(q, k + 1)
+                done = true
+            }
+        } else if kind != "pause" and not cget(ev[1], "open") {
+            // the connection is made by another thread: wait for it (a pause is a wait of this thread: devtools/record_net.py writes the test's sleep between two
+            // connections as a pause before the next connect, on a connection that is not open yet)
+            done = false
+        } else if kind == "send" {
+            let items = decode_items(ev[2])
+            // a value the program has not shown yet (its output is read in the same loop): wait for it
+            var waiting = false
+            for it in items { if it["t"] == "u" and not collections.contains(S["vars"], it["id"]) { waiting = true } }
+            // a value of another program of the group: wait until that program's replay has it
+            for it in items { if it["t"] == "U" and shared_value(it["sid"], it["id"]) == null { waiting = true } }
+            if not waiting {
+                send_items(ev[1], items)
+                done = true
+            }
+        } else if kind == "expect" {
+            if th["items"] == null {
+                tset(t, "items", decode_items(ev[2]))
+                cset(ev[1], "mi", 0)
+                cset(ev[1], "mo", 0)
+            }
+            let r = match_items(ev[1], S["threads"][t]["items"])
+            if r == "done" {
+                tset(t, "items", null)
+                done = true
+            } else if string.starts_with(r, "!") {
+                fail_state(where(t, "expect") + "connection " + str(ev[1]) + ": " + string.slice(r, 1, len(r)))
+            } else {
+                let got = read_more(ev[1])
+                if got == "eof" { fail_state(where(t, "expect") + "the program closed connection " + str(ev[1]) + " before all expected bytes arrived") }
+                if got == "data" { moved = true }
+            }
+        } else if kind == "eof" {
+            if len(cget(ev[1], "stash")) > 0 { fail_state(where(t, "eof") + "the program sent more bytes: " + show_bytes(cget(ev[1], "stash"), 0, 60)) }
+            let got = read_more(ev[1])
+            if got == "eof" { done = true } else if got == "data" { fail_state(where(t, "eof") + "the program sent more bytes: " + show_bytes(cget(ev[1], "stash"), 0, 60)) }
+        } else if kind == "shutdown" {
+            net.shutdown_write(cget(ev[1], "h"))
+            done = true
+        } else if kind == "close" or kind == "reset" {
+            // a reset of the recording (the peer's SO_LINGER 0) is an RST here too: std.net.reset
+            if kind == "reset" { net.reset(cget(ev[1], "h")) } else { net.close(cget(ev[1], "h")) }
+            cset(ev[1], "h", null)
+            cset(ev[1], "open", false)
+            cset(ev[1], "closed", true)
+            done = true
+        } else if kind == "stall" {
+            // logical: the peer waited while the program had closed; wait for the end of the stream (data that arrives meanwhile is dropped)
+            let got = read_more(ev[1])
+            if got == "eof" { done = true } else if got == "data" {
+                cset(ev[1], "stash", [])
+                moved = true
+            }
+        } else if kind == "pause" {
+            if th["until"] == null { tset(t, "until", now_ms() + int(string.replace(ev[2], ".", ""))) }
+            if now_ms() >= S["threads"][t]["until"] {
+                tset(t, "until", null)
+                done = true
+            }
+        } else {
+            fail_state("unknown event kind " + kind)
+        }
+        if not done { break }
+        tset(t, "pos", S["threads"][t]["pos"] + 1)
+        if SHARED != "" { files.write_text(SHARED + "/pos-" + SID + "-" + str(RUN_BASE + t), str(S["threads"][t]["pos"])) }
+        moved = true
+    }
+    return moved
+}
+
+fn drain() {
+    var moved = false
+    var which = 1
+    while which <= 2 {
+        if (which == 1 and not S["out_eof"]) or (which == 2 and not S["err_eof"]) {
+            let chunk = process.read_some(S["proc"], 65536, which)
+            if chunk == null {
+                if which == 1 { S["out_eof"] = true } else { S["err_eof"] = true }
+                moved = true
+            } else if len(chunk) > 0 {
+                if which == 1 { S["out"].extend(chunk) } else { S["err"].extend(chunk) }
+                moved = true
+            }
+        }
+        which = which + 1
+    }
+    return moved
+}
+
+fn text_of(builder) {
+    var t = ""
+    try { t = encoding.text(builder.to_list()) } catch problem { t = "<not utf-8>" }
+    return t
+}
+
+fn pump(m, listeners) {
+    var moved = drain()
+    if capture_output(m) { moved = true }
+    // the program announced its port
+    var k = 0
+    while k < len(m["ports"]) {
+        if m["ports"][k] == "banner" and S["ports"][k] == null {
+            let found = banner_port(text_of(S["out"]))
+            if found != null {
+                S["ports"][k] = found
+                moved = true
+            }
+        }
+        k = k + 1
+    }
+    // connections the program made to the peer wait in a queue per listener until a thread script accepts them
+    for pair in collections.items(listeners) {
+        var more = true
+        while more {
+            let h = net.accept_some(pair[1])
+            if h == null { more = false } else {
+                S["pending"][pair[0]] = S["pending"][pair[0]] + [{"h": h, "got": [], "end": false}]
+                moved = true
+            }
+        }
+    }
+    var all_known = true
+    var q = 0
+    while q < len(m["ports"]) {
+        if m["ports"][q] == "banner" and S["ports"][q] == null { all_known = false }
+        q = q + 1
+    }
+    if all_known { mark_ready() }
+    S["retrying"] = false
+    var t = 0
+    while t < len(S["threads"]) {
+        if advance(t) { moved = true }
+        t = t + 1
+    }
+    return moved
+}
+
+// a session and the runs chained to it ("then": later starts of the same program over the same directory, devtools/record_net.py): the chained runs start from
+// the files the earlier native runs left (a database, a state file); of their own recorded tree only the program's sources (.yus, .toml, .sql, .html, .css, .js) are written (a test that
+// changed the program between two starts: an upgrade, a new migration).  A failure in a chained run names it.
+fn run_session(m) {
+    // every session starts at base 0: a chained run of an EARLIER session left RUN_BASE at 10 * its number, and a later group then published its
+    // threads under the wrong numbers (its partners waited forever for "pos-SID-0": the test_platform groups after test_state_survives_restart)
+    RUN_BASE = 0
+    if GROUP_DIR != "" {
+        // a child of a group: the directory is the first program's; its own chained runs (a second start of the bot) follow it here
+        run_one(m, GROUP_DIR, false)
+        var k = 1
+        for n in collections.get(m, "then", []) {
+            RUN_BASE = k * 10
+            try {
+                run_one(n, GROUP_DIR, false)
+            } catch problem {
+                throw "then " + str(k) + " (the program started again over the files of the run before): " + str(problem)
+            }
+            k = k + 1
+        }
+        return null
+    }
+    let dir = WORK + "/" + m["id"]
+    files.mkdir_p(dir)
+    if collections.contains(m, "with") {
+        run_group(m, dir)
+        procs.rmtree(dir)
+        return null
+    }
+    run_one(m, dir, true)
+    var k = 1
+    for n in collections.get(m, "then", []) {
+        RUN_BASE = k * 10
+        try {
+            run_one(n, dir, false)
+        } catch problem {
+            throw "then " + str(k) + " (the program started again over the files of the run before): " + et.plain(problem)
+        }
+        k = k + 1
+    }
+    procs.rmtree(dir)
+    return null
+}
+
+// what a test changes between two starts (the program, its manifest, a new migration, a page) - never the data a program writes (databases, logs, state)
+// the first program here, the others in child replays (same directory, same group ports, values passed through SHARED); every child must end green
+fn run_group(m, dir) {
+    SHARED = WORK + "/shared-" + m["id"]
+    files.mkdir_p(SHARED)
+    SID = m["id"]
+    GROUP_ROOT = true
+    READY_DONE = false
+    var ports = []
+    var k = 0
+    while k < m["gports"] {
+        ports = ports + [str(free_port())]
+        k = k + 1
+    }
+    GPORTS = []
+    for p in ports { GPORTS = GPORTS + [int(p)] }
+    S = {"dir": dir, "ports": [], "vars": {}}
+    materialize(m, dir)
+    var self_path = cli.program()
+    if not string.starts_with(self_path, "/") { self_path = files.realpath(self_path) }
+    var children = []
+    for w in m["with"] {
+        let path = SHARED + "/m-" + w["id"] + ".json"
+        files.write_text(path, json.encode({"format": 4, "modules": [], "sessions": [w], "methods": {}}))
+        let argv = [self_path, path, "--compiler", COMPILER, "--root", ROOT, "--ceiling-ms", str(CEILING_MS), "--shared", SHARED, "--sid", w["id"], "--gports", string.join(",", ports), "--group-dir", dir]
+        var quoted = []
+        for a in argv { quoted = quoted + ["'" + string.replace(a, "'", "'\\''") + "'"] }
+        let log = SHARED + "/log-" + w["id"] + ".txt"
+        children = children + [[w["id"], process.spawn(["/bin/sh", "-c", "exec " + string.join(" ", quoted) + " > '" + log + "' 2>&1"], {"stdin": "null", "stdout": "null", "stderr": "null", "die_with_parent": true}), log]]
+    }
+    // the other programs serve before the first one's scenario starts
+    let start = now_ms()
+    for c in children {
+        while not files.exists(SHARED + "/ready-" + c[0]) {
+            if process.poll(c[1]) != null { break }
+            if now_ms() - start > CEILING_MS { break }
+            time.sleep(0.02)
+        }
+    }
+    var failure = null
+    try {
+        run_one(m, dir, false)
+        var k = 1
+        for n in collections.get(m, "then", []) {
+            RUN_BASE = k * 10
+            try {
+                run_one(n, dir, false)
+            } catch problem {
+                throw "then " + str(k) + " (the program started again over the files of the run before): " + str(problem)
+            }
+            k = k + 1
+        }
+    } catch problem {
+        failure = problem
+    }
+    if not files.exists(SHARED + "/root-done") { files.write_text(SHARED + "/root-done", "1") }
+    for c in children {
+        var code = null
+        try { code = process.wait(c[1], CEILING_MS) } catch problem { code = null }
+        if code == null {
+            try { process.kill(c[1], 9) } catch problem { }
+            try { process.wait(c[1]) } catch problem { }
+        }
+        var out = ""
+        try { out = files.read_text(c[2]) } catch problem { }
+        try { process.close(c[1]) } catch problem { }
+        if failure == null and code != 0 {
+            failure = "with " + c[0] + " (another program of the group): exit " + str(code) + ": " + clip(last_lines(out), 600)
+        }
+    }
+    SHARED = ""
+    GROUP_ROOT = false
+    GPORTS = []
+    if failure != null { throw failure }
+    return null
+}
+
+fn text_of_bytes(b) { return encoding.text(b) }
+
+fn last_lines(text) {
+    let lines = string.split(text, "\n")
+    var keep = []
+    var i = len(lines) - 12
+    if i < 0 { i = 0 }
+    while i < len(lines) {
+        keep = keep + [lines[i]]
+        i = i + 1
+    }
+    return string.join(" / ", keep)
+}
+
+fn is_source_name(name) {
+    for ext in [".yus", ".toml", ".sql", ".html", ".css", ".js"] { if string.ends_with(name, ext) { return true } }
+    return false
+}
+
+// the program's sources of a chained run (the rest of its recorded tree is what the earlier run left: not written again)
+fn materialize_sources(m, dir) {
+    if collections.contains(m["program"], "path") { return ROOT + "/" + m["program"]["path"] }
+    var tree = m["program"]
+    if collections.contains(tree, "tree") { tree = tree["tree"] }
+    for pair in collections.items(collections.get(tree, "files", {})) {
+        if is_source_name(pair[0]) {
+            let target = dir + "/" + pair[0]
+            files.mkdir_p(path_parent(target))
+            files.write_text(target, expand_text(string.replace(pair[1], "{RELROOT}", relroot(dir))))
+        }
+    }
+    if collections.contains(m["program"], "main") { return dir + "/" + m["program"]["main"] }
+    return dir
+}
+
+fn run_one(m, dir, fresh) {
+    // a chained run keeps the values captured by the runs before it (a token the first start issued, sent to the second start)
+    var carried = {}
+    if not fresh and collections.contains(S, "vars") { carried = S["vars"] }
+    S = {"dir": dir, "ports": [], "banner": m["banner"], "conns": [], "specs": m["conns"], "threads": [], "pending": {}, "retrying": false, "out": collections.list_builder(), "err": collections.list_builder(), "out_eof": false, "err_eof": false, "proc": null, "vars": carried, "deps": collections.get(m, "deps", null), "xdeps": collections.get(m, "xdeps", null), "kinds": m["ports"], "chats": collections.get(m, "chats", false)}
+    var listeners = {}
+    var i = 0
+    while i < len(m["ports"]) {
+        let kind = m["ports"][i]
+        let gof = collections.get(m, "gport_of", {})
+        if collections.contains(gof, str(i)) and kind != "peer" {
+            S["ports"] = S["ports"] + [GPORTS[gof[str(i)]]]
+        } else if kind == "peer" {
+            let l = net.listen("127.0.0.1", 0)
+            listeners[str(i)] = l
+            S["pending"][str(i)] = []
+            S["ports"] = S["ports"] + [net.local_port(l)]
+        } else if kind == "fixed" {
+            S["ports"] = S["ports"] + [free_port()]
+        } else {
+            S["ports"] = S["ports"] + [null]
+        }
+        i = i + 1
+    }
+    var program = ""
+    if fresh {
+        program = materialize(m, dir)
+        BUILD_TAG = ""
+    } else {
+        program = materialize_sources(m, dir)
+        BUILD_TAG = "#" + m["id"]
+    }
+    for h in collections.get(m, "helpers", []) { ensure_helper(h) }
+    var binary = ""
+    if collections.contains(m["program"], "tool") {
+        ensure_toolset(collections.get(m["program"], "toolset", [m["program"]["tool"]]))
+        binary = WORK + "/tools/" + m["program"]["tool"]
+    } else {
+        binary = build_program(program, m["id"], collections.get(m["program"], "paths", ""))
+    }
+    var args = []
+    for a in m["args"] { args = args + [expand_text(a)] }
+    var env = {"PATH": "/nonexistent"}
+    for pair in collections.items(m["env"]) { env[pair[0]] = expand_text(encoding.text(encoding.unbase64(pair[1]))) }
+    var cwd = "/"
+    if m["cwd"] == "root" { cwd = ROOT } else if m["cwd"] == "dir" or m["cwd"] == "tmp" { cwd = dir }
+    else if string.starts_with(m["cwd"], "sub:") { cwd = dir + "/" + string.slice(m["cwd"], 4, len(m["cwd"])) }
+    var options = {"stdin": "null", "stdout": "pipe", "stderr": "pipe", "env": env, "cwd": cwd, "die_with_parent": true}
+    if m["stdin"] != null { options["stdin"] = "pipe" }
+    let proc = process.spawn([binary] + args, options)
+    S["proc"] = proc
+    if m["stdin"] != null {
+        try { process.write(proc, encoding.unbase64(m["stdin"])) } catch problem { }
+        try { process.close_stdin(proc) } catch problem { }
+    }
+    var ws = {}
+    for script in m["threads"] {
+        for ev in script { if ev[0] == "send" { if has_item(ev[2], "w") { ws[str(ev[1])] = true } } }
+        S["threads"] = S["threads"] + [{"events": script, "pos": 0, "items": null, "until": null}]
+    }
+    var n = 0
+    while n < len(m["conns"]) {
+        S["conns"] = S["conns"] + [{"h": null, "open": false, "closed": false, "stash": [], "eof": false, "mi": 0, "mo": 0, "wskey": null, "broken": false, "ws": collections.contains(ws, str(n)), "http": collections.get(m["conns"][n], "http", false), "hbuf": [], "hmode": "head", "hrem": 0, "methods": [], "json": false, "instr": false, "esc": false}]
+        n = n + 1
+    }
+    var failure = null
+    var exit_code = null
+    var last = now_ms()
+    try {
+        var finished = false
+        while not finished {
+            var moved = pump(m, listeners)
+            var all_done = true
+            for th in S["threads"] { if th["pos"] < len(th["events"]) { all_done = false } }
+            if all_done {
+                // what the test left open is closed when it ends
+                for c in S["conns"] {
+                    if c["open"] {
+                        try { net.close(c["h"]) } catch problem { }
+                    }
+                }
+                var k = 0
+                while k < len(S["conns"]) {
+                    if S["conns"][k]["open"] { cset(k, "open", false) }
+                    k = k + 1
+                }
+                if S["out_eof"] and S["err_eof"] { finished = true }
+            } else if S["out_eof"] and S["err_eof"] and not moved {
+                var pausing = false
+                for th in S["threads"] { if th["until"] != null { pausing = true } }
+                // in a group the rest of the scenario may wait for another program (record_net "xdeps"): the ceiling decides
+                if SHARED != "" { pausing = true }
+                if not pausing {
+                    var how = ""
+                    try { how = "; exit status " + str(process.wait(S["proc"])) } catch problem { how = "; no exit status (" + et.plain(problem) + ")" }
+                    fail_state("the program ended (output closed) before the scenario was complete" + how + "; its output: " + text_of(S["out"]) + " / " + text_of(S["err"]))
+                }
+            }
+            if WAIT_ROOT {
+                last = now_ms()
+                WAIT_ROOT = false
+            }
+            if moved { last = now_ms() } else if not finished {
+                if now_ms() - last > CEILING_MS { fail_state("no progress for " + str(CEILING_MS) + " ms") }
+                var handles = [proc]
+                for pair in collections.items(listeners) { handles = handles + [pair[1]] }
+                var pausing = false
+                for c in S["conns"] { if c["open"] and c["h"] != null { handles = handles + [c["h"]] } }
+                for th in S["threads"] { if th["until"] != null { pausing = true } }
+                var wait = 50
+                if pausing or S["retrying"] { wait = 10 }
+                if S["out_eof"] and S["err_eof"] { time.sleep(0.01) } else { net.poll(handles, wait) }
+            }
+        }
+        exit_code = process.wait(proc)
+    } catch problem {
+        failure = problem
+    }
+    if failure != null {
+        try { process.kill(proc, 9) } catch problem { }
+        try { process.wait(proc) } catch problem { }
+    }
+    for pair in collections.items(listeners) { try { net.close(pair[1]) } catch problem { } }
+    for c in S["conns"] { if c["open"] and c["h"] != null { try { net.close(c["h"]) } catch problem { } } }
+    if failure != null { throw failure }
+    let end = m["end"]
+    let out = text_of(S["out"])
+    let err = text_of(S["err"])
+    // a program that was stopped by a signal ends with the status it had in the recording (0 for a graceful shutdown)
+    if end["how"] != "exit" and end["code"] != null { mt.assert_equal(exit_code, end["code"], "exit status after the signal") }
+    if end["how"] == "exit" {
+        mt.assert_equal(exit_code, end["code"], "exit status")
+        if end["complete"] {
+            let want = normal(expand_text(end["stdout"]))
+            if normal(out) != want { mt.fail("standard output differs: " + first_difference(normal(out), want)) }
+            mt.assert_equal(normal(first_line(err)), normal(expand_text(end["stderr1"])), "first line of standard error")
+        } else {
+            mt.assert_true(string.starts_with(normal(out), normal(expand_text(end["stdout"]))), "the output the test read is not a prefix of the program's output: " + out)
+        }
+    } else {
+        mt.assert_true(string.starts_with(normal(out), normal(expand_text(end["stdout"]))), "the output the test read is not a prefix of the program's output: " + out)
+    }
+    return null
+}
+
+fn clip(text, n) {
+    if len(text) <= n { return text }
+    return string.slice(text, 0, n)
+}
+
+// the first line that differs, with its number (the whole texts can be huge)
+fn first_difference(actual, expected) {
+    let a = string.split(actual, "\n")
+    let b = string.split(expected, "\n")
+    var i = 0
+    while i < len(a) and i < len(b) {
+        if a[i] != b[i] { return "line " + str(i + 1) + ": got [" + clip(a[i], 300) + "] expected [" + clip(b[i], 300) + "]" }
+        i = i + 1
+    }
+    return "got " + str(len(a)) + " lines, expected " + str(len(b))
+}
+
+fn make(m) {
+    return fn() => run_session(m)
+}
+
+fn skipper(reason) {
+    return fn() => mt.skip(reason)
+}
+
+fn main() {
+    let args = cli.args()
+    var manifests = []
+    var filter = ""
+    var limit = -1
+    var i = 0
+    while i < len(args) {
+        let a = args[i]
+        if string.starts_with(a, "--") {
+            if i + 1 >= len(args) { usage() }
+            let v = args[i + 1]
+            if a == "--shared" { SHARED = v } else if a == "--sid" { SID = v } else if a == "--group-dir" { GROUP_DIR = v } else if a == "--gports" {
+                for p in string.split(v, ",") { if p != "" { GPORTS = GPORTS + [int(p)] } }
+            } else if a == "--compiler" { COMPILER = v } else if a == "--root" { ROOT = v } else if a == "--filter" { filter = v } else if a == "--limit" { limit = int(v) } else if a == "--ceiling-ms" { CEILING_MS = int(v) } else { usage() }
+            i = i + 2
+        } else {
+            manifests = manifests + [a]
+            i = i + 1
+        }
+    }
+    if len(manifests) == 0 or COMPILER == "" { usage() }
+    ROOT = files.realpath(ROOT)
+    var base = system.getenv("TMPDIR")
+    if base == null or base == "" { base = "/tmp" }
+    WORK = base + "/replay-net-" + crypto.token_hex(6)
+    files.mkdir_p(WORK)
+    var count = 0
+    for path in manifests {
+        let manifest = json.parse(string.replace(files.read_text(path), "\\u2063", ""))
+        if manifest["format"] != 4 {
+            io.write_err("replay_net: unsupported manifest format\n")
+            return 2
+        }
+        for m in manifest["sessions"] {
+            let label = m["id"] + " " + string.join(",", m["tests"])
+            if filter != "" and not collections.contains(label + " " + path, filter) { continue }
+            if limit >= 0 and count >= limit { break }
+            let name = m["id"] + " [" + m["tests"][0] + "]"
+            if m["unsupported"] != null {
+                mt.test(name, skipper("unsupported: " + m["unsupported"]))
+            } else if not m["replay"] {
+                mt.test(name, skipper("the reference's own record (the native twin is replayed)"))
+            } else {
+                mt.test(name, make(m))
+            }
+            count = count + 1
+        }
+    }
+    let status = mt.run()
+    procs.rmtree(WORK)
+    return status
+}
+
+system.exit(main())

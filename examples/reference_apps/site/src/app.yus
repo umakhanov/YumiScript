@@ -1,0 +1,164 @@
+// Lumen Studio: a public marketing site with several pages, a blog, a portfolio and a contact form (std.ui pages, SQLite).
+// build() returns the web app; main.yus serves it.  Nothing here runs at import time, so tests can build several apps.
+import std.web as web
+import std.database as database
+import std.system as system
+import std.files as files
+import std.time as time
+import "../../common/webkit.yus" as kit
+import "tables.yus" as tables
+import "content.yus" as content
+import "views.yus" as views
+
+var site = null
+var db = null
+var public_url = "http://localhost:8080"
+
+let CONTACT_SCHEMA = {"name": {"type": "str", "min": 2, "max": 80}, "email": {"type": "email", "max": 120}, "topic": {"type": "str", "enum": ["project", "support", "other"]}, "message": {"type": "str", "min": 10, "max": 2000}, "website": {"type": "str", "required": false, "default": "", "max": 200}}
+let SLUG = {"params": {"slug": {"type": "str", "pattern": "[a-z0-9-]{1,60}"}}}
+
+fn home(req) {
+    var featured = []
+    var n = 0
+    for p in content.projects() {
+        if n < 3 { featured.add(p) }
+        n = n + 1
+    }
+    return web.page(views.home(content.services(), featured, content.testimonials()))
+}
+
+fn services(req) { return web.page(views.services(content.services())) }
+fn work(req) { return web.page(views.work(content.projects())) }
+fn about(req) { return web.page(views.about()) }
+fn privacy(req) { return web.page(views.privacy()) }
+
+fn work_item(req) {
+    let p = content.project(req["params"]["slug"])
+    if p == null { web.abort(404) }
+    return web.page(views.work_item(p))
+}
+
+fn blog(req) { return web.page(views.blog(content.posts())) }
+
+fn blog_post(req) {
+    let p = content.post(req["params"]["slug"])
+    if p == null { web.abort(404) }
+    return web.page(views.post(p))
+}
+
+fn contact_form(req, values, errors, status) {
+    return web.page(views.contact(kit.csrf_token(req), values, errors), status)
+}
+
+fn contact(req) {
+    return contact_form(req, {"name": "", "email": "", "topic": "project", "message": ""}, {}, 200)
+}
+
+fn contact_send(req) {
+    if not kit.csrf_ok(req) { web.abort(403, "The form expired. Reload the page and try again.") }
+    let checked = web.validate(req["body"], CONTACT_SCHEMA)
+    var values = {"name": kit.field(req, "name"), "email": kit.field(req, "email"), "topic": kit.field(req, "topic"), "message": kit.field(req, "message")}
+    if values["topic"] == "" { values["topic"] = "project" }
+    var errors = {}
+    if not checked["ok"] { errors = checked["errors"] }
+    if checked["ok"] {
+        let v = checked["value"]
+        // a hidden field that people never see: a robot fills it, we pretend it worked and store nothing
+        if v["website"] != "" { return web.redirect("/thanks") }
+        if len(v["name"].trim()) < 2 { errors["name"] = "must have at least 2 characters" }
+        if len(v["message"].trim()) < 10 { errors["message"] = "must have at least 10 characters" }
+    }
+    if len(errors) > 0 { return contact_form(req, values, errors, 422) }
+    let v = checked["value"]
+    database.execute(db, "INSERT INTO messages (name, email, topic, message, created_at) VALUES (?, ?, ?, ?, ?)", [v["name"].trim(), v["email"], v["topic"], v["message"].trim(), int(time.unix())])
+    web.session_set(req, "sent", true)
+    return web.redirect("/thanks")
+}
+
+fn thanks(req) {
+    return web.page(views.thanks())
+}
+
+fn health(req) {
+    let rows = database.query(db, "SELECT COUNT(*) AS n FROM messages")
+    return web.json({"status": "ok", "messages": rows[0]["n"]})
+}
+
+// the error pages: a styled HTML page for browsers, JSON or plain text for everything else
+fn failure_page(info) {
+    let status = info["status"]
+    let answer = failure_answer(info)
+    // the std.web error handler is not told how long the client must wait; the rate limit windows of this app are 60 seconds
+    if status == 429 { return web.headers(answer, {"Retry-After": "60"}) }
+    return answer
+}
+
+fn failure_answer(info) {
+    let status = info["status"]
+    var accept = ""
+    if info["accept"] != null { accept = info["accept"] }
+    var shown = ""
+    if status < 500 and info["message"] != null { shown = info["message"] }
+    var title = "Something went wrong"
+    var hint = "Please try again in a moment."
+    if status == 404 {
+        title = "Page not found"
+        hint = "The page you asked for does not exist. Try the menu or go back to the home page."
+    }
+    if status == 403 {
+        title = "Not allowed"
+        hint = "That request was refused."
+    }
+    if status == 429 {
+        title = "Too many requests"
+        hint = "Please wait a little and try again."
+    }
+    if accept.starts("application/json") { return web.json({"error": title, "status": status}, status) }
+    if "text/html" in accept.lower() {
+        return web.page(views.failure(status, title, hint, shown), status)
+    }
+    return web.text(title, status)
+}
+
+// writes robots.txt and sitemap.xml into the data directory: static files served by the app, with the right media types
+fn write_public_files(dir) {
+    files.mkdir(dir)
+    files.write_text(dir + "/robots.txt", "User-agent: *\nAllow: /\nSitemap: " + public_url + "/sitemap.xml\n")
+    var xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+    for p in content.paths() { xml = xml + "  <url><loc>" + public_url + p + "</loc></url>\n" }
+    files.write_text(dir + "/sitemap.xml", xml + "</urlset>\n")
+    return null
+}
+
+fn build() {
+    let data = system.getenv("DATA_DIR", "./data")
+    let given = system.getenv("PUBLIC_URL", "")
+    if given != "" { public_url = given }
+    files.mkdir(data)
+    db = database.open(data + "/site.sqlite")
+    tables.make(db)
+    write_public_files(data + "/public")
+    site = web.app()
+    web.csp(site, "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'self'; object-src 'none'")
+    web.rate_limit(site, kit.env_int("RATE_LIMIT", 300, 1, 1000000), 60)
+    web.on_error(site, failure_page)
+    kit.deployment(site)
+    web.get(site, "/", home)
+    web.get(site, "/services", services)
+    web.get(site, "/work", work)
+    web.route(site, "GET", "/work/:slug", work_item, SLUG)
+    web.get(site, "/blog", blog)
+    web.route(site, "GET", "/blog/:slug", blog_post, SLUG)
+    web.get(site, "/about", about)
+    web.get(site, "/privacy", privacy)
+    web.get(site, "/thanks", thanks)
+    web.get(site, "/health", health)
+    let form = web.group(site, "/contact")
+    web.rate_limit(form, kit.env_int("CONTACT_LIMIT", 10, 1, 1000000), 60)
+    web.get(form, "/", contact)
+    web.post(form, "/", contact_send)
+    web.look(site, views.LOOK)
+    web.asset(site, "/static/favicon.svg", views.icon(), 300)
+    web.static(site, "/", data + "/public", 3600)
+    return site
+}

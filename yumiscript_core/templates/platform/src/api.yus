@@ -1,0 +1,166 @@
+import "app.yus" as shell
+import "data.yus" as data
+import "pay.yus" as pay
+import "sign.yus" as sign
+import std.web as web
+import std.ui as ui
+import std.telegram as tg
+import std.system as sys
+import std.crypto as crypto
+import std.api as api
+
+let app = shell.app
+let bot_token = sys.getenv("TELEGRAM_BOT_TOKEN", "")
+let paysim_url = sys.getenv("PAYSIM_URL", "")
+let paysim_key = sys.getenv("PAYSIM_API_KEY", "")
+var session_secret = sys.getenv("YUMI_SESSION_SECRET", "")
+if session_secret == "" { session_secret = crypto.token_hex(32) }
+# Хранилище отзыва: отозванные токены и уже использованный initData. Файл (по умолчанию auth.sqlite) переживает перезапуск;
+# YUMI_AUTH_DB=memory — только в памяти. MINIAPP_REPLAY_GUARD=0 выключает одноразовость initData.
+let auth_path = sys.getenv("YUMI_AUTH_DB", "auth.sqlite")
+var store = tg.auth_store(null)
+if auth_path != "memory" { store = tg.auth_store(auth_path) }
+let replay_guard = sys.getenv("MINIAPP_REPLAY_GUARD", "1") != "0"
+fn checked_init(init_data, max_age) {
+    if replay_guard { return tg.verify_init_data(init_data, bot_token, max_age, store) }
+    return tg.verify_init_data(init_data, bot_token, max_age)
+}
+
+fn fail(status, message) { return web.json({"error": message}, status) }
+
+# ---- публичные маршруты
+fn plans(req) { return web.json(data.plans()) }
+fn health(req) { return web.json({"ok": true}) }
+let LOOK = {"background": "#f3f6fb", "accent": "#1f56c9", "line": "#d8e0ee", "radius": 20, "space": 14}
+let BUTTON = {"background": "var(--accent)", "color": "var(--on_accent)", "weight": 650, "padding": "12px 22px", "radius": 99, "decoration": "none", "self": "start"}
+fn site(req) {
+    let plans = data.plans().map(fn(plan) => ui.hover(ui.card([
+        ui.heading(plan["title"], 2, {"size": 19}),
+        ui.text(data.price(plan["price_minor"], plan["currency"]), {"size": ui.fluid(30, 40), "weight": 750, "line_height": 1.1, "spacing": "-.03em"}),
+        ui.link("Оформить", "/app/", BUTTON)
+    ], {"padding": 26})))
+    return web.page(ui.html("Мастерская", ui.region("main", [ui.column([
+        ui.write(ui.title("Мастерская", {"size": ui.fluid(42, 84), "line_height": 1, "spacing": "-.04em"})),
+        ui.text("Оформить подписку можно в Telegram-боте или в мини-приложении.", {"size": ui.fluid(17, 21), "color": "var(--muted)", "max_width": 560}),
+        ui.appear(ui.grid(plans, {"columns": 240}), stagger = 0.1)
+    ], {"max_width": 980, "margin": "0 auto", "padding": "clamp(40px, 10vw, 110px) 20px", "gap": 26})]), {"theme": LOOK, "dark": true, "language": "ru"}))
+}
+web.get(app, "/", site)
+web.get(app, "/health", health)
+web.get(app, "/plans", plans)
+
+# Платёжный сервис присылает подписанные вебхуки. Без верной подписи и свежего времени тело не разбирается.
+fn webhook(req) {
+    if not sign.signature_ok(req["headers"].get("x-pay-signature", ""), req["raw"]) { return fail(401, "bad signature") }
+    let answer = pay.apply(req["body"])
+    return web.json({"status": answer[1]}, answer[0])
+}
+let hooks = web.group(app, "/webhooks")
+web.rate_limit(hooks, 600, 60)
+web.post(hooks, "/pay", webhook)
+
+# ---- вход из Mini App
+let entry = web.group(app, "/api/auth")
+web.rate_limit(entry, 30, 60)
+fn login(req) {
+    var checked = null
+    try { checked = checked_init(req["body"]["init_data"], int(sys.getenv("MINIAPP_INIT_MAX_AGE", "3600"))) }
+    catch e { return fail(401, "Откройте мини-приложение из Telegram заново") }
+    let user = data.register(checked["user"])
+    let token = tg.session_token(session_secret, user["id"], 3600)
+    return web.json({"token": token, "user": {"id": user["id"], "name": user["name"], "role": user["role"], "consent": user["consent"]}})
+}
+web.post(entry, "/", login)
+
+# ---- API пользователя: каждый запрос ограничен владельцем
+let mine = web.group(app, "/api")
+web.rate_limit(mine, 240, 60)
+fn me_id(req) {
+    let parts = req["headers"].get("authorization", "").split(" ")
+    if len(parts) != 2 or parts[0] != "Bearer" { return null }
+    try { return tg.check_session(session_secret, parts[1], store) } catch e { return null }
+}
+fn auth(req) {
+    let id = me_id(req)
+    if id == null or data.user_by_id(id) == null { return fail(401, "Нужен вход") }
+    return null
+}
+web.before(mine, auth)
+
+fn clean_id(req) {
+    let raw = req["params"]["id"]
+    if len(raw) > 18 { return 0 }
+    try { return int(raw) } catch e { return 0 }
+}
+fn present(order) {
+    var copy = order
+    copy["price"] = data.money(order["amount_minor"]) + " " + order["currency"]
+    return copy
+}
+fn me(req) {
+    let user = data.user_by_id(me_id(req))
+    return web.json({"id": user["id"], "name": user["name"], "role": user["role"], "consent": user["consent"]})
+}
+fn set_consent(req) {
+    var flag = false
+    try { let on: bool = req["body"]["on"]; flag = on } catch e { return fail(400, "Нужно поле on: true или false") }
+    data.set_consent(me_id(req), flag)
+    return web.json({"consent": flag})
+}
+fn my_orders(req) {
+    var out = []
+    for order in data.orders_of(me_id(req)) { out.add(present(order)) }
+    return web.json(out)
+}
+fn one_order(req) {
+    let order = data.order_of(me_id(req), clean_id(req))
+    if order == null { return fail(404, "Не найдено") }
+    return web.json(present(order))
+}
+fn new_order(req) {
+    var code = ""
+    try { let value: str = req["body"]["plan"]; code = value } catch e { return fail(400, "Нужно поле plan") }
+    let order = data.create_order(me_id(req), code)
+    if order == null { return fail(404, "Нет такого тарифа") }
+    return web.json(present(order), 201)
+}
+fn pay_order(req) {
+    let order = data.order_of(me_id(req), clean_id(req))
+    if order == null { return fail(404, "Не найдено") }
+    if order["status"] != "new" and order["status"] != "failed" { return fail(409, "Заказ уже обработан") }
+    var card = "4242424242424242"
+    var twice = false
+    try {
+        if "card" in req["body"] { let number: str = req["body"]["card"]; card = number }
+        if "deliver_twice" in req["body"] { let flag: bool = req["body"]["deliver_twice"]; twice = flag }
+    } catch e { return fail(400, "Неверные данные оплаты") }
+    if paysim_url == "" { return fail(503, "Платёжный сервис не настроен") }
+    try {
+        # сумма и валюта берутся из заказа в базе, а не из запроса
+        let service = api.client(paysim_url, auth = api.bearer(paysim_key), timeout = 15)
+        api.post(service, "/charge", {"order_id": order["id"], "amount_minor": order["amount_minor"], "currency": order["currency"], "card": card, "deliver_twice": twice})
+    } catch e { return fail(502, "Платёжный сервис недоступен") }
+    return web.json(present(data.order_any(order["id"])))
+}
+
+# Выход: токен перестаёт работать сразу и везде. «logout-all» закрывает входы на всех устройствах этого человека.
+fn bearer_token(req) {
+    let parts = req["headers"].get("authorization", "").split(" ")
+    return parts[1]
+}
+fn logout(req) {
+    tg.revoke_session(session_secret, bearer_token(req), store)
+    return web.json({"ok": true})
+}
+fn logout_all(req) {
+    tg.revoke_user_sessions(store, me_id(req))
+    return web.json({"ok": true})
+}
+web.get(mine, "/me", me)
+web.post(mine, "/logout", logout)
+web.post(mine, "/logout-all", logout_all)
+web.post(mine, "/consent", set_consent)
+web.get(mine, "/orders", my_orders)
+web.post(mine, "/orders", new_order)
+web.get(mine, "/orders/:id", one_order)
+web.post(mine, "/orders/:id/pay", pay_order)

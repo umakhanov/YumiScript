@@ -1,0 +1,463 @@
+// A small Chrome DevTools Protocol client in YumiScript (no Python, no Playwright, no node): it starts a headless Chromium, speaks the DevTools WebSocket protocol
+// over std.net (frames by selfhost/std/_ws.yus) and offers what the browser tests need: isolated pages (a browser context each, like Playwright's new_context),
+// viewport / device / colour-scheme emulation, navigation with the document's HTTP status, evaluate, real mouse clicks and touch taps at an element's centre,
+// fill (value + input/change events, as Playwright's fill), waiting for a condition, cookies, aborting requests by URL suffix (Fetch domain) and the
+// responses seen.  Not a test (the name does not start with test_).
+// The browser is YUMI_TEST_CHROME, else chromium / google-chrome / chrome on PATH (like tests/test_browser.py); without one the test is a SKIP (NOT MEASURED).
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/std/_ws.yus" as ws
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.json as json
+import std.net as net
+import std.process as process
+import std.string as string
+import std.system as system
+import std.time as time
+
+// Playwright's device descriptors (deviceDescriptorsSource) for the two devices the tests use
+let DEVICES = {"Pixel 7": {"width": 412, "height": 839, "scale": 2.625, "mobile": true, "touch": true, "ua": "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.6 Mobile Safari/537.36"}, "iPhone 13": {"width": 390, "height": 664, "scale": 3, "mobile": true, "touch": true, "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Mobile/15E148 Safari/604.1"}}
+
+var S = {"proc": null, "sock": null, "next": 0, "dir": ""}
+var BUF = []
+var POS = 0
+var EVENTS = []
+var ABORT = {}        // session id -> URL suffix whose requests fail
+var FULFILL = {}      // session id -> URL prefix answered with an empty script (a stand-in for a third-party script)
+var ERRORS = []       // [session, text] of every uncaught page exception (Playwright's pageerror)
+var RESPONSES = []    // [session, url, status, resource type] of every Network.responseReceived
+
+fn now_ms() { return int(time.monotonic() * 1000) }
+
+fn chrome_path() {
+    let given = system.getenv("YUMI_TEST_CHROME")
+    if given != null and given != "" and files.exists(given) { return given }
+    let path = system.getenv("PATH")
+    if path != null {
+        for d in string.split(path, ":") {
+            for name in ["chromium", "chromium-browser", "google-chrome", "chrome"] {
+                if d != "" and files.exists(d + "/" + name) { return d + "/" + name }
+            }
+        }
+    }
+    return null
+}
+
+fn has_browser() { return chrome_path() != null }
+
+fn text_of(bytes) { return encoding.text(bytes) }
+
+// start the browser and connect to its DevTools endpoint
+fn start() {
+    if S["sock"] != null { return 0 }
+    let chrome = chrome_path()
+    if chrome == null { mt.skip("no Chrome/Chromium executable (YUMI_TEST_CHROME): NOT MEASURED") }
+    let dir = pl.scratch("cdp")
+    let args = [chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", "--user-data-dir=" + dir + "/profile", "about:blank"]
+    var env = {"HOME": dir}
+    let ld = system.getenv("LD_LIBRARY_PATH")
+    if ld != null { env["LD_LIBRARY_PATH"] = ld }
+    let proc = process.spawn(args, {"stdin": "null", "stdout": "null", "stderr": "pipe", "env": env, "cwd": dir, "die_with_parent": true})
+    var more = S
+    more["proc"] = proc
+    more["dir"] = dir
+    S = more
+    var url = null
+    var err = ""
+    let start_ms = now_ms()
+    while url == null {
+        if now_ms() - start_ms > 30000 { mt.fail("the browser did not print its DevTools address: " + err) }
+        let chunk = process.read_some(proc, 65536, 2)
+        if chunk == null { mt.fail("the browser ended: " + err) }
+        if len(chunk) > 0 {
+            err = err + text_of(chunk)
+            for line in string.split(err, "\n") {
+                if string.starts_with(line, "DevTools listening on ") { url = string.trim(string.slice(line, len("DevTools listening on "), len(line))) }
+            }
+        } else {
+            time.sleep(0.02)
+        }
+    }
+    connect(url)
+    return 0
+}
+
+fn stop() {
+    if S["proc"] != null {
+        try { process.kill(S["proc"], 9) } catch e { }
+        try { process.wait(S["proc"]) } catch e { }
+    }
+    var more = S
+    more["proc"] = null
+    more["sock"] = null
+    S = more
+}
+
+// ws://HOST:PORT/PATH -> the WebSocket handshake
+fn connect(url) {
+    let rest = string.slice(url, len("ws://"), len(url))
+    let slash = first_index(rest, "/")
+    let hostport = string.slice(rest, 0, slash)
+    let path = string.slice(rest, slash, len(rest))
+    let parts = string.split(hostport, ":")
+    let sock = net.connect(parts[0], int(parts[1]), 10)
+    let req = "GET " + path + " HTTP/1.1\r\nHost: " + hostport + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    net.send(sock, encoding.utf8(req))
+    var more = S
+    more["sock"] = sock
+    S = more
+    BUF = []
+    POS = 0
+    let start_ms = now_ms()
+    var at = -1
+    while at < 0 {
+        if now_ms() - start_ms > 10000 { mt.fail("no WebSocket handshake answer") }
+        fill_buf(200)
+        at = find_crlf2()
+    }
+    let head = text_of(take(BUF, at))
+    mt.assert_true(string.starts_with(head, "HTTP/1.1 101"), head)
+    POS = at + 4
+}
+
+fn first_index(text, sub) {
+    var i = 0
+    let n = len(sub)
+    while i + n <= len(text) {
+        if string.slice(text, i, i + n) == sub { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn take(data, n) {
+    let out = collections.list_builder()
+    var i = 0
+    while i < n {
+        out.push(data[i])
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+fn find_crlf2() {
+    var i = 0
+    while i + 3 < len(BUF) {
+        if BUF[i] == 13 and BUF[i + 1] == 10 and BUF[i + 2] == 13 and BUF[i + 3] == 10 { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+// read what the socket has (waiting at most `ms`)
+fn fill_buf(ms) {
+    net.poll([S["sock"]], ms)
+    let chunk = net.read_some(S["sock"], 1048576)
+    if chunk == null { mt.fail("the browser closed the DevTools connection") }
+    if len(chunk) > 0 {
+        // drop what was consumed, keep the rest
+        if POS > 0 {
+            let rest = collections.list_builder()
+            var i = POS
+            while i < len(BUF) {
+                rest.push(BUF[i])
+                i = i + 1
+            }
+            BUF = rest.to_list()
+            POS = 0
+        }
+        BUF = BUF + chunk
+    }
+}
+
+// the next whole message (text), or null when none arrived within `ms`
+fn next_message(ms) {
+    let start_ms = now_ms()
+    let parts = collections.list_builder()
+    while true {
+        let f = ws.ws_decode(BUF, POS, 268435456, false)
+        if f == null {
+            if now_ms() - start_ms > ms { return null }
+            fill_buf(50)
+        } else {
+            if collections.contains(f, "error") { mt.fail("bad DevTools frame: " + f["message"]) }
+            POS = f["next"]
+            if f["opcode"] == 1 or f["opcode"] == 0 {
+                parts.extend(f["payload"])
+                if f["fin"] { return text_of(parts.to_list()) }
+            }
+        }
+    }
+    return null
+}
+
+fn send(obj) {
+    let frame = ws.ws_frame_ex(1, encoding.utf8(json.encode(obj)), true, [55, 13, 99, 201])
+    net.send(S["sock"], frame)
+}
+
+// an event: aborted requests are answered at once, responses are remembered, everything is queued
+fn on_event(msg) {
+    var session = ""
+    if collections.contains(msg, "sessionId") { session = msg["sessionId"] }
+    if msg["method"] == "Fetch.requestPaused" {
+        let url = msg["params"]["request"]["url"]
+        if collections.contains(ABORT, session) and string.ends_with(url, ABORT[session]) {
+            send({"id": 0, "method": "Fetch.failRequest", "params": {"requestId": msg["params"]["requestId"], "errorReason": "Failed"}, "sessionId": session})
+        } else if collections.contains(FULFILL, session) and string.starts_with(url, FULFILL[session]) {
+            send({"id": 0, "method": "Fetch.fulfillRequest", "params": {"requestId": msg["params"]["requestId"], "responseCode": 200, "responseHeaders": [{"name": "Content-Type", "value": "application/javascript"}], "body": ""}, "sessionId": session})
+        } else {
+            send({"id": 0, "method": "Fetch.continueRequest", "params": {"requestId": msg["params"]["requestId"]}, "sessionId": session})
+        }
+        return 0
+    }
+    if msg["method"] == "Runtime.exceptionThrown" {
+        let d = msg["params"]["exceptionDetails"]
+        var text = d["text"]
+        if collections.contains(d, "exception") and collections.contains(d["exception"], "description") { text = d["exception"]["description"] }
+        ERRORS = ERRORS + [[session, text]]
+    }
+    if msg["method"] == "Network.responseReceived" {
+        let r = msg["params"]["response"]
+        RESPONSES = RESPONSES + [[session, r["url"], r["status"], msg["params"]["type"], msg["params"]["loaderId"]]]
+    }
+    EVENTS = EVENTS + [msg]
+    return 0
+}
+
+fn call(method, params, session) {
+    var more = S
+    more["next"] = S["next"] + 1
+    S = more
+    let id = S["next"]
+    var msg = {"id": id, "method": method, "params": params}
+    if session != null { msg["sessionId"] = session }
+    send(msg)
+    let start_ms = now_ms()
+    while true {
+        if now_ms() - start_ms > 60000 { mt.fail("no answer to " + method) }
+        let text = next_message(1000)
+        if text != null {
+            let m = json.parse(text)
+            if collections.contains(m, "id") {
+                if m["id"] == id {
+                    if collections.contains(m, "error") { throw method + ": " + json.encode(m["error"]) }
+                    return m["result"]
+                }
+            } else if collections.contains(m, "method") {
+                on_event(m)
+            }
+        }
+    }
+    return null
+}
+
+// pump events for `ms` milliseconds
+fn pump(ms) {
+    let start_ms = now_ms()
+    while now_ms() - start_ms < ms {
+        let text = next_message(20)
+        if text != null {
+            let m = json.parse(text)
+            if collections.contains(m, "method") { on_event(m) }
+        }
+    }
+}
+
+// an isolated page: {"session", "context", "target"}; options: width, height, scale, mobile, touch, ua, color_scheme, device (a name of DEVICES)
+fn new_page(options) {
+    start()
+    var o = options
+    if collections.contains(o, "device") {
+        let d = DEVICES[o["device"]]
+        for entry in collections.items(d) { o[entry[0]] = entry[1] }
+    }
+    let ctx = call("Target.createBrowserContext", {}, null)["browserContextId"]
+    let target = call("Target.createTarget", {"url": "about:blank", "browserContextId": ctx}, null)["targetId"]
+    let session = call("Target.attachToTarget", {"targetId": target, "flatten": true}, null)["sessionId"]
+    call("Page.enable", {}, session)
+    call("Runtime.enable", {}, session)
+    call("Network.enable", {}, session)
+    var width = 1280
+    var height = 720
+    var scale = 1
+    var mobile = false
+    if collections.contains(o, "width") { width = o["width"] }
+    if collections.contains(o, "height") { height = o["height"] }
+    if collections.contains(o, "scale") { scale = o["scale"] }
+    if collections.contains(o, "mobile") { mobile = o["mobile"] }
+    call("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": scale, "mobile": mobile}, session)
+    if collections.contains(o, "touch") and o["touch"] { call("Emulation.setTouchEmulationEnabled", {"enabled": true, "maxTouchPoints": 5}, session) }
+    if collections.contains(o, "ua") { call("Emulation.setUserAgentOverride", {"userAgent": o["ua"]}, session) }
+    var scheme = "light"
+    if collections.contains(o, "color_scheme") { scheme = o["color_scheme"] }
+    call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": scheme}]}, session)
+    return {"session": session, "context": ctx, "target": target}
+}
+
+fn close_page(page) {
+    try { call("Target.disposeBrowserContext", {"browserContextId": page["context"]}, null) } catch e { }
+}
+
+fn wait_load(page, loader) {
+    let start_ms = now_ms()
+    while now_ms() - start_ms < 30000 {
+        if evaluate(page, "document.readyState") == "complete" and evaluate(page, "location.href") != "about:blank" { return 0 }
+        pump(30)
+    }
+    mt.fail("the page did not load")
+}
+
+// navigate; the HTTP status of the document
+fn goto(page, url) {
+    let r = call("Page.navigate", {"url": url}, page["session"])
+    let loader = r["loaderId"]
+    wait_load(page, loader)
+    return document_status(page, loader)
+}
+
+fn document_status(page, loader) {
+    let start_ms = now_ms()
+    while now_ms() - start_ms < 10000 {
+        for x in RESPONSES {
+            if x[0] == page["session"] and x[4] == loader and x[3] == "Document" { return x[2] }
+        }
+        pump(30)
+    }
+    return null
+}
+
+fn reload(page) {
+    evaluate(page, "window.__cdp_reloading = 1")
+    call("Page.reload", {}, page["session"])
+    let start_ms = now_ms()
+    while now_ms() - start_ms < 30000 {
+        var gone = false
+        try { gone = evaluate(page, "window.__cdp_reloading === undefined && document.readyState === 'complete'") } catch e { gone = false }
+        if gone { return 0 }
+        pump(30)
+    }
+    mt.fail("the page did not reload")
+}
+
+fn evaluate(page, expr) {
+    let r = call("Runtime.evaluate", {"expression": expr, "returnByValue": true, "awaitPromise": true}, page["session"])
+    if collections.contains(r, "exceptionDetails") { throw "evaluate: " + json.encode(r["exceptionDetails"]["exception"]) }
+    if collections.contains(r["result"], "value") { return r["result"]["value"] }
+    return null
+}
+
+fn wait_for(page, condition, ms) {
+    let start_ms = now_ms()
+    while now_ms() - start_ms < ms {
+        var ok = false
+        try { ok = evaluate(page, "!!(" + condition + ")") } catch e { ok = false }
+        if ok { return 0 }
+        pump(50)
+    }
+    mt.fail("timed out waiting for " + condition)
+}
+
+fn q(selector) { return json.encode(selector) }
+
+// the centre of the first element matching the selector, scrolled into view (null when none)
+fn centre(page, selector) {
+    return evaluate(page, "(() => { const e = document.querySelector(" + q(selector) + "); if (!e) return null; e.scrollIntoView({block: 'center', inline: 'center'}); const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()")
+}
+
+fn box(page, selector) {
+    return evaluate(page, "(() => { const e = document.querySelector(" + q(selector) + "); if (!e) return null; const r = e.getBoundingClientRect(); if (r.width === 0 && r.height === 0) return null; return {x: r.x, y: r.y, width: r.width, height: r.height}; })()")
+}
+
+fn click(page, selector) {
+    wait_for(page, "document.querySelector(" + q(selector) + ")", 10000)
+    let c = centre(page, selector)
+    let s = page["session"]
+    call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": c[0], "y": c[1]}, s)
+    call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": c[0], "y": c[1], "button": "left", "clickCount": 1}, s)
+    call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": c[0], "y": c[1], "button": "left", "clickCount": 1}, s)
+    pump(50)
+}
+
+fn tap(page, selector) {
+    wait_for(page, "document.querySelector(" + q(selector) + ")", 10000)
+    let c = centre(page, selector)
+    let s = page["session"]
+    call("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": c[0], "y": c[1]}]}, s)
+    call("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []}, s)
+    pump(100)
+}
+
+// Playwright's fill: focus, set the value, input and change events
+fn fill(page, selector, value) {
+    wait_for(page, "document.querySelector(" + q(selector) + ")", 10000)
+    evaluate(page, "(() => { const e = document.querySelector(" + q(selector) + "); e.focus(); e.value = " + json.encode(value) + "; e.dispatchEvent(new Event('input', {bubbles: true})); e.dispatchEvent(new Event('change', {bubbles: true})); })()")
+}
+
+fn input_value(page, selector) { return evaluate(page, "document.querySelector(" + q(selector) + ").value") }
+
+fn count(page, selector) { return evaluate(page, "document.querySelectorAll(" + q(selector) + ").length") }
+
+fn inner_text(page, selector) { return evaluate(page, "document.querySelector(" + q(selector) + ").innerText") }
+
+fn visible(page, selector) { return evaluate(page, "(() => { const e = document.querySelector(" + q(selector) + "); if (!e) return false; const r = e.getBoundingClientRect(); const st = getComputedStyle(e); return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none'; })()") }
+
+// requests whose URL ends with `suffix` fail from now on (Playwright: page.route(pattern, route => route.abort()))
+fn abort_requests(page, suffix) {
+    var more = ABORT
+    more[page["session"]] = suffix
+    ABORT = more
+    call("Fetch.enable", {"patterns": [{"urlPattern": "*"}]}, page["session"])
+}
+
+// the status of the first response after `mark` whose URL ends with `suffix`
+fn response_after(page, mark, suffix, ms) {
+    let start_ms = now_ms()
+    while now_ms() - start_ms < ms {
+        var i = mark
+        while i < len(RESPONSES) {
+            let x = RESPONSES[i]
+            if x[0] == page["session"] and string.ends_with(x[1], suffix) { return x[2] }
+            i = i + 1
+        }
+        pump(30)
+    }
+    mt.fail("no response for " + suffix)
+}
+
+fn mark() { return len(RESPONSES) }
+
+fn cookies(page, url) {
+    let r = call("Network.getCookies", {"urls": [url]}, page["session"])
+    var out = {}
+    for c in r["cookies"] { out[c["name"]] = c }
+    return out
+}
+
+// requests whose URL starts with `prefix` are answered with an empty JavaScript file (Playwright: context.route(pattern, route => route.fulfill(...)))
+fn fulfill_empty_script(page, prefix) {
+    var more = FULFILL
+    more[page["session"]] = prefix
+    FULFILL = more
+    call("Fetch.enable", {"patterns": [{"urlPattern": "*"}]}, page["session"])
+}
+
+// a script that runs in every new document of the page before its own scripts (Playwright: context.add_init_script)
+fn init_script(page, source) {
+    call("Page.addScriptToEvaluateOnNewDocument", {"source": source}, page["session"])
+}
+
+// the page goes offline / back online (Playwright: context.set_offline)
+fn set_offline(page, offline) {
+    call("Network.emulateNetworkConditions", {"offline": offline, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1}, page["session"])
+}
+
+// the texts of the uncaught page exceptions so far (Playwright: page.on("pageerror"))
+fn page_errors(page) {
+    pump(50)
+    var out = []
+    for e in ERRORS { if e[0] == page["session"] { out = out + [e[1]] } }
+    return out
+}

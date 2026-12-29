@@ -1,0 +1,499 @@
+// zipreader: a ZIP and wheel READER in the v3 subset (no Python, no zlib, no unzip), the counterpart of zipwriter.yus; used by release.yus (`release zipcheck`,
+// `release unzip`, `release check --read`) and so by `artifacts` and the independence run.
+//
+//   open_file(path)              the archive read from the file in windows (the marker it returns stands for the byte list below; an archive larger than the heap)
+//   parse(data)                  data: a byte list.  Returns the members of the central directory: a list of maps
+//                                {"name", "raw", "flags", "method", "crc", "csize", "usize", "mode", "made_by", "offset", "dir", "utf8_ok", "limit"} ("mode" = the unix st_mode of the
+//                                external attributes when the archive was made on Unix, else -1).  Throws "zip: ..." when the file is not a readable ZIP: no end-of-central-directory
+//                                record (not a ZIP, or cut off), a central directory or member that runs past the end of the file (truncated), a bad signature, ZIP64, several disks
+//   extract(data, member)        the bytes of one member (stored or deflated by deflate.yus); checks the local header against the directory, the size and the CRC-32; throws
+//                                "zip: NAME: ..." on a CRC or size mismatch, an unsupported method, encryption, a stream that is not the size the directory says
+//   name_problem(name)           "" when the stored name is a safe relative path, else why not (empty, absolute, drive letter, backslash, control character, a `..` component)
+//   check(data, expected, options)   the whole check as report lines, see below
+//   record_problems(data, members)   the wheel RECORD check: every member but RECORD is listed with its sha256 and size, and every row names a member
+//
+// check(data, expected, options): reads every member back (CRC and size), looks at every name, duplicates and modes, and (when `expected` is a list of entries in the shape
+// zipwriter.write takes: [stored name, source path, unix mode] or [stored name, "", mode, bytes]; null = no comparison) compares the members with it: MISSING / EXTRA / ORDER /
+// DIFFERENT (bytes) / MODE.  options (a map): "list" true also reports one line per member, "content" false compares names (and modes) only, "modes" false ignores the modes, "wheel" true also checks RECORD.
+// Returns {"lines": [text], "problems": n, "members": n, "deflated": n, "stored": n, "bytes": n}; problems == 0 means the archive is sound.
+// Not supported (an error, never a silent skip): ZIP64, encryption, methods other than 0 and 8, an archive with data in front of it, a multi-disk archive.
+import "deflate.yus" as df
+import "zipwriter.yus" as zipw
+import "sha256.yus" as sha
+import std.encoding as encoding
+import std.string as string
+import std.collections as collections
+import std.files as files
+import "../errtext.yus" as et
+
+fn fail(text) {
+    throw "zip: " + text
+}
+
+// The archive is a byte list, or (open_file) a file read in windows of 1 MiB: an archive of the whole tree (about 150 MB stored) does not fit the heap as one
+// list (8 bytes per byte).  open_file returns the marker ["zip-file"], which every function here accepts in the place of the byte list; one file at a time.
+var SRC_PATH = ""
+var SRC_SIZE = 0
+var WIN_OFF = -1
+var WIN = []
+let WIN_SIZE = 1048576
+
+fn open_file(path) {
+    SRC_SIZE = files.size(path)
+    SRC_PATH = path
+    WIN_OFF = -1
+    WIN = []
+    return ["zip-file"]
+}
+
+fn is_src(d) { return len(d) == 1 and d[0] == "zip-file" }
+
+fn size_of(d) {
+    if is_src(d) { return SRC_SIZE }
+    return len(d)
+}
+
+fn byte_at(d, i) {
+    if not is_src(d) { return d[i] }
+    if WIN_OFF < 0 or i < WIN_OFF or i >= WIN_OFF + len(WIN) {
+        WIN_OFF = i - i % WIN_SIZE
+        var n = WIN_SIZE
+        if WIN_OFF + n > SRC_SIZE { n = SRC_SIZE - WIN_OFF }
+        WIN = files.read_chunk(SRC_PATH, WIN_OFF, n)
+    }
+    return WIN[i - WIN_OFF]
+}
+
+fn u16(d, at) {
+    if at < 0 or at + 2 > size_of(d) { fail("the file is cut off (a 2-byte field at " + str(at) + " is past the end)") }
+    return byte_at(d, at) + byte_at(d, at + 1) * 256
+}
+
+fn u32(d, at) {
+    if at < 0 or at + 4 > size_of(d) { fail("the file is cut off (a 4-byte field at " + str(at) + " is past the end)") }
+    return byte_at(d, at) + byte_at(d, at + 1) * 256 + byte_at(d, at + 2) * 65536 + byte_at(d, at + 3) * 16777216
+}
+
+fn slice_bytes(d, from, to) {
+    let out = collections.list_builder()
+    if is_src(d) {
+        var at = from
+        while at < to {
+            var n = to - at
+            if n > 8388608 { n = 8388608 }
+            out.extend(files.read_chunk(SRC_PATH, at, n))
+            at = at + n
+        }
+        return out.to_list()
+    }
+    var i = from
+    while i < to {
+        out.push(d[i])
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+// the offset of the end-of-central-directory record
+fn find_eocd(d) {
+    let n = size_of(d)
+    if n < 22 { fail("not a ZIP file (" + str(n) + " bytes: no end of central directory)") }
+    var at = n - 22
+    var stop = n - 22 - 65535
+    if stop < 0 { stop = 0 }
+    while at >= stop {
+        if byte_at(d, at) == 80 and byte_at(d, at + 1) == 75 and byte_at(d, at + 2) == 5 and byte_at(d, at + 3) == 6 { return at }
+        at = at - 1
+    }
+    fail("no end of central directory record: the file is not a ZIP or it is cut off")
+}
+
+fn parse(d) {
+    let eocd = find_eocd(d)
+    let disk = u16(d, eocd + 4)
+    let cd_disk = u16(d, eocd + 6)
+    let here = u16(d, eocd + 8)
+    let total = u16(d, eocd + 10)
+    let cd_size = u32(d, eocd + 12)
+    let cd_offset = u32(d, eocd + 16)
+    if disk != 0 or cd_disk != 0 or here != total { fail("multi-disk archives are not supported") }
+    if total == 65535 or cd_size == 4294967295 or cd_offset == 4294967295 { fail("ZIP64 archives are not supported") }
+    if cd_offset + cd_size > eocd { fail("the central directory (offset " + str(cd_offset) + ", " + str(cd_size) + " bytes) runs past the end record: the file is cut off or damaged") }
+    let comment = u16(d, eocd + 20)
+    if eocd + 22 + comment > size_of(d) { fail("the archive comment is cut off") }
+    var members = []
+    var at = cd_offset
+    var k = 0
+    while k < total {
+        if at + 46 > cd_offset + cd_size { fail("the central directory ends before member " + str(k + 1) + " of " + str(total)) }
+        if u32(d, at) != 33639248 { fail("bad central directory signature at member " + str(k + 1)) }
+        let made_by = u16(d, at + 4)
+        let flags = u16(d, at + 8)
+        let method = u16(d, at + 10)
+        let crc = u32(d, at + 16)
+        let csize = u32(d, at + 20)
+        let usize = u32(d, at + 24)
+        let nlen = u16(d, at + 28)
+        let elen = u16(d, at + 30)
+        let clen = u16(d, at + 32)
+        let eattr = u32(d, at + 38)
+        let offset = u32(d, at + 42)
+        if at + 46 + nlen + elen + clen > cd_offset + cd_size { fail("member " + str(k + 1) + " of the central directory runs past its end") }
+        let raw = slice_bytes(d, at + 46, at + 46 + nlen)
+        var name = ""
+        var utf8_ok = true
+        try {
+            name = encoding.text(raw)
+        } catch problem {
+            utf8_ok = false
+            var safe = []
+            for b in raw {
+                if b < 128 { safe = safe + [b] } else { safe = safe + [63] }
+            }
+            name = encoding.text(safe)
+        }
+        var mode = -1
+        if int(made_by / 256) == 3 { mode = int(eattr / 65536) }
+        members = members + [{"name": name, "raw": raw, "flags": flags, "method": method, "crc": crc, "csize": csize, "usize": usize, "mode": mode, "made_by": made_by,
+                               "offset": offset, "dir": string.ends_with(name, "/"), "utf8_ok": utf8_ok, "limit": cd_offset}]
+        at = at + 46 + nlen + elen + clen
+        k = k + 1
+    }
+    return members
+}
+
+// where the data of a member lies: [from, to], after its local header was checked
+fn span(d, m) {
+    let name = m["name"]
+    if m["flags"] % 2 == 1 { fail(name + ": the member is encrypted") }
+    let at = m["offset"]
+    if at + 30 > size_of(d) { fail(name + ": the local header is past the end of the file (cut off)") }
+    if u32(d, at) != 67324752 { fail(name + ": bad local header signature at " + str(at)) }
+    let nlen = u16(d, at + 26)
+    let elen = u16(d, at + 28)
+    let start = at + 30 + nlen + elen
+    if at + 30 + nlen > size_of(d) { fail(name + ": the local header is cut off") }
+    if slice_bytes(d, at + 30, at + 30 + nlen) != m["raw"] { fail(name + ": the local header names another file than the directory does") }
+    let end = start + m["csize"]
+    if end > m["limit"] { fail(name + ": the data (" + str(m["csize"]) + " bytes at " + str(start) + ") runs into the central directory or past the end of the file (cut off)") }
+    return [start, end]
+}
+
+// the member as the file `target`, in pieces when it is large
+fn extract_to(d, m, target) {
+    if not is_src(d) or m["usize"] <= zipw.LARGE and m["csize"] <= zipw.LARGE or (m["method"] != 0 and m["method"] != 8) {
+        files.write_bytes(target, extract(d, m))
+        return null
+    }
+    zipw.make(target, fn(add) => walk(d, m, add))
+    return null
+}
+
+// the bytes of a member of a file, checked, piece by piece to add(bytes)
+fn walk(d, m, add) {
+    let name = m["name"]
+    let where = span(d, m)
+    var crc = zipw.crc_begin()
+    var size = 0
+    var at = where[0]
+    let take = fn(bytes) {
+        crc = zipw.crc_add(crc, bytes)
+        size = size + len(bytes)
+        add(bytes)
+    }
+    let give = fn() {
+        var n = where[1] - at
+        if n > zipw.PIECE { n = zipw.PIECE }
+        let piece = files.read_chunk(SRC_PATH, at, n)
+        at = at + n
+        return piece
+    }
+    if m["method"] == 0 {
+        if m["csize"] != m["usize"] { fail(name + ": a stored member whose sizes differ (" + str(m["csize"]) + " and " + str(m["usize"]) + ")") }
+        while at < where[1] { take(give()) }
+    } else {
+        var used = 0
+        try { used = df.inflate_parts(give, take, m["usize"])[1] } catch problem { fail(name + ": " + et.plain(problem)) }
+        if used != m["csize"] { fail(name + ": the deflate stream is " + str(used) + " bytes, the directory says " + str(m["csize"])) }
+    }
+    if size != m["usize"] { fail(name + ": size " + str(size) + ", the directory says " + str(m["usize"])) }
+    if zipw.crc_end(crc) != m["crc"] { fail(name + ": CRC-32 mismatch (the data is damaged)") }
+}
+
+fn extract(d, m) {
+    let name = m["name"]
+    let where = span(d, m)
+    let start = where[0]
+    let end = where[1]
+    var body = []
+    if m["method"] == 0 {
+        if m["csize"] != m["usize"] { fail(name + ": a stored member whose sizes differ (" + str(m["csize"]) + " and " + str(m["usize"]) + ")") }
+        body = slice_bytes(d, start, end)
+    } else if m["method"] == 8 {
+        var r = null
+        // from a file: the compressed bytes of this member only, inflated from offset 0
+        var src = d
+        var base = start
+        if is_src(d) {
+            src = slice_bytes(d, start, end)
+            base = 0
+        }
+        try {
+            r = df.inflate_at(src, base, m["usize"])
+        } catch problem {
+            fail(name + ": " + et.plain(problem))
+        }
+        body = r[0]
+        if r[1] - base != m["csize"] { fail(name + ": the deflate stream is " + str(r[1] - base) + " bytes, the directory says " + str(m["csize"])) }
+    } else {
+        fail(name + ": unsupported compression method " + str(m["method"]))
+    }
+    if len(body) != m["usize"] { fail(name + ": size " + str(len(body)) + ", the directory says " + str(m["usize"])) }
+    if zipw.crc32(body) != m["crc"] { fail(name + ": CRC-32 mismatch (the data is damaged)") }
+    return body
+}
+
+fn name_problem(name) {
+    if name == "" { return "empty name" }
+    if string.starts_with(name, "/") { return "absolute path" }
+    if collections.contains(name, "\\") { return "backslash in the name" }
+    if len(name) >= 2 and name[1] == ":" and string.is_letter(name[0]) { return "drive letter" }
+    for c in name {
+        if ord(c) < 32 { return "control character in the name" }
+    }
+    for part in string.split(name, "/") {
+        if part == ".." { return "`..` component (would leave the target directory)" }
+    }
+    return ""
+}
+
+fn hex8(n) {
+    var t = ""
+    var v = n
+    var k = 0
+    let digits = "0123456789abcdef"
+    while k < 8 {
+        t = digits[v % 16] + t
+        v = int(v / 16)
+        k = k + 1
+    }
+    return t
+}
+
+fn octal(n) {
+    if n < 0 { return "-" }
+    if n == 0 { return "0" }
+    var t = ""
+    var v = n
+    while v > 0 {
+        t = str(v % 8) + t
+        v = int(v / 8)
+    }
+    return t
+}
+
+// the wheel RECORD check: a list of problem texts
+fn record_problems(d, members) {
+    var problems = []
+    var record = null
+    var dist = ""
+    for m in members {
+        let name = m["name"]
+        if string.ends_with(name, ".dist-info/RECORD") and len(string.split(name, "/")) == 2 {
+            record = m
+            dist = string.slice(name, 0, len(name) - len("RECORD"))
+        }
+    }
+    if record == null { return ["no *.dist-info/RECORD"] }
+    for want in ["METADATA", "WHEEL"] {
+        var found = false
+        for m in members {
+            if m["name"] == dist + want { found = true }
+        }
+        if not found { problems = problems + ["no " + dist + want] }
+    }
+    var text = ""
+    try {
+        text = encoding.text(extract(d, record))
+    } catch problem {
+        return problems + ["RECORD unreadable: " + et.plain(problem)]
+    }
+    var listed = []
+    for line in string.split(text, "\n") {
+        if line == "" { continue }
+        let cols = string.split(line, ",")
+        if len(cols) < 3 {
+            problems = problems + ["RECORD row without three fields: " + line]
+            continue
+        }
+        let size = cols[len(cols) - 1]
+        let digest = cols[len(cols) - 2]
+        var path = cols[0]
+        var i = 1
+        while i < len(cols) - 2 {
+            path = path + "," + cols[i]
+            i = i + 1
+        }
+        listed = listed + [path]
+        var member = null
+        for m in members {
+            if m["name"] == path { member = m }
+        }
+        if member == null {
+            problems = problems + ["RECORD lists " + path + ", which is not in the archive"]
+            continue
+        }
+        if path == record["name"] {
+            if digest != "" or size != "" { problems = problems + ["the RECORD row of RECORD itself must have no hash and size"] }
+            continue
+        }
+        var body = []
+        var readable = true
+        try {
+            body = extract(d, member)
+        } catch problem {
+            readable = false
+        }
+        if not readable { continue }
+        if digest != "sha256=" + zipw.b64url_of_hex(sha.hex(body)) { problems = problems + ["RECORD hash of " + path + " does not match the member"] }
+        if size != str(len(body)) { problems = problems + ["RECORD size of " + path + " is " + size + ", the member has " + str(len(body)) + " bytes"] }
+    }
+    for m in members {
+        if not m["dir"] and m["name"] != record["name"] and not collections.contains(listed, m["name"]) {
+            problems = problems + [m["name"] + " is not listed in RECORD"]
+        }
+    }
+    return problems
+}
+
+fn check(d, expected, options) {
+    let lines = collections.list_builder()
+    var problems = 0
+    var members = []
+    var deflated = 0
+    var stored = 0
+    var total_bytes = 0
+    var show = false
+    if collections.contains(options, "list") { show = options["list"] }
+    var content = true
+    if collections.contains(options, "content") { content = options["content"] }
+    var modes = true
+    if collections.contains(options, "modes") { modes = options["modes"] }
+    var wheel = false
+    if collections.contains(options, "wheel") { wheel = options["wheel"] }
+    var parsed = true
+    try {
+        members = parse(d)
+    } catch problem {
+        parsed = false
+        lines.push("BAD       " + et.plain(problem))
+    }
+    if not parsed { return {"lines": lines.to_list(), "problems": 1, "members": 0, "deflated": 0, "stored": 0, "bytes": 0} }
+    var seen = []
+    var names = []
+    for m in members {
+        let name = m["name"]
+        names = names + [name]
+        var bad = ""
+        let np = name_problem(name)
+        if np != "" { bad = "UNSAFE    " + name + ": " + np }
+        if bad == "" and not m["utf8_ok"] { bad = "NAME      " + name + ": the name is not valid UTF-8" }
+        if bad == "" and collections.contains(seen, name) { bad = "DUPLICATE " + name }
+        seen = seen + [name]
+        if bad != "" {
+            lines.push(bad)
+            problems = problems + 1
+        }
+        var how = "stored"
+        if m["method"] == 8 { how = "deflate" }
+        if m["method"] != 0 and m["method"] != 8 { how = "method" + str(m["method"]) }
+        var status = "OK"
+        var damage = ""
+        try {
+            // (a large member is only read, not kept)
+            if is_src(d) and m["usize"] > zipw.LARGE and (m["method"] == 0 or m["method"] == 8) { walk(d, m, fn(bytes) => null) } else { extract(d, m) }
+            total_bytes = total_bytes + m["usize"]
+            if m["method"] == 8 { deflated = deflated + 1 } else { stored = stored + 1 }
+        } catch problem {
+            status = "DAMAGED"
+            damage = string.replace(et.plain(problem), "zip: ", "")
+        }
+        if damage != "" {
+            problems = problems + 1
+            lines.push("DAMAGED   " + damage)
+        }
+        if show { lines.push(string.slice(status + "         ", 0, 9) + " " + name + "  " + how + "  " + str(m["csize"]) + " -> " + str(m["usize"]) + "  crc " + hex8(m["crc"]) + "  mode " + octal(m["mode"])) }
+    }
+    if wheel {
+        for p in record_problems(d, members) {
+            lines.push("WHEEL     " + p)
+            problems = problems + 1
+        }
+    }
+    if expected != null {
+        var want = []
+        for e in expected { want = want + [e[0]] }
+        for e in expected {
+            if not collections.contains(names, e[0]) {
+                lines.push("MISSING   " + e[0])
+                problems = problems + 1
+            }
+        }
+        for name in names {
+            if not collections.contains(want, name) {
+                lines.push("EXTRA     " + name)
+                problems = problems + 1
+            }
+        }
+        if len(want) == len(names) and names != want {
+            var same_set = true
+            for name in names {
+                if not collections.contains(want, name) { same_set = false }
+            }
+            if same_set {
+                lines.push("ORDER     the members are the expected ones in another order")
+                problems = problems + 1
+            }
+        }
+        for m in members {
+            var entry = null
+            for e in expected {
+                if e[0] == m["name"] { entry = e }
+            }
+            if entry == null { continue }
+            if modes and m["mode"] != entry[2] {
+                lines.push("MODE      " + m["name"] + ": " + octal(m["mode"]) + ", expected " + octal(entry[2]))
+                problems = problems + 1
+            }
+            if content {
+                var want_bytes = []
+                var readable = true
+                if len(entry) > 3 {
+                    want_bytes = entry[3]
+                } else {
+                    try {
+                        want_bytes = zipw.read_whole(entry[1])
+                    } catch problem {
+                        readable = false
+                        lines.push("SOURCE    " + entry[1] + ": cannot be read: " + et.plain(problem))
+                        problems = problems + 1
+                    }
+                }
+                if readable {
+                    var got = []
+                    var ok = true
+                    try {
+                        got = extract(d, m)
+                    } catch problem {
+                        ok = false
+                    }
+                    if ok and got != want_bytes {
+                        lines.push("DIFFERENT " + m["name"] + ": the bytes are not those of the source (" + str(len(got)) + " and " + str(len(want_bytes)) + " bytes)")
+                        problems = problems + 1
+                    }
+                }
+            }
+        }
+    }
+    return {"lines": lines.to_list(), "problems": problems, "members": len(members), "deflated": deflated, "stored": stored, "bytes": total_bytes}
+}

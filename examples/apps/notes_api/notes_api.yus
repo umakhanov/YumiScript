@@ -1,0 +1,283 @@
+// notes_api: a REST notes service (JSON, SQLite) and its page in ONE native ELF (no Python at run time).
+//
+//   notes_api [--port N] [--db FILE] [--public DIR] [--max-body BYTES] [--timeout-ms MS]      (defaults: 8080, notes.db, public, 65536, 10000)
+//   Prints "PORT n" on stdout once it listens on 127.0.0.1.  SQLite goes through the yhp-sqlite helper (YUMI_HELPER_DIR, next to the executable, ./helpers).
+//
+//   GET    /health
+//   GET    /api/notes?limit=50&offset=0&q=text     -> {"notes": [...], "total": n}
+//   POST   /api/notes            {"title": text 1..200, "body": text <= 10000}   -> 201 + note
+//   GET    /api/notes/ID         -> note or 404
+//   PUT    /api/notes/ID         {"title", "body"}   (replaces)       PATCH  /api/notes/ID  (any of title / body)
+//   DELETE /api/notes/ID         -> 204
+//   GET    /?q=text              the page (page.yus); POST /notes and POST /notes/ID/delete are its forms
+//   everything else outside /api/: static files of --public; an index.html there takes the place of the page
+import std.cli as cli
+import std.time as time
+import std.system as system
+import std.files as files
+import "page.yus" as pages
+import "../../../ecosystem/http/http.yus" as http
+import "../../../ecosystem/http/static.yus" as static
+import "../../../ecosystem/sqlite/sqlite.yus" as sqlite
+
+var port = 8080
+var db_path = "notes.db"
+var public_dir = "public"
+var limits = http.default_limits()
+limits["max_body"] = 65536
+
+fn parse_args() {
+    let argv = cli.args()
+    var i = 0
+    while i < len(argv) {
+        let a = argv[i]
+        if i + 1 >= len(argv) {
+            print("notes_api: missing value for " + a)
+            system.exit(2)
+        }
+        let v = argv[i + 1]
+        if a == "--port" { port = int(v) } else if a == "--db" { db_path = v } else if a == "--public" { public_dir = v } else if a == "--max-body" { limits["max_body"] = int(v) } else if a == "--timeout-ms" { limits["timeout_ms"] = int(v) } else {
+            print("notes_api: unknown option " + a)
+            system.exit(2)
+        }
+        i = i + 2
+    }
+}
+parse_args()
+
+let db = sqlite.open(db_path)
+sqlite.script(db, "create table if not exists notes (id integer primary key autoincrement, title text not null, body text not null default '', created_at integer not null, updated_at integer not null)")
+
+fn is_str(v) {
+    try {
+        let x: str = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_map(v) {
+    try {
+        let x: map[any, any] = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn err(status, message) {
+    return http.json_response(status, {"error": message})
+}
+
+fn not_allowed(allow) {
+    return http.response(405, {"Allow": allow, "Content-Type": "application/json"}, "{\"error\":\"method not allowed\"}")
+}
+
+fn digits_only(s) {
+    if len(s) == 0 or len(s) > 15 { return false }
+    for c in s {
+        if c < "0" or c > "9" { return false }
+    }
+    return true
+}
+
+fn is_json_type(req) {
+    if "content-type" not in req["headers"] { return false }
+    let t = req["headers"]["content-type"].lower()
+    return t.starts("application/json")
+}
+
+// the JSON object of a request body: {"ok": true, "value": map} or {"ok": false, "response": response}
+fn json_object(req) {
+    if not is_json_type(req) { return {"ok": false, "response": err(415, "Content-Type must be application/json")} }
+    let p = http.parse_json_body(req)
+    if not p["ok"] { return {"ok": false, "response": err(400, "invalid JSON")} }
+    if not is_map(p["value"]) { return {"ok": false, "response": err(400, "the JSON body must be an object")} }
+    return {"ok": true, "value": p["value"]}
+}
+
+// validation of title / body; returns an error text or null
+fn check_fields(m, require_title) {
+    if "title" in m {
+        if not is_str(m["title"]) { return "title must be text" }
+        if len(m["title"].trim()) == 0 or len(m["title"]) > 200 { return "title must be 1..200 characters" }
+    } else if require_title {
+        return "title is required"
+    }
+    if "body" in m {
+        if not is_str(m["body"]) { return "body must be text" }
+        if len(m["body"]) > 10000 { return "body must be at most 10000 characters" }
+    }
+    return null
+}
+
+fn find_note(id) {
+    return sqlite.query_one(db, "select id, title, body, created_at, updated_at from notes where id = ?", [id])
+}
+
+fn like_escape(s) {
+    var t = s.replace("\\", "\\\\")
+    t = t.replace("%", "\\%")
+    return t.replace("_", "\\_")
+}
+
+// the notes whose title or text has the words (all for ""), at most `limit` from `offset`; [rows, how many there are]
+fn found_notes(words, limit, offset) {
+    var where = ""
+    var ps = []
+    if words != "" {
+        where = " where title like ? escape '\\' or body like ? escape '\\'"
+        let pat = "%" + like_escape(words) + "%"
+        ps = [pat, pat]
+    }
+    let total = sqlite.query_one(db, "select count(*) as n from notes" + where, ps)
+    return [sqlite.query_maps(db, "select id, title, body, created_at, updated_at from notes" + where + " order by id limit ? offset ?", ps + [limit, offset]), total["n"]]
+}
+
+fn list_notes(req) {
+    var limit = 50
+    var offset = 0
+    let q = req["query"]
+    if "limit" in q {
+        if not digits_only(q["limit"]) { return err(400, "limit must be a non-negative integer") }
+        limit = int(q["limit"])
+        if limit > 200 { limit = 200 }
+    }
+    if "offset" in q {
+        if not digits_only(q["offset"]) { return err(400, "offset must be a non-negative integer") }
+        offset = int(q["offset"])
+    }
+    var words = ""
+    if "q" in q { words = q["q"] }
+    let found = found_notes(words, limit, offset)
+    return http.json_response(200, {"notes": found[0], "total": found[1]})
+}
+
+fn notes_collection(req) {
+    let m = req["method"]
+    if m == "GET" { return list_notes(req) }
+    if m == "POST" {
+        let j = json_object(req)
+        if not j["ok"] { return j["response"] }
+        let bad = check_fields(j["value"], true)
+        if bad != null { return err(400, bad) }
+        var body = ""
+        if "body" in j["value"] { body = j["value"]["body"] }
+        let now = int(time.unix())
+        let r = sqlite.exec(db, "insert into notes (title, body, created_at, updated_at) values (?, ?, ?, ?)", [j["value"]["title"], body, now, now])
+        let note = find_note(r["rowid"])
+        let resp = http.json_response(201, note)
+        var headers = resp["headers"]
+        headers["Location"] = "/api/notes/" + str(r["rowid"])
+        return http.response(201, headers, resp["body"])
+    }
+    return not_allowed("GET, POST")
+}
+
+fn notes_item(req, id) {
+    let m = req["method"]
+    let note = find_note(id)
+    if m == "GET" {
+        if note == null { return err(404, "note not found") }
+        return http.json_response(200, note)
+    }
+    if m == "DELETE" {
+        if note == null { return err(404, "note not found") }
+        sqlite.exec(db, "delete from notes where id = ?", [id])
+        return http.response(204, {}, "")
+    }
+    if m == "PUT" or m == "PATCH" {
+        let j = json_object(req)
+        if not j["ok"] { return j["response"] }
+        let bad = check_fields(j["value"], m == "PUT")
+        if bad != null { return err(400, bad) }
+        if m == "PATCH" and "title" not in j["value"] and "body" not in j["value"] { return err(400, "nothing to change") }
+        if note == null { return err(404, "note not found") }
+        var title = note["title"]
+        var body = note["body"]
+        if "title" in j["value"] { title = j["value"]["title"] }
+        if "body" in j["value"] { body = j["value"]["body"] } else if m == "PUT" { body = "" }
+        sqlite.exec(db, "update notes set title = ?, body = ?, updated_at = ? where id = ?", [title, body, int(time.unix()), id])
+        return http.json_response(200, find_note(id))
+    }
+    return not_allowed("GET, PUT, PATCH, DELETE")
+}
+
+fn api(req) {
+    var p = req["path"]
+    if len(p) > 5 and p[len(p) - 1] == "/" { p = p[:len(p) - 1] }
+    if p == "/api/notes" { return notes_collection(req) }
+    if p.starts("/api/notes/") {
+        let rest = p[11:]
+        if not digits_only(rest) { return err(404, "no such resource") }
+        return notes_item(req, int(rest))
+    }
+    return err(404, "no such resource")
+}
+
+// ---------------------------------------------------------------- the page and its forms
+fn shown(req, q) {
+    let notes = found_notes(q, 200, 0)[0]
+    if pages.wanted(req) { return http.response(200, {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store"}, pages.piece(notes, q)) }
+    return http.html(200, pages.page(notes, q))
+}
+
+// a form of another site cannot write here: browsers name the page that sends it
+fn from_here(req) {
+    let h = req["headers"]
+    if "origin" not in h { return true }
+    return "host" in h and (h["origin"] == "http://" + h["host"] or h["origin"] == "https://" + h["host"])
+}
+
+fn page_form(req) {
+    if req["method"] != "POST" { return http.response(405, {"Allow": "POST", "Content-Type": "text/plain"}, "method not allowed\n") }
+    if not from_here(req) { return http.text(403, "this form belongs to another site\n") }
+    let form = http.parse_query(req["body"])
+    if form == null { return http.text(400, "expected a form\n") }
+    if req["path"] == "/notes" {
+        var values = {"title": "", "body": ""}
+        for name in values { if name in form { values[name] = form[name] } }
+        let bad = check_fields(values, true)
+        if bad != null {
+            if pages.wanted(req) { return http.text(422, bad) }
+            return http.html(422, pages.page(found_notes("", 200, 0)[0], "", values, bad))
+        }
+        let now = int(time.unix())
+        sqlite.exec(db, "insert into notes (title, body, created_at, updated_at) values (?, ?, ?, ?)", [values["title"], values["body"], now, now])
+    } else {
+        let id = req["path"][7:len(req["path"]) - 7]
+        if not digits_only(id) { return http.text(404, "not found\n") }
+        sqlite.exec(db, "delete from notes where id = ?", [int(id)])
+    }
+    var q = ""
+    if "q" in form { q = form["q"] }
+    if pages.wanted(req) { return shown(req, q) }
+    return http.response(303, {"Location": "/", "Content-Type": "text/plain"}, "see the page\n")
+}
+
+fn route(req) {
+    let p = req["path"]
+    if p == "/health" { return http.json_response(200, {"ok": true}) }
+    if p == "/api" or p.starts("/api/") { return api(req) }
+    if p == "/notes" or (p.starts("/notes/") and p.ends("/delete")) { return page_form(req) }
+    if p == "/" and req["method"] == "GET" and not files.exists(public_dir + "/index.html") {
+        var q = ""
+        if "q" in req["query"] { q = req["query"]["q"] }
+        return shown(req, q)
+    }
+    return static.serve(public_dir, req)
+}
+
+let srv = http.server_new("127.0.0.1", port, limits)
+print("PORT " + str(srv["port"]))
+while true {
+    let ex = http.accept_request(srv)
+    var resp = null
+    try {
+        resp = route(ex["req"])
+    } catch e {
+        resp = err(500, "internal error")
+    }
+    http.reply(ex, resp)
+}

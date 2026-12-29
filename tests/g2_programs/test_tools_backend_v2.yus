@@ -1,0 +1,165 @@
+// Direct YumiScript port of the system-tool methods of tests/test_native_backend_v2.py (G.3): the profile v2 executables checked with readelf(1), strace(1), objdump(1)
+// and an address-space limit (prlimit(1) in the place of the preexec_fn setrlimit of the Python test).  The compiler is the native driver
+// selfhost/native/native_main.yus built by the seed (the Python test runs the same driver on a VM; record_programs.py replays its `build` runs the same way);
+// the ELF program headers are read with std.files.read_chunk.  One YumiScript test per Python method, with the same name.
+// Run: testrun --yus tests/g2_programs/test_tools_backend_v2.yus
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.files as files
+import std.regex as regex
+import std.string as string
+import std.system as system
+
+let EMPTY_ENV = {"PATH": "/nonexistent"}
+let SYS = {"PATH": "/usr/bin:/bin"}
+
+var DRIVER = ""
+
+fn driver() {
+    if DRIVER == "" { DRIVER = pl.build_program(tl.scratch(), "selfhost/native/native_main.yus", "native_driver") }
+    return DRIVER
+}
+
+fn v2(name) { return pl.root() + "/examples/native/v2/" + name }
+
+fn build_v2(source, name, extra = []) {
+    let out = tl.scratch() + "/" + name
+    let done = procs.run([driver(), source, out, "--profile=v2"] + extra, {"cwd": pl.root(), "env": {"TMPDIR": pl.scratch_base()}, "timeout_ms": 600000})
+    mt.assert_equal(done["code"], 0, "compile failed: " + done["out"] + done["err"])
+    return out
+}
+
+fn build_v2_text(text, name) {
+    let src = tl.scratch() + "/" + name + ".yus"
+    files.write_text(src, text)
+    return build_v2(src, name)
+}
+
+fn system_program(name) {
+    let p = procs.exists_program(name)
+    if p == null { mt.skip(name + " is not installed (NOT MEASURED)") }
+    return p
+}
+
+fn le(bytes, off, n) {
+    var v = 0
+    var i = n - 1
+    while i >= 0 {
+        v = v * 256 + bytes[off + i]
+        i = i - 1
+    }
+    return v
+}
+
+fn strace(binary, name) {
+    let trace = tl.scratch() + "/" + name
+    files.remove(trace)
+    let done = procs.run([system_program("strace"), "-f", "-o", trace, binary], {"env": EMPTY_ENV, "cwd": "/", "timeout_ms": 120000})
+    if not files.exists(trace) or len(string.split(files.read_text(trace), "execve")) < 2 { mt.skip("strace could not trace here: " + done["err"] + " (NOT MEASURED)") }
+    return files.read_text(trace)
+}
+
+fn test_readelf_agrees_that_no_segment_is_writable_and_executable() {
+    let readelf = system_program("readelf")
+    for name in ["strings_basic.yus", "lists_basic.yus"] {
+        let binary = build_v2(v2(name), "readelf_" + name)
+        let done = procs.run([readelf, "-lW", binary], {"env": SYS, "timeout_ms": 60000})
+        mt.assert_equal(done["code"], 0, done["err"])
+        // 0.6.1 (SEC-03): a static position-independent executable (ET_DYN); 0.6.0 wrote ET_EXEC
+        mt.assert_in("DYN (", done["out"])
+        mt.assert_equal(len(string.split(done["out"], "INTERP")), 1)
+        mt.assert_equal(len(string.split(done["out"], "DYNAMIC")), 1)
+        var rows = []
+        for line in string.split(done["out"], "\n") {
+            let t = string.trim(line)
+            if string.starts_with(t, "LOAD") or string.starts_with(t, "GNU_STACK") { rows = rows + [line] }
+        }
+        mt.assert_equal(len(rows), 4, done["out"])
+        var rx = 0
+        var rw = 0
+        for row in rows {
+            mt.assert_equal(len(regex.find("\\bRWE\\b", row)), 0, row)
+            if len(regex.find("\\sR E\\s", row)) > 0 { rx = rx + 1 }
+            if len(regex.find("\\sRW\\s+0x1000", row)) > 0 { rw = rw + 1 }
+        }
+        mt.assert_equal(rx, 1)
+        mt.assert_equal(rw, 1)
+    }
+}
+
+fn test_strace_shows_only_write_exit_and_a_plain_rw_mmap() {
+    let binary = build_v2(v2("algorithms.yus"), "algorithms")
+    let text = strace(binary, "strace.txt")
+    var calls = []
+    for l in string.split(text, "\n") {
+        if len(string.split(l, "(")) > 1 {
+            let words = string.split(string.trim(string.split(l, "(")[0]), " ")
+            calls = calls + [words[len(words) - 1]]
+        }
+    }
+    var names = []
+    for c in collections.unique(calls) {
+        if c != "execve" and c != "+++" { names = names + [c] }
+    }
+    for n in names { mt.assert_in(n, ["write", "exit", "exit_group", "mmap", "getrlimit"], str(names)) }
+    var getrlimit = 0
+    for c in calls {
+        if c == "getrlimit" { getrlimit = getrlimit + 1 }
+    }
+    mt.assert_equal(getrlimit, 1, str(calls))
+    var mmaps = []
+    for l in string.split(text, "\n") {
+        if len(string.split(l, " mmap(")) > 1 or string.starts_with(l, "mmap(") { mmaps = mmaps + [l] }
+    }
+    mt.assert_true(len(mmaps) > 0, "the program allocates")
+    for l in mmaps {
+        mt.assert_in("PROT_READ|PROT_WRITE,", l)
+        mt.assert_equal(len(string.split(l, "PROT_EXEC")), 1, l)
+        mt.assert_in("MAP_PRIVATE|MAP_ANONYMOUS", l)
+    }
+}
+
+fn test_a_program_that_does_not_allocate_never_calls_mmap() {
+    let binary = build_v2_text("let n = 3\nvar i = 0\nwhile i < n { i = i + 1 }\nprint(i, len(\"abc\"), \"x\" == \"x\")\n", "no_alloc")
+    let text = strace(binary, "strace_noalloc.txt")
+    mt.assert_equal(len(string.split(text, "mmap(")), 1, text)
+}
+
+fn test_out_of_memory_when_the_kernel_refuses_mmap() {
+    let binary = build_v2(v2("trap_oom.yus"), "oom_rlimit")
+    let limit = str(48 * 1024 * 1024)
+    let done = procs.run([system_program("prlimit"), "--as=" + limit + ":" + limit, binary], {"env": EMPTY_ENV, "cwd": "/", "timeout_ms": 120000})
+    mt.assert_equal(done["err"], "YumiScript error: out of memory\n")
+    mt.assert_equal(done["code"], 1)
+    mt.assert_true(len(string.split(string.trim(done["out"]), "\n")) > 5, done["out"])
+}
+
+fn test_the_whole_code_segment_of_a_v2_binary_disassembles_without_bad_opcodes() {
+    let objdump = system_program("objdump")
+    let binary = build_v2(v2("algorithms.yus"), "disasm_all")
+    let head = files.read_chunk(binary, 0, 64)
+    let phoff = le(head, 32, 8)
+    let phentsize = le(head, 54, 2)
+    let phnum = le(head, 56, 2)
+    let table = files.read_chunk(binary, phoff, phentsize * phnum)
+    var filesz = -1
+    for i in range(phnum) {
+        let at = i * phentsize
+        if filesz < 0 and le(table, at, 4) == 1 and le(table, at + 4, 4) % 2 == 1 { filesz = le(table, at + 32, 8) }
+    }
+    mt.assert_true(filesz > 0, "no executable LOAD segment")
+    let done = procs.run([objdump, "-D", "-b", "binary", "-mi386:x86-64", "-M", "intel", "--start-address=" + str(288), "--stop-address=" + str(filesz), binary], {"env": SYS, "timeout_ms": 120000})
+    mt.assert_equal(done["code"], 0, done["err"])
+    mt.assert_true(len(string.split(done["out"], "\n")) - 1 > 500)
+    mt.assert_equal(len(string.split(done["out"], "(bad)")), 1)
+}
+
+mt.test("test_readelf_agrees_that_no_segment_is_writable_and_executable", test_readelf_agrees_that_no_segment_is_writable_and_executable)
+mt.test("test_strace_shows_only_write_exit_and_a_plain_rw_mmap", test_strace_shows_only_write_exit_and_a_plain_rw_mmap)
+mt.test("test_a_program_that_does_not_allocate_never_calls_mmap", test_a_program_that_does_not_allocate_never_calls_mmap)
+mt.test("test_out_of_memory_when_the_kernel_refuses_mmap", test_out_of_memory_when_the_kernel_refuses_mmap)
+mt.test("test_the_whole_code_segment_of_a_v2_binary_disassembles_without_bad_opcodes", test_the_whole_code_segment_of_a_v2_binary_disassembles_without_bad_opcodes)
+system.exit(mt.run())

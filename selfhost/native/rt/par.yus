@@ -1,0 +1,497 @@
+// Profile v3 runtime: worker processes for std.parallel (selfhost/std/parallel.yus, docs/yep/YEP-0015-parallel-map.md).
+//
+// A crew is made by fork(2) from the running program, so a worker has the function and its items without sending them.  Every worker takes the numbers of the parts from one pipe
+// (4 bytes each) until it is empty, and writes one message per part into a pipe of its own:
+//   [part, 8 bytes][kind, 8 bytes: 0 results, 1 an error][bytes of the value, 8 bytes][the value]
+// The parent reads all of them with co_poll: the other green threads (a server) go on.  Nothing is shared; a value travels as a copy.
+//
+// The form of a value (only between a program and its own fork: the class descriptors are at the same address in both): one byte that says what it is, then its words.
+
+let PK_NULL = 0
+let PK_TRUE = 1
+let PK_FALSE = 2
+let PK_INT = 3
+let PK_FLOAT = 4
+let PK_TEXT = 5
+let PK_BIG = 6
+let PK_LIST = 7
+let PK_MAP = 8
+let PK_FLOATS = 9
+let PK_RANGE = 10
+let PK_OBJ = 11
+let PK_DEPTH = 1000
+
+var par_jobs = 0                // in a worker: the pipe with the numbers of the parts and the pipe for the answers
+var par_out = 0
+var par_deep = 0                // how many forks made this process: what a program counts (who works now, who waits) is not true in a worker
+var par_no = 0                  // what a value that cannot be sent is
+var pk_at = 0                   // where rt_par_unpack reads
+
+fn rt_pk_word(b, w) {
+    let at = ld(b, 8)
+    if at + 8 > ld(b, 16) { rt_bytes_grow(b, 8) }
+    st(ld(b, 24) + at, 0, w)
+    st(b, 8, at + 8)
+    return 0
+}
+
+// append v to the string_builder b; 0, or 1 when something in it cannot be sent (par_no says what)
+fn rt_par_pack(b, v, depth) {
+    if band(v, 1) == 1 {
+        rt_bytes_byte(b, PK_INT)
+        return rt_pk_word(b, v)
+    }
+    if v == NULL { return rt_bytes_byte(b, PK_NULL) }
+    if v == TRUE { return rt_bytes_byte(b, PK_TRUE) }
+    if v == FALSE { return rt_bytes_byte(b, PK_FALSE) }
+    if depth > PK_DEPTH {
+        par_no = "a value that is nested more than 1000 deep or holds itself"
+        return 1
+    }
+    let t = rt_form(v)
+    let h = band(ld(v, 0), -257)
+    if t == T_FLOAT {
+        rt_bytes_byte(b, PK_FLOAT)
+        return rt_pk_word(b, ld(v, 8))
+    }
+    if t == T_STR {
+        rt_bytes_byte(b, PK_TEXT)
+        rt_pk_word(b, h)
+        return rt_bytes_put(b, v + 8, shr(h, 16))
+    }
+    if t == T_BIGINT {
+        rt_bytes_byte(b, PK_BIG)
+        rt_pk_word(b, h)
+        return rt_bytes_put(b, v + 8, shr(h, 16) * 8)
+    }
+    if t == T_FLOATS {
+        rt_bytes_byte(b, PK_FLOATS)
+        rt_pk_word(b, ld(v, 8))
+        return rt_bytes_put(b, ld(v, 24) - APART, ld(v, 8) * 8)
+    }
+    if t == T_LIST {
+        rt_bytes_byte(b, PK_LIST)
+        rt_pk_word(b, h)
+        let n = ld(v, 8)
+        rt_pk_word(b, n)
+        var i = 0
+        while i < n {
+            if rt_par_pack(b, ld(ld(v, 24), i * 8), depth + 1) == 1 { return 1 }
+            i = i + 1
+        }
+        return 0
+    }
+    if t == T_MAP {
+        rt_bytes_byte(b, PK_MAP)
+        rt_pk_word(b, h)
+        let n = ld(v, 8)
+        rt_pk_word(b, n)
+        var i = 0
+        while i < n {
+            let ent = ld(v, 24) + i * 24
+            if rt_par_pack(b, ld(ent, 0), depth + 1) == 1 { return 1 }
+            if rt_par_pack(b, ld(ent, 8), depth + 1) == 1 { return 1 }
+            i = i + 1
+        }
+        return 0
+    }
+    if t == T_RANGE {
+        rt_bytes_byte(b, PK_RANGE)
+        rt_pk_word(b, h)
+        if rt_par_pack(b, ld(v, 8), depth + 1) == 1 { return 1 }
+        if rt_par_pack(b, ld(v, 16), depth + 1) == 1 { return 1 }
+        return rt_par_pack(b, ld(v, 24), depth + 1)
+    }
+    if t == T_OBJ {
+        let name = ld(ld(ld(v, 8), 24), 0)
+        // what the standard library keeps a connection in
+        if rt_str_eq(name, "_Database") == 1 or rt_str_eq(name, "_Tx") == 1 or rt_str_eq(name, "_Link") == 1 or rt_str_eq(name, "_Listener") == 1 or rt_str_eq(name, "_PgPool") == 1 {
+            par_no = "an open connection"
+            return 1
+        }
+        rt_bytes_byte(b, PK_OBJ)
+        rt_pk_word(b, h)
+        rt_pk_word(b, ld(v, 8))
+        let n = shr(h, 16) - 1
+        var i = 0
+        while i < n {
+            if rt_par_pack(b, rt_slot_get(v, i), depth + 1) == 1 { return 1 }
+            i = i + 1
+        }
+        return 0
+    }
+    if t == T_CLOS { par_no = "a function" } else { par_no = rt_concat("a ", rt_type_name(v)) }
+    return 1
+}
+
+fn rt_pk_next() {
+    let w = ld(pk_at, 0)
+    pk_at = pk_at + 8
+    return w
+}
+
+// the value at pk_at
+fn rt_par_unpack() {
+    let t = ldb(pk_at, 0)
+    pk_at = pk_at + 1
+    if t == PK_INT { return rt_pk_next() }
+    if t == PK_NULL { return NULL }
+    if t == PK_TRUE { return TRUE }
+    if t == PK_FALSE { return FALSE }
+    if t == PK_FLOAT { return fl_box(rt_pk_next()) }
+    if t == PK_TEXT {
+        let h = rt_pk_next()
+        let n = shr(h, 16)
+        let s = rt_str_new(n)
+        memcpy(s + 8, pk_at, n)
+        st(s, 0, h)
+        pk_at = pk_at + n
+        return s
+    }
+    if t == PK_BIG {
+        let h = rt_pk_next()
+        let n = shr(h, 16)
+        let o = alloc(8 + n * 8)
+        st(o, 0, h)
+        memcpy(o + 8, pk_at, n * 8)
+        pk_at = pk_at + n * 8
+        return o
+    }
+    if t == PK_FLOATS {
+        let n = rt_pk_next()
+        let l = rt_floats_new(n, n)
+        memcpy(ld(l, 24) - APART, pk_at, n * 8)
+        pk_at = pk_at + n * 8
+        return l
+    }
+    if t == PK_LIST {
+        let h = rt_pk_next()
+        let n = rt_pk_next()
+        let l = rt_list_new(n)
+        var i = 0
+        while i < n {
+            st(ld(l, 24), i * 8, rt_par_unpack())
+            i = i + 1
+        }
+        st(l, 0, h)
+        return l
+    }
+    if t == PK_MAP {
+        let h = rt_pk_next()
+        let n = rt_pk_next()
+        let m = rt_map_new()
+        var i = 0
+        while i < n {
+            let k = rt_par_unpack()
+            rt_map_put(m, k, rt_par_unpack())
+            i = i + 1
+        }
+        st(m, 0, h)
+        return m
+    }
+    if t == PK_RANGE {
+        let r = alloc(32)
+        st(r, 0, rt_pk_next())
+        st(r, 8, rt_par_unpack())
+        st(r, 16, rt_par_unpack())
+        st(r, 24, rt_par_unpack())
+        return r
+    }
+    let h = rt_pk_next()
+    let n = shr(h, 16) - 1
+    let o = rt_obj_new(rt_pk_next(), n)
+    var i = 0
+    while i < n {
+        rt_slot_set(o, i, rt_par_unpack())
+        i = i + 1
+    }
+    st(o, 0, h)
+    return o
+}
+
+// how many processes can run at once: the cores this process may use (sched_getaffinity), or 0 when the system does not say
+fn rt_par_cores() {
+    let set = rt_blk_alloc_raw(128, 1)
+    let n = sys(-12, 204, 0, 128, set)
+    var count = 0
+    var i = 0
+    while i < n {
+        var byte = ldb(set, i)
+        while byte != 0 {
+            count = count + band(byte, 1)
+            byte = shr(byte, 1)
+        }
+        i = i + 1
+    }
+    rt_blk_free(set, 128)
+    return shl(count, 1) + 1
+}
+
+fn rt_par_deep() { return shl(par_deep, 1) + 1 }
+
+fn rt_par_close(from, to) {
+    if from > to { return 0 }
+    return sys(-12, 436, from, to, 0)
+}
+
+// the worker's side of the fork: nothing of the parent stays open, no other green thread exists, the end of the parent ends it too
+fn rt_par_worker(jobs, out, parent) {
+    sys(157, 1, 9)
+    if sys(110) != parent { sys(231, 137) }
+    let act = rt_blk_alloc_raw(32, 1)
+    sys(14, 2, act, 0, 8)
+    rt_tell_nothing(act)
+    par_jobs = jobs
+    par_out = out
+    par_deep = par_deep + 1
+    var low = jobs
+    var high = out
+    if low > high {
+        low = out
+        high = jobs
+    }
+    var closed = rt_par_close(3, low - 1)
+    if rt_par_close(low + 1, high - 1) < 0 { closed = -1 }
+    if rt_par_close(high + 1, 2147483647) < 0 { closed = -1 }
+    if closed < 0 {
+        // an older kernel or another system: one by one
+        var fd = 3
+        while fd < 1024 {
+            if fd != jobs and fd != out { sys(3, fd) }
+            fd = fd + 1
+        }
+    }
+    var i = 0
+    while i < co_n {
+        if i != co_cur { st(co_rec(i), 0, CO_FREE) }
+        i = i + 1
+    }
+    co_active = 0
+    if co_tab != 0 {
+        st(co_rec(co_cur), 128, 0)
+        st(co_rec(co_cur), 136, 0)
+    }
+    return 0
+}
+
+// make `count` workers for `parts` parts: NULL in a worker; in the parent a list [pid, reading end, ... , the pipe with the numbers], or the negative error number of the system
+fn rt_par_fork(countv, partsv) {
+    // Windows, WebAssembly: -38, "not implemented"
+    if sys(-13) == 0 { return -75 }
+    let count = sar(countv, 1)
+    let parts = sar(partsv, 1)
+    let pr = rt_blk_alloc_raw(16, 0)
+    var r = rt_make_pipe(pr)
+    if r < 0 { return shl(r, 1) + 1 }
+    let jobs = ld(pr, 0)
+    let give = ld(pr, 8)
+    let numbers = rt_blk_alloc_raw(parts * 4 + 8, 0)
+    var i = 0
+    while i < parts {
+        stb(numbers, i * 4, band(i, 255))
+        stb(numbers, i * 4 + 1, band(shr(i, 8), 255))
+        stb(numbers, i * 4 + 2, 0)
+        stb(numbers, i * 4 + 3, 0)
+        i = i + 1
+    }
+    // it fits into the pipe: parts is at most 4096 (one page of 16 KiB)
+    sys(1, give, numbers, parts * 4)
+    rt_blk_free(numbers, parts * 4 + 8)
+    sys(3, give)
+    let crew = rt_list_new(0)
+    let me = sys(39)
+    i = 0
+    while i < count {
+        r = rt_make_pipe(pr)
+        var pid = r
+        if r >= 0 {
+            pid = sys(57)
+            if pid == 0 {
+                rt_par_worker(jobs, ld(pr, 8), me)
+                return NULL
+            }
+            sys(3, ld(pr, 8))
+            if pid < 0 { sys(3, ld(pr, 0)) }
+        }
+        if pid < 0 {
+            // fewer workers do all the work too; none is an error
+            if i == 0 {
+                sys(3, jobs)
+                return shl(pid, 1) + 1
+            }
+            i = count
+        } else {
+            rt_list_add(crew, shl(pid, 1) + 1)
+            rt_list_add(crew, shl(ld(pr, 0), 1) + 1)
+            i = i + 1
+        }
+    }
+    rt_list_add(crew, shl(jobs, 1) + 1)
+    rt_blk_free(pr, 16)
+    return crew
+}
+
+// worker: the number of the next part, -1 when there is none
+fn rt_par_next() {
+    let b = rt_blk_alloc_raw(8, 1)
+    var r = sys(0, par_jobs, b, 4)
+    while r == -4 { r = sys(0, par_jobs, b, 4) }
+    var n = -1
+    if r == 4 { n = ld(b, 0) }
+    rt_blk_free(b, 8)
+    return shl(n, 1) + 1
+}
+
+// worker: the answer for a part.  NULL, or the text that says why the value cannot be sent
+fn rt_par_send(part, kind, value) {
+    let b = rt_sb_new()
+    rt_pk_word(b, sar(part, 1))
+    rt_pk_word(b, sar(kind, 1))
+    rt_pk_word(b, 0)
+    if rt_par_pack(b, value, 0) == 1 { return par_no }
+    let n = ld(b, 8)
+    st(ld(b, 24), 16, n - 24)
+    var at = 0
+    while at < n {
+        let w = sys(1, par_out, ld(b, 24) + at, n - at)
+        if w > 0 { at = at + w } else if w != -4 { sys(231, 1) }
+    }
+    return NULL
+}
+
+fn rt_par_exit() {
+    sys(231, 0)
+    return 0
+}
+
+// an error ends the work: nobody takes another part (the parts before it are taken already, so the first error of the list is found whatever the speed of the workers).  Nobody
+// holds the writing end of the pipe, so it answers 0 when it is empty
+fn rt_par_drain(jobs) {
+    let b = rt_blk_alloc_raw(4096, 0)
+    var r = sys(0, jobs, b, 4096)
+    while r > 0 or r == -4 { r = sys(0, jobs, b, 4096) }
+    rt_blk_free(b, 4096)
+    return 0
+}
+
+// the whole messages at the start of b; 1 when one of them is an error
+fn rt_par_take(b, results) {
+    let p = ld(b, 24)
+    let n = ld(b, 8)
+    var at = 0
+    var failed = 0
+    while at + 24 <= n and at + 24 + ld(p + at, 16) <= n {
+        let pair = rt_list_new(2)
+        let kind = ld(p + at, 8)
+        if kind != 0 { failed = 1 }
+        st(ld(pair, 24), 0, shl(kind, 1) + 1)
+        pk_at = p + at + 24
+        st(ld(pair, 24), 8, rt_par_unpack())
+        st(ld(results, 24), ld(p + at, 0) * 8, pair)
+        at = at + 24 + ld(p + at, 16)
+    }
+    if at > 0 {
+        var i = at
+        while i < n {
+            stb(p, i - at, ldb(p, i))
+            i = i + 1
+        }
+        st(b, 8, n - at)
+    } else if n >= 24 {
+        // room for all of a long message at once
+        let need = 24 + ld(p, 16)
+        if need > ld(b, 16) { rt_bytes_grow(b, need - n) }
+    }
+    return failed
+}
+
+// wait for worker i of the crew and close its pipe; its status
+fn rt_par_reap(d, i) {
+    let pid = sar(ld(d, i * 16), 1)
+    if pid < 0 { return 0 }
+    st(d, i * 16, -1)
+    sys(3, sar(ld(d, i * 16 + 8), 1))
+    let b = rt_blk_alloc_raw(8, 1)
+    var r = sys(61, pid, b, 0, 0)
+    while r == -4 { r = sys(61, pid, b, 0, 0) }
+    let status = band(ld(b, 0), 65535)
+    rt_blk_free(b, 8)
+    return status
+}
+
+// parent: read what the workers send until all of them have ended.  results: a list with a place for every part, which gets [kind, value].  NULL, or how a worker
+// ended that did not finish: its signal, or 256 + its exit status
+fn rt_par_collect(crew, results) {
+    let count = shr(ld(crew, 8), 1)
+    let d = ld(crew, 24)
+    let polls = rt_blk_alloc_raw(count * 8 + 8, 1)
+    let bufs = rt_list_new(count)
+    let jobs = sar(ld(d, count * 16), 1)
+    var i = 0
+    while i < count {
+        // struct pollfd: the descriptor, POLLIN
+        st(polls, i * 8, bor(sar(ld(d, i * 16 + 8), 1), shl(1, 32)))
+        st(ld(bufs, 24), i * 8, rt_sb_new())
+        i = i + 1
+    }
+    var left = count
+    var bad = NULL
+    while left > 0 {
+        let r = co_poll(polls, count, 0 - 1)
+        rt_attn_stop()
+        i = 0
+        while i < count {
+            let w = ld(polls, i * 8)
+            if r > 0 and shr(w, 48) != 0 {
+                let b = ld(ld(bufs, 24), i * 8)
+                rt_bytes_grow(b, 65536)
+                let got = sys(0, band(w, 2147483647), ld(b, 24) + ld(b, 8), ld(b, 16) - ld(b, 8))
+                if got > 0 {
+                    st(b, 8, ld(b, 8) + got)
+                    if rt_par_take(b, results) == 1 { rt_par_drain(jobs) }
+                } else if got != -4 and got != -11 {
+                    // the end of this worker; a negative descriptor is left out by poll
+                    let status = rt_par_reap(d, i)
+                    st(polls, i * 8, 4294967295)
+                    left = left - 1
+                    if status != 0 and bad == NULL {
+                        rt_par_drain(jobs)
+                        if band(status, 127) != 0 { bad = shl(band(status, 127), 1) + 1 } else { bad = shl(256 + band(shr(status, 8), 255), 1) + 1 }
+                    }
+                }
+            }
+            i = i + 1
+        }
+    }
+    return bad
+}
+
+// parent: end the workers that still run (the caller was cancelled or timed out) and close everything
+fn rt_par_stop(crew) {
+    let count = shr(ld(crew, 8), 1)
+    let d = ld(crew, 24)
+    var i = 0
+    while i < count {
+        let pid = sar(ld(d, i * 16), 1)
+        if pid > 0 { sys(62, pid, 9) }
+        i = i + 1
+    }
+    i = 0
+    while i < count {
+        rt_par_reap(d, i)
+        i = i + 1
+    }
+    sys(3, sar(ld(d, count * 16), 1))
+    return NULL
+}
+
+// parent: the error of an item as if it had happened here: `value` was thrown by the program (user) at the place `at`, or by the runtime
+fn rt_par_raise(value, user, at) {
+    exc_user = 0
+    if user == TRUE { exc_user = 1 }
+    uncaught_at = at
+    co_clear_kind()
+    // (what a function refuses has no place in the worker: its caller there is the library.  Here it is the call of parallel.map)
+    if user != TRUE { return rt_throw(rt_with_pos(value, 0)) }
+    return rt_throw(value)
+}

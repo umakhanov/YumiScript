@@ -1,0 +1,361 @@
+// tests/test_miniapp.py without Python, the 7 methods that were not covered yet: the miniapp template scaffolded by the NATIVE `yumiscript init --template miniapp`, served by the native
+// `yumiscript run` (production transport, SQLite and a REAL throw-away PostgreSQL server this test starts), initData signed by std.telegram.sign_init_data, and the page checked in a real headless
+// Chromium driven by the YumiScript DevTools client cdp_lib.yus (instead of Playwright; Telegram.WebApp is a stand-in injected before the page's own scripts, the telegram.org script is
+// answered with an empty file).  Every assertion of the Python methods is made here; all expected values are the Python test's literals.
+// NOT MEASURED (a SKIP with the reason, never a pass): no browser (YUMI_TEST_CHROME), no PostgreSQL server binaries / OS user.
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "cliruns_lib.yus" as cl
+import "cdp_lib.yus" as cdp
+import std.collections as collections
+import std.crypto as crypto
+import std.database as D
+import std.encoding as encoding
+import std.files as files
+import std.http as http
+import std.json as json
+import std.net as net
+import std.process as process
+import std.string as string
+import std.system as system
+import std.telegram as tg
+import std.time as time
+
+let TOKEN = "123456:TEST_TOKEN_NOT_REAL"
+let SECRET = "miniapp-test-secret-0123456789abcdef"
+var SERIAL = 0
+var LAUNCH = 0
+
+fn init_for(user_id, name = "Аня", age = 0, token = TOKEN) {
+    LAUNCH = LAUNCH + 1
+    return tg.sign_init_data(token, {"id": user_id, "first_name": name}, int(time.unix()) - age, {"query_id": "AAH" + str(LAUNCH)})
+}
+
+fn project_dir() {
+    SERIAL = SERIAL + 1
+    let d = pl.scratch("net5miniapp") + "/b" + str(SERIAL)
+    files.mkdir_p(d)
+    let got = procs.run([cl.tools() + "/yumiscript", "init", "app", "--template", "miniapp"], {"cwd": d, "env": {"PATH": "/usr/bin:/bin", "YUMI_TEMPLATES": pl.root() + "/yumiscript_core/templates"}, "timeout_ms": 60000})
+    mt.assert_equal(got["code"], 0, got["err"])
+    return [d, d + "/app"]
+}
+
+// `yumiscript run` in the project with YUMI_PORT=0: [process, base url]
+fn serve(base, project, extra) {
+    var env = {"PATH": "/usr/bin:/bin", "YUMI_PORT": "0", "TELEGRAM_BOT_TOKEN": TOKEN, "YUMI_SESSION_SECRET": SECRET, "YUMI_DB": base + "/app.sqlite", "DATABASE_URL": "", "YUMI_HELPER_DIR": cl.tools(), "HOME": project}
+    for entry in collections.items(extra) { env[entry[0]] = entry[1] }
+    let proc = process.spawn([cl.tools() + "/yumiscript", "run"], {"stdin": "null", "stdout": "pipe", "stderr": "pipe", "env": env, "cwd": project, "die_with_parent": true})
+    var out = ""
+    let start = cdp.now_ms()
+    while not collections.contains(out, "\n") {
+        if cdp.now_ms() - start > 120000 { mt.fail("the server printed no address: " + out) }
+        let chunk = process.read_some(proc, 65536, 1)
+        if chunk == null {
+            let err = process.read_some(proc, 65536, 2)
+            var shown = ""
+            if err != null { shown = encoding.text(err) }
+            mt.fail("the server ended: " + out + shown)
+        }
+        if len(chunk) > 0 { out = out + encoding.text(chunk) } else { time.sleep(0.02) }
+    }
+    let address = string.trim(string.split(out, "\n")[0])
+    mt.assert_true(string.starts_with(address, "http://127.0.0.1:"), address)
+    return [proc, address]
+}
+
+fn stop(server) {
+    try { process.kill(server[0], 15) } catch e { }
+    try { process.wait(server[0]) } catch e { }
+}
+
+fn call(base, path, method = "GET", body = null, token = null) {
+    var headers = {"Content-Type": "application/json"}
+    if token != null { headers["Authorization"] = "Bearer " + token }
+    var data = null
+    if body != null { data = json.encode(body) }
+    let r = http.request(method, base + path, data, headers, 10)
+    return [r["status"], r["body"]]
+}
+
+fn login(base, user_id) {
+    let r = call(base, "/api/auth", "POST", {"init_data": init_for(user_id)})
+    mt.assert_equal(r[0], 200)
+    return json.parse(r[1])["token"]
+}
+
+// ----------------------------------------------------------------------------------------------- production transport
+fn test_production_transport_serves_the_same_api() {
+    if procs.exists_program("sqlite3") == null { mt.skip("the app's SQLite database needs the system program sqlite3, which is not installed here: NOT MEASURED") }
+    let p = project_dir()
+    let server = serve(p[0], p[1], {"YUMI_WEB_MODE": "production", "YUMI_WORKERS": "2"})
+    try {
+        let base = server[1]
+        let token = login(base, 4)
+        mt.assert_equal(call(base, "/api/tasks", "POST", {"title": "prod"}, token)[0], 201)
+        mt.assert_equal(call(base, "/api/tasks")[0], 401)
+    } catch e { stop(server); throw e }
+    stop(server)
+}
+
+// ----------------------------------------------------------------------------------------------- PostgreSQL (the pg_start of test_net3_pg_ports.yus)
+fn uid_is_root() {
+    if not pl.have_proc() { return false }
+    for l in string.split(files.read_text("/proc/self/status"), "\n") {
+        if string.starts_with(l, "Uid:") { return string.split(l, "\t")[1] == "0" }
+    }
+    return false
+}
+
+fn pg_bindir() {
+    let given = system.getenv("YUMI_PG_BINDIR")
+    if given != null and given != "" and files.exists(given + "/initdb") { return given }
+    var versions = []
+    try { versions = files.list_dir("/usr/lib/postgresql") } catch e { }
+    var best = null
+    for v in versions {
+        if files.exists("/usr/lib/postgresql/" + v + "/bin/initdb") { best = "/usr/lib/postgresql/" + v + "/bin" }
+    }
+    return best
+}
+
+fn pg_user() {
+    let u = system.getenv("YUMI_PG_USER")
+    if u != null and u != "" { return u }
+    return "postgres"
+}
+
+fn user_exists(name) {
+    try {
+        for l in string.split(files.read_text("/etc/passwd"), "\n") {
+            if string.starts_with(l, name + ":") { return true }
+        }
+    } catch e { }
+    return false
+}
+
+fn need_pg() {
+    if pg_bindir() == null { mt.skip("PostgreSQL server binaries (initdb, pg_ctl) are not installed: YUMI_PG_BINDIR or /usr/lib/postgresql/*/bin (NOT MEASURED)") }
+    if uid_is_root() and not user_exists(pg_user()) { mt.skip("running as root and no OS user " + pg_user() + " exists: PostgreSQL refuses root (NOT MEASURED)") }
+}
+
+fn pg_env() {
+    var env = {"PATH": pg_bindir() + ":/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C.UTF-8"}
+    let lib = system.getenv("LD_LIBRARY_PATH")
+    if lib != null and lib != "" { env["LD_LIBRARY_PATH"] = lib }
+    return env
+}
+
+fn pg_run(argv, ms) {
+    var full = argv
+    if uid_is_root() { full = ["runuser", "-u", pg_user(), "--"] + argv }
+    return procs.run(full, {"env": pg_env(), "merge": true, "timeout_ms": ms})
+}
+
+fn free_port() {
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    net.close(l)
+    return port
+}
+
+fn pg_start() {
+    var base = pl.scratch_base()
+    if uid_is_root() { base = "/tmp" }
+    let d = base + "/yumi-pg-" + crypto.token_hex(5)
+    let made = pg_run(["mkdir", "-m", "700", d], 60000)
+    mt.assert_equal(made["code"], 0, made["out"])
+    let init = pg_run([pg_bindir() + "/initdb", "-D", d + "/data", "-A", "trust", "-U", "postgres", "--no-sync", "-E", "UTF8"], 300000)
+    mt.assert_equal(init["code"], 0, init["out"])
+    let port = free_port()
+    let options = "-p " + str(port) + " -c listen_addresses=127.0.0.1 -c unix_socket_directories=" + d + " -c fsync=off -c max_connections=60"
+    let started = pg_run([pg_bindir() + "/pg_ctl", "-D", d + "/data", "-o", options, "-w", "-l", d + "/log", "start"], 300000)
+    if started["code"] != 0 {
+        var log = ""
+        if files.exists(d + "/log") { log = files.read_text(d + "/log") }
+        mt.fail("pg_ctl start failed: " + started["out"] + "\n" + log)
+    }
+    return {"dir": d, "port": port}
+}
+
+fn pg_stop(s) {
+    pg_run([pg_bindir() + "/pg_ctl", "-D", s["dir"] + "/data", "-m", "immediate", "-w", "stop"], 120000)
+    procs.rmtree(s["dir"])
+}
+
+fn test_same_app_on_real_postgresql() {
+    need_pg()
+    let s = pg_start()
+    try {
+        let admin = D.open("postgresql://postgres@127.0.0.1:" + str(s["port"]) + "/postgres", 2)
+        D.execute(admin, "CREATE DATABASE miniapp")
+        D.close(admin)
+        let url = "postgresql://postgres@127.0.0.1:" + str(s["port"]) + "/miniapp"
+        let p = project_dir()
+        var server = serve(p[0], p[1], {"DATABASE_URL": url})
+        try {
+            let base = server[1]
+            let token = login(base, 7)
+            let task = json.parse(call(base, "/api/tasks", "POST", {"title": "pg"}, token)[1])
+            mt.assert_equal(json.parse(call(base, "/api/tasks/" + str(task["id"]), "PATCH", {"done": true}, token)[1])["done"], 1)
+            mt.assert_equal(call(base, "/api/tasks/" + str(task["id"]), "DELETE", null, login(base, 8))[0], 404)
+        } catch e { stop(server); throw e }
+        stop(server)
+        server = serve(p[0], p[1], {"DATABASE_URL": url})  // restart keeps the data
+        try {
+            let base = server[1]
+            let rows = json.parse(call(base, "/api/tasks", "GET", null, login(base, 7))[1])
+            var titles = []
+            for r in rows { titles = titles + [r["title"]] }
+            mt.assert_equal(titles, ["pg"])
+        } catch e { stop(server); throw e }
+        stop(server)
+    } catch e { pg_stop(s); throw e }
+    pg_stop(s)
+}
+
+// ----------------------------------------------------------------------------------------------- the browser methods
+fn stub(init_data, scheme, params) {
+    return "window.Telegram={WebApp:{initData:" + json.encode(init_data) + ",colorScheme:" + json.encode(scheme) + ",themeParams:" + json.encode(params) + ",ready(){},expand(){},onEvent(n,f){window.__themeEvent=f}}};"
+}
+
+// a page in a fresh context (Playwright: context(viewport, color_scheme) + route(telegram.org) + add_init_script(stub)); init_data null = no Telegram
+fn open_page(url, init_data, scheme, params, width, height) {
+    if not cdp.has_browser() { mt.skip("no Chrome/Chromium executable (YUMI_TEST_CHROME): NOT MEASURED") }
+    let page = cdp.new_page({"width": width, "height": height, "color_scheme": scheme})
+    cdp.fulfill_empty_script(page, "https://telegram.org/")
+    if init_data != null { cdp.init_script(page, stub(init_data, scheme, params)) }
+    cdp.goto(page, url)
+    return page
+}
+
+fn light_page(url, init_data) { return open_page(url, init_data, "light", {}, 390, 800) }
+
+fn has_text(page, css, text) {
+    return "[...document.querySelectorAll(" + json.encode(css) + ")].some(e => e.innerText.includes(" + json.encode(text) + "))"
+}
+
+fn wait_text(page, css, text) { cdp.wait_for(page, has_text(page, css, text), 15000) }
+
+// click the first element of `css` whose text contains `text` (Playwright: "css >> text=...")
+fn click_text(page, css, text) {
+    cdp.wait_for(page, has_text(page, css, text), 15000)
+    cdp.evaluate(page, "(() => { const e = [...document.querySelectorAll(" + json.encode(css) + ")].find(e => e.innerText.includes(" + json.encode(text) + ")); e.setAttribute('data-pick', '1'); })()")
+    cdp.click(page, "[data-pick='1']")
+    cdp.evaluate(page, "(() => { const e = document.querySelector('[data-pick]'); if (e) e.removeAttribute('data-pick'); })()")
+}
+
+fn with_server(body) {
+    if not cdp.has_browser() { mt.skip("no Chrome/Chromium executable (YUMI_TEST_CHROME): NOT MEASURED") }
+    let p = project_dir()
+    let server = serve(p[0], p[1], {})
+    try { body(server[1]) } catch e { stop(server); throw e }
+    stop(server)
+}
+
+fn body_test_use_the_app_like_a_person(base) {
+        let page = light_page(base, init_for(21, "Мария"))
+        cdp.wait_for(page, "document.querySelector('form.add')", 15000)
+        cdp.fill(page, "input[name=title]", "Купить молоко")
+        cdp.click(page, "button[type=submit]")
+        wait_text(page, "li", "Купить молоко")
+        cdp.click(page, "li input[type=checkbox]")
+        cdp.wait_for(page, "document.querySelector('li.done')", 15000)
+        cdp.click(page, "button[aria-label=Изменить]")
+        cdp.wait_for(page, "document.querySelector('dialog[open]')", 15000)
+        cdp.fill(page, "dialog input", "Купить кефир")
+        cdp.click(page, "dialog button[type=submit]")
+        wait_text(page, "li", "Купить кефир")
+        mt.assert_equal(cdp.count(page, "dialog[open]"), 0)
+        click_text(page, "nav button", "Профиль")
+        wait_text(page, "body", "Привет, Мария!")
+        click_text(page, "nav button", "Задачи")
+        cdp.reload(page)
+        wait_text(page, "li", "Купить кефир")  // saved on the server, survives reload
+        cdp.click(page, "button[aria-label=Удалить]")
+        wait_text(page, "body", "Задач пока нет.")
+        mt.assert_equal(cdp.page_errors(page), [])
+}
+
+fn test_use_the_app_like_a_person() { with_server(body_test_use_the_app_like_a_person) }
+
+fn body_test_user_text_is_never_executed_as_html(base) {
+        let page = light_page(base, init_for(22))
+        cdp.wait_for(page, "document.querySelector('form.add')", 15000)
+        let payload = "<img src=x onerror=\"window.__xss=1\"><script>window.__xss=2</script>"
+        cdp.fill(page, "input[name=title]", payload)
+        cdp.click(page, "button[type=submit]")
+        cdp.wait_for(page, "document.querySelector('li label')", 15000)
+        mt.assert_equal(cdp.inner_text(page, "li label"), payload)
+        mt.assert_equal(cdp.evaluate(page, "window.__xss"), null)
+        cdp.reload(page)
+        cdp.wait_for(page, "document.querySelector('li label')", 15000)
+        mt.assert_equal(cdp.evaluate(page, "window.__xss"), null)
+        mt.assert_equal(cdp.count(page, "li img"), 0)
+}
+
+fn test_user_text_is_never_executed_as_html() { with_server(body_test_user_text_is_never_executed_as_html) }
+
+fn body_test_light_dark_and_telegram_colours(base) {
+        let light = light_page(base, init_for(23))
+        cdp.wait_for(light, "document.querySelector('form.add')", 15000)
+        mt.assert_equal(cdp.evaluate(light, "document.documentElement.dataset.theme"), "light")
+        let dark = open_page(base, init_for(23), "dark", {}, 390, 800)
+        cdp.wait_for(dark, "document.querySelector('form.add')", 15000)
+        mt.assert_equal(cdp.evaluate(dark, "document.documentElement.dataset.theme"), "dark")
+        mt.assert_equal(cdp.evaluate(dark, "getComputedStyle(document.body).backgroundColor"), "rgb(23, 33, 43)")
+        let branded = open_page(base, init_for(23), "light", {"bg_color": "#112233", "text_color": "#ffeedd", "bogus": "red", "button_color": "url(javascript:1)"}, 390, 800)
+        cdp.wait_for(branded, "document.querySelector('form.add')", 15000)
+        mt.assert_equal(cdp.evaluate(branded, "getComputedStyle(document.body).backgroundColor"), "rgb(17, 34, 51)")
+        mt.assert_equal(cdp.evaluate(branded, "document.documentElement.style.getPropertyValue('--button')"), "")  // unsafe colour ignored
+        cdp.evaluate(branded, "window.Telegram.WebApp.colorScheme='dark'; window.Telegram.WebApp.themeParams={bg_color:'#000000'}; window.__themeEvent()")
+        mt.assert_equal(cdp.evaluate(branded, "getComputedStyle(document.body).backgroundColor"), "rgb(0, 0, 0)")
+}
+
+fn test_light_dark_and_telegram_colours() { with_server(body_test_light_dark_and_telegram_colours) }
+
+fn body_test_small_phone_no_sideways_scroll_and_errors_are_visible(base) {
+        let page = open_page(base, init_for(24), "light", {}, 320, 640)
+        cdp.wait_for(page, "document.querySelector('form.add')", 15000)
+        var long = ""
+        var i = 0
+        while i < 8 {
+            long = long + "очень-длинное-слово-"
+            i = i + 1
+        }
+        cdp.fill(page, "input[name=title]", long)
+        cdp.click(page, "button[type=submit]")
+        cdp.wait_for(page, "document.querySelector('li label')", 15000)
+        mt.assert_true(cdp.evaluate(page, "document.documentElement.scrollWidth") <= 320)
+        let box = cdp.box(page, "button[type=submit]")
+        mt.assert_true(box["height"] >= 44, "comfortable tap target: " + str(box))
+        cdp.set_offline(page, true)
+        cdp.fill(page, "input[name=title]", "offline")
+        cdp.click(page, "button[type=submit]")
+        cdp.wait_for(page, "document.querySelector('[role=alert]')", 15000)
+        mt.assert_true(collections.contains(cdp.inner_text(page, "[role=alert]"), "Нет связи"), cdp.inner_text(page, "[role=alert]"))
+}
+
+fn test_small_phone_no_sideways_scroll_and_errors_are_visible() { with_server(body_test_small_phone_no_sideways_scroll_and_errors_are_visible) }
+
+fn body_test_opening_outside_telegram_or_with_bad_signature_shows_a_clear_message(base) {
+        let outside = light_page(base, null)
+        cdp.wait_for(outside, "document.querySelector('[role=alert]')", 15000)
+        mt.assert_true(collections.contains(cdp.inner_text(outside, "[role=alert]"), "из Telegram"), cdp.inner_text(outside, "[role=alert]"))
+        mt.assert_equal(cdp.count(outside, "form.add"), 0)  // no data without a login
+        let forged = light_page(base, init_for(25, "Аня", 0, "654321:OTHER_BOT_TOKEN_000"))
+        cdp.wait_for(forged, "document.querySelector('[role=alert]')", 15000)
+        mt.assert_equal(cdp.count(forged, "form.add"), 0)
+}
+
+fn test_opening_outside_telegram_or_with_bad_signature_shows_a_clear_message() { with_server(body_test_opening_outside_telegram_or_with_bad_signature_shows_a_clear_message) }
+
+mt.test("test_production_transport_serves_the_same_api", test_production_transport_serves_the_same_api)
+mt.test("test_same_app_on_real_postgresql", test_same_app_on_real_postgresql)
+mt.test("test_use_the_app_like_a_person", test_use_the_app_like_a_person)
+mt.test("test_user_text_is_never_executed_as_html", test_user_text_is_never_executed_as_html)
+mt.test("test_light_dark_and_telegram_colours", test_light_dark_and_telegram_colours)
+mt.test("test_small_phone_no_sideways_scroll_and_errors_are_visible", test_small_phone_no_sideways_scroll_and_errors_are_visible)
+mt.test("test_opening_outside_telegram_or_with_bad_signature_shows_a_clear_message", test_opening_outside_telegram_or_with_bad_signature_shows_a_clear_message)
+let code = mt.run()
+system.exit(code)

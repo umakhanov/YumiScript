@@ -1,0 +1,242 @@
+// procs: running programs from YumiScript (native profile v3), shared by bootstrap.yus, testrun.yus and release.yus.
+//   run(argv, options)          start argv (a "stdin" over 30000 bytes is given from a file, without /bin/sh over a connection), collect its output, wait: {"code", "out", "err", "ms", "timed_out", "started"}
+//   options (all optional): "env" (map, replaces the environment; default {}: an empty environment), "env_extra", "cwd", "timeout_ms" (default 900000; the
+//   child and its process group are killed, code -9, "timed_out" true), "merge" (stderr goes into out, err is ""), "stdin" (text written to the child, default none).
+//   "measure" (true): also report "cpu_ms" (user + system, descendants included; -1 = unknown), "hwm_kb" (peak RSS), "tree_kb", "samples" and "cpu_final" (false = a lower bound),
+//   read from /proc by procstat.yus (no compiler or runtime change; YumiScript std.process has no rusage).
+//   A program that cannot be started gives code 127, "started" false and the runtime's text in "err".  Children die with this process (die_with_parent).
+//   exists_program(name)        the path of an executable called name in /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin, or null
+//   rmtree(path)                remove a directory tree (symbolic links are removed, not followed)
+import "procstat.yus" as procstat
+import std.process as process
+import std.net as net
+import std.time as time
+import std.files as files
+import std.collections as collections
+import std.encoding as encoding
+import std.string as string
+import std.system as system
+import std.crypto as crypto
+import "../errtext.yus" as et
+
+// every program started through run(), by the name it was given (a proof of what a run executed: bootstrap / independence print it)
+let STARTED = collections.list_builder()
+
+fn started() { return STARTED.to_list() }
+
+let SEARCH = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+
+fn exists_program(name) {
+    if string.starts_with(name, "/") {
+        if files.exists(name) { return name }
+        return null
+    }
+    for dir in SEARCH {
+        let candidate = dir + "/" + name
+        if files.exists(candidate) { return candidate }
+    }
+    return null
+}
+
+fn spawn_options(options, merge) {
+    var env = {}
+    if collections.contains(options, "env") { env = options["env"] }
+    var spec = {"stdin": "null", "stdout": "pipe", "stderr": "pipe", "env": env, "die_with_parent": true, "new_session": true}
+    if collections.contains(options, "stdin") { spec["stdin"] = "pipe" }
+    if merge { spec["stderr"] = "stdout" }
+    if collections.contains(options, "env_extra") {
+        spec = {"stdin": spec["stdin"], "stdout": "pipe", "stderr": spec["stderr"], "env_extra": options["env_extra"], "die_with_parent": true, "new_session": true}
+    }
+    if collections.contains(options, "cwd") { spec["cwd"] = options["cwd"] }
+    return spec
+}
+
+fn utf8_or_null(data) {
+    try {
+        return encoding.text(data)
+    } catch e {
+        return null
+    }
+}
+
+// what the child has said on the connection: [] nothing now, null at the end (also when a child that did not read all of its input breaks the connection off)
+fn from_link(link) {
+    try {
+        return net.read_some(link, 65536)
+    } catch problem {
+        return null
+    }
+}
+
+fn run_inner(argv, options) {
+    let started_at = time.monotonic()
+    var limit = 900000
+    if collections.contains(options, "timeout_ms") { limit = options["timeout_ms"] }
+    var merge = false
+    if collections.contains(options, "merge") { merge = options["merge"] }
+    // A large input without /bin/sh (a root file system of its own, see run): the child gets a connection as its input and output.  A pipe would stop this process when it is full, and
+    // a child that answers with more than it has read stops on its own full pipe: both would wait for ever.  A connection takes what fits now (send_some) and never stops this process.
+    var feed = []
+    var fed = 0
+    var link = null
+    var far = null
+    if collections.contains(options, "stdin") and len(options["stdin"]) > 30000 {
+        feed = encoding.utf8(options["stdin"])
+        let door = net.listen("127.0.0.1", 0)
+        link = net.connect("127.0.0.1", net.local_port(door), 10000)
+        far = net.accept(door)
+        net.close(door)
+    }
+    var handle = null
+    try {
+        var spec = spawn_options(options, merge)
+        if link != null {
+            var with_link = {"stdio_socket": far}
+            for pair in collections.items(spec) {
+                if pair[0] != "stdin" and pair[0] != "stdout" { with_link[pair[0]] = pair[1] }
+            }
+            spec = with_link
+        }
+        handle = process.spawn(argv, spec)
+        if far != null { net.close(far) }
+    } catch problem {
+        if link != null {
+            net.close(link)
+            net.close(far)
+        }
+        return {"code": 127, "out": "", "err": et.plain(problem), "ms": 0, "timed_out": false, "started": false}
+    }
+    if collections.contains(options, "stdin") and link == null {
+        try {
+            process.write(handle, options["stdin"])
+        } catch problem {
+            // the child may exit without reading
+        }
+        try { process.close_stdin(handle) } catch problem { }
+    }
+    let out = collections.list_builder()
+    let err = collections.list_builder()
+    var open_out = true
+    var open_err = not merge
+    var timed_out = false
+    var measure_on = false
+    if collections.contains(options, "measure") { measure_on = options["measure"] }
+    var meter = null
+    var poll_ms = 100
+    if measure_on {
+        meter = procstat.new_meter(process.pid(handle))
+        poll_ms = 10
+    }
+    while open_out or open_err {
+        if measure_on { meter = procstat.sample(meter) }
+        var got = false
+        if fed < len(feed) {
+            var sent = 0
+            try {
+                sent = net.send_some(link, feed[fed:fed + 65536])
+                fed = fed + sent
+            } catch problem {
+                // the child closed its input
+                fed = len(feed)
+            }
+            if fed >= len(feed) {
+                try { net.shutdown_write(link) } catch problem { }
+            }
+            if sent > 0 { got = true }
+        }
+        if open_out {
+            let chunk = if link == null { process.read_some(handle, 65536, 1) } else { from_link(link) }
+            if chunk == null {
+                open_out = false
+            } else if len(chunk) > 0 {
+                out.extend(chunk)
+                got = true
+            }
+        }
+        if open_err {
+            let chunk = process.read_some(handle, 65536, 2)
+            if chunk == null {
+                open_err = false
+            } else if len(chunk) > 0 {
+                err.extend(chunk)
+                got = true
+            }
+        }
+        if not got and (open_out or open_err) {
+            if (time.monotonic() - started_at) * 1000 > limit {
+                timed_out = true
+                try { process.kill(handle, 9) } catch problem { }
+                open_out = false
+                open_err = false
+            } else if open_out and open_err and link == null {
+                net.poll([handle], poll_ms)
+            } else {
+                // one stream is at its end: poll would report the handle ready at once, so sleep a little instead of spinning
+                time.sleep(0.002)
+            }
+        }
+    }
+    if link != null { net.close(link) }
+    if measure_on { meter = procstat.settle(meter, 2000) }
+    var code = 0
+    if timed_out {
+        process.wait(handle)
+        code = -9
+    } else {
+        code = process.wait(handle)
+    }
+    var result = {}
+    if collections.contains(options, "raw") and options["raw"] {
+        // "raw": the bytes as well ("out_bytes", "err_bytes"); "out" / "err" are null when they are not UTF-8
+        let ob = out.to_list()
+        let eb = err.to_list()
+        result = {"code": code, "out": utf8_or_null(ob), "err": utf8_or_null(eb), "out_bytes": ob, "err_bytes": eb, "ms": int((time.monotonic() - started_at) * 1000), "timed_out": timed_out, "started": true}
+    } else {
+        result = {"code": code, "out": encoding.text(out.to_list()), "err": encoding.text(err.to_list()), "ms": int((time.monotonic() - started_at) * 1000), "timed_out": timed_out, "started": true}
+    }
+    if measure_on {
+        result["cpu_ms"] = procstat.cpu_ms(meter)
+        result["cpu_final"] = meter["final"]
+        result["hwm_kb"] = meter["hwm_kb"]
+        result["tree_kb"] = meter["tree_kb"]
+        result["samples"] = meter["samples"]
+    }
+    return result
+}
+
+// A large "stdin" is not written by this process at once: the child would block on its full output pipe while this process is still writing (a program that answers while it
+// reads, such as `cat`, deadlocks), so an input over 30000 bytes goes through a file and the shell: `/bin/sh -c 'exec "$0" "$@" < FILE' PROGRAM ARGS...`; where there is no
+// /bin/sh (the isolated root file system) run_inner gives it over a connection.
+fn run(argv, options = {}) {
+    STARTED.push(argv[0])
+    if collections.contains(options, "stdin") and len(options["stdin"]) > 30000 and files.exists("/bin/sh") {
+        var base = system.getenv("TMPDIR")
+        if base == null or base == "" { base = "/tmp" }
+        let source = base + "/procs-stdin-" + crypto.token_hex(8)
+        files.write_text(source, options["stdin"])
+        var rest = {}
+        for pair in collections.items(options) {
+            if pair[0] != "stdin" { rest[pair[0]] = pair[1] }
+        }
+        let result = run_inner(["/bin/sh", "-c", "exec \"$0\" \"$@\" < " + source] + argv, rest)
+        files.remove(source)
+        return result
+    }
+    return run_inner(argv, options)
+}
+
+fn rmtree(path) {
+    var kind = "missing"
+    try {
+        kind = files.lstat(path)["kind"]
+    } catch problem {
+        return null
+    }
+    if kind == "dir" {
+        for name in files.list_dir(path) { rmtree(path + "/" + name) }
+        files.remove_dir(path)
+    } else {
+        files.remove(path)
+    }
+    return null
+}

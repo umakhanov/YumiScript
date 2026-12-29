@@ -1,0 +1,208 @@
+// Profile v3 runtime, part 22: waiting for several handles at once (std.net.poll / poll_write) and reads / writes that never block
+// (read_some, send_some, accept_some, process.read_some).  Built on the handle table of rt/proc.yus and the sockets of rt/net.yus.
+// API and decisions: docs/stages/g.md ("net.poll").
+//
+//  * poll(2) (system call 7).  A pollfd is 8 bytes: fd (32 bits), events (16), revents (16).  Every handle owns TWO slots (a process has
+//    stdout and stderr; a socket uses the first and leaves fd = -1 in the second, which poll ignores).
+//  * Bytes already in the runtime's read buffer make a handle ready (and the wait is shortened to a plain check), otherwise a loop that reads
+//    lines would sleep with data in hand.
+//  * EINTR is retried with the time that is left.  Nothing is allocated before every handle was validated, so an error leaks nothing.
+
+let POLL_IN = 1
+let POLL_OUT = 4
+let POLL_ERR = 8
+let POLL_HUP = 16
+let POLL_NVAL = 32
+let MSG_DONTWAIT_NOSIGNAL = 16448
+
+// the record of an open handle of any kind
+fn rt_poll_find(h, name) {
+    let rec = rt_hs_lookup(h)
+    if rec != 0 { return rec }
+    return rt_fail(rt_concat(name, ": invalid or closed handle"))
+}
+
+// poll one descriptor: its revents, or -errno
+fn rt_poll_one(fd, events, ms) {
+    let b = rt_blk_alloc_raw(8, 1)
+    st(b, 0, band(fd, 4294967295) + shl(events, 32))
+    var r = sys(7, b, 1, ms)
+    while r == -4 { r = sys(7, b, 1, ms) }
+    var rev = 0
+    if r >= 0 { rev = band(shr(ld(b, 0), 48), 65535) }
+    rt_blk_free(b, 8)
+    if r < 0 { return r }
+    return rev
+}
+
+fn rt_poll_buffered(rec, writing) {
+    if writing == 1 { return 0 }
+    let kind = ld(rec, 8)
+    if kind == HK_LISTEN { return 0 }
+    if ld(rec, 56) < ld(rec, 64) { return 1 }
+    if kind == HK_PROC and ld(rec, 80) < ld(rec, 88) { return 1 }
+    return 0
+}
+
+fn rt_poll_wait(handles, timeoutv, writing, name) {
+    if rt_tag(handles) != T_LIST { return rt_fail(rt_concat(name, ": handles must be a list")) }
+    let n = ld(handles, 8)
+    let items = ld(handles, 24)
+    if n > HS_MAX { return rt_fail(rt_concat(name, ": too many handles")) }
+    var limit = -1
+    if timeoutv != 0 { limit = rt_net_ms(timeoutv, name) }
+    if n == 0 and limit < 0 { return rt_fail(rt_concat(name, ": nothing to wait for (an empty list needs a timeout)")) }
+    // validation pass
+    var buffered = 0
+    var i = 0
+    while i < n {
+        let rec = rt_poll_find(ld(items, i * 8), name)
+        if writing == 1 and ld(rec, 8) != HK_CONN { return rt_fail(rt_concat(name, ": only connections can be waited on for writing")) }
+        if rt_poll_buffered(rec, writing) == 1 { buffered = 1 }
+        i = i + 1
+    }
+    let size = n * 16 + 16
+    let fds = rt_blk_alloc_raw(size, 1)
+    var events = POLL_IN
+    if writing == 1 { events = POLL_OUT }
+    i = 0
+    while i < n {
+        let rec = rt_poll_find(ld(items, i * 8), name)
+        let kind = ld(rec, 8)
+        var a = ld(rec, 24)
+        var b = -1
+        if kind == HK_PROC { b = ld(rec, 32) }
+        st(fds, i * 16, band(a, 4294967295) + shl(events, 32))
+        st(fds, i * 16 + 8, band(b, 4294967295) + shl(events, 32))
+        i = i + 1
+    }
+    var eff = limit
+    if buffered == 1 { eff = 0 }
+    let start = rt_now_ms()
+    var r = co_poll(fds, n * 2, eff)
+    while r == -4 {
+        if limit >= 0 and buffered == 0 {
+            eff = limit - (rt_now_ms() - start)
+            if eff < 0 { eff = 0 }
+        }
+        r = co_poll(fds, n * 2, eff)
+    }
+    if r < 0 {
+        rt_blk_free(fds, size)
+        return rt_os_fail_plain(name, 0 - r)
+    }
+    var mask = POLL_IN + POLL_ERR + POLL_HUP + POLL_NVAL
+    if writing == 1 { mask = POLL_OUT + POLL_ERR + POLL_HUP + POLL_NVAL }
+    let ready = rt_blk_alloc_raw(n + 8, 1)
+    var count = 0
+    i = 0
+    while i < n {
+        let rec = rt_poll_find(ld(items, i * 8), name)
+        let ra = band(shr(ld(fds, i * 16), 48), 65535)
+        let rb = band(shr(ld(fds, i * 16 + 8), 48), 65535)
+        var yes = 0
+        if rt_poll_buffered(rec, writing) == 1 { yes = 1 }
+        if band(bor(ra, rb), mask) != 0 { yes = 1 }
+        stb(ready, i, yes)
+        count = count + yes
+        i = i + 1
+    }
+    let out = rt_list_new(count)
+    let d = ld(out, 24)
+    var k = 0
+    i = 0
+    while i < n {
+        if ldb(ready, i) == 1 {
+            st(d, k * 8, ld(items, i * 8))
+            k = k + 1
+        }
+        i = i + 1
+    }
+    rt_blk_free(fds, size)
+    rt_blk_free(ready, n + 8)
+    return out
+}
+
+// std.net.poll(handles, timeout_ms = null) -> the handles ready for reading, in the order given
+fn rt_net_poll(handles, timeoutv) {
+    return rt_poll_wait(handles, timeoutv, 0, "std.net.poll")
+}
+
+// std.net.poll_write(handles, timeout_ms = null) -> the connections that accept data now
+fn rt_net_poll_write(handles, timeoutv) {
+    return rt_poll_wait(handles, timeoutv, 1, "std.net.poll_write")
+}
+
+// std.net.accept_some(listener) -> a connection, or null when none is waiting.  The listener is made non-blocking for the call only, so the
+// answer is right even when the waiting connection was reset between a poll and this call.
+fn rt_net_accept_some(h) {
+    let name = "std.net.accept_some"
+    let rec = rt_hs_get(h, HK_LISTEN, name)
+    let fd = ld(rec, 24)
+    let flags = sys(72, fd, 3)
+    if flags < 0 { return rt_os_fail_plain(name, 0 - flags) }
+    sys(72, fd, 4, bor(flags, 2048))
+    var c = sys(288, fd, 0, 0, 524288)
+    while c == -4 { c = sys(288, fd, 0, 0, 524288) }
+    sys(72, fd, 4, flags)
+    if c == -11 or c == -103 { return NULL }
+    if c < 0 { return rt_hs_err(name, c) }
+    return rt_net_new_conn(c, name)
+}
+
+// std.net.read_some(conn, max) -> a list of 1..max bytes, [] when nothing can be read now, null at the end of the stream
+fn rt_net_read_some(h, mv) {
+    let name = "std.net.read_some"
+    let rec = rt_hs_get(h, HK_CONN, name)
+    let mx = rt_small(mv)
+    if mx < 1 or mx > READ_LIMIT { return rt_fail(rt_concat(name, ": byte count must be an integer in 1..67108864")) }
+    if ld(rec, 56) >= ld(rec, 64) {
+        if ld(rec, 48) == 0 { st(rec, 48, rt_blk_alloc_raw(RB_SIZE, 0)) }
+        var r = sys(45, ld(rec, 24), ld(rec, 48), RB_SIZE, 64, 0, 0)
+        while r == -4 { r = sys(45, ld(rec, 24), ld(rec, 48), RB_SIZE, 64, 0, 0) }
+        if r == -11 { return rt_list_new(0) }
+        if r < 0 { return rt_os_fail_plain(name, 0 - r) }
+        if r == 0 { return NULL }
+        st(rec, 56, 0)
+        st(rec, 64, r)
+    }
+    return rt_hs_read_bytes(rec, 1, mv, name)
+}
+
+// std.net.send_some(conn, data) -> the number of bytes the socket took (0 when its buffer is full)
+fn rt_net_send_some(h, data) {
+    let name = "std.net.send_some"
+    let rec = rt_hs_get(h, HK_CONN, name)
+    if ld(rec, 16) < 0 { return rt_fail(rt_concat(name, ": connection is closed for writing")) }
+    rt_hs_data(data, name)
+    var r = 0
+    if hs_data_n > 0 {
+        r = sys(44, ld(rec, 16), hs_data_p, hs_data_n, MSG_DONTWAIT_NOSIGNAL, 0, 0)
+        while r == -4 { r = sys(44, ld(rec, 16), hs_data_p, hs_data_n, MSG_DONTWAIT_NOSIGNAL, 0, 0) }
+    }
+    rt_hs_data_done()
+    if r == -11 { return rt_tagint(0) }
+    if r < 0 { return rt_os_fail_plain(name, 0 - r) }
+    return rt_tagint(r)
+}
+
+// std.process.read_some(proc, max, stream = 1) -> bytes, [] when nothing is there yet, null at the end of the stream (or for a stream that is not a pipe)
+fn rt_proc_read_some(h, mv, sv) {
+    let name = "std.process.read_some"
+    let rec = rt_hs_get(h, HK_PROC, name)
+    let s = rt_hs_stream(sv, name)
+    let mx = rt_small(mv)
+    if mx < 1 or mx > READ_LIMIT { return rt_fail(rt_concat(name, ": byte count must be an integer in 1..67108864")) }
+    let base = rt_hs_base(s)
+    if ld(rec, base + 8) >= ld(rec, base + 16) {
+        let fd = ld(rec, 16 + s * 8)
+        if fd < 0 { return NULL }
+        let rev = rt_poll_one(fd, POLL_IN, 0)
+        if rev < 0 { return rt_os_fail_plain(name, 0 - rev) }
+        if rev == 0 { return rt_list_new(0) }
+        let r = rt_hs_fill(rec, s)
+        if r < 0 { return rt_hs_err(name, r) }
+        if r == 0 { return NULL }
+    }
+    return rt_hs_read_bytes(rec, s, mv, name)
+}

@@ -1,0 +1,1098 @@
+// std.http in YumiScript for native programs: request, json, quote, unquote -- the same names, argument checks, results and error texts as the
+// reference (yumiscript_core/stdlib_io.py http_request / request_json, urllib and http.client underneath), written over std.net and std.process.
+//
+//   * http:// to localhost or a dotted IPv4 address: a plain TCP connection of std.net (the static ELF has no name resolution and no TLS).
+//   * https:// and http:// to any other host name: through the yhp-tls helper (docs/SYSLIB_MECHANISM.md, section 6), which resolves the name and does TLS
+//     (certificate chain and host name always verified; roots from the system, or from $SSL_CERT_FILE / $SSL_CERT_DIR, which the helper inherits).
+//     The helper is looked up like the SQLite helper: $YUMI_HELPER_DIR, next to the executable, ./helpers.  When it is missing the call is refused with
+//     "std.http.request: helper yhp-tls not found; looked in: ...".
+//
+// Like the reference, redirects are NOT followed (a 3xx answer is returned as it is), 4xx and 5xx answers are returned (no error), the body is decoded as strict
+// UTF-8 and limited to 8 MiB, `timeout` (seconds, 0 < t <= 120) applies to every wait (connect, each read) and not to the whole call, request headers are
+// written the way urllib does (names capitalised and then title-cased, Accept-Encoding: identity, Connection: close, Host as typed in the URL), response
+// headers come back as a map in the order received (case kept; a repeated name keeps its first position and its last value).
+//
+// Errors are the reference's: "std.http.request: ValueError" (bad argument, connection failed before the headers were complete), and the class name of the
+// Python exception for the rest (BadStatusLine, UnknownProtocol, LineTooLong, HTTPException, IncompleteRead, TimeoutError, UnicodeDecodeError, InvalidURL ...).
+//
+// Differences from the reference (all explicit):
+//   * a call with the wrong number of arguments is the compiler's error, not "TypeError".
+//   * `json`: the values of `query` are text, numbers, booleans, null, or lists/maps/tuples of those (the reference calls str() on Python objects: a
+//     map or a set inside a list is refused here with "std.http.json: ValueError").
+//   * a URL whose host is an IPv6 literal or a name needs the helper (the reference resolves names itself).
+//   * the helper is needed for https:// and for names; without it the text above (not a Python class name) is thrown.
+import std.string as string
+import std.collections as collections
+import std.encoding as encoding
+import std.json as json
+import std.net as net
+import std.process as process
+import std.system as system
+import std.cli as cli
+import std.files as files
+import "_py.yus" as py
+import "../../ecosystem/helpers/helpers.yus" as helpers
+
+let _LIMIT = 8388608
+let _HEX = "0123456789ABCDEF"
+let _HELPER_NAME = "yhp-tls"
+
+fn _fail(name, kind) {
+    py.fail("http." + name, kind)
+}
+
+fn _is_letter(c) {
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z")
+}
+
+fn _is_digit(c) {
+    return c >= "0" and c <= "9"
+}
+
+fn _all_digits(s) {
+    if len(s) == 0 { return false }
+    for c in s {
+        if not _is_digit(c) { return false }
+    }
+    return true
+}
+
+fn _hexval(c) {
+    let o = ord(c)
+    if o >= 48 and o <= 57 { return o - 48 }
+    if o >= 65 and o <= 70 { return o - 55 }
+    if o >= 97 and o <= 102 { return o - 87 }
+    return -1
+}
+
+// the first index of `needle` (one character) in s at or after `from`; -1 when absent
+fn _find(s, needle, from) {
+    var i = from
+    let n = len(s)
+    while i < n {
+        if s[i] == needle { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn _last(s, needle) {
+    var i = len(s) - 1
+    while i >= 0 {
+        if s[i] == needle { return i }
+        i = i - 1
+    }
+    return -1
+}
+
+fn _has(s, needle) {
+    return _find(s, needle, 0) >= 0
+}
+
+// does s contain the text sub?
+fn _contains(s, sub) {
+    return len(string.split(s, sub)) > 1
+}
+
+fn _truthy_empty(v) {
+    // Python's `if x` for the value is false: urlsplit() turns such a value into an empty URL
+    if v == null or v == 0 or v == "" { return true }
+    if py.is_bool(v) { return not v }
+    if py.is_float(v) { return v == 0.0 }
+    if py.is_list(v) or py.is_map(v) { return len(v) == 0 }
+    return false
+}
+
+// ---------------------------------------------------------------------------------------------- quote / unquote
+fn _hex2(b) {
+    return "%" + _HEX[int(b / 16)] + _HEX[b % 16]
+}
+
+fn _unreserved(o) {
+    return (o >= 65 and o <= 90) or (o >= 97 and o <= 122) or (o >= 48 and o <= 57) or o == 95 or o == 46 or o == 45 or o == 126
+}
+
+// quote(s, safe=""): UTF-8 bytes, everything except A-Z a-z 0-9 _ . - ~ as %XX
+fn _quote_text(s) {
+    let out = collections.string_builder()
+    for c in s {
+        let o = ord(c)
+        if o < 128 {
+            if _unreserved(o) { out.push(c) } else { out.push(_hex2(o)) }
+        } else {
+            for b in encoding.utf8(c) { out.push(_hex2(b)) }
+        }
+    }
+    return out.to_string()
+}
+
+fn quote(s) {
+    if not py.is_str(s) { _fail("quote", "TypeError") }
+    return _quote_text(s)
+}
+
+// UTF-8 bytes to text, every invalid byte sequence (maximal subpart) replaced by U+FFFD, like bytes.decode("utf-8", "replace")
+fn _lossy(bytes) {
+    try {
+        return encoding.text(bytes)
+    } catch problem {
+    }
+    let n = len(bytes)
+    let out = collections.list_builder()
+    var i = 0
+    while i < n {
+        let b = bytes[i]
+        if b < 128 {
+            out.push(b)
+            i = i + 1
+            continue
+        }
+        var need = 0
+        var lo = 128
+        var hi = 191
+        if b >= 194 and b <= 223 { need = 1 } else if b == 224 {
+            need = 2
+            lo = 160
+        } else if (b >= 225 and b <= 236) or b == 238 or b == 239 { need = 2 } else if b == 237 {
+            need = 2
+            hi = 159
+        } else if b == 240 {
+            need = 3
+            lo = 144
+        } else if b >= 241 and b <= 243 { need = 3 } else if b == 244 {
+            need = 3
+            hi = 143
+        }
+        if need == 0 {
+            out.push(239)
+            out.push(191)
+            out.push(189)
+            i = i + 1
+            continue
+        }
+        var j = i + 1
+        var k = 0
+        var good = true
+        while k < need {
+            if j >= n {
+                good = false
+                break
+            }
+            let c = bytes[j]
+            if c < lo or c > hi {
+                good = false
+                break
+            }
+            lo = 128
+            hi = 191
+            j = j + 1
+            k = k + 1
+        }
+        if good {
+            var m = i
+            while m < j {
+                out.push(bytes[m])
+                m = m + 1
+            }
+        } else {
+            out.push(239)
+            out.push(191)
+            out.push(189)
+        }
+        i = j
+    }
+    return encoding.text(out.to_list())
+}
+
+fn unquote(s) {
+    if not py.is_str(s) {
+        if py.is_list(s) or py.is_map(s) { _fail("unquote", "AttributeError") }
+        _fail("unquote", "TypeError")
+    }
+    if not _has(s, "%") { return s }
+    let out = collections.string_builder()
+    var pending = collections.list_builder()
+    let n = len(s)
+    var i = 0
+    while i < n {
+        let c = s[i]
+        if c == "%" and i + 2 < n and _hexval(s[i + 1]) >= 0 and _hexval(s[i + 2]) >= 0 {
+            pending.push(_hexval(s[i + 1]) * 16 + _hexval(s[i + 2]))
+            i = i + 3
+        } else if ord(c) < 128 {
+            // an ASCII character never belongs to a multi-byte sequence: it ends one
+            pending.push(ord(c))
+            i = i + 1
+        } else {
+            if pending.len() > 0 {
+                out.push(_lossy(pending.to_list()))
+                pending = collections.list_builder()
+            }
+            out.push(c)
+            i = i + 1
+        }
+    }
+    if pending.len() > 0 { out.push(_lossy(pending.to_list())) }
+    return out.to_string()
+}
+
+// ---------------------------------------------------------------------------------------------- the URL
+// urllib.parse.urlsplit for the parts the request needs: {"scheme", "netloc", "rest"} where rest = path + "?" + query (no fragment)
+fn _split(url) {
+    var rest = url
+    var scheme = ""
+    let colon = _find(url, ":", 0)
+    if colon > 0 and _is_letter(url[0]) {
+        var fine = true
+        var i = 0
+        while i < colon {
+            let c = url[i]
+            if not (_is_letter(c) or _is_digit(c) or c == "+" or c == "-" or c == ".") {
+                fine = false
+                break
+            }
+            i = i + 1
+        }
+        if fine {
+            scheme = string.lower(string.slice(url, 0, colon))
+            rest = string.slice(url, colon + 1, len(url))
+        }
+    }
+    var netloc = ""
+    if len(rest) >= 2 and rest[0] == "/" and rest[1] == "/" {
+        var k = 2
+        while k < len(rest) and rest[k] != "/" and rest[k] != "?" and rest[k] != "#" { k = k + 1 }
+        netloc = string.slice(rest, 2, k)
+        rest = string.slice(rest, k, len(rest))
+    }
+    var fragment = ""
+    let hash = _find(rest, "#", 0)
+    if hash >= 0 {
+        fragment = string.slice(rest, hash + 1, len(rest))
+        rest = string.slice(rest, 0, hash)
+    }
+    var query = ""
+    var has_query = false
+    let mark = _find(rest, "?", 0)
+    if mark >= 0 {
+        query = string.slice(rest, mark + 1, len(rest))
+        has_query = true
+        rest = string.slice(rest, 0, mark)
+    }
+    return {"scheme": scheme, "netloc": netloc, "path": rest, "query": query, "has_query": has_query, "fragment": fragment}
+}
+
+// urlsplit(url).geturl() after the query was replaced
+fn _join(parts, query) {
+    var out = ""
+    if parts["scheme"] != "" { out = parts["scheme"] + ":" }
+    if parts["netloc"] != "" or parts["scheme"] == "http" or parts["scheme"] == "https" { out = out + "//" + parts["netloc"] }
+    out = out + parts["path"]
+    if query != "" { out = out + "?" + query }
+    if parts["fragment"] != "" { out = out + "#" + parts["fragment"] }
+    return out
+}
+
+// the host, port and typed authority of an http(s) URL, or throws the reference's error class
+fn _target(name, url) {
+    if not py.is_str(url) {
+        if py.is_list(url) or py.is_map(url) { _fail(name, "TypeError") }
+        if _truthy_empty(url) { _fail(name, "ValueError") }
+        _fail(name, "AttributeError")
+    }
+    let p = _split(url)
+    let netloc = p["netloc"]
+    if (_has(netloc, "[") and not _has(netloc, "]")) or (_has(netloc, "]") and not _has(netloc, "[")) { _fail(name, "ValueError") }
+    var hostinfo = netloc
+    let at = _last(netloc, "@")
+    if at >= 0 { hostinfo = string.slice(netloc, at + 1, len(netloc)) }
+    var host = ""
+    if len(hostinfo) > 0 and hostinfo[0] == "[" {
+        let close = _find(hostinfo, "]", 0)
+        host = string.lower(string.slice(hostinfo, 1, close))
+    } else {
+        let colon = _find(hostinfo, ":", 0)
+        if colon < 0 { host = string.lower(hostinfo) } else { host = string.lower(string.slice(hostinfo, 0, colon)) }
+    }
+    if (p["scheme"] != "http" and p["scheme"] != "https") or host == "" or at >= 0 { _fail(name, "ValueError") }
+    return {"parts": p, "host": host, "authority": netloc}
+}
+
+// what http.client makes of the typed authority: the port (80 / 443 by default); "InvalidURL" for a non-numeric port, "ValueError" above 65535
+fn _port_of(name, scheme, authority) {
+    var port = 80
+    if scheme == "https" { port = 443 }
+    let colon = _last(authority, ":")
+    let bracket = _last(authority, "]")
+    if colon > bracket {
+        let digits = string.slice(authority, colon + 1, len(authority))
+        if digits != "" {
+            if not _all_digits(digits) { _fail(name, "InvalidURL") }
+            if len(digits) > 9 { _fail(name, "ValueError") }
+            port = int(digits)
+            if port > 65535 { _fail(name, "ValueError") }
+        }
+    }
+    return port
+}
+
+// the request target urllib sends: path and query as typed (no fragment); "/" for an empty one
+fn _selector(url) {
+    // the part after "//authority" of the original text; everything from the last "#" on is dropped
+    var rest = url
+    let colon = _find(url, ":", 0)
+    if colon > 0 { rest = string.slice(url, colon + 1, len(url)) }
+    if len(rest) >= 2 and rest[0] == "/" and rest[1] == "/" {
+        var k = 2
+        while k < len(rest) and rest[k] != "/" and rest[k] != "?" and rest[k] != "#" { k = k + 1 }
+        rest = string.slice(rest, k, len(rest))
+    }
+    let hash = _last(rest, "#")
+    if hash >= 0 { rest = string.slice(rest, 0, hash) }
+    if len(rest) > 0 and rest[0] != "/" { rest = "/" + rest }
+    return rest
+}
+
+// ---------------------------------------------------------------------------------------------- request headers (urllib + http.client)
+fn _capitalize(s) {
+    if len(s) == 0 { return s }
+    return string.upper(string.slice(s, 0, 1)) + string.lower(string.slice(s, 1, len(s)))
+}
+
+fn _title(s) {
+    let out = collections.string_builder()
+    var prev = false
+    for c in s {
+        if _is_letter(c) {
+            if prev { out.push(string.lower(c)) } else { out.push(string.upper(c)) }
+            prev = true
+        } else {
+            out.push(c)
+            prev = false
+        }
+    }
+    return out.to_string()
+}
+
+fn _is_space_char(c) {
+    return c == " " or c == "\t" or c == "\n" or c == "\r" or c == "\u000b" or c == "\u000c"
+}
+
+fn _legal_name(n) {
+    if len(n) == 0 { return false }
+    let first = n[0]
+    if first == ":" or _is_space_char(first) { return false }
+    for c in n {
+        if ord(c) > 127 { return false }
+        if c == ":" or c == "\r" or c == "\n" { return false }
+    }
+    return true
+}
+
+// the reference's illegal header value: "\n" not followed by space or tab, or "\r" not followed by space, tab or "\n"
+fn _legal_value(v) {
+    let n = len(v)
+    var i = 0
+    while i < n {
+        let c = v[i]
+        if c == "\n" {
+            if i + 1 >= n or (v[i + 1] != " " and v[i + 1] != "\t") { return false }
+        } else if c == "\r" {
+            if i + 1 >= n or (v[i + 1] != " " and v[i + 1] != "\t" and v[i + 1] != "\n") { return false }
+        }
+        if ord(c) > 255 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn _latin1(s) {
+    let out = collections.list_builder()
+    for c in s { out.push(ord(c)) }
+    return out.to_list()
+}
+
+// the bytes of the request: head (latin-1) and body (UTF-8); throws "ValueError" or "InvalidURL" like the reference
+fn _build(method, authority, selector, body, user) {
+    var given = {}
+    for pair in collections.items(user) { given[_capitalize(pair[0])] = pair[1] }
+    var own = {}
+    if body != null {
+        if not collections.contains(given, "Content-type") { own["Content-type"] = "application/x-www-form-urlencoded" }
+        if not collections.contains(given, "Content-length") and not collections.contains(given, "Transfer-encoding") {
+            own["Content-length"] = str(len(encoding.utf8(body)))
+        }
+    }
+    if not collections.contains(given, "Host") { own["Host"] = unquote(authority) }
+    if not collections.contains(given, "User-agent") { own["User-agent"] = "YumiScript-native/1.0" }
+    var merged = {}
+    for pair in collections.items(own) { merged[pair[0]] = pair[1] }
+    for pair in collections.items(given) {
+        if not collections.contains(merged, pair[0]) { merged[pair[0]] = pair[1] }
+    }
+    merged["Connection"] = "close"
+    var names = {}
+    var lines = []
+    for pair in collections.items(merged) {
+        let name = _title(pair[0])
+        names[string.lower(name)] = true
+        lines = lines + [[name, pair[1]]]
+    }
+    // http.client: the target may not hold control characters or spaces; it is written as ASCII
+    var target = selector
+    if target == "" { target = "/" }
+    for c in target {
+        let o = ord(c)
+        if o <= 32 or o == 127 { _fail("request", "InvalidURL") }
+    }
+    for c in target {
+        if ord(c) > 127 { _fail("request", "ValueError") }
+    }
+    var head = method + " " + target + " HTTP/1.1\r\n"
+    if not collections.contains(names, "accept-encoding") { head = head + "Accept-Encoding: identity\r\n" }
+    // http.client decides on Content-Length before it writes the headers
+    if not collections.contains(names, "content-length") and not collections.contains(names, "transfer-encoding") {
+        if body == null and (method == "POST" or method == "PUT" or method == "PATCH") { head = head + "Content-Length: 0\r\n" }
+    }
+    for line in lines {
+        if not _legal_name(line[0]) or not _legal_value(line[1]) { _fail("request", "ValueError") }
+        head = head + line[0] + ": " + line[1] + "\r\n"
+    }
+    head = head + "\r\n"
+    let out = collections.list_builder()
+    out.extend(_latin1(head))
+    if body != null { out.extend(encoding.utf8(body)) }
+    return out.to_list()
+}
+
+// ---------------------------------------------------------------------------------------------- helper discovery
+fn _find_helper() {
+    var name = _HELPER_NAME
+    // a program of Windows has its ending
+    if system.platform() == "Windows" { name = name + ".exe" }
+    var tried = []
+    let env = system.getenv("YUMI_HELPER_DIR")
+    if env != null and env != "" {
+        let p = env + "/" + name
+        if files.exists(p) { return p }
+        tried = tried + [p]
+    }
+    let prog = cli.program()
+    let at = string.split(prog, "/")
+    if len(at) > 1 {
+        var dir = ""
+        var i = 0
+        while i < len(at) - 1 {
+            if i > 0 { dir = dir + "/" }
+            dir = dir + at[i]
+            i = i + 1
+        }
+        if dir == "" { dir = "/" }
+        let p = dir + "/" + name
+        if files.exists(p) { return p }
+        tried = tried + [p]
+        let sub = dir + "/helpers/" + name
+        if files.exists(sub) { return sub }
+        tried = tried + [sub]
+    }
+    let local = "./helpers/" + name
+    if files.exists(local) { return local }
+    tried = tried + [local]
+    return {"missing": tried}
+}
+
+fn _is_ipv4(s) {
+    let parts = string.split(s, ".")
+    if len(parts) != 4 { return false }
+    for p in parts {
+        if not _all_digits(p) or len(p) > 3 { return false }
+        if int(p) > 255 { return false }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------------------------- transport: k 0 = std.net connection, k 1 = the helper process
+fn _open(host, port, tls, ms) {
+    if not tls {
+        // plain http: names are resolved by the system program getent (helpers.resolve_ipv4), then a direct connection; no helper process
+        var target = host
+        if host != "localhost" and not _is_ipv4(host) {
+            try {
+                target = helpers.resolve_ipv4(host, ms)
+            } catch problem {
+                throw "std.http.request: " + str(problem)
+            }
+        }
+        let h = net.connect(target, port, ms)
+        net.set_timeout(h, ms)
+        return {"k": 0, "h": h, "ms": ms}
+    }
+    let helper = _find_helper()
+    if py.is_map(helper) {
+        throw "std.http.request: helper " + _HELPER_NAME + " not found; looked in: " + string.join(", ", helper["missing"]) + " (needed for https:// and for host names; set YUMI_HELPER_DIR)"
+    }
+    var argv = [helper, "--timeout", str(int((ms + 999) / 1000))]
+    argv = argv + [host, str(port)]
+    let p = process.spawn(argv, {"stderr": "null"})
+    var hello = null
+    try {
+        hello = process.read_line(p)
+    } catch problem {
+        _drop({"k": 1, "h": p})
+        throw problem
+    }
+    if hello == null or not string.starts_with(hello, "OK") {
+        _drop({"k": 1, "h": p})
+        throw "std.http.helper: " + str(hello)
+    }
+    return {"k": 1, "h": p, "ms": ms}
+}
+
+fn _drop(t) {
+    if t["k"] == 0 {
+        try { net.close(t["h"]) } catch problem { }
+        return null
+    }
+    try { process.close_stdin(t["h"]) } catch problem { }
+    try { process.kill(t["h"], 9) } catch problem { }
+    try { process.close(t["h"]) } catch problem { }
+    try { process.wait(t["h"]) } catch problem { }
+    return null
+}
+
+fn _send(t, data) {
+    if t["k"] == 0 { return net.send(t["h"], data) }
+    return process.write(t["h"], data)
+}
+
+fn _pull(t) {
+    if t["k"] == 0 { return net.read_bytes(t["h"], 65536) }
+    let ready = net.poll([t["h"]], t["ms"])
+    if len(ready) == 0 { throw "std.net.poll: timed out" }
+    return process.read_bytes(t["h"], 65536)
+}
+
+// a reader (a list builder: it has identity): [transport, bytes received so far, position, 1 when the stream ended]
+fn _reader(t) {
+    let r = collections.list_builder()
+    r.push(t)
+    r.push(collections.list_builder())
+    r.push(0)
+    r.push(0)
+    return r
+}
+
+fn _more(r) {
+    if r.get(3) == 1 { return 0 }
+    let chunk = _pull(r.get(0))
+    if len(chunk) == 0 {
+        r.set(3, 1)
+        return 0
+    }
+    r.get(1).extend(chunk)
+    return len(chunk)
+}
+
+// the bytes of one line including its "\n" (or what is left at the end of the stream); throws "LineTooLong" over 65536 bytes
+fn _line(r) {
+    let buf = r.get(1)
+    var i = r.get(2)
+    while true {
+        while i < buf.len() {
+            if buf.get(i) == 10 {
+                let line = collections.list_builder()
+                var k = r.get(2)
+                while k <= i {
+                    line.push(buf.get(k))
+                    k = k + 1
+                }
+                r.set(2, i + 1)
+                if line.len() > 65536 { throw "std.http.request: LineTooLong" }
+                return line.to_list()
+            }
+            i = i + 1
+            if i - r.get(2) > 65536 { throw "std.http.request: LineTooLong" }
+        }
+        if _more(r) == 0 {
+            let line = collections.list_builder()
+            var k = r.get(2)
+            while k < buf.len() {
+                line.push(buf.get(k))
+                k = k + 1
+            }
+            r.set(2, buf.len())
+            return line.to_list()
+        }
+    }
+    return []
+}
+
+// bytes (0..255) read as ISO-8859-1 text
+fn _latin_text(bytes) {
+    var plain = true
+    for b in bytes {
+        if b > 127 {
+            plain = false
+            break
+        }
+    }
+    if plain { return encoding.text(bytes) }
+    let out = collections.string_builder()
+    for b in bytes { out.push(chr(b)) }
+    return out.to_string()
+}
+
+fn _is_blank_line(line) {
+    let n = len(line)
+    if n == 0 { return true }
+    if n == 1 and line[0] == 10 { return true }
+    return n == 2 and line[0] == 13 and line[1] == 10
+}
+
+// the status line: [version, status, reason]; throws BadStatusLine (and "ValueError" for an empty answer, which the reference gets as RemoteDisconnected)
+fn _status(r) {
+    let raw = _line(r)
+    if len(raw) == 0 { throw "std.http.request: ValueError" }
+    let text = _latin_text(raw)
+    // line.split(None, 2): runs of white space separate at most three fields
+    var fields = []
+    let n = len(text)
+    var i = 0
+    while i < n and len(fields) < 2 {
+        while i < n and _is_space_char(text[i]) { i = i + 1 }
+        if i >= n { break }
+        var j = i
+        while j < n and not _is_space_char(text[j]) { j = j + 1 }
+        fields = fields + [string.slice(text, i, j)]
+        i = j
+    }
+    var reason = ""
+    if len(fields) == 2 {
+        while i < n and _is_space_char(text[i]) { i = i + 1 }
+        reason = string.slice(text, i, n)
+    }
+    if len(fields) < 2 or not string.starts_with(fields[0], "HTTP/") { throw "std.http.request: BadStatusLine" }
+    let version = fields[0]
+    if not _all_digits(fields[1]) { throw "std.http.request: BadStatusLine" }
+    let status = int(fields[1])
+    if status < 100 or status > 999 { throw "std.http.request: BadStatusLine" }
+    if version != "HTTP/1.0" and version != "HTTP/0.9" and not string.starts_with(version, "HTTP/1.") { throw "std.http.request: UnknownProtocol" }
+    return [version, status, reason]
+}
+
+// the header lines up to the blank line (at most 100 counting it), as raw byte lists
+fn _header_lines(r) {
+    var lines = []
+    while true {
+        let line = _line(r)
+        lines = lines + [line]
+        if len(lines) > 100 { throw "std.http.request: HTTPException" }
+        if _is_blank_line(line) { break }
+    }
+    return lines
+}
+
+// the email parser's view of the lines: a list of [name, value] pairs in order; a line that is not a header ends the list
+fn _parse_headers(lines) {
+    var pairs = []
+    var name = ""
+    var value = ""
+    var open = false
+    for raw in lines {
+        if _is_blank_line(raw) { break }
+        let line = _latin_text(raw)
+        let c = line[0]
+        if c == " " or c == "\t" {
+            if open { value = value + line }
+            continue
+        }
+        let colon = _find(line, ":", 0)
+        var fine = colon >= 0
+        var k = 0
+        while fine and k < colon {
+            let o = ord(line[k])
+            if o < 33 or o > 126 { fine = false }
+            k = k + 1
+        }
+        if not fine { break }
+        if open { pairs = pairs + [[name, _rstrip_eol(value)]] }
+        name = string.slice(line, 0, colon)
+        var v = string.slice(line, colon + 1, len(line))
+        var s = 0
+        while s < len(v) and (v[s] == " " or v[s] == "\t") { s = s + 1 }
+        value = string.slice(v, s, len(v))
+        open = true
+    }
+    if open { pairs = pairs + [[name, _rstrip_eol(value)]] }
+    return pairs
+}
+
+fn _rstrip_eol(v) {
+    var n = len(v)
+    while n > 0 and (v[n - 1] == "\r" or v[n - 1] == "\n") { n = n - 1 }
+    return string.slice(v, 0, n)
+}
+
+// the first header called `name` (case-insensitive) or null
+fn _get(pairs, name) {
+    for p in pairs {
+        if string.lower(p[0]) == name { return p[1] }
+    }
+    return null
+}
+
+// the body bytes: `length` known (read up to it; a short body is returned as it is, like http.client's bounded read), chunked, or until the end of the stream
+fn _body_fixed(r, length) {
+    let out = collections.list_builder()
+    let buf = r.get(1)
+    while out.len() < length {
+        if r.get(2) >= buf.len() {
+            if _more(r) == 0 { break }
+        }
+        let take = buf.len() - r.get(2)
+        var k = 0
+        while k < take and out.len() < length {
+            out.push(buf.get(r.get(2) + k))
+            k = k + 1
+        }
+        r.set(2, r.get(2) + k)
+        if out.len() > _LIMIT { throw "std.http.request: ValueError" }
+    }
+    return out.to_list()
+}
+
+fn _body_all(r) {
+    let buf = r.get(1)
+    while true {
+        if buf.len() - r.get(2) > _LIMIT { throw "std.http.request: ValueError" }
+        if _more(r) == 0 { break }
+    }
+    let out = collections.list_builder()
+    var k = r.get(2)
+    while k < buf.len() {
+        out.push(buf.get(k))
+        k = k + 1
+    }
+    r.set(2, buf.len())
+    return out.to_list()
+}
+
+// chunked transfer coding; every framing error is IncompleteRead, as in http.client
+fn _body_chunked(r) {
+    let out = collections.list_builder()
+    while true {
+        let raw = _line(r)
+        if len(raw) == 0 { throw "std.http.request: IncompleteRead" }
+        var size = 0
+        var digits = 0
+        var k = 0
+        var ext = false
+        while k < len(raw) {
+            let b = raw[k]
+            k = k + 1
+            if ext or b == 13 or b == 10 or b == 32 or b == 9 { continue }
+            if b == 59 {
+                ext = true
+                continue
+            }
+            let v = _hexval(chr(b))
+            if v < 0 { throw "std.http.request: IncompleteRead" }
+            digits = digits + 1
+            size = size * 16 + v
+            if size > _LIMIT * 4 { throw "std.http.request: ValueError" }
+        }
+        if digits == 0 { throw "std.http.request: IncompleteRead" }
+        if size == 0 {
+            // the trailer: lines up to the blank one
+            while true {
+                let tl = _line(r)
+                if _is_blank_line(tl) { break }
+            }
+            return out.to_list()
+        }
+        let chunk = _body_fixed(r, size)
+        if len(chunk) < size { throw "std.http.request: IncompleteRead" }
+        out.extend(chunk)
+        if out.len() > _LIMIT { throw "std.http.request: ValueError" }
+        // the CRLF after the chunk data
+        _line(r)
+    }
+    return out.to_list()
+}
+
+// the errors of the I/O layer, named like the exceptions the reference sees: before the headers are complete everything is "ValueError" (HTTP connection failed);
+// afterwards a time-out is TimeoutError and the rest OSError
+fn _io_kind(problem, phase) {
+    if phase == 1 { return "ValueError" }
+    let text = str(problem)
+    if string.ends_with(text, "timed out") { return "TimeoutError" }
+    if string.starts_with(text, "std.http.request: ") { return string.slice(text, 18, len(text)) }
+    if _contains(text, "[Errno 104]") { return "ConnectionResetError" }
+    return "OSError"
+}
+
+// one exchange; returns {"status", "headers": [[name, value]...], "body": bytes}
+fn _exchange(t, method, data) {
+    var state = {"phase": 1}
+    try {
+        _send(t, data)
+        let r = _reader(t)
+        var st = _status(r)
+        // "100 Continue" is skipped together with its headers
+        while st[1] == 100 {
+            _header_lines(r)
+            st = _status(r)
+        }
+        let pairs = _parse_headers(_header_lines(r))
+        state["phase"] = 2
+        let status = st[1]
+        var body = []
+        if method == "HEAD" or status == 204 or status == 304 or (status >= 100 and status < 200) {
+            body = []
+        } else {
+            let tr = _get(pairs, "transfer-encoding")
+            if tr != null and _contains(string.lower(tr), "chunked") {
+                body = _body_chunked(r)
+            } else {
+                var length = -1
+                let cl = _get(pairs, "content-length")
+                if cl != null {
+                    let digits = string.trim(cl)
+                    if _all_digits(digits) and len(digits) < 18 { length = int(digits) }
+                }
+                if length >= 0 { body = _body_fixed(r, length) } else { body = _body_all(r) }
+            }
+        }
+        return {"status": status, "pairs": pairs, "body": body}
+    } catch problem {
+        if py.is_str(problem) and string.starts_with(problem, "std.http.request: ") { throw problem }
+        _fail("request", _io_kind(problem, state["phase"]))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- request
+fn _check_headers(headers) {
+    if headers == null { return {} }
+    if not py.is_map(headers) { return null }
+    for pair in collections.items(headers) {
+        if not py.is_str(pair[0]) or not py.is_str(pair[1]) { return null }
+    }
+    return headers
+}
+
+fn request(method, url, body = null, headers = null, timeout = 10) {
+    let valid = method == "GET" or method == "POST" or method == "PUT" or method == "DELETE" or method == "PATCH" or method == "HEAD" or method == "OPTIONS"
+    if not py.is_str(method) {
+        if py.is_list(method) or py.is_map(method) { _fail("request", "TypeError") }
+        _fail("request", "ValueError")
+    }
+    if not valid { _fail("request", "ValueError") }
+    let timed = (py.is_int(timeout) or py.is_float(timeout)) and not py.is_bool(timeout)
+    if not timed { _fail("request", "ValueError") }
+    if not (0 < timeout and timeout <= 120) { _fail("request", "ValueError") }
+    let target = _target("request", url)
+    if body != null and not py.is_str(body) { _fail("request", "ValueError") }
+    let user = _check_headers(headers)
+    if user == null { _fail("request", "ValueError") }
+    let scheme = target["parts"]["scheme"]
+    let port = _port_of("request", scheme, target["authority"])
+    let data = _build(method, target["authority"], _selector(url), body, user)
+    var ms = int(timeout * 1000)
+    if ms < 1 { ms = 1 }
+    var t = null
+    try {
+        t = _open(target["host"], port, scheme == "https", ms)
+    } catch problem {
+        if py.is_str(problem) and string.starts_with(problem, "std.http.request: ") { throw problem }
+        _fail("request", "ValueError")
+    }
+    var result = null
+    try {
+        result = _exchange(t, method, data)
+    } catch problem {
+        _drop(t)
+        throw problem
+    }
+    _drop(t)
+    if len(result["body"]) > _LIMIT { _fail("request", "ValueError") }
+    var text = ""
+    try {
+        text = encoding.text(result["body"])
+    } catch problem {
+        _fail("request", "UnicodeDecodeError")
+    }
+    var out = {}
+    for pair in result["pairs"] { out[pair[0]] = pair[1] }
+    return {"status": result["status"], "headers": out, "body": text}
+}
+
+// ---------------------------------------------------------------------------------------------- json
+// parse.urlencode(query, doseq=True) for text, numbers, booleans, null and sequences of those
+fn _plus(s) {
+    return string.replace(_quote_text(s), "%20", "+")
+}
+
+fn _py_str(v) {
+    if py.is_str(v) { return v }
+    if py.is_bool(v) {
+        if v { return "True" }
+        return "False"
+    }
+    if v == null { return "None" }
+    if py.is_int(v) or py.is_float(v) { return str(v) }
+    _fail("json", "ValueError")
+}
+
+fn _encode_query(query) {
+    var parts = []
+    for pair in collections.items(query) {
+        let k = _plus(_py_str(pair[0]))
+        let v = pair[1]
+        if py.is_list(v) or py.is_tuple(v) {
+            for each in v { parts = parts + [k + "=" + _plus(_py_str(each))] }
+        } else if py.is_map(v) {
+            for each in collections.items(v) { parts = parts + [k + "=" + _plus(_py_str(each[0]))] }
+        } else {
+            parts = parts + [k + "=" + _plus(_py_str(v))]
+        }
+    }
+    return string.join("&", parts)
+}
+
+fn json(method, url, data = null, query = null, headers = null, timeout = 10) {
+    var target_url = url
+    if query != null {
+        if not py.is_map(query) { _fail("json", "ValueError") }
+        let t = _target("json", url)
+        let extra = _encode_query(query)
+        var merged = t["parts"]["query"]
+        if merged != "" and extra != "" { merged = merged + "&" + extra } else if extra != "" { merged = extra }
+        target_url = _join(t["parts"], merged)
+    }
+    if headers != null and not py.is_map(headers) { _fail("json", "ValueError") }
+    var outgoing = {"Accept": "application/json"}
+    if headers != null {
+        for pair in collections.items(headers) { outgoing[pair[0]] = pair[1] }
+    }
+    var body = null
+    if data != null {
+        outgoing["Content-Type"] = "application/json"
+        try {
+            body = json.encode(data)
+        } catch problem {
+            _fail("json", "ValueError")
+        }
+    }
+    var response = null
+    try {
+        response = request(method, target_url, body, outgoing, timeout)
+    } catch problem {
+        if py.is_str(problem) and string.starts_with(problem, "std.http.request: ") {
+            throw "std.http.json: " + string.slice(problem, 18, len(problem))
+        }
+        throw problem
+    }
+    var media = ""
+    for pair in collections.items(response["headers"]) {
+        if string.lower(pair[0]) == "content-type" {
+            media = string.lower(string.trim(string.split(pair[1], ";", 1)[0]))
+            break
+        }
+    }
+    response["json"] = null
+    if response["body"] != "" and (media == "application/json" or string.ends_with(media, "+json")) {
+        try {
+            response["json"] = json.parse(response["body"])
+        } catch problem {
+            // json.loads names a syntax error JSONDecodeError (its message ends in "(char N)"); a rejected value (NaN, depth) is a plain ValueError
+            if _contains(str(problem), "(char ") { _fail("json", "JSONDecodeError") }
+            _fail("json", "ValueError")
+        }
+    }
+    return response
+}
+
+// join(address, link): the address a link in the page `address` leads to (RFC 3986, section 5.2)
+fn join(address, link) {
+    if not py.is_str(address) or not py.is_str(link) { py.fail("http.join", "expected two texts") }
+    if address == "" { return link }
+    if link == "" { return address }
+    let base = _pieces(address)
+    let given = _pieces(link)
+    // a link with a scheme of its own is an address already; so is one from an address whose scheme has no paths, such as mailto:
+    if given[0] != null and given[0] != base[0] { return link }
+    if base[0] != null {
+        var known = false
+        for scheme in ["http", "https", "ftp", "file", "ws", "wss"] { if scheme == base[0] { known = true } }
+        if not known { return link }
+    }
+    var out = given
+    if given[1] == null {
+        out[1] = base[1]
+        if given[2] == "" {
+            out[2] = base[2]
+            if given[3] == null { out[3] = base[3] }
+        } else {
+            var path = given[2]
+            if path[0] != "/" {
+                let folders = string.split(base[2], "/")
+                path = ""
+                for i in range(len(folders) - 1) { path = path + folders[i] + "/" }
+                if base[1] != null and base[2] == "" { path = "/" }
+                path = path + given[2]
+            }
+            out[2] = _without_dots(path)
+        }
+    }
+    var text = out[2]
+    if out[1] != null {
+        if text != "" and text[0] != "/" { text = "/" + text }
+        text = "//" + out[1] + text
+    }
+    if base[0] != null { text = base[0] + ":" + text }
+    if out[3] != null { text = text + "?" + out[3] }
+    if out[4] != null { text = text + "#" + out[4] }
+    return text
+}
+
+// [scheme, host, path, query, fragment]; null for what is not there
+fn _pieces(url) {
+    var rest = url
+    var out = [null, null, "", null, null]
+    let hash = string.split(rest, "#", 1)
+    if len(hash) == 2 and hash[1] != "" { out[4] = hash[1] }
+    rest = hash[0]
+    let query = string.split(rest, "?", 1)
+    if len(query) == 2 and query[1] != "" { out[3] = query[1] }
+    rest = query[0]
+    let colon = string.split(rest, ":", 1)
+    if len(colon) == 2 and colon[0] != "" and _is_letter(colon[0][0]) {
+        var good = true
+        for c in colon[0] { if not (_is_letter(c) or _is_digit(c) or c == "+" or c == "-" or c == ".") { good = false } }
+        if good {
+            out[0] = string.lower(colon[0])
+            rest = colon[1]
+        }
+    }
+    if string.starts_with(rest, "//") {
+        let host = string.split(string.slice(rest, 2, len(rest)), "/", 1)
+        out[1] = host[0]
+        rest = ""
+        if len(host) == 2 { rest = "/" + host[1] }
+    }
+    out[2] = rest
+    return out
+}
+
+fn _without_dots(path) {
+    let kept = collections.list_builder()
+    let parts = string.split(path, "/")
+    for i, part in parts {
+        if part == ".." {
+            // never above the root
+            if kept.len() > 1 { kept.pop() }
+            if i == len(parts) - 1 { kept.push("") }
+        } else if part == "." { if i == len(parts) - 1 { kept.push("") } } else { kept.push(part) }
+    }
+    return string.join("/", kept.to_list())
+}

@@ -1,0 +1,226 @@
+// Discovery and optional integrity check of the prebuilt helper programs (yhp-sqlite, yhp-tls): ONE place for the search order, used by
+// ecosystem/sqlite and ecosystem/http.  Shipping layout (experiments/syslib/helpers/build.sh writes it, `yumiscript dist --helpers` copies it):
+//   DIR/yhp-sqlite  DIR/yhp-tls  DIR/SHA256SUMS (sha256sum -c compatible)  DIR/MANIFEST
+// Search order, first existing file wins:
+//   1. $YUMI_HELPER_DIR/NAME
+//   2. the directory of the executable: NAME next to it, then helpers/NAME below it (the layout of `yumiscript dist`: PROGRAM + helpers/)
+//   3. ./helpers/NAME (working directory; not on Windows, where the working directory is often the folder of downloads)
+// "the executable" is argv[0] when it contains a slash, and the real path of the running file (system.executable) when that differs.
+// Integrity (opt in): YUMI_HELPER_VERIFY=1 makes find() compare the helper's SHA-256 with the line of the SHA256SUMS file in the SAME directory and
+// refuse a helper that does not match or a directory without SHA256SUMS.  This catches a damaged or swapped file; it is NOT protection against an
+// attacker who can write both the helper and SHA256SUMS (the check has a time-of-check/time-of-use gap too); the directories searched are the
+// operator's responsibility (an unwritable helper directory, YUMI_HELPER_DIR set explicitly in production).
+import std.string as string
+import std.collections as collections
+import std.system as system
+import std.cli as cli
+import std.files as files
+import std.crypto as nc
+import std.process as process
+
+let ENV_DIR = "YUMI_HELPER_DIR"
+let ENV_VERIFY = "YUMI_HELPER_VERIFY"
+
+// directory part of a path that contains a slash, else null
+fn dir_of(p) {
+    let at = string.split(p, "/")
+    if len(at) < 2 { return null }
+    var dir = ""
+    var i = 0
+    while i < len(at) - 1 {
+        if i > 0 { dir = dir + "/" }
+        dir = dir + at[i]
+        i = i + 1
+    }
+    if dir == "" { return "/" }
+    return dir
+}
+
+fn join(dir, name) {
+    if dir == "/" { return "/" + name }
+    return dir + "/" + name
+}
+
+fn add_unique(list, item) {
+    for x in list {
+        if x == item { return list }
+    }
+    return list + [item]
+}
+
+// the places searched for NAME, in order (existing or not)
+fn candidates(given) {
+    var name = given
+    // a program of Windows has its ending
+    if system.platform() == "Windows" { name = name + ".exe" }
+    var out = []
+    let env = system.getenv(ENV_DIR)
+    if env != null and env != "" { out = add_unique(out, join(env, name)) }
+    var exe_dirs = []
+    let d1 = dir_of(cli.program())
+    if d1 != null { exe_dirs = add_unique(exe_dirs, d1) }
+    var real = null
+    try { real = system.executable() } catch e { real = null }
+    if real != null and real != "" {
+        let d2 = dir_of(real)
+        if d2 != null { exe_dirs = add_unique(exe_dirs, d2) }
+    }
+    for d in exe_dirs {
+        out = add_unique(out, join(d, name))
+        out = add_unique(out, join(d, "helpers/" + name))
+    }
+    if system.platform() == "Windows" { return out }
+    return add_unique(out, "./helpers/" + name)
+}
+
+// {"path": first existing candidate or null, "tried": the candidates that did not exist}
+fn search(name) {
+    var tried = []
+    for p in candidates(name) {
+        if files.exists(p) { return {"path": p, "tried": tried} }
+        tried = tried + [p]
+    }
+    return {"path": null, "tried": tried}
+}
+
+// the lines "HASH  NAME" / "HASH *NAME" of a SHA256SUMS text -> map NAME -> lower-case hash
+fn parse_sums(text) {
+    var out = {}
+    for line in string.split(text, "\n") {
+        let l = string.trim(line, "\r ")
+        if len(l) > 66 {
+            let hash = string.slice(l, 0, 64)
+            let sep = string.slice(l, 64, 65)
+            var rest = string.slice(l, 65, len(l))
+            if sep == " " and (string.starts_with(rest, " ") or string.starts_with(rest, "*")) { rest = string.slice(rest, 1, len(rest)) } else { rest = "" }
+            if rest != "" { out[rest] = string.lower(hash) }
+        }
+    }
+    return out
+}
+
+fn short(h) { return string.slice(h, 0, 12) }
+
+// throws unless the SHA256SUMS next to PATH lists PATH's file name with the file's SHA-256
+fn verify(p) {
+    let dir = dir_of(p)
+    var base = p
+    var sums = "SHA256SUMS"
+    if dir != null {
+        var skip = len(dir) + 1
+        if dir == "/" { skip = 1 }
+        base = string.slice(p, skip, len(p))
+        sums = join(dir, "SHA256SUMS")
+    }
+    if not files.exists(sums) { throw "helpers: " + ENV_VERIFY + "=1 but " + sums + " does not exist (a helper directory ships with SHA256SUMS)" }
+    let listed = parse_sums(files.read_text(sums))
+    if not collections.contains(listed, base) { throw "helpers: " + sums + " has no line for " + base }
+    let actual = nc.sha256_file(p)
+    if not nc.equal(actual, listed[base]) {
+        throw "helpers: " + p + " does not match " + sums + " (expected " + short(listed[base]) + "..., found " + short(actual) + "...)"
+    }
+    return true
+}
+
+fn verifying() {
+    let v = system.getenv(ENV_VERIFY)
+    return v != null and v != "" and v != "0"
+}
+
+// the helper's path or null; throws only when verification is requested and fails
+fn find_or_null(name) {
+    let r = search(name)
+    if r["path"] == null { return null }
+    if verifying() { verify(r["path"]) }
+    return r["path"]
+}
+
+// the helper's path; otherwise throws WHO + ": helper NAME not found; looked in: ... (set YUMI_HELPER_DIR)"
+fn find(name, who) {
+    let r = search(name)
+    if r["path"] == null {
+        throw who + ": helper " + name + " not found; looked in: " + string.join(", ", r["tried"]) + " (set " + ENV_DIR + ")"
+    }
+    if verifying() { verify(r["path"]) }
+    return r["path"]
+}
+
+// ---------------------------------------------------------------- name resolution for plain http (the static ELF has no resolver)
+// resolve_ipv4(name, timeout_ms) -> a dotted IPv4 address, or throws a text that names what is missing.  The answer comes from the UNMODIFIED system program
+// `getent ahostsv4 NAME` (glibc's resolver: /etc/hosts, DNS, whatever nsswitch says; /usr/bin, /bin, /usr/local/bin, then PATH).  $YUMI_HOSTS_FILE (a file in
+// the format of /etc/hosts) is read FIRST when set: a test and sandbox hook, also for hosts without getent.  Answers are cached for the life of the process.
+var resolved_cache = {}
+
+fn is_ipv4_text(s) {
+    let parts = string.split(s, ".")
+    if len(parts) != 4 { return false }
+    for p in parts {
+        if len(p) == 0 or len(p) > 3 { return false }
+        for c in p {
+            if ord(c) < 48 or ord(c) > 57 { return false }
+        }
+        if int(p) > 255 { return false }
+    }
+    return true
+}
+
+fn hosts_file_lookup(path, name) {
+    if not files.exists(path) { return null }
+    for line in string.split(files.read_text(path), "\n") {
+        var text = line
+        let hash = string.split(text, "#", 1)
+        text = string.replace(hash[0], "\t", " ")
+        var words = []
+        for w in string.split(text, " ") {
+            if w != "" { words = words + [w] }
+        }
+        if len(words) >= 2 and is_ipv4_text(words[0]) {
+            var i = 1
+            while i < len(words) {
+                if string.lower(words[i]) == string.lower(name) { return words[0] }
+                i = i + 1
+            }
+        }
+    }
+    return null
+}
+
+fn getent_path() {
+    // on Windows these are folders of the current drive, where everybody can make them
+    if system.platform() == "Windows" { return "getent" }
+    for d in ["/usr/bin", "/bin", "/usr/local/bin"] {
+        if files.exists(d + "/getent") { return d + "/getent" }
+    }
+    return "getent"
+}
+
+fn resolve_ipv4(name, timeout_ms) {
+    if collections.contains(resolved_cache, name) { return resolved_cache[name] }
+    var ip = null
+    let hosts = system.getenv("YUMI_HOSTS_FILE")
+    if hosts != null and hosts != "" { ip = hosts_file_lookup(hosts, name) }
+    if ip == null {
+        var seconds = int((timeout_ms + 999) / 1000)
+        if seconds < 1 { seconds = 1 }
+        if seconds > 120 { seconds = 120 }
+        var result = null
+        try {
+            result = process.run([getent_path(), "ahostsv4", name], seconds)
+        } catch e {
+            if string.ends_with(str(e), "TimeoutExpired") { throw "cannot resolve the host name " + name + ": no answer within " + str(seconds) + " s, the name could not be looked up in time" }
+            throw "cannot resolve the host name " + name + ": the system program getent is not available (install libc-bin / glibc-common, or give an IPv4 address; YUMI_HOSTS_FILE can name a hosts file): " + str(e)
+        }
+        if result["code"] == 0 {
+            for line in string.split(result["stdout"], "\n") {
+                var words = []
+                for w in string.split(string.replace(line, "\t", " "), " ") {
+                    if w != "" { words = words + [w] }
+                }
+                if ip == null and len(words) >= 1 and is_ipv4_text(words[0]) { ip = words[0] }
+            }
+        }
+        if ip == null { throw "cannot resolve the host name " + name + " (getent ahostsv4 found no IPv4 address)" }
+    }
+    resolved_cache[name] = ip
+    return ip
+}

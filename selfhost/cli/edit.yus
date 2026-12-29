@@ -1,0 +1,667 @@
+// yumiscript-edit: the editor commands of the Python CLI that are ported to YumiScript (called by `yumiscript fmt ...`).
+//   yumiscript-edit fmt [--check] FILE...   re-indent by token nesting, exactly like yumiscript_core.tooling.format_source
+//   yumiscript-edit lint FILE...            the issues of the semantic analysis (selfhost/analyzer.yus, a port of yumiscript_core.tooling.Analysis) plus the lint warnings
+//   yumiscript-edit check FILE...           the same without the warnings (the Python CLI's `check`; the native `yumiscript check` is a compile check instead)
+//   yumiscript-edit doc FILE...             the Markdown API summary (yumiscript_core.tooling.document) from the analyzer's module-level bindings
+//   yumiscript-edit api generate SPEC [-o FILE] [--strict]   a client for a web API from its OpenAPI description (openapi.yus); native only
+//   yumiscript-edit dap YUMISCRIPT              the debugger for editors (editors/dap/dap_core.yus) on standard input / output: `yumiscript debug --dap`
+//   yumiscript-edit lsp                     the language server (editors/lsp/lsp_core.yus) on standard input / output
+// Exit codes: 0 ok, 1 a file failed or has issues (same text as the reference), 2 usage (argparse text), 3 a command that is not ported:
+// every command of the Python editor CLI is ported; nothing falls back to Python silently.
+// build: --no-call-path
+import "../format.yus" as format
+import "../analyzer.yus" as analyzer
+import "../checks.yus" as checks
+import "../fix.yus" as fix
+import "../../editors/lsp/lsp_core.yus" as lsp_core
+import "../../editors/dap/dap_core.yus" as dap_core
+import std.cli as cli
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.io as io
+import std.json as json
+import std.path as paths
+import std.string as string
+import std.system as system
+import "../errtext.yus" as et
+import "../hints.yus" as hints
+import "openapi.yus" as openapi
+import "protogen.yus" as protogen
+import std.http as http
+
+let FMT_USAGE = "usage: yumiscript fmt [-h] [--check] files [files ...]\n"
+let FMT_HELP = FMT_USAGE + "\npositional arguments:\n  files\n\noptions:\n  -h, --help  show this help message and exit\n  --check\n"
+
+fn pyrepr(s) {
+    var quote = "'"
+    if collections.contains(s, "'") and not collections.contains(s, "\"") { quote = "\"" }
+    var out = collections.string_builder()
+    out.push(quote)
+    for c in string.chars(s) {
+        let o = ord(c)
+        if c == quote or c == "\\" {
+            out.push("\\" + c)
+        } else if c == "\n" {
+            out.push("\\n")
+        } else if c == "\t" {
+            out.push("\\t")
+        } else if c == "\r" {
+            out.push("\\r")
+        } else if o < 32 or o == 127 {
+            out.push("\\x" + hex2(o))
+        } else {
+            out.push(c)
+        }
+    }
+    out.push(quote)
+    return out.to_string()
+}
+
+fn hex2(o) {
+    let digits = "0123456789abcdef"
+    let hi = int((o - o % 16) / 16)
+    return string.slice(digits, hi, hi + 1) + string.slice(digits, o % 16, o % 16 + 1)
+}
+
+fn read_source(file) {
+    if not files.exists(file) {
+        throw "[Errno 2] No such file or directory: " + pyrepr(file)
+    }
+    var info = null
+    try {
+        info = files.stat(file)
+    } catch e {
+        throw "[Errno 5] cannot stat: " + pyrepr(file)
+    }
+    if info["kind"] == "dir" {
+        throw "[Errno 21] Is a directory: " + pyrepr(file)
+    }
+    try {
+        return files.read_text(file)
+    } catch e {
+        // the runtime's decoder text is CPython's; the reference prints it without the function name
+        let text = et.plain(e)
+        if string.starts_with(text, "std.files.read_text: ") { throw string.slice(text, 21, len(text)) }
+        throw e
+    }
+}
+
+// str(Path(given)): repeated slashes and "." parts removed, ".." kept, "" is "."
+fn display_path(given) {
+    var parts = []
+    for p in string.split(given, "/") {
+        if p != "" and p != "." { parts = parts + [p] }
+    }
+    var out = string.join("/", parts)
+    if string.starts_with(given, "/") { out = "/" + out }
+    if out == "" { return "." }
+    return out
+}
+
+fn is_map(v) {
+    return string.starts_with(json.encode(v), "{")
+}
+
+fn problem_text(problem) {
+    if is_map(problem) and collections.contains(problem, "detail") {
+        return str(problem["line"]) + ":" + str(problem["col"]) + ": " + problem["detail"]
+    }
+    return et.plain(problem)
+}
+
+fn usage_of(command) {
+    if command == "fmt" { return FMT_USAGE }
+    return "usage: yumiscript " + command + " [-h] files [files ...]\n"
+}
+
+fn help_of(command) {
+    if command == "fmt" { return FMT_HELP }
+    return usage_of(command) + "\npositional arguments:\n  files\n\noptions:\n  -h, --help  show this help message and exit\n"
+}
+
+// argparse of the reference for `yumiscript COMMAND [--check] files...`: {"check": bool, "targets": [...]}; exits with its texts
+fn parse_files(command, args) {
+    var check = false
+    var targets = []
+    var unknown = []
+    var only_files = false
+    for a in args {
+        if only_files {
+            targets = targets + [a]
+        } else if a == "--" {
+            only_files = true
+        } else if a == "-h" or a == "--help" {
+            io.write(help_of(command))
+            system.exit(0)
+        } else if a == "--check" and command == "fmt" {
+            check = true
+        } else if string.starts_with(a, "-") and a != "-" {
+            unknown = unknown + [a]
+        } else {
+            targets = targets + [a]
+        }
+    }
+    if len(targets) == 0 {
+        io.write_err(usage_of(command) + "yumiscript " + command + ": error: the following arguments are required: files\n")
+        system.exit(2)
+    }
+    if len(unknown) > 0 {
+        io.write_err(usage_of(command) + "yumiscript " + command + ": error: unrecognized arguments: " + string.join(" ", unknown) + "\n")
+        system.exit(2)
+    }
+    return {"check": check, "targets": targets}
+}
+
+fn cmd_fmt(args) {
+    let given = parse_files("fmt", args)
+    let check = given["check"]
+    var failed = false
+    for file in given["targets"] {
+        let shown = display_path(file)
+        try {
+            let source = read_source(file)
+            let formatted = format.format_source(source)
+            if formatted != source {
+                if check {
+                    print(shown + ": formatting differs")
+                    failed = true
+                } else {
+                    rewrite(file, formatted)
+                }
+            }
+        } catch problem {
+            io.write_err(shown + ": " + problem_text(problem) + hints.folder_advice("fmt", problem_text(problem)) + "\n")
+            failed = true
+        }
+    }
+    if failed { system.exit(1) }
+    system.exit(0)
+}
+
+// lint / check: "PATH:LINE:COL: CODE message" for every issue of the analysis (lint adds the W-codes)
+// `yumiscript check` without a file: every file of the project once, paths from the current folder, one line with the counts at the end
+fn check_project() {
+    let found = checks.project_files(files.realpath("."))
+    let here = files.realpath(".") + "/"
+    if len(found[1]) == 0 {
+        io.write_err("YumiScript error: there is no .yus file in " + found[0] + "\n")
+        system.exit(2)
+    }
+    checks.many()
+    var errors = 0
+    var warnings = 0
+    for file in found[1] {
+        var shown = file
+        if string.starts_with(file, here) { shown = string.slice(file, len(here), len(file)) }
+        try {
+            for issue in checks.issues(read_source(file), file, false) {
+                print(visible(shown + ":" + str(issue[2]) + ":" + str(issue[3]) + ": " + issue[0] + " " + said(issue)))
+                let more = hints.extra(issue[1], file, issue[2], issue[3])
+                if more != "" { io.write_err(string.slice(more, 1, len(more)) + "\n") }
+                if checks.is_error(issue[0]) { errors = errors + 1 } else { warnings = warnings + 1 }
+            }
+            for note in hints.slash_notes(shown, true) { io.write_err(note + "\n") }
+        } catch problem {
+            io.write_err(shown + ": " + problem_text(problem) + "\n")
+            errors = errors + 1
+        }
+    }
+    print(counted(len(found[1]), "file") + ": " + counted(errors, "error") + ", " + counted(warnings, "warning"))
+    if errors > 0 { system.exit(1) }
+    system.exit(0)
+}
+
+// ---- fix: the older ways of selfhost/renames.yus in the new way -----------------------------------------------------------------------
+let FIX_HELP = "usage: yumiscript fix [-h] [--write] [files ...]\n\nWrites older ways of doing something in the new way, where the program certainly means the same.\nWithout --write it only shows the changes.\n\npositional arguments:\n  files       files or folders; without them the whole project\n\noptions:\n  -h, --help  show this help message and exit\n  --write     write the changes into the files\n"
+
+// a new file takes the place of the old one and is the owner's alone; the rights of the old one stay
+fn rewrite(file, text) {
+    let mode = files.stat(file)["mode"]
+    files.write_text(file, text)
+    files.chmod(file, mode)
+}
+
+// A file name or a line of a program that somebody else wrote: its control characters are commands for the terminal and are shown as ?
+fn visible(text) {
+    var out = ""
+    for c in text { out += if ord(c) < 32 and c != "\t" or 127 <= ord(c) <= 159 { "?" } else { c } }
+    return out
+}
+
+// the changed lines: [["-" or "+", number, line], ...]
+fn changed_lines(old, new) {
+    let a = old.split("\n")
+    let b = new.split("\n")
+    var out = []
+    var i = 0
+    var j = 0
+    while i < len(a) or j < len(b) {
+        if i < len(a) and j < len(b) and a[i] == b[j] {
+            i += 1
+            j += 1
+            continue
+        }
+        // the nearest place where both go on alike
+        var gone = len(a) - i
+        var came = len(b) - j
+        var far = 1
+        while far <= 200 and far < gone + came {
+            for x in range(0, far + 1) {
+                let y = far - x
+                if i + x < len(a) and j + y < len(b) and a[i + x] == b[j + y] and (x == y or a[i + x].trim() != "") and x + y < gone + came {
+                    gone = x
+                    came = y
+                }
+            }
+            far += 1
+        }
+        for x in range(gone) { out.add(["-", i + x + 1, a[i + x]]) }
+        for y in range(came) { out.add(["+", j + y + 1, b[j + y]]) }
+        i += gone
+        j += came
+    }
+    return out
+}
+
+fn cmd_fix(args) {
+    var write = false
+    var given = []
+    for a in args {
+        if a == "-h" or a == "--help" {
+            io.write(FIX_HELP)
+            system.exit(0)
+        }
+        if a == "--write" { write = true } else if a.starts("-") {
+            io.write_err("usage: yumiscript fix [-h] [--write] [files ...]\nyumiscript fix: error: unrecognized arguments: " + a + "\n")
+            system.exit(2)
+        } else { given.add(a) }
+    }
+    var todo = []
+    if given == [] { todo = checks.project_files(files.realpath("."))[1] }
+    for name in given {
+        var kind = ""
+        try { kind = files.stat(name)["kind"] } catch { kind = "" }
+        if kind == "" {
+            io.write_err("YumiScript error: there is no file or folder " + name + "\n")
+            system.exit(1)
+        }
+        if kind == "dir" { todo += checks.files_below(files.realpath(name)) } else { todo.add(files.realpath(name)) }
+    }
+    let here = files.realpath(".") + "/"
+    var changes = 0
+    var touched = 0
+    var left = []
+    var failed = false
+    checks.many()
+    for file in todo {
+        let shown = if file.starts(here) { file[len(here):] } else { file }
+        try {
+            let source = read_source(file)
+            let done = fix.fixed(source, file)
+            for one in done["left"] { left.add(shown + ":" + str(one[0]) + ":" + str(one[1]) + ": " + one[2]) }
+            if done["text"] != source {
+                changes += done["changes"]
+                touched += 1
+                if write { rewrite(file, done["text"]) }
+                for line in changed_lines(source, done["text"]) { print(visible(shown + ":" + str(line[1]) + ": " + line[0] + " " + line[2])) }
+            }
+        } catch problem {
+            io.write_err(shown + ": " + problem_text(problem) + "\n")
+            failed = true
+        }
+    }
+    if left != [] {
+        print("\nBy hand:")
+        for line in left { print(visible(line)) }
+    }
+    let where = counted(changes, "place") + " in " + counted(touched, "file")
+    print("\n" + (if changes == 0 { "nothing to write" } else if write { "written: " + where } else { where + "; nothing is written yet: yumiscript fix --write" }) + (if left == [] { "" } else { "; " + counted(len(left), "place") + " by hand" }))
+    system.exit(if failed { 1 } else { 0 })
+}
+
+// W302 has the words of the hint, in the own language like the hint
+fn said(issue) {
+    if issue[0] == "W302" { return hints.spoken(issue[1]) }
+    return issue[1]
+}
+
+fn counted(n, word) {
+    if n == 1 { return "1 " + word }
+    if n == 0 { return "no " + word + "s" }
+    return str(n) + " " + word + "s"
+}
+
+fn cmd_analyze(command, args) {
+    if command == "check" and len(args) == 0 { check_project() }
+    let given = parse_files(command, args)
+    var failed = false
+    var errors = 0
+    var warnings = 0
+    for file in given["targets"] {
+        let shown = display_path(file)
+        try {
+            let source = read_source(file)
+            for issue in checks.issues(source, files.realpath(file), command == "lint") {
+                print(visible(shown + ":" + str(issue[2]) + ":" + str(issue[3]) + ": " + issue[0] + " " + said(issue)))
+                let more = hints.extra(issue[1], file, issue[2], issue[3])
+                if more != "" { io.write_err(string.slice(more, 1, len(more)) + "\n") }
+                if command == "lint" or checks.is_error(issue[0]) { failed = true }
+                if checks.is_error(issue[0]) { errors = errors + 1 } else { warnings = warnings + 1 }
+            }
+            // the notes of `yumiscript run` too (for `check` the command yumiscript has written them already)
+            if command == "lint" { for note in hints.slash_notes(file, true) { io.write_err(note + "\n") } }
+        } catch problem {
+            io.write_err(shown + ": " + problem_text(problem) + hints.folder_advice(command, problem_text(problem)) + "\n")
+            failed = true
+            errors = errors + 1
+        }
+    }
+    // a person gets the last line that the check of a project has; a script goes by the status
+    if command == "check" and hints.is_terminal(1) { print(counted(len(given["targets"]), "file") + ": " + counted(errors, "error") + ", " + counted(warnings, "warning")) }
+    if failed { system.exit(1) }
+    system.exit(0)
+}
+
+// doc: the Markdown API summary of one module (yumiscript_core.tooling.document, which reads no imports); a module with an issue is refused with the first message
+// Python's str.isspace for one character (the `\\s` of the reference's regular expression)
+fn is_space(c) {
+    let k = ord(c)
+    return (k >= 9 and k <= 13) or (k >= 28 and k <= 32) or k == 133 or k == 160 or k == 5760 or (k >= 8192 and k <= 8202) or k == 8232 or k == 8233 or k == 8239 or k == 8287 or k == 12288
+}
+
+// str.splitlines(): \n, \r, \r\n, \v, \f, \x1c-\x1e, \x85, \u2028 and \u2029 end a line
+fn split_lines(source) {
+    let out = collections.list_builder()
+    let current = collections.list_builder()
+    let chars = string.chars(source)
+    let n = len(chars)
+    var i = 0
+    var pending = false
+    while i < n {
+        let c = chars[i]
+        let k = ord(c)
+        if k == 10 or k == 13 or k == 11 or k == 12 or (k >= 28 and k <= 30) or k == 133 or k == 8232 or k == 8233 {
+            out.push(string.join("", current.take()))
+            if k == 13 and i + 1 < n and chars[i + 1] == "\n" { i = i + 1 }
+            pending = false
+        } else {
+            current.push(c)
+            pending = true
+        }
+        i = i + 1
+    }
+    if pending { out.push(string.join("", current.take())) }
+    return out.to_list()
+}
+
+// `^\s*(?:///|##) ?(.*)$` of the reference: the text of a doc comment line, or null
+fn note_text(line) {
+    let chars = string.chars(line)
+    let n = len(chars)
+    var i = 0
+    while i < n and is_space(chars[i]) { i = i + 1 }
+    var width = 0
+    if i + 1 < n and chars[i] == "#" and chars[i + 1] == "#" { width = 2 }
+    if i + 2 < n and chars[i] == "/" and chars[i + 1] == "/" and chars[i + 2] == "/" { width = 3 }
+    if width == 0 { return null }
+    var start = i + width
+    if start < n and chars[start] == " " { start = start + 1 }
+    let rest = collections.list_builder()
+    while start < n {
+        rest.push(chars[start])
+        start = start + 1
+    }
+    return string.join("", rest.to_list())
+}
+
+fn document(source, path) {
+    let issues = analyzer.analyze_source(source, null, false)
+    if len(issues) > 0 { throw issues[0][1] }
+    let lines = split_lines(source)
+    let out = collections.list_builder()
+    var name = paths.name(path)
+    if name == "" { name = "YumiScript API" }
+    out.push("# " + name)
+    out.push("")
+    for sym in analyzer.top_symbols() {
+        if not string.starts_with(sym["name"], "_") {
+            var label = sym["name"]
+            if sym["function"] != null {
+                let fn_args = sym["function"]["args"]
+                let parts = collections.list_builder()
+                for entry in collections.items(fn_args[1]) {
+                    if entry[1] == null { parts.push(entry[0]) } else { parts.push(entry[0] + ": " + analyzer.type_text(entry[1])) }
+                }
+                label = "fn " + sym["name"] + "(" + string.join(", ", parts.to_list()) + ")"
+                if fn_args[3] != null { label = label + " -> " + analyzer.type_text(fn_args[3]) }
+            } else if sym["annotation"] != null {
+                label = label + ": " + analyzer.type_text(sym["annotation"])
+            }
+            out.push("## `" + label + "`")
+            out.push("")
+            let notes = collections.list_builder()
+            var k = sym["line"] - 2
+            var more = true
+            while more and k >= 0 {
+                let text = note_text(lines[k])
+                if text == null { more = false } else { notes.push(text) }
+                k = k - 1
+            }
+            let found = notes.to_list()
+            var j = len(found) - 1
+            while j >= 0 {
+                out.push(found[j])
+                j = j - 1
+            }
+            if len(found) > 0 { out.push("") }
+        }
+    }
+    return string.join("\n", out.to_list()) + "\n"
+}
+
+fn cmd_doc(args) {
+    let given = parse_files("doc", args)
+    var failed = false
+    for file in given["targets"] {
+        let shown = display_path(file)
+        try {
+            let source = read_source(file)
+            io.write(document(source, file))
+        } catch problem {
+            io.write_err(shown + ": " + problem_text(problem) + "\n")
+            failed = true
+        }
+    }
+    if failed { system.exit(1) }
+    system.exit(0)
+}
+
+// lsp: the language server of editors/lsp (Content-Length framing on standard input and output; the logic is editors/lsp/lsp_core.yus).
+// The loop is the one of editors/lsp/yumiscript_lsp.yus.  Arguments are ignored (like the Python CLI's `lsp`).
+fn lsp_next_line() {
+    // the reference raises an error at the end of input, the native profile too (KL-21): both mean "closed"
+    try {
+        return io.read_line()
+    } catch e {
+        return null
+    }
+}
+
+// the text of the next message, or null when the client closed the input
+fn lsp_read_message() {
+    var length = -1
+    while true {
+        let line = lsp_next_line()
+        if line == null { return null }
+        let header = string.trim(line)
+        if header == "" {
+            if length >= 0 { return io.read_exact(length) }
+        } else if string.starts_with(string.lower(header), "content-length:") {
+            try {
+                length = int(string.trim(string.slice(header, 15, len(header))))
+            } catch e {
+                length = -1
+            }
+        }
+    }
+}
+
+fn cmd_lsp() {
+    var state = lsp_core.new_state()
+    while true {
+        let body = lsp_read_message()
+        if body == null {
+            if state["shutdown"] { system.exit(0) }
+            system.exit(1)
+        }
+        let result = lsp_core.handle(state, body)
+        state = result["state"]
+        for message in result["out"] { io.write(lsp_core.frame(message)) }
+        if result["exit"] != null { system.exit(result["exit"]) }
+    }
+}
+
+// api generate: the description (a JSON file or an http(s):// address) becomes a formatted YumiScript program; what it cannot express is listed on standard error.
+// Exit codes: 0 written, 1 a problem (or, with --strict, anything that had to be left out), 2 usage.
+let API_USAGE = "usage: yumiscript api generate SPEC [-o FILE] [-I DIRECTORY]... [--strict]\n"
+let API_HELP = API_USAGE + "\nWrites a client in YumiScript for the API that SPEC describes (for gRPC the server side too).\n\narguments:\n  SPEC        an OpenAPI 3.0 or 3.1 description in JSON (a file, or an address such as http://127.0.0.1:8080/openapi.json) or a .proto file\n\noptions:\n  -h, --help  show this help message and exit\n  -o FILE     where the program is written (default: standard output)\n  -I DIRECTORY  another place to look for the files a .proto file imports (first its own directory, then these)\n  --strict    exit with 1 and write nothing when a part of the description cannot be expressed\n"
+
+fn api_usage(problem) {
+    io.write_err(API_USAGE + "yumiscript api: error: " + problem + "\n")
+    system.exit(2)
+}
+
+fn api_source(spec) {
+    if string.starts_with(spec, "http://") or string.starts_with(spec, "https://") {
+        let answer = http.request("GET", spec, null, {"Accept": "application/json"}, 30)
+        if answer["status"] != 200 { throw "the server answered HTTP " + str(answer["status"]) }
+        return answer["body"]
+    }
+    if not files.exists(spec) { throw "[Errno 2] No such file or directory: " + pyrepr(spec) }
+    // in pieces: descriptions of large services are longer than files.read_text takes
+    let all = collections.list_builder()
+    let size = files.size(spec)
+    if size > 134217728 { throw "the description is larger than 128 MiB" }
+    while all.len() < size {
+        let piece = files.read_chunk(spec, all.len(), 1048576)
+        if len(piece) == 0 { break }
+        all.extend(piece)
+    }
+    return encoding.text(all.to_list())
+}
+
+fn api_value(spec) {
+    let text = api_source(spec)
+    try {
+        return json.parse(text)
+    } catch problem {
+        let low = string.lower(spec)
+        if string.ends_with(low, ".yaml") or string.ends_with(low, ".yml") or string.starts_with(string.trim(text), "openapi:") { throw "YAML is not supported: give the description as JSON" }
+        throw "the description is not valid JSON: " + problem_text(problem)
+    }
+}
+
+// a .proto file: in the directory of the main one, then in the places of -I
+fn proto_source(name, home, places) {
+    for part in string.split(name, "/") { if part == ".." or string.starts_with(name, "/") { throw "an import with .. or an absolute path: " + name } }
+    for dir in [home] + places {
+        let file = paths.join(dir, name)
+        if files.exists(file) { return files.read_text(file) }
+    }
+    throw "no such file: " + name + " (looked in " + string.join(", ", [home] + places) + ")"
+}
+
+fn cmd_api(args) {
+    var spec = null
+    var out = null
+    var strict = false
+    var places = []
+    if len(args) > 0 and (args[0] == "-h" or args[0] == "--help") {
+        io.write(API_HELP)
+        system.exit(0)
+    }
+    if len(args) == 0 or args[0] != "generate" { api_usage("the action is `generate`") }
+    var i = 1
+    while i < len(args) {
+        let arg = args[i]
+        if arg == "-h" or arg == "--help" {
+            io.write(API_HELP)
+            system.exit(0)
+        } else if arg == "--strict" {
+            strict = true
+        } else if arg == "-o" {
+            i = i + 1
+            if i >= len(args) { api_usage("-o needs a file name") }
+            out = args[i]
+        } else if arg == "-I" {
+            i = i + 1
+            if i >= len(args) { api_usage("-I needs a directory") }
+            places = places + [args[i]]
+        } else if string.starts_with(arg, "-") and arg != "-" {
+            api_usage("unknown option " + arg)
+        } else if spec == null {
+            spec = arg
+        } else {
+            api_usage("one description at a time")
+        }
+        i = i + 1
+    }
+    if spec == null { api_usage("which description?") }
+    try {
+        var made = null
+        if string.ends_with(string.lower(spec), ".proto") {
+            made = protogen.generate(fn(name) => proto_source(name, paths.parent(spec), places), paths.name(spec))
+        } else {
+            made = openapi.generate(api_value(spec), paths.name(spec))
+        }
+        let source = format.format_source(made["text"])
+        for note in made["notes"] { io.write_err("yumiscript api: " + note + "\n") }
+        if strict and len(made["notes"]) > 0 { throw str(len(made["notes"])) + " parts of the description cannot be expressed (--strict): nothing was written" }
+        if out == null {
+            io.write(source)
+        } else {
+            files.write_text(out, source)
+            print(out + ": " + str(made["operations"]) + " functions, " + str(len(made["notes"])) + " notes")
+        }
+    } catch problem {
+        io.write_err("yumiscript api: " + spec + ": " + problem_text(problem) + "\n")
+        system.exit(1)
+    }
+    system.exit(0)
+}
+
+let a = cli.args()
+if len(a) == 0 {
+    io.write_err("usage: yumiscript-edit fmt [--check] FILE...\n")
+    system.exit(2)
+}
+let rest = []
+var i = 1
+var tail = collections.list_builder()
+while i < len(a) {
+    tail.push(a[i])
+    i = i + 1
+}
+let command = a[0]
+if command == "fmt" {
+    cmd_fmt(tail.to_list())
+} else if command == "lint" or command == "check" {
+    cmd_analyze(command, tail.to_list())
+} else if command == "fix" {
+    cmd_fix(tail.to_list())
+} else if command == "doc" {
+    cmd_doc(tail.to_list())
+} else if command == "lsp" {
+    cmd_lsp()
+} else if command == "dap" {
+    // yumiscript debug --dap: the debugger for editors; the first argument is the command line
+    dap_core.serve([system.executable(), "dap-read"], tail.to_list()[0])
+} else if command == "dap-read" {
+    dap_core.relay()
+} else if command == "api" {
+    cmd_api(tail.to_list())
+} else {
+    io.write_err("yumiscript-edit: unknown command " + command + "\n")
+    system.exit(2)
+}

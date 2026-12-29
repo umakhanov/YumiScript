@@ -1,0 +1,973 @@
+// std.api: one client for web APIs of every kind -- REST, GraphQL (queries, mutations, subscriptions), server-sent events, WebSocket, files in both directions -- with one address,
+// one set of headers and one way to sign in.  Native programs only (the reference has no std.net).  It stands on ecosystem/api/client.yus (retries, answers, shapes),
+// ecosystem/api/wire.yus (answers read while they arrive), ecosystem/api/forms.yus (files) and ecosystem/websocket/client.yus.
+//
+//   import std.api as api
+//   let c = api.client("https://api.example.com/v1", auth = api.bearer(token))         # headers, timeout, retries, backoff, retry_unsafe as in ecosystem/api/client.yus
+//   let user = api.must(api.get("https://api.example.com/v1/users/7"))                 # one question needs no client
+//   let user = api.must(api.get(c, "/users/7"))                                        # get / post / put / patch / delete: (c, path, data or query, ...) -> an answer map
+//   let user = api.typed(api.get(c, "/users/7"), {"id": "int", "name": "str"})         # must + check
+//   let all = api.paginate_page(c, "/items", {"limit": 50}, "items")                   # also paginate_cursor and paginate_link (the Link header)
+//   let data = api.graphql(c, "/graphql", "query($id: ID!) { user(id: $id) { name } }", {"id": 7})
+//   let s = api.subscribe(c, "/graphql", "subscription { ticks }")                     # while s.next() { print(s.data) }
+//   let s = api.stream(c, "/events")                                                   # server-sent events: for e in s { print(e.event, e.data, e.id) }
+//   let w = api.websocket(c, "/live")                                                  # w.send(text)  w.receive(5)  w.close()
+//   api.upload(c, "/files", {"file": "/tmp/report.pdf"}, {"title": "Report"})          # multipart/form-data, read from the disk while it is sent
+//   api.send_form(c, "/login", {"user": "ann"})                                        # application/x-www-form-urlencoded
+//   api.send_file(c, "/files/7", "/tmp/report.pdf")                                    # the file is the body (PUT)
+//   api.download(c, "/files/7", "/tmp/copy.pdf")                                       # written while it arrives; the file appears only when it is complete
+//   let r = api.open(c, "GET", "/big")                                                 # the low level: r.status, r.read(), r.line(), r.close() (ecosystem/api/wire.yus)
+//   auth: api.bearer(token)  api.basic(user, password)  api.header(name, value)  api.oauth2(token_url, id, secret, scope, refresh_token)
+//
+// An answer is a map {"ok", "status", "headers" (lower-case names), "body", "json", "attempts", "method", "path"}; a bad status is returned, must() throws it.
+// Secrets (Secret of std.secrets or text) go into headers only; print(client) shows <Client>, print(auth) <Auth>; in the text of an error answer and in every thrown error the
+// secrets of the client are replaced by ***.  OAuth2 tokens (RFC 6749: client credentials, refresh token) are fetched when needed, kept until they expire and renewed once after a 401.
+// Limits (explicit): redirects are followed (5, see _go), not for WebSocket and the token of oauth2; no HTTP proxy, no cookies. 
+import std.string as string
+import std.collections as collections
+import std.encoding as encoding
+import std.json as json
+import std.files as files
+import std.time as time
+import "_py.yus" as py
+import "http.yus" as http
+import "../../ecosystem/api/client.yus" as base
+import "../../ecosystem/api/wire.yus" as wire
+import "../../ecosystem/api/forms.yus" as forms
+import "secrets.yus" as secrets
+import "../../ecosystem/helpers/helpers.yus" as helpers
+import "../../ecosystem/websocket/client.yus" as sockets
+
+let _BODY_LIMIT = 67108864
+
+fn _fail(name, text) {
+    throw "std.api." + name + ": " + text
+}
+
+fn _has(m, k) { return collections.contains(m, k) }
+
+// ---------------------------------------------------------------- signing in
+fn _plain(name, value) {
+    if py.is_str(value) and value != "" { return value }
+    if py.type_name(value) == "object" {
+        try { return value.reveal() } catch problem { }
+    }
+    _fail(name, "expected text or a Secret")
+}
+
+// kinds: "header" (one fixed header) and "oauth2"
+class Auth(kind: str, _name, _value, _words, _url = "", _id = "", _secret = "", _scope = null, _refresh = null, _until: float = 0.0) {
+    fn is_api_auth() { return true }
+    fn words() { return self._words }
+    fn headers(timeout) {
+        if self.kind == "oauth2" and (self._value == "" or time.monotonic() >= self._until) { self._fetch(timeout) }
+        return {self._name: self._value}
+    }
+    // true when another try with a new token makes sense
+    fn renew() {
+        if self.kind != "oauth2" { return false }
+        self._value = ""
+        return true
+    }
+    fn _fetch(timeout) {
+        var form = "grant_type=client_credentials"
+        if self._refresh != null { form = "grant_type=refresh_token&refresh_token=" + http.quote(self._refresh) }
+        if self._scope != null { form = form + "&scope=" + http.quote(self._scope) }
+        // RFC 6749 2.3.1: id and secret are form-encoded before they become the user and the password of HTTP Basic
+        let signed = "Basic " + encoding.base64(encoding.utf8(http.quote(self._id) + ":" + http.quote(self._secret)))
+        var status = 0
+        var text = ""
+        try {
+            let r = wire.open("POST", self._url, {"Authorization": signed, "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}, form, timeout, timeout)
+            status = r.status
+            text = r.text(1048576)
+        } catch problem {
+            _fail("oauth2", "the token server did not answer: " + _clean(str(problem), self._words))
+        }
+        var value = null
+        try { value = json.parse(text) } catch problem { value = null }
+        if status != 200 or not py.is_map(value) or not _has(value, "access_token") or not py.is_str(value["access_token"]) {
+            var why = "HTTP " + str(status)
+            if py.is_map(value) and _has(value, "error") { why = why + ", " + str(value["error"]) }
+            if py.is_map(value) and _has(value, "error_description") { why = why + ": " + str(value["error_description"]) }
+            _fail("oauth2", "no token: " + _clean(why, self._words))
+        }
+        let type = string.lower(str(py.lookup(value, "token_type", "bearer")))
+        if type != "bearer" { _fail("oauth2", "unknown token type " + type) }
+        self._value = "Bearer " + value["access_token"]
+        self._words = self._words + [value["access_token"]]
+        if _has(value, "refresh_token") and py.is_str(value["refresh_token"]) {
+            self._refresh = value["refresh_token"]
+            self._words = self._words + [value["refresh_token"]]
+        }
+        var life = 3600
+        let given = py.lookup(value, "expires_in", null)
+        if py.is_int(given) and given > 0 { life = given }
+        // renewed a little early: a token must not run out on its way
+        var early = 30
+        if life <= 60 { early = life / 2 }
+        self._until = time.monotonic() + life - early
+        return null
+    }
+}
+
+fn bearer(token) {
+    let t = _plain("bearer", token)
+    return Auth("header", "Authorization", "Bearer " + t, [t])
+}
+
+fn basic(user, password) {
+    if not py.is_str(user) or string.replace(user, ":", "") != user { _fail("basic", "the user name is text without a colon") }
+    let p = _plain("basic", password)
+    let pair = encoding.base64(encoding.utf8(user + ":" + p))
+    return Auth("header", "Authorization", "Basic " + pair, [p, pair])
+}
+
+// one header with a key, for example api.header("X-API-Key", key)
+fn header(name, value) {
+    let v = _plain("header", value)
+    return Auth("header", name, v, [v])
+}
+
+// oauth2(token_url, id, secret, scope = null, refresh_token = null): client credentials, or the refresh token when one is given
+fn oauth2(token_url, id, secret, scope = null, refresh_token = null) {
+    let where = wire.split(token_url)
+    if where["scheme"] != "https" and not wire.is_loopback(where["host"]) { _fail("oauth2", "the token address must be https:// (http:// only on this machine)") }
+    let s = _plain("oauth2", secret)
+    var words = [s, encoding.base64(encoding.utf8(http.quote(id) + ":" + http.quote(s)))]
+    var refresh = null
+    if refresh_token != null {
+        refresh = _plain("oauth2", refresh_token)
+        words = words + [refresh]
+    }
+    return Auth("oauth2", "Authorization", "", words, token_url, id, s, scope, refresh)
+}
+
+fn _clean(text, words) {
+    var list = []
+    for w in words { if len(w) >= 6 { list = list + [secrets.secret(w)] } }
+    if len(list) == 0 { return text }
+    return secrets.redact(text, list)
+}
+
+// ---------------------------------------------------------------- the client
+class Client(_view, _auth, _words, _redirects = 5, _inner = null) {
+    fn is_api_client() { return true }
+    fn base() { return self._view["base"] }
+    fn timeout() { return self._view["timeout"] }
+    fn retries() { return self._view["retries"] }
+    fn backoff() { return self._view["backoff"] }
+    fn repeats_all() { return self._view["retry_unsafe"] }
+    fn redirects() { return self._redirects }
+    fn inner() { return self._inner }
+    // the map of ecosystem/api/client.yus for one call, with the headers of the sign-in
+    fn view() {
+        var v = self._view
+        if self._auth != null { v["headers"] = _merged(v["headers"], self._auth.headers(v["timeout"])) }
+        return v
+    }
+    fn renew() { return self._auth != null and self._auth.renew() }
+    fn clean(problem) {
+        if not py.is_str(problem) { return problem }
+        var words = self._words
+        if self._auth != null { words = words + self._auth.words() }
+        return _clean(problem, words)
+    }
+}
+
+fn _merged(a, b) {
+    var out = {}
+    for pair in collections.items(a) { out[pair[0]] = pair[1] }
+    if b != null {
+        if not py.is_map(b) { _fail("request", "headers must be a map of text") }
+        for pair in collections.items(b) { out[pair[0]] = pair[1] }
+    }
+    return out
+}
+
+let _SECRET_HEADERS = ["authorization", "proxy-authorization", "cookie", "x-api-key", "api-key", "x-auth-token", "x-goog-api-key"]
+
+// redirects: how many are followed, 0 gives the answer 3xx itself.  inner: may the client ask addresses of this computer and its network (127.0.0.1, 10.x, 192.168.x, the address with the keys of a
+// cloud ...)?  false: never, for addresses that come from a visitor; true: also by a redirect; without it only when the client itself has such an address
+fn client(address, headers = null, timeout = 10, retries = 2, backoff = 0.2, retry_unsafe = false, auth = null, redirects = 5, inner = null) {
+    if not py.is_int(redirects) or redirects < 0 or redirects > 20 { _fail("client", "redirects is a number from 0 to 20") }
+    if inner != null and not py.is_bool(inner) { _fail("client", "inner is true or false") }
+    let view = base.client(address, headers, timeout, retries, backoff, retry_unsafe)
+    if auth != null {
+        var good = false
+        try { good = auth.is_api_auth() } catch problem { good = false }
+        if not good { _fail("client", "auth is api.bearer, api.basic, api.header or api.oauth2") }
+        let where = wire.split(address)
+        if where["scheme"] != "https" and not wire.is_loopback(where["host"]) { _fail("client", "a sign-in needs https:// (http:// only on this machine)") }
+    }
+    var words = []
+    if headers != null {
+        for pair in collections.items(headers) {
+            for name in _SECRET_HEADERS {
+                if string.lower(pair[0]) == name {
+                    let parts = string.split(pair[1], " ")
+                    words = words + [pair[1], parts[len(parts) - 1]]
+                }
+            }
+        }
+    }
+    return Client(view, auth, words, redirects, inner)
+}
+
+fn _need(c, name) {
+    var good = false
+    try { good = c.is_api_client() } catch problem { good = false }
+    if not good { _fail(name, "the first argument is a client made by api.client, or an address for get, post, put, patch and delete") }
+    return c
+}
+
+// f(view) with a renewed sign-in after a 401 and with the secrets taken out of every thrown text
+fn _signed(c, f) {
+    try {
+        let r = f(c.view())
+        if _status_of(r) == 401 and c.renew() {
+            _drop(r)
+            return f(c.view())
+        }
+        return r
+    } catch problem {
+        throw c.clean(problem)
+    }
+}
+
+fn _status_of(r) {
+    if py.is_map(r) { return r["status"] }
+    return r.status
+}
+
+fn _drop(r) {
+    if not py.is_map(r) { r.close() }
+    return null
+}
+
+// ---------------------------------------------------------------- REST
+// `c` may also be an address for one question: api.get("https://api.example.com/users/7?full=1").  Several questions to one service are quicker and shorter with a client.
+fn request(c, method, path = "", data = null, query = null, headers = null) {
+    if py.is_str(c) {
+        // api.post("https://shop.example.com/toys", {"name": "doll"}): the address is whole, so the second value is what is sent
+        if data == null and method != "GET" and method != "DELETE" and not py.is_str(path) { return request(c, method, "", path, query, headers) }
+        if py.is_str(path) and path != "" and path[0] != "/" { _fail("request", "behind a whole address stands what is sent, and a text needs its name: api.post(address, data = ...)") }
+        if path != "" { return request(client(c), method, path, data, query, headers) }
+        let halves = string.split(c, "://", 1)
+        let host = if len(halves) == 2 { string.split(string.split(halves[1], "/", 1)[0], "?", 1)[0] } else { "" }
+        if host == "" { _fail("request", "an address begins with https:// or http://") }
+        let root = halves[0] + "://" + host
+        let rest = string.slice(c, len(root), len(c))
+        return request(client(root), method, if string.starts_with(rest, "?") { "/" + rest } else { rest }, data, query, headers)
+    }
+    _need(c, "request")
+    return _request(c, method, path, data, query, headers, false)
+}
+
+fn _request(c, method, path, data, query, headers, repeatable) {
+    var extra = {"Accept": "application/json"}
+    var body = null
+    if data != null {
+        extra["Content-Type"] = "application/json"
+        try { body = json.encode(data) } catch problem { _fail("request", "the data cannot be written as JSON: " + c.clean(str(problem))) }
+    }
+    let safe = method == "GET" or method == "PUT" or method == "DELETE" or method == "HEAD" or method == "OPTIONS" or repeatable
+    // the headers of the client win over the two of this function, the headers of the call over both
+    let got = _attempts(c, safe or c.repeats_all(), fn() => _signed(c, fn(view) => _go(c, view, method, _address(view["base"], path, query), _overlaid(_overlaid(extra, view["headers"]), headers), fn() => body)))
+    return _finished(c, got[0], method, path, got[1])
+}
+
+// b over a, names compared without case (Accept and accept are one header)
+fn _overlaid(a, b) {
+    if b == null { return a }
+    if not py.is_map(b) { _fail("request", "headers must be a map of text") }
+    var out = {}
+    for pair in collections.items(a) {
+        var kept = true
+        for other in collections.items(b) { if string.lower(str(other[0])) == string.lower(pair[0]) { kept = false } }
+        if kept { out[pair[0]] = pair[1] }
+    }
+    for pair in collections.items(b) { out[pair[0]] = _header_text(pair[1]) }
+    return out
+}
+
+// numbers and booleans may be given as they are; anything else that is not text is refused by the wire
+fn _header_text(v) {
+    if py.is_bool(v) {
+        if v { return "true" }
+        return "false"
+    }
+    if py.is_int(v) or py.is_float(v) { return str(v) }
+    return v
+}
+
+// f() -> an answer of the wire or a finished map; tried again after a connection error, a time-out or 429, 500, 502, 503, 504, up to `retries` times, when `may` is true.  The wait before try n
+// is backoff * 2^(n-1) seconds or the Retry-After of the answer (at most 30), whichever is longer.  Returns [answer, number of tries]
+fn _attempts(c, may, f) {
+    var attempt = 1
+    while true {
+        var failed = null
+        var r = null
+        try { r = f() } catch problem { failed = problem }
+        var again = false
+        if failed != null {
+            let text = str(failed)
+            again = string.starts_with(text, "std.api.connect") or string.starts_with(text, "std.api.timeout") or string.starts_with(text, "std.api.interrupted")
+        } else {
+            let status = _status_of(r)
+            again = status == 429 or status == 500 or status == 502 or status == 503 or status == 504
+        }
+        if not again or not may or attempt > c.retries() {
+            if failed != null { throw failed }
+            return [r, attempt]
+        }
+        var wait = c.backoff()
+        for i in range(1, attempt) { wait = wait * 2 }
+        if failed == null {
+            let asked = _number_or(string.trim(str(r.header("retry-after"))), 0)
+            if asked > wait { wait = asked }
+            if wait > 30 { wait = 30 }
+            r.close()
+        }
+        time.sleep(wait)
+        attempt = attempt + 1
+    }
+}
+
+// an error answer may repeat what it was sent
+fn _without_secrets(c, given) {
+    var r = given
+    if r["ok"] { return r }
+    let clean = c.clean(r["body"])
+    if clean != r["body"] {
+        r["body"] = clean
+        if r["json"] != null {
+            try { r["json"] = json.parse(clean) } catch problem { r["json"] = null }
+        }
+    }
+    return r
+}
+
+fn get(c, path = "", query = null, headers = null) { return request(c, "GET", path, null, query, headers) }
+fn post(c, path = "", data = null, query = null, headers = null) { return request(c, "POST", path, data, query, headers) }
+fn put(c, path = "", data = null, query = null, headers = null) { return request(c, "PUT", path, data, query, headers) }
+fn patch(c, path = "", data = null, query = null, headers = null) { return request(c, "PATCH", path, data, query, headers) }
+fn delete(c, path = "", query = null, headers = null) { return request(c, "DELETE", path, null, query, headers) }
+
+// the JSON of an ok answer; anything else is thrown: "std.api: HTTP 404 on GET /items/9: ..."
+fn must(r) { return base.must(r) }
+
+// check(value, shape) -> value, typed(answer, shape) = check(must(answer), shape); the shapes are described in ecosystem/api/client.yus
+fn check(value, shape) { return base.check(value, shape) }
+fn typed(r, shape) { return base.check(base.must(r), shape) }
+
+// ---------------------------------------------------------------- parts of an address (used by the clients of `yumiscript api generate`)
+fn _coded(text) { return string.replace(http.quote(text), "/", "%2F") }
+
+// one value as one step of a path: "a/b" -> "a%2Fb"; an empty one would name another address and is refused
+fn segment(value) {
+    let text = str(value)
+    if value == null or text == "" or text == "." or text == ".." { _fail("segment", "a part of the path is empty or only dots") }
+    return _coded(text)
+}
+
+// a query or header map without the values that are null; null when nothing is left
+fn given(values) {
+    var out = {}
+    for pair in collections.items(values) { if pair[1] != null { out[pair[0]] = pair[1] } }
+    if len(out) == 0 { return null }
+    return out
+}
+
+// a list as one value: [1, 2] -> "1,2"; null stays null
+fn joined(items) {
+    if items == null { return null }
+    var out = []
+    for x in items { out = out + [str(x)] }
+    return string.join(",", out)
+}
+
+// ---------------------------------------------------------------- pages
+fn _items_of(r, key, name) {
+    let value = must(r)
+    if key == null {
+        if not py.is_list(value) { _fail(name, "the answer is not a list") }
+        return value
+    }
+    if not py.is_map(value) or not _has(value, key) or not py.is_list(value[key]) { _fail(name, "the answer has no list under \"" + key + "\"") }
+    return value[key]
+}
+
+fn paginate_page(c, path, query, items_key, page_param = "page", first = 1, max_pages = 100) {
+    var all = []
+    var n = 0
+    while n < max_pages {
+        let items = _items_of(get(c, path, _merged_query(query, page_param, first + n)), items_key, "paginate_page")
+        if len(items) == 0 { return all }
+        all = all + items
+        n = n + 1
+    }
+    _fail("paginate_page", "more than " + str(max_pages) + " pages")
+}
+
+fn paginate_cursor(c, path, query, items_key, cursor_key, cursor_param, max_pages = 100) {
+    var all = []
+    var q = query
+    var n = 0
+    while n < max_pages {
+        let r = get(c, path, q)
+        all = all + _items_of(r, items_key, "paginate_cursor")
+        let cursor = py.lookup(r["json"], cursor_key, null)
+        if cursor == null or cursor == "" { return all }
+        q = _merged_query(query, cursor_param, cursor)
+        n = n + 1
+    }
+    _fail("paginate_cursor", "more than " + str(max_pages) + " pages")
+}
+
+fn _merged_query(query, name, value) {
+    var out = {}
+    if query != null { for pair in collections.items(query) { out[pair[0]] = pair[1] } }
+    out[name] = value
+    return out
+}
+
+// the pages named by the header  Link: <address>; rel="next"  (RFC 8288); items_key null when the answer itself is the list.  A next page on another server is refused.
+fn paginate_link(c, path, query = null, items_key = null, max_pages = 100) {
+    var all = []
+    var at = path
+    var q = query
+    var n = 0
+    while n < max_pages {
+        let r = get(c, at, q)
+        all = all + _items_of(r, items_key, "paginate_link")
+        let next = _next_link(py.lookup(r["headers"], "link", ""))
+        if next == null { return all }
+        at = _own_path(c, next)
+        q = null
+        n = n + 1
+    }
+    _fail("paginate_link", "more than " + str(max_pages) + " pages")
+}
+
+fn _next_link(text) {
+    for part in string.split(text, "<") {
+        let halves = string.split(part, ">", 1)
+        if len(halves) == 2 {
+            for word in string.split(string.split(halves[1], ",")[0], ";") {
+                let w = string.lower(string.replace(string.trim(word), "\"", ""))
+                if w == "rel=next" { return halves[0] }
+            }
+        }
+    }
+    return null
+}
+
+// a path below the client's address for an address of the same server
+fn _own_path(c, target) {
+    let root = c.base()
+    if string.starts_with(target, root + "/") or string.starts_with(target, root + "?") { return _slashed(string.slice(target, len(root), len(target))) }
+    let where = wire.split(root)
+    let origin = where["scheme"] + "://" + where["authority"]
+    var full = target
+    if string.starts_with(target, "/") and not string.starts_with(target, "//") { full = origin + target }
+    if not string.starts_with(full, origin + "/") { _fail("paginate_link", "the next page is on another server") }
+    if string.starts_with(full, root + "/") { return string.slice(full, len(root), len(full)) }
+    _fail("paginate_link", "the next page is outside " + root)
+}
+
+fn _slashed(p) {
+    if string.starts_with(p, "?") { return "/" + p }
+    return p
+}
+
+// ---------------------------------------------------------------- GraphQL (GraphQL over HTTP, working draft read 2026-12-22)
+// the "data" of the answer.  Errors of the server are thrown as "std.api.graphql: MESSAGE (at user.name)"; with partial = true the map {"data", "errors"} is returned instead.
+// A query is repeated like a GET, an operation with the word mutation in it is not.
+fn graphql(c, path, query, variables = null, operation = null, partial = false) {
+    _need(c, "graphql")
+    let repeatable = len(string.split(query, "mutation")) == 1
+    let r = _request(c, "POST", path, _operation(query, variables, operation), null, {"Accept": "application/graphql-response+json, application/json;q=0.9"}, repeatable)
+    let value = r["json"]
+    if not py.is_map(value) or not (_has(value, "data") or _has(value, "errors")) {
+        must(r)
+        _fail("graphql", "the answer is not a GraphQL answer")
+    }
+    let errors = py.lookup(value, "errors", null)
+    if partial { return {"data": py.lookup(value, "data", null), "errors": errors} }
+    if errors != null { _fail("graphql", _graphql_errors(errors)) }
+    return value["data"]
+}
+
+fn _operation(query, variables, operation) {
+    if not py.is_str(query) or query == "" { _fail("graphql", "the query is text") }
+    var body = {"query": query}
+    if variables != null { body["variables"] = variables }
+    if operation != null { body["operationName"] = operation }
+    return body
+}
+
+fn _graphql_errors(errors) {
+    if not py.is_list(errors) or len(errors) == 0 { return "the server reported errors" }
+    var out = []
+    for e in errors {
+        var text = str(e)
+        if py.is_map(e) {
+            text = str(py.lookup(e, "message", "error"))
+            let at = py.lookup(e, "path", null)
+            if py.is_list(at) and len(at) > 0 {
+                var steps = []
+                for s in at { steps = steps + [str(s)] }
+                text = text + " (at " + string.join(".", steps) + ")"
+            }
+        }
+        out = out + [text]
+    }
+    return string.join("; ", out)
+}
+
+// ---- subscriptions: the sub-protocol graphql-transport-ws (github.com/enisdenjo/graphql-ws, PROTOCOL.md, read 2026-12-22)
+// next(seconds = 60) waits for the next result: true and the result in `data`, false when the subscription is complete.  Errors are thrown; close() ends it early.
+class Subscription(_client, _socket, data = null, _open: bool = true) {
+    fn next(seconds = 60) {
+        self.data = null
+        if not self._open { return false }
+        try {
+            while true {
+                let m = _graphql_message(self._socket, seconds)
+                let type = m["type"]
+                if type == "ping" {
+                    sockets.send(self._socket, "{\"type\":\"pong\"}")
+                } else if type == "next" and py.lookup(m, "id", "") == "1" {
+                    let result = m["payload"]
+                    let errors = py.lookup(result, "errors", null)
+                    if errors != null { _fail("subscribe", _graphql_errors(errors)) }
+                    self.data = py.lookup(result, "data", null)
+                    return true
+                } else if type == "error" {
+                    _fail("subscribe", _graphql_errors(m["payload"]))
+                } else if type == "complete" {
+                    self._shut()
+                    return false
+                }
+            }
+        } catch problem {
+            // a wait that ran out leaves the subscription alive: next can be called again
+            if not string.ends_with(str(problem), "nothing arrived in time") { self._shut() }
+            throw self._client.clean(problem)
+        }
+    }
+    fn close() {
+        if self._open {
+            try { sockets.send(self._socket, "{\"id\":\"1\",\"type\":\"complete\"}") } catch problem { }
+            self._shut()
+        }
+        return null
+    }
+    fn _shut() {
+        self._open = false
+        try { sockets.close(self._socket) } catch problem { }
+        return null
+    }
+}
+
+fn _graphql_message(socket, seconds) {
+    let ev = sockets.receive(socket, seconds)
+    if ev["type"] == "timeout" { _fail("subscribe", "nothing arrived in time") }
+    if ev["type"] == "close" { _fail("subscribe", "the server closed the connection: " + str(ev["code"]) + " " + ev["reason"]) }
+    var m = null
+    if ev["type"] == "text" {
+        try { m = json.parse(ev["data"]) } catch problem { m = null }
+    }
+    if not py.is_map(m) or not _has(m, "type") { _fail("subscribe", "the server sent a message that is not of the protocol") }
+    return m
+}
+
+// init: the payload of connection_init, where many servers expect the token: {"authToken": ...}
+fn subscribe(c, path, query, variables = null, operation = null, init = null) {
+    _need(c, "subscribe")
+    let body = _operation(query, variables, operation)
+    try {
+        let socket = _socket(c, path, null, ["graphql-transport-ws"])
+        let s = Subscription(c, socket)
+        if sockets.protocol(socket) != "graphql-transport-ws" {
+            s.close()
+            _fail("subscribe", "the server does not speak graphql-transport-ws")
+        }
+        var hello = {"type": "connection_init"}
+        if init != null { hello["payload"] = init }
+        sockets.send(socket, json.encode(hello))
+        var ready = false
+        while not ready {
+            let m = _graphql_message(socket, c.timeout())
+            if m["type"] == "connection_ack" { ready = true } else if m["type"] == "ping" { sockets.send(socket, "{\"type\":\"pong\"}") }
+        }
+        sockets.send(socket, json.encode({"id": "1", "type": "subscribe", "payload": body}))
+        return s
+    } catch problem {
+        throw c.clean(problem)
+    }
+}
+
+// ---------------------------------------------------------------- WebSocket
+class Socket(_client, _socket) {
+    // text, or a list of bytes
+    fn send(data) {
+        if py.is_str(data) { sockets.send(self._socket, data) } else { sockets.send_binary(self._socket, data) }
+        return null
+    }
+    // {"type": "text" | "binary", "data"} | {"type": "close", "code", "reason"} | {"type": "timeout"}
+    fn receive(seconds = 10) { return sockets.receive(self._socket, seconds) }
+    fn is_open() { return sockets.is_open(self._socket) }
+    fn close(code = 1000, reason = "") {
+        sockets.close(self._socket, code, reason)
+        return null
+    }
+}
+
+fn _socket(c, path, headers, protocols) {
+    let view = c.view()
+    let root = view["base"]
+    if path != "" and path[0] != "/" { _fail("websocket", "the path must start with /") }
+    var options = null
+    if len(protocols) > 0 { options = {"subprotocols": protocols} }
+    // http:// becomes ws://, https:// becomes wss://
+    let at = if c.inner() == false { _outside(root + path, true) } else { null }
+    return sockets.connect("ws" + string.slice(root, 4, len(root)) + path, _merged(view["headers"], headers), view["timeout"], options, at)
+}
+
+fn websocket(c, path, headers = null, protocols = null) {
+    _need(c, "websocket")
+    var offered = []
+    if protocols != null { offered = protocols }
+    try {
+        return Socket(c, _socket(c, path, headers, offered))
+    } catch problem {
+        throw c.clean(problem)
+    }
+}
+
+// ---------------------------------------------------------------- answers that are read while they arrive
+// open(c, method, path, body = null, query = null, headers = null) -> the answer of ecosystem/api/wire.yus: status, header(name), headers(), read(), line(), all(limit), text(limit), close().
+// body: null, text, bytes or a source {"length", "next"}.  No retries.
+fn open(c, method, path, body = null, query = null, headers = null) {
+    _need(c, "open")
+    var sent = false
+    return _signed(c, fn(view) => _go(c, view, method, _address(view["base"], path, query), _overlaid(view["headers"], headers), fn() {
+        if py.is_map(body) and sent { _fail("redirect", "the body was read once and cannot be sent to another address: give redirects = 0 to the client") }
+        sent = true
+        return body
+    }))
+}
+
+fn _address(root, path, query) {
+    if not py.is_str(path) or (path != "" and path[0] != "/") { _fail("open", "the path must start with /") }
+    var out = root + path
+    if query != null {
+        if not py.is_map(query) { _fail("open", "query is a map") }
+        var sign = "?"
+        if len(string.split(path, "?")) > 1 { sign = "&" }
+        for pair in collections.items(query) {
+            for piece in _pairs(str(pair[0]), pair[1]) {
+                out = out + sign + piece
+                sign = "&"
+            }
+        }
+    }
+    return out
+}
+
+// "name=value" of one query or form value: a list repeats the name, a map gives name[key]=... (OpenAPI's style deepObject), true and false are words, null is empty
+fn _pairs(name, value) {
+    if py.is_list(value) {
+        var out = []
+        for v in value { out = out + _pairs(name, v) }
+        return out
+    }
+    if py.is_map(value) {
+        var out = []
+        for pair in collections.items(value) { out = out + _pairs(name + "[" + str(pair[0]) + "]", pair[1]) }
+        return out
+    }
+    var shown = ""
+    if value != null { shown = str(_header_text(value)) }
+    return [_coded(name) + "=" + _coded(shown)]
+}
+
+// server-sent events (WHATWG HTML, "Server-sent events").  next() waits (the client's time-out limits every wait) and gives true with event, data and id, or false at the end
+class Events(_client, _answer, event: str = "", data: str = "", id: str = "", retry = null, _open: bool = true, _first: bool = true) {
+    fn next() {
+        if not self._open { return false }
+        var name = ""
+        let lines = collections.list_builder()
+        var size = 0
+        try {
+            while true {
+                var line = self._answer.line()
+                if line == null {
+                    self.close()
+                    return false
+                }
+                if self._first {
+                    self._first = false
+                    if len(line) > 0 and ord(line[0]) == 65279 { line = string.slice(line, 1, len(line)) }
+                }
+                if line == "" {
+                    if lines.len() > 0 {
+                        self.event = name
+                        if name == "" { self.event = "message" }
+                        self.data = string.join("\n", lines.to_list())
+                        return true
+                    }
+                    name = ""
+                } else if line[0] != ":" {
+                    let halves = string.split(line, ":", 1)
+                    var value = ""
+                    if len(halves) == 2 { value = halves[1] }
+                    if string.starts_with(value, " ") { value = string.slice(value, 1, len(value)) }
+                    if halves[0] == "data" {
+                        size = size + len(value) + 1
+                        if size > 8388608 { _fail("stream", "an event is larger than 8388608 characters") }
+                        lines.push(value)
+                    }
+                    if halves[0] == "event" { name = value }
+                    if halves[0] == "id" { self.id = value }
+                    if halves[0] == "retry" { self.retry = _number_or(value, self.retry) }
+                }
+            }
+        } catch problem {
+            self.close()
+            throw self._client.clean(problem)
+        }
+    }
+    fn close() {
+        self._open = false
+        self._answer.close()
+        return null
+    }
+}
+
+fn _number_or(text, default) {
+    if text == "" or len(text) > 12 { return default }
+    for ch in text { if ch < "0" or ch > "9" { return default } }
+    return int(text)
+}
+
+// stream(c, path, query = null, headers = null, last_id = null): last_id continues a stream that broke off (the header Last-Event-ID)
+fn stream(c, path, query = null, headers = null, last_id = null) {
+    _need(c, "stream")
+    var extra = _overlaid({"Accept": "text/event-stream", "Cache-Control": "no-cache"}, headers)
+    if last_id != null { extra["Last-Event-ID"] = last_id }
+    let r = open(c, "GET", path, null, query, extra)
+    if r.status != 200 { must(_finished(c, r, "GET", path, 1)) }
+    let type = r.header("content-type")
+    if type == null or not string.starts_with(string.lower(type), "text/event-stream") {
+        r.close()
+        _fail("stream", "the answer of " + path + " is not text/event-stream")
+    }
+    var known = ""
+    if last_id != null { known = last_id }
+    return Events(c, r, "", "", known)
+}
+
+// ---------------------------------------------------------------- files
+// the answer map of a wire answer
+fn _finished(c, r, method, path, attempts) {
+    var bytes = []
+    try { bytes = r.all(_BODY_LIMIT) } catch problem { throw c.clean(problem) }
+    var text = ""
+    try { text = encoding.text(bytes) } catch problem { _fail("request", "the answer is not UTF-8 text (use api.open or api.download)") }
+    var value = null
+    let type = r.header("content-type")
+    if type != null and text != "" {
+        let media = string.lower(string.trim(string.split(type, ";")[0]))
+        if media == "application/json" or string.ends_with(media, "+json") {
+            try { value = json.parse(text) } catch problem { _fail("request", "the answer is not valid JSON") }
+        }
+    }
+    return _without_secrets(c, {"status": r.status, "headers": r.headers(), "body": text, "json": value, "ok": r.status >= 200 and r.status < 300, "attempts": attempts, "method": method, "path": path})
+}
+
+// upload(c, path, files, fields = null, method = "POST", headers = null, query = null): multipart/form-data.  files: {"field": path} or {"field": {"path" | "data", "name", "mime"}} or lists of them.
+// Not repeated after a failure (a repeated POST can store a file twice).
+fn upload(c, path, given, fields = null, method = null, headers = null, query = null) {
+    _need(c, "upload")
+    let verb = _or(method, "POST")
+    let between = forms.new_boundary()
+    let r = _signed(c, fn(view) => _send_form(c, view, verb, path, fn() => forms.multipart(fields, given, between), headers, query))
+    return _finished(c, r, verb, path, 1)
+}
+
+fn _or(value, default) {
+    if value == null { return default }
+    return value
+}
+
+// send_form(c, path, fields, method = "POST", headers = null, query = null): the body of a simple HTML form, application/x-www-form-urlencoded
+fn send_form(c, path, fields, method = null, headers = null, query = null) {
+    _need(c, "send_form")
+    let verb = _or(method, "POST")
+    let coded = string.replace(_address("", "", fields), "%20", "+")
+    var body = ""
+    if coded != "" { body = string.slice(coded, 1, len(coded)) }
+    let r = _signed(c, fn(view) => _send_form(c, view, verb, path, fn() => {"type": "application/x-www-form-urlencoded", "body": body}, headers, query))
+    return _finished(c, r, verb, path, 1)
+}
+
+// send_file(c, path, file, method = "PUT", headers = null, query = null): the file alone is the body
+fn send_file(c, path, given, method = null, headers = null, query = null) {
+    _need(c, "send_file")
+    let verb = _or(method, "PUT")
+    let r = _signed(c, fn(view) => _send_form(c, view, verb, path, fn() => forms.file(given), headers, query))
+    return _finished(c, r, verb, path, 1)
+}
+
+fn _send_form(c, view, method, path, make, headers, query) {
+    let form = make()
+    var first = true
+    // a body that is read from the disk is made again when it has to be sent again
+    fn body() {
+        if first {
+            first = false
+            return form["body"]
+        }
+        return make()["body"]
+    }
+    return _go(c, view, method, _address(view["base"], path, query), _overlaid(_overlaid(_overlaid({"Accept": "application/json"}, view["headers"]), {"Content-Type": form["type"]}), headers), body)
+}
+
+// download(c, path, file, query = null, headers = null): {"ok", "status", "headers", "size", "file", ...}.  The bytes are written while they arrive to FILE.part, which becomes FILE when the
+// answer is complete; a bad status writes nothing and is returned with its body like the answer of get.  A connection error or 429, 500, 502, 503, 504 is tried again as in get.
+fn download(c, path, file, query = null, headers = null) {
+    _need(c, "download")
+    if not py.is_str(file) or file == "" { _fail("download", "the name of the file is text") }
+    let got = _attempts(c, true, fn() => _fetched(c, path, file, query, headers))
+    let r = got[0]
+    if not py.is_map(r) { return _finished(c, r, "GET", path, got[1]) }
+    var out = r
+    out["attempts"] = got[1]
+    return out
+}
+
+fn _fetched(c, path, file, query, headers) {
+    let r = _signed(c, fn(view) => _go(c, view, "GET", _address(view["base"], path, query), _overlaid(view["headers"], headers), null))
+    if r.status != 200 { return r }
+    var size = 0
+    try { size = _save(r, file) } catch problem { throw c.clean(problem) }
+    return {"status": 200, "headers": r.headers(), "body": "", "json": null, "ok": true, "attempts": 1, "method": "GET", "path": path, "size": size, "file": file}
+}
+
+fn _origin(url) {
+    let w = wire.split(url)
+    return w["scheme"] + "://" + w["host"] + ":" + str(w["port"])
+}
+
+// ---------------------------------------------------------------- redirects
+// One question that may be sent on (RFC 9110, 15.4), the same for every function above:
+//   303, and 301 or 302 after a POST: the new address is asked with GET and without a body, as browsers do; otherwise the same method and the same body
+//   another server (another scheme, name or port) gets none of the headers of the client and of the call but Accept, Content-Type and User-Agent: they may hold keys
+//   from https:// never to http://; not from an address of the world to one of this computer or its network
+// headers: a map; body: a function that gives the body, or null
+fn _go(c, view, method, start, headers, body) {
+    let home = _origin(start)
+    var at = if c.inner() == false { _outside(start, true) } else { null }
+    var url = start
+    var verb = method
+    var full = body != null
+    var hops = 0
+    while true {
+        var sent = {}
+        for pair in collections.items(headers) {
+            let name = string.lower(str(pair[0]))
+            if (name == "content-type" and not full and verb != method) or (_origin(url) != home and not (name in ["accept", "content-type", "user-agent"])) { continue }
+            sent[pair[0]] = pair[1]
+        }
+        let r = wire.open(verb, url, sent, if full { body() } else { null }, view["timeout"], null, at)
+        let to = r.header("location")
+        if c.redirects() == 0 or to == null or not (r.status in [301, 302, 303, 307, 308]) { return r }
+        r.close()
+        hops = hops + 1
+        if hops > c.redirects() { _fail("redirect", "more than " + str(c.redirects()) + " redirects") }
+        let next = _joined_address(url, to)
+        if string.starts_with(url, "https://") and not string.starts_with(next, "https://") { _fail("redirect", "a redirect from https:// to http:// is refused") }
+        at = null
+        if c.inner() == false { at = _outside(next, true) } else if c.inner() == null and _origin(next) != home and not _is_inner(start, false) { at = _outside(next, false) }
+        if r.status == 303 and verb != "HEAD" or (r.status == 301 or r.status == 302) and verb == "POST" {
+            verb = "GET"
+            full = false
+        }
+        url = next
+    }
+}
+
+// where a Location leads, seen from the address that gave it (RFC 3986, 5.2)
+fn _joined_address(url, to) {
+    let from = wire.split(url)
+    let root = from["scheme"] + "://" + from["authority"]
+    let low = string.lower(to)
+    if string.starts_with(low, "http://") or string.starts_with(low, "https://") { return string.slice(low, 0, 5) + string.slice(to, 5, len(to)) }
+    if string.starts_with(to, "//") { return from["scheme"] + ":" + to }
+    if string.starts_with(to, "/") { return root + to }
+    let path = string.split(from["target"], "?", 1)[0]
+    if to == "" or to[0] == "#" { return root + from["target"] }
+    if to[0] == "?" { return root + path + to }
+    if len(string.split(string.split(string.split(to, "/", 1)[0], "?", 1)[0], ":")) > 1 { _fail("redirect", "a redirect to an address this client does not understand") }
+    var steps = string.split(path, "/")
+    steps = steps[:len(steps) - 1]
+    let halves = string.split(to, "?", 1)
+    let words = string.split(halves[0], "/")
+    for i, word in words {
+        if word == ".." { if len(steps) > 1 { steps = steps[:len(steps) - 1] } } else if word != "." { steps = steps + [word] }
+        if i == len(words) - 1 and (word == ".." or word == ".") { steps = steps + [""] }
+    }
+    return root + string.join("/", steps) + (if len(halves) > 1 { "?" + halves[1] } else { "" })
+}
+
+// the address that was judged: the connection goes there and not to what the name says a moment later (null: the name was not found)
+fn _outside(url, sure) {
+    if _is_inner(url, sure) { _fail("redirect", wire.split(url)["host"] + " is an address of this computer or its network, and the client may not go there (inner = true allows it)") }
+    let host = wire.split(url)["host"]
+    if collections.contains(host, ":") or helpers.is_ipv4_text(host) { return host }
+    try { return helpers.resolve_ipv4(host, 10000) } catch problem { return null }
+}
+
+// sure: a name whose address cannot be found counts as an inner one
+fn _is_inner(url, sure) {
+    let where = wire.split(url)
+    let host = where["host"]
+    if host == "localhost" or string.ends_with(host, ".localhost") { return true }
+    // of IPv6 only what is for the whole world, and no address of IPv4 inside of it
+    if collections.contains(host, ":") { return not (string.starts_with(host, "2") or string.starts_with(host, "3")) or string.starts_with(host, "2002:") or len(string.split(host, ":")[0]) != 4 }
+    var ip = host
+    if not helpers.is_ipv4_text(host) {
+        try { ip = helpers.resolve_ipv4(host, 10000) } catch problem {
+            if sure { _fail("connect", str(problem)) }
+            return where["scheme"] != "https"
+        }
+    }
+    // "012.0.0.1" is 12.0.0.1 for one program and 10.0.0.1 for another
+    for part in string.split(ip, ".") { if len(part) > 1 and part[0] == "0" { return true } }
+    let n = string.split(ip, ".").map(fn(part) => int(part))
+    return n[0] in [0, 10, 127] or n[0] >= 224 or n[0] == 100 and n[1] >= 64 and n[1] < 128 or n[0] == 169 and n[1] == 254 or n[0] == 172 and n[1] >= 16 and n[1] < 32 or n[0] == 192 and n[1] == 168 or n[0] == 192 and n[1] == 0 and n[2] == 0 or n[0] == 198 and n[1] in [18, 19]
+}
+
+fn _save(r, file) {
+    let part = file + ".part"
+    var size = 0
+    try {
+        files.write_bytes(part, [])
+        while true {
+            let bytes = r.read()
+            if bytes == null { break }
+            files.append_bytes(part, bytes)
+            size = size + len(bytes)
+        }
+    } catch problem {
+        r.close()
+        try { files.remove(part) } catch other { }
+        if string.starts_with(str(problem), "std.files.") { _fail("download", "cannot write " + part) }
+        throw problem
+    }
+    files.rename(part, file)
+    return size
+}

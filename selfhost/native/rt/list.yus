@@ -1,0 +1,1360 @@
+// Profile v3 runtime, part 3: lists, list_builder, sorting, iteration, copy on write.
+//
+// List and list_builder layout: [header][length][capacity][data pointer]; a list literal keeps its elements inline at
+// +32, a grown builder points to its own array.  A list value is shared freely; the SHARED flag in its header says that
+// more than one place may hold it, so a write must copy first (rt_unshare).  Copying a container marks the containers it
+// holds as shared, and anything that makes a second reference marks it (rt_share), so an unshared container is
+// referenced from exactly one place and may be written in place.
+
+fn rt_list_new(n) {
+    let l = alloc(32 + n * 8)
+    st(l, 0, 2)
+    st(l, 8, n)
+    st(l, 16, n)
+    st(l, 24, l + 32)
+    return l
+}
+
+// ---- LISTS OF FLOATS WITHOUT BOXES.  A float is an object of 16 bytes; a list that has only floats keeps their 64 bits instead: [header: T_FLOATS][len][cap][address of a block of
+// words that the collector does not scan].  The program never sees the difference: an item that is no float (or a nan, which is equal to itself only as an object) and every function
+// that does not know the form turn the list back (rt_tag -> rt_floats_open).  In a build with --check-elided the address of such a block stands APART in the list (core.yus): who reads
+// it like the address of ordinary items ends the program at once, and does not take bits for values.  A list gets the form when a float is put into an empty list or when a list of floats is repeated.
+
+// the item is a float that may be kept as bits
+fn rt_floats_fit(v) {
+    if rt_form(v) != T_FLOAT { return 0 }
+    return feq(ld(v, 8), ld(v, 8))
+}
+
+// boxes for the first n items of l
+fn rt_floats_boxes(l, n, room) {
+    let d = rt_blk_alloc(room * 8, 0)
+    var i = 0
+    while i < n {
+        st(d, i * 8, fl_box(ld(ld(l, 24) - APART, i * 8)))
+        i = i + 1
+    }
+    return d
+}
+
+// back to an ordinary list, in place; the result is its tag
+fn rt_floats_open(l) {
+    let n = ld(l, 8)
+    let old = ld(l, 24) - APART
+    let cap = ld(l, 16)
+    let d = rt_floats_boxes(l, n, cap)
+    st(l, 24, d)
+    st(l, 0, bxor(ld(l, 0), 16))
+    rt_blk_free(old, cap * 8)
+    return T_LIST
+}
+
+// an ordinary list of the same items, for somebody who only reads
+fn rt_floats_plain(l) {
+    let n = ld(l, 8)
+    let r = rt_list_new(0)
+    let d = rt_floats_boxes(l, n, n + 1)
+    st(r, 24, d)
+    st(r, 16, n + 1)
+    st(r, 8, n)
+    return r
+}
+
+fn rt_floats_new(n, cap) {
+    var room = cap
+    if room < 8 { room = 8 }
+    let r = rt_list_new(0)
+    let d = rt_blk_alloc_raw(room * 8, 0)
+    st(r, 24, d + APART)
+    st(r, 16, shr(rt_class_size(room * 8), 3))
+    st(r, 8, n)
+    st(r, 0, T_FLOATS)
+    return r
+}
+
+fn rt_floats_eq(a, b) {
+    let n = ld(a, 8)
+    if n != ld(b, 8) { return 0 }
+    var i = 0
+    while i < n {
+        if feq(ld(ld(a, 24) - APART, i * 8), ld(ld(b, 24) - APART, i * 8)) == 0 { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn rt_floats_room(a, need) {
+    let cap = ld(a, 16)
+    if need <= cap { return 0 }
+    let want = need * 2
+    if want * 8 > 12288 and rt_mem_can(want * 8) == 0 { return rt_fail("out of memory") }
+    let d = rt_blk_alloc_raw(want * 8, 0)
+    memcpy(d, ld(a, 24) - APART, ld(a, 8) * 8)
+    rt_blk_free(ld(a, 24) - APART, cap * 8)
+    st(a, 16, shr(rt_class_size(want * 8), 3))
+    st(a, 24, d + APART)
+    return 0
+}
+
+// an empty ordinary list that nobody else holds gets the form
+fn rt_floats_start(a) {
+    if sys(-11) == 0 { return 0 }
+    let d = rt_blk_alloc_raw(64, 0)
+    if ld(a, 24) != a + 32 { rt_blk_free(ld(a, 24), ld(a, 16) * 8) }
+    st(a, 24, d + APART)
+    st(a, 16, shr(rt_class_size(64), 3))
+    st(a, 0, bxor(ld(a, 0), 16))
+    return 1
+}
+
+fn rt_floats_push(a, bits) {
+    let n = ld(a, 8)
+    if n == ld(a, 16) { rt_floats_room(a, n + 1) }
+    st(ld(a, 24) - APART, n * 8, bits)
+    st(a, 8, n + 1)
+    return a
+}
+
+// the address of item k when the floats of l lie there unboxed, else 0
+fn rt_floats_at(l, k) {
+    if rt_form(l) != T_FLOATS or band(k, 1) == 0 or k < 0 { return 0 }
+    let i = sar(k, 1)
+    if i >= ld(l, 8) { return 0 }
+    return ld(l, 24) - APART + i * 8
+}
+
+// for a list that is known to hold only floats (ir3.yus): the bits of an item, an item from bits, one more item from bits
+fn rt_index_float(l, k) {
+    let p = rt_floats_at(l, k)
+    if p != 0 { return ld(p, 0) }
+    return rt_float_bits(rt_index(l, k))
+}
+
+// the value of an operand that the program keeps in two places (ir3.yus, split)
+fn rt_whole(v, bits) {
+    if v == MISSING { return fl_box(bits) }
+    return v
+}
+
+fn rt_index_set_float(l, k, bits) {
+    let p = rt_floats_at(l, k)
+    if p != 0 and feq(bits, bits) == 1 {
+        st(p, 0, bits)
+        return 0
+    }
+    return rt_index_set(l, k, fl_box(bits))
+}
+
+fn rt_push_float(a, bits) {
+    if rt_form(a) == T_FLOATS and band(ld(a, 0), 256) == 0 and feq(bits, bits) == 1 { return rt_floats_push(a, bits) }
+    return rt_push_own(a, fl_box(bits))
+}
+
+// `[x] * n` for floats
+// ---- A BIT FOR EACH TRUTH.  [header: 19][items][items][address of the words]: item i is bit i % 64 of word i / 64.  The compiler makes such a list only where the function
+// that holds it reads and writes its items and asks for its length (ir3.yus "LISTS OF TRUE AND FALSE"); no other part of the runtime ever meets one.
+fn rt_bools(item, times) {
+    var n = 0
+    if band(times, 1) == 1 { n = sar(times, 1) } else {
+        // a count that is no small whole number: the usual operation says what is wrong
+        let one = rt_list_new(1)
+        st(ld(one, 24), 0, item)
+        n = ld(rt_mul(one, times), 8)
+    }
+    if n < 0 { n = 0 }
+    if n > 1099511627776 { return rt_fail("out of memory") }
+    if rt_mem_reserve(shr(n, 3) + 64) == 0 { return rt_fail("out of memory") }
+    let l = alloc(32)
+    st(l, 0, T_BOOLS)
+    let words = shr(n + 63, 6)
+    let d = rt_blk_alloc_raw(words * 8 + 8, 0)
+    st(l, 24, d + APART)
+    if item == TRUE {
+        st(d, 0, -1)
+        var have = 1
+        while have < words {
+            var more = words - have
+            if more > have { more = have }
+            if more > 4096 { more = 4096 }
+            memcpy(d + have * 8, d, more * 8)
+            have = have + more
+        }
+    } else { sys(-4, d, words) }
+    st(l, 8, n)
+    st(l, 16, n)
+    return l
+}
+
+// the number of item k (`what`: the message when there is none)
+fn rt_bools_at(l, k, what) {
+    if band(k, 1) == 0 { return rt_fail(what) }
+    var i = sar(k, 1)
+    let n = ld(l, 8)
+    if i < 0 { i = i + n }
+    if i < 0 or i >= n { return rt_fail(what) }
+    return i
+}
+
+fn rt_index_bool(l, k) {
+    if k == TRUE { return rt_index_bool(l, 3) }          // a truth counts as 0 or 1
+    if k == FALSE { return rt_index_bool(l, 1) }
+    if band(k, 1) == 0 { return rt_index(rt_bools_plain(l), k) }
+    let i = rt_bools_at(l, k, "list index out of range")
+    if band(shr(ld(ld(l, 24) - APART, shr(i, 6) * 8), band(i, 63)), 1) == 1 { return TRUE }
+    return FALSE
+}
+
+fn rt_index_set_bool(l, k, v) {
+    if band(k, 1) == 0 { return rt_index_set(rt_bools_plain(l), k, v) }
+    let i = rt_bools_at(l, k, "list assignment index out of range")
+    let p = ld(l, 24) - APART + shr(i, 6) * 8
+    let bit = shl(1, band(i, 63))
+    let rest = band(ld(p, 0), bxor(bit, -1))
+    if v == TRUE { st(p, 0, bor(rest, bit)) } else { st(p, 0, rest) }
+    return 0
+}
+
+// one ordinary item: enough for the message about a place that is no whole number
+fn rt_bools_plain(l) {
+    let p = rt_list_new(1)
+    st(ld(p, 24), 0, TRUE)
+    return p
+}
+
+fn rt_floats_repeat(s, len, times) {
+    let r = rt_floats_new(0, len * times)
+    let d = ld(r, 24) - APART
+    var i = 0
+    while i < len {
+        st(d, i * 8, ld(ld(ld(s, 24), i * 8), 8))
+        i = i + 1
+    }
+    let total = len * times
+    while i < total {
+        st(d, i * 8, ld(d, (i - len) * 8))
+        i = i + 1
+    }
+    st(r, 8, total)
+    return r
+}
+
+fn rt_floats_copy(l) {
+    let n = ld(l, 8)
+    let r = rt_floats_new(n, n)
+    memcpy(ld(r, 24) - APART, ld(l, 24) - APART, n * 8)
+    return r
+}
+
+fn rt_share(v) {
+    if band(v, 1) == 1 { return v }
+    if v < 4096 { return v }
+    let h = ld(v, 0)
+    let t = band(h, 255)
+    if t == 2 or t == 3 or t == 18 { st(v, 0, bor(h, 256)) }
+    return v
+}
+
+// the container to write into: a shared list / map is copied, anything else is returned as it is
+fn rt_unshare(c) {
+    if band(c, 1) == 1 { return c }
+    if c < 4096 { return c }
+    let h = ld(c, 0)
+    if band(h, 256) == 0 { return c }
+    let t = band(h, 255)
+    st_cow = st_cow + 1
+    if t == 2 { return rt_list_copy(c) }
+    if t == 18 { return rt_floats_copy(c) }
+    if t == 3 { return rt_map_copy(c) }
+    return c
+}
+
+fn rt_list_copy(l) {
+    let n = ld(l, 8)
+    let r = rt_list_new(n)
+    st(r, 0, bor(ld(r, 0), band(ld(l, 0), 1024)))   // a copy of a tuple is still a tuple (a write to it must keep failing)
+    memcpy(ld(r, 24), ld(l, 24), n * 8)
+    rt_share_all(ld(r, 24), n)
+    return r
+}
+
+fn rt_share_all(d, n) {
+    var i = 0
+    while i < n {
+        rt_share(ld(d, i * 8))
+        i = i + 1
+    }
+    return 0
+}
+
+fn rt_list_concat(a, b) {
+    let na = ld(a, 8)
+    let nb = ld(b, 8)
+    if (na + nb) * 8 > 12288 and rt_mem_can((na + nb) * 8 + 32) == 0 { return rt_fail("out of memory") }
+    let r = rt_list_new(na + nb)
+    memcpy(ld(r, 24), ld(a, 24), na * 8)
+    memcpy(ld(r, 24) + na * 8, ld(b, 24), nb * 8)
+    rt_share_all(ld(r, 24), na + nb)
+    return r
+}
+
+fn rt_append(xs, x) {
+    if rt_tag(xs) != T_LIST or band(ld(xs, 0), 1024) != 0 {
+        let one = rt_list_new(1)
+        st(ld(one, 24), 0, x)
+        return rt_add(xs, one)                // xs + [x]: says what is wrong
+    }
+    let n = ld(xs, 8)
+    let r = rt_list_new(n + 1)
+    memcpy(ld(r, 24), ld(xs, 24), n * 8)
+    rt_share_all(ld(r, 24), n)
+    st(ld(r, 24), n * 8, x)
+    return r
+}
+
+// a raw index for a tagged key: negative counts from the end; out of range fails with msg
+fn rt_index_pos(k, n, msg) {
+    if band(k, 1) == 0 {
+        if k == FALSE or k == TRUE {
+            return rt_index_pos(shl(rt_numval(k), 1) + 1, n, msg)
+        }
+        if rt_tag(k) == T_BIGINT {
+            // an index-sized integer is a signed 64-bit one: anything larger in magnitude has no such text, a smaller big int is out of range
+            if rt_big_fits64(k, 1) == 1 { return rt_fail(msg) }
+            return rt_fail("cannot fit 'int' into an index-sized integer")
+        }
+        // a decimal as an index: the reference's Dec refuses the implicit int conversion (__index__) with its advice
+        if rt_dec_is(k) { return rt_dec_refuse() }
+        var kind = "list"
+        if ldb(msg + 8, 0) == 116 { kind = "tuple" }
+        return rt_fail(rt_concat(rt_concat(kind, " indices must be integers or slices, not "), rt_type_name(k)))
+    }
+    var i = sar(k, 1)
+    if i < 0 { i = i + n }
+    if i < 0 or i >= n { return rt_fail(msg) }
+    return i
+}
+
+fn rt_list_get(l, k) {
+    var msg = "list index out of range"
+    if band(ld(l, 0), 1024) != 0 { msg = "tuple index out of range" }
+    let i = rt_index_pos(k, ld(l, 8), msg)
+    return ld(ld(l, 24), i * 8)
+}
+
+fn rt_index(o, k) {
+    if rt_form(o) == T_FLOATS and band(k, 1) == 1 {
+        var i = sar(k, 1)
+        if i < 0 { i = i + ld(o, 8) }
+        if i >= 0 and i < ld(o, 8) { return fl_box(ld(ld(o, 24) - APART, i * 8)) }
+    }
+    let t = rt_tag_plain(o)
+    if t == T_LIST {
+        // the common case, a small int in range, without the calls of the general path
+        if band(k, 1) == 1 {
+            let i = sar(k, 1)
+            if i >= 0 and i < ld(o, 8) { return ld(ld(o, 24), i * 8) }
+        }
+        return rt_list_get(o, k)
+    }
+    if t == T_MAP {
+        if band(ld(o, 0), 2048) != 0 { return rt_fail("'frozenset' object is not subscriptable") }
+        return rt_map_get(o, k)
+    }
+    if t == T_STR { return rt_str_index(o, k) }
+    if t == T_RANGE { return rt_range_get(o, k) }
+    if o == 0 { return rt_fail("'NoneType' object is not subscriptable") }
+    return rt_fail(rt_concat(rt_quote(rt_type_name(o)), " object is not subscriptable"))
+}
+
+// c[k] = v on a container that was made unshared by the caller
+fn rt_index_set(c, k, v) {
+    if rt_form(c) == T_FLOATS and band(k, 1) == 1 and rt_floats_fit(v) == 1 {
+        var i = sar(k, 1)
+        if i < 0 { i = i + ld(c, 8) }
+        if i >= 0 and i < ld(c, 8) {
+            st(ld(c, 24) - APART, i * 8, ld(v, 8))
+            return 0
+        }
+    }
+    let t = rt_tag(c)
+    if t == T_LIST {
+        if band(ld(c, 0), 1024) != 0 { return rt_fail("index assignment requires list or map") }
+        rt_place_check(k)
+        let i = rt_index_pos(k, ld(c, 8), "list assignment index out of range")
+        st(ld(c, 24), i * 8, v)
+        return 0
+    }
+    if t == T_MAP {
+        if band(ld(c, 0), 2048) != 0 { return rt_fail("index assignment requires list or map") }
+        rt_map_put(c, k, v)
+        return 0
+    }
+    return rt_fail("index assignment requires list or map")   // the reference's text for every other value (text, numbers, ranges, objects)
+}
+
+// c[k] for a nested write: the child is made unshared and stored back when it had to be copied
+// a place in a list that is written is a whole number and nothing that could stand for one
+fn rt_place_check(k) {
+    if band(k, 1) == 1 { return 0 }
+    if rt_tag(k) == T_BIGINT { return 0 }
+    return rt_fail("list index must be int")
+}
+
+// can c[k] be written?  (a tuple is a list with 1024 in its header, a set a map with 2048)
+fn rt_can_put(c) {
+    let t = rt_tag(c)
+    if t != T_LIST and t != T_MAP { return 0 }
+    return band(ld(c, 0), if t == T_LIST { 1024 } else { 2048 }) == 0
+}
+
+// the same on the way to `c[k][j] = c[k][j] + b`: c[k] is read first, so what is wrong with reading it is told first
+fn rt_child_grow(c, k) {
+    if rt_can_put(c) == 0 {
+        let inner = rt_index(c, k)
+        if rt_can_put(inner) == 0 { return inner }          // (what is wrong with it is told at the next step)
+    }
+    return rt_child_w(c, k)
+}
+
+fn rt_child_w(c, k) {
+    let t = rt_tag(c)
+    if t != T_LIST and t != T_MAP { return rt_fail("index assignment requires list or map") }
+    // a tuple (1024) and a set (2048) stay as they are, and so does what lies in them
+    if band(ld(c, 0), if t == T_LIST { 1024 } else { 2048 }) != 0 { return rt_fail("index assignment requires list or map") }
+    if t == T_LIST { rt_place_check(k) }
+    let child = rt_index(c, k)
+    let u = rt_unshare(child)
+    if u != child { rt_index_set(c, k, u) }
+    return u
+}
+
+// the elements of any iterable as a list snapshot (lists are returned as they are)
+fn rt_all_ints(l) {
+    let n = ld(l, 8)
+    var i = 0
+    while i < n {
+        let v = ld(ld(l, 24), i * 8)
+        if band(v, 1) == 0 {
+            if v < 4096 { return 0 }
+            if rt_tag(v) != T_BIGINT { return 0 }
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+fn rt_iter(x) {
+    if rt_form(x) == T_FLOATS { return rt_floats_plain(x) }
+    let t = rt_tag_plain(x)
+    if t == T_LIST { return x }
+    if t == T_MAP {
+        let keys = rt_map_keys(x)
+        // a set has no promised order: the elements of a set of ints come in ascending order (what the reference shows for small ints)
+        if band(ld(x, 0), 2048) != 0 and rt_all_ints(keys) == 1 { return rt_sorted(keys) }
+        return keys
+    }
+    if t == T_STR { return rt_chars(x) }
+    if t == T_RANGE { return rt_range_list(x) }
+    if t == T_OBJ {
+        if rt_is_enum(x) == 1 { return ld(x, 16) }
+        if rt_has_next(x) == 1 { return rt_walk(0) }
+    }
+    return rt_fail(rt_concat(rt_quote(rt_type_name(x)), " object is not iterable"))
+}
+
+// `for where, what in x` (docs/yep/YEP-0006-for-with-two-names.md): the values of a map as a list, 0 for everything else (the place is the number of the round then)
+fn rt_iter_values(x) {
+    if rt_tag(x) != T_MAP { return 0 }
+    if band(ld(x, 0), 2048) != 0 { return 0 }
+    let n = ld(x, 8)
+    let l = rt_list_new(n)
+    let entries = ld(x, 24)
+    var i = 0
+    while i < n {
+        st(ld(l, 24), i * 8, rt_share(ld(entries + i * 24, 8)))
+        i = i + 1
+    }
+    return l
+}
+
+// what the loop walks (the values of a map, else what rt_iter gave), and where the places come from (the keys of a map, else 0)
+fn rt_iter_what(values, items) {
+    if values != 0 { return values }
+    return items
+}
+
+fn rt_iter_where(values, items) {
+    if values != 0 { return items }
+    return 0
+}
+
+// `for x in OBJECT` (docs/yep/YEP-0004-for-over-objects.md): is there a member `next`?
+fn rt_has_next(o) {
+    if rt_inst(o) == 0 { return 0 }
+    return rt_map_find(ld(ld(ld(o, 8), 24), 16), "next", rt_hash("next")) >= 0
+}
+
+// a list with this bit in its header stands for an object in a `for`: at its end the loop asks the object for one more item (ir3.yus lower_for).  Only the loop holds it
+let WALK = 32768
+
+fn rt_walk(n) {
+    let l = rt_list_new(n)
+    st(l, 0, bor(ld(l, 0), WALK))
+    return l
+}
+
+// the next item of the object x as a list of one, or 0 at its end.
+// next() gives the item; null or false: no more; true: the object itself is the item (it shows what it has now in its fields)
+fn rt_for_more(x) {
+    let f = rt_method_lookup(x, "next", -1)
+    let entry = rt_clos_entry(f, 0)
+    let environment = rt_take_env()
+    var item = icall(entry, environment)
+    if item == NULL or item == FALSE { return 0 }
+    if item == TRUE { item = x }
+    let l = rt_walk(1)
+    st(ld(l, 24), 0, item)
+    return l
+}
+
+fn rt_list_eq(a, b) {
+    let n = ld(a, 8)
+    if n != ld(b, 8) { return 0 }
+    var i = 0
+    while i < n {
+        if rt_equal(ld(ld(a, 24), i * 8), ld(ld(b, 24), i * 8)) == 0 { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn rt_list_cmp(a, b, op) {
+    let na = ld(a, 8)
+    let nb = ld(b, 8)
+    var n = na
+    if nb < n { n = nb }
+    var i = 0
+    while i < n {
+        let x = ld(ld(a, 24), i * 8)
+        let y = ld(ld(b, 24), i * 8)
+        if rt_equal(x, y) == 0 { return rt_compare(x, y, op) }
+        i = i + 1
+    }
+    if na < nb { return -1 }
+    if na > nb { return 1 }
+    return 0
+}
+
+fn rt_contains(c, x) {
+    let t = rt_tag_plain(c)
+    if t == T_LIST {
+        let n = ld(c, 8)
+        var i = 0
+        while i < n {
+            if rt_equal(ld(ld(c, 24), i * 8), x) == 1 { return TRUE }
+            i = i + 1
+        }
+        return FALSE
+    }
+    if t == T_MAP { return rt_bool(rt_map_find(c, x, rt_hash(x)) >= 0) }
+    if t == T_STR {
+        if rt_tag(x) != T_STR { return rt_fail("'in <string>' requires string as left operand") }
+        return rt_bool(rt_str_find(c, x))
+    }
+    if t == T_RANGE { return rt_bool(rt_range_has(c, x)) }
+    return rt_fail(rt_concat(rt_quote(rt_type_name(c)), " object is not iterable"))
+}
+
+// std.collections.contains / sorted / unique: the reference words their failures under the function's name ("std.collections.sorted: 'int' object is not
+// iterable"), and contains uses Python's `in` wording for a value that is not a container
+// `x in c` (docs/yep/YEP-0008-in.md)
+fn rt_in(c, x) {
+    let t = rt_tag_plain(c)
+    if t != T_LIST and t != T_MAP and t != T_STR and t != T_RANGE { return rt_fail(rt_concat("'in' needs a list, a map, a set or a text, not ", rt_type_name(c))) }
+    if t == T_STR and rt_tag_plain(x) != T_STR { return rt_fail(rt_concat("only text can be looked for in a text, not ", rt_type_name(x))) }
+    return rt_contains(c, x)
+}
+
+// a + b where a's variable takes the result: a list that nothing else holds grows in place, with room for more, so that n additions cost n steps and not n * n
+// a + [v] where only the variable that is assigned holds a: no list is made for the one item
+fn rt_push_own(a, v) {
+    if rt_floats_fit(v) == 1 {
+        if rt_form(a) == T_FLOATS and band(ld(a, 0), 256) == 0 { return rt_floats_push(a, ld(v, 8)) }
+        if rt_form(a) == T_LIST and band(ld(a, 0), 1280) == 0 and ld(a, 8) == 0 { if rt_floats_start(a) == 1 { return rt_floats_push(a, ld(v, 8)) } }
+    }
+    if rt_tag(a) == T_LIST and band(ld(a, 0), 1280) == 0 {
+        let n = ld(a, 8)
+        if n == ld(a, 16) { rt_list_room(a, n + 1) }
+        st(ld(a, 24), n * 8, v)
+        st(a, 8, n + 1)
+        return a
+    }
+    let one = rt_list_new(1)
+    st(one, 32, v)
+    return rt_add(a, one)
+}
+
+fn rt_add_own(a, b) {
+    if band(band(a, b), 1) == 1 { return rt_add(a, b) }
+    if rt_form(b) == T_FLOATS and rt_form(a) == T_FLOATS and band(ld(a, 0), 256) == 0 {
+        let n = ld(a, 8)
+        let k = ld(b, 8)
+        rt_floats_room(a, n + k)
+        memcpy(ld(a, 24) - APART + n * 8, ld(b, 24) - APART, k * 8)
+        st(a, 8, n + k)
+        return a
+    }
+    if rt_value_kind(a) == 3 and rt_value_kind(b) == 3 { if band(ld(a, 0), 256) == 0 { return rt_map_join(a, b) } }
+    if rt_tag(a) != T_LIST or rt_tag(b) != T_LIST { return rt_add(a, b) }
+    if band(ld(a, 0), 1280) != 0 or band(ld(b, 0), 1024) != 0 { return rt_add(a, b) }
+    rt_list_grow(a, b)
+    return a
+}
+
+fn rt_list_grow(a, b) {
+    let n = ld(a, 8)
+    let k = ld(b, 8)
+    rt_list_room(a, n + k)
+    memcpy(ld(a, 24) + n * 8, ld(b, 24), k * 8)
+    rt_share_all(ld(a, 24) + n * 8, k)
+    st(a, 8, n + k)
+    return 0
+}
+
+// room for `need` items in a list that nothing else holds
+fn rt_list_room(a, need) {
+    let n = ld(a, 8)
+    let cap = ld(a, 16)
+    if need <= cap { return 0 }
+    var want = need * 2
+    if want < 8 { want = 8 }
+    if want * 8 > 12288 and rt_mem_can(want * 8) == 0 { return rt_fail("out of memory") }
+    let bytes = rt_class_size(want * 8)
+    let d = rt_blk_alloc(want * 8, 0)
+    memcpy(d, ld(a, 24), n * 8)
+    if ld(a, 24) != a + 32 { rt_blk_free(ld(a, 24), cap * 8) }
+    st(a, 16, shr(bytes, 3))
+    st(a, 24, d)
+    return 0
+}
+
+// ---- methods of texts, lists and maps (docs/yep/YEP-0014-methods-of-values.md; ir3.yus VALUE_METHODS)
+
+// 1 a text, 2 a list, 3 a map, 0 anything else (a tuple and a set too)
+fn rt_value_kind(o) {
+    let t = rt_tag_plain(o)
+    if t == T_STR { return 1 }
+    if t == T_LIST { return (band(ld(o, 0), 1024) == 0) * 2 }
+    if t == T_MAP { return (band(ld(o, 0), 2048) == 0) * 3 }
+    if t == T_RANGE { return 4 }
+    return 0
+}
+
+// has this value the method?  mask: 2 texts, 4 lists, 8 maps, 16 ranges
+fn rt_value_can(o, name, mask) {
+    // (`add` knows the list that keeps its floats unboxed, the others want an ordinary one)
+    if rt_form(o) == T_FLOATS and ldb(name, 8) == 97 and ldb(name, 9) == 100 { return 1 }
+    let k = rt_value_kind(o)
+    if k == 1 and band(mask, 2) != 0 { return 1 }
+    if k == 2 and band(mask, 4) != 0 { return 1 }
+    if k == 3 and band(mask, 8) != 0 { return 1 }
+    if k == 4 and band(mask, 16) != 0 { return 1 }
+    return rt_member_find(o, name)
+}
+
+// `xs.first` without a call
+fn rt_not_called(o, name, mask) {
+    if band(mask, shl(1, rt_value_kind(o))) == 0 or rt_value_kind(o) == 0 { return 0 }
+    return rt_fail(rt_concat(rt_concat(rt_quote(name), " is a method, call it: ."), rt_concat(name, "()")))
+}
+
+fn rt_no_value_method(o, name, k) {
+    let q = rt_quote(name)
+    if k == 1 { return rt_fail_dot(rt_concat(rt_concat("a text has no method ", q), ", it has split, lines, trim, upper, lower, replace, starts, ends, find, has")) }
+    if k == 2 { return rt_fail_dot(rt_concat(rt_concat("a list has no method ", q), ", it has add, insert, remove, has, find, sort, reverse, map, keep, join, first, last, get")) }
+    if k == 4 { return rt_fail_dot(rt_concat(rt_concat("a range has no method ", q), ", it has find, has, sort, reverse, map, keep, join, first, last, get")) }
+    let m = rt_concat(rt_concat("a map has no method ", q), ", it has get, has, add, remove, sort, top, keys, values, items; a value is read with [\"")
+    return rt_fail_dot(rt_concat(rt_concat(m, name), "\"]"))
+}
+
+// is VALUE.add / insert / remove(...) a change of a list or a map?  `removes`: 1 when a map has the method too (add, remove)
+fn rt_changes(o, removes) {
+    let k = rt_value_kind(o)
+    if k == 2 { return 1 }
+    if k == 3 { return removes }
+    return 0
+}
+
+fn rt_changes_nothing(o, name) {
+    var what = " changes a list"
+    if rt_value_kind(o) == 3 { what = " changes a map" }
+    let m = rt_concat(rt_concat(name, what), ", so it needs a variable, a field or an item to change: write var xs = ... first, then xs.")
+    return rt_fail(rt_concat(rt_concat(m, name), "(...)"))
+}
+
+fn rt_text_arg(v, name) {
+    if rt_tag_plain(v) != T_STR { return rt_fail(rt_concat(rt_concat(name, " needs a text, not "), rt_type_name(v))) }
+    return v
+}
+
+fn rt_v_trim(s, characters) {
+    if characters != NULL { rt_text_arg(characters, "trim") }
+    return rt_trim(s, characters)
+}
+
+// how many times, at most; null and a negative number: as often as it fits
+fn rt_times_arg(v, name) {
+    if v == NULL { return -1 }
+    if band(v, 1) == 1 {
+        if v < 0 { return -1 }
+        return v
+    }
+    if rt_nk(v) == 2 { return -1 }
+    return rt_fail(rt_concat(rt_concat(name, " needs a number (an int), not "), rt_type_name(v)))
+}
+
+fn rt_v_split(s, sep, limit) {
+    if sep == NULL { return rt_split(s, NULL, rt_times_arg(limit, "split")) }
+    if shr(ld(rt_text_arg(sep, "split"), 0), 16) == 0 { return rt_fail("split needs a separator that is not empty") }
+    return rt_split(s, sep, rt_times_arg(limit, "split"))
+}
+
+fn rt_v_replace(s, old, new, count) {
+    if shr(ld(rt_text_arg(old, "replace"), 0), 16) == 0 { return rt_fail("replace needs a text to look for that is not empty") }
+    rt_text_arg(new, "replace")
+    return rt_replace(s, old, new, rt_times_arg(count, "replace"))
+}
+
+fn rt_v_starts(s, p) { return rt_starts_with(s, rt_text_arg(p, "starts")) }
+
+fn rt_v_ends(s, p) { return rt_ends_with(s, rt_text_arg(p, "ends")) }
+
+fn rt_v_find(o, x) {
+    if rt_tag(o) == T_RANGE { return rt_v_find(rt_range_list(o), x) }
+    if rt_tag(o) == T_LIST {
+        var k = 0
+        while k < ld(o, 8) {
+            if rt_equal(ld(ld(o, 24), k * 8), x) == 1 { return k * 2 + 1 }
+            k = k + 1
+        }
+        return 0
+    }
+    rt_text_arg(x, "find")
+    let n = shr(ld(x, 0), 16)
+    let m = shr(ld(o, 0), 16)
+    let ascii = band(ld(o, 0), 512)
+    if n == 0 { return 1 }
+    let at = rt_seek(o + 8, m, 0, x + 8, n)
+    if at < 0 { return 0 }
+    if ascii != 0 { return at * 2 + 1 }
+    return rt_cp_count(o + 8, at) * 2 + 1
+}
+
+fn rt_v_end(o, last) {
+    if rt_tag(o) == T_RANGE {
+        let count = rt_range_len(o)
+        if count == 1 { return rt_fail("the list is empty") }
+        if last == 1 { return rt_range_get(o, rt_sub(count, 3)) }
+        return ld(o, 8)
+    }
+    let n = ld(o, 8)
+    if n == 0 { return rt_fail("the list is empty") }
+    if last == 1 { return rt_share(ld(ld(o, 24), (n - 1) * 8)) }
+    return rt_share(ld(ld(o, 24), 0))
+}
+
+fn rt_v_first(o) { return rt_v_end(o, 0) }
+
+fn rt_v_last(o) { return rt_v_end(o, 1) }
+
+// VALUE.get(key, default): a map by its key; a list or a range by the place, the default where there is none
+fn rt_v_get(o, k, dflt) {
+    if rt_value_kind(o) == 3 { return rt_coll_get(o, k, dflt) }
+    if band(k, 1) == 0 {
+        if rt_nk(k) == 2 { return rt_share(dflt) }
+        return rt_fail(rt_concat("get needs the position of an item (an int), not ", rt_type_name(k)))
+    }
+    let n = sar(rt_len(o), 1)
+    var i = sar(k, 1)
+    if i < 0 { i = i + n }
+    if i < 0 or i >= n { return rt_share(dflt) }
+    return rt_share(rt_index(o, shl(i, 1) + 1))
+}
+
+// a list that nothing else holds
+fn rt_list_add(l, v) {
+    if rt_floats_fit(v) == 1 {
+        if rt_form(l) == T_LIST and ld(l, 8) == 0 { rt_floats_start(l) }
+        if rt_form(l) == T_FLOATS {
+            rt_floats_push(l, ld(v, 8))
+            return 0
+        }
+    }
+    rt_tag(l)
+    let n = ld(l, 8)
+    if n == ld(l, 16) { rt_list_room(l, n + 1) }
+    st(ld(l, 24), n * 8, v)
+    st(l, 8, n + 1)
+    return 0
+}
+
+// TARGET.add(x) of a list, TARGET.add(key, n = 1) of a map; the container belongs to nobody else
+fn rt_value_add(c, x, n) {
+    if n == MISSING and (rt_form(c) == T_FLOATS or rt_form(c) == T_LIST) { return rt_list_add(c, x) }
+    rt_tag(c)
+    if band(ld(c, 0), 255) != T_LIST { return rt_index_set(c, x, rt_map_sum(c, x, n)) }
+    if n != MISSING { return rt_add_count(c, 2) }
+    let k = ld(c, 8)
+    if k == ld(c, 16) { rt_list_room(c, k + 1) }
+    st(ld(c, 24), k * 8, x)
+    st(c, 8, k + 1)
+    return 0
+}
+
+fn rt_add_count(o, given) {
+    var wanted = "add expects 1 argument, got "
+    if rt_value_kind(o) == 3 { wanted = "add expects 1 to 2 arguments, got " }
+    return rt_fail(rt_concat(wanted, rt_itos(given)))
+}
+
+fn rt_is_number(v) {
+    let t = rt_tag(v)
+    if t == T_STR { return band(ld(v, 0), 8192) != 0 }
+    return band(v, 1) == 1 or t == T_FLOAT or t == T_BIGINT
+}
+
+// m[k] + n; a key that is not there starts at 0
+fn rt_map_sum(m, k, n) {
+    var more = n
+    if n == MISSING { more = 3 }
+    if rt_is_number(more) == 0 { return rt_fail(rt_concat("add needs a number to add, not ", rt_type_name(more))) }
+    let old = rt_coll_get(m, k, 1)
+    if rt_is_number(old) == 0 { return rt_fail(rt_concat(rt_concat(rt_concat("add needs a number at ", rt_repr(k)), ", not "), rt_type_name(old))) }
+    return rt_add(old, more)
+}
+
+fn rt_list_place(l, k, name) {
+    if rt_tag(k) == T_BIGINT { return -1 }          // far outside on one side or the other
+    if band(k, 1) == 0 { return rt_fail(rt_concat(rt_concat(name, " needs the position of an item (an int), not "), rt_type_name(k))) }
+    let i = sar(k, 1)
+    if i < 0 { return i + ld(l, 8) }
+    return i
+}
+
+fn rt_list_insert(l, k, v) {
+    let i = rt_list_place(l, k, "insert")
+    let n = ld(l, 8)
+    if i < 0 or i > n { return rt_fail("list insert position out of range") }
+    rt_list_add(l, v)
+    // (an empty list that got a float keeps its bits now, and what is moved below are values)
+    rt_tag(l)
+    let d = ld(l, 24)
+    var j = n
+    while j > i {
+        st(d, j * 8, ld(d, (j - 1) * 8))
+        j = j - 1
+    }
+    st(d, i * 8, v)
+    return 0
+}
+
+fn rt_value_remove(c, k) {
+    if rt_tag(c) == T_MAP { return rt_map_remove(c, k) }
+    let i = rt_list_place(c, k, "remove")
+    let n = ld(c, 8)
+    if i < 0 or i >= n { return rt_fail("list index out of range") }
+    let d = ld(c, 24)
+    let v = ld(d, i * 8)
+    var j = i + 1
+    while j < n {
+        st(d, (j - 1) * 8, ld(d, j * 8))
+        j = j + 1
+    }
+    st(d, (n - 1) * 8, 0)
+    st(c, 8, n - 1)
+    return v
+}
+
+// c[k] = c[k] + b in a container that nothing else holds
+fn rt_item_grow(c, k, b) {
+    // the value is read and added first, and only then it turns out that it cannot be stored
+    if rt_can_put(c) == 0 { return rt_index_set(c, k, rt_add(rt_index(c, k), b)) }
+    let a = rt_child_w(c, k)
+    let r = rt_add_own(a, b)
+    if r != a { rt_index_set(c, k, r) }
+    return 0
+}
+
+// E[a:b] (docs/yep/YEP-0010-slices.md); null: no end is written
+fn rt_cut_end(v, count, missing) {
+    if v == 0 { return missing }
+    if rt_tag(v) == T_BIGINT { if rt_big_sign(v) < 0 { return 0 } else { return count } }          // far outside on one side or the other
+    if band(v, 1) == 0 { return rt_fail(rt_concat("the ends of [a:b] must be int, not ", rt_type_name(v))) }
+    var i = sar(v, 1)
+    if i < 0 { i = i + count }
+    if i < 0 { return 0 }
+    if i > count { return count }
+    return i
+}
+
+fn rt_cut(o, a, b) {
+    let t = rt_tag_plain(o)
+    if t != T_STR and t != T_LIST { return rt_fail(rt_concat("a part [a:b] can be taken from a text, a list or a tuple, not from ", rt_type_name(o))) }
+    var n = 0
+    if t == T_STR { n = rt_str_cp(o) } else { n = ld(o, 8) }
+    let from = rt_cut_end(a, n, 0)
+    var to = rt_cut_end(b, n, n)
+    if to < from { to = from }
+    if t == T_STR { return rt_slice(o, from * 2 + 1, to * 2 + 1) }
+    if (to - from) * 8 > 12288 and rt_mem_can((to - from) * 8 + 32) == 0 { return rt_fail("out of memory") }
+    let r = rt_list_new(to - from)
+    st(r, 0, bor(ld(r, 0), band(ld(o, 0), 1024)))
+    memcpy(ld(r, 24), ld(o, 24) + from * 8, (to - from) * 8)
+    rt_share_all(ld(r, 24), to - from)
+    return r
+}
+
+// VALUE?[KEY] (docs/yep/YEP-0030-short-ways-with-null.md): is there no value, or no such key or place in it?  A key of a wrong kind is no gap: rt_index says what is wrong
+fn rt_gap(o, k) {
+    if o == 0 { return TRUE }
+    let t = rt_tag_plain(o)
+    if t == T_MAP {
+        if band(ld(o, 0), 2048) != 0 { return FALSE }
+        return rt_bool(rt_map_find(o, k, rt_hash(k)) < 0)
+    }
+    if t != T_LIST and t != T_STR and t != T_RANGE { return FALSE }
+    if band(k, 1) == 0 { return rt_bool(rt_tag(k) == T_BIGINT) }
+    let n = sar(rt_len(o), 1)
+    let i = sar(k, 1)
+    return rt_bool(i >= n or i < 0 - n)
+}
+
+// let a, b = VALUE (docs/yep/YEP-0012-unpacking.md); count is a raw number
+fn rt_unpack(v, count) {
+    let names = rt_concat(rt_str(count * 2 + 1), " names")
+    if rt_tag(v) != T_LIST {
+        let m = rt_concat(rt_concat(names, " need a list or a tuple of "), rt_concat(rt_str(count * 2 + 1), " items, not "))
+        return rt_fail(rt_concat(m, rt_type_name(v)))
+    }
+    let n = ld(v, 8)
+    if n == count { return v }
+    let m = rt_concat(rt_concat(names, ", but the value has "), rt_str(n * 2 + 1))
+    if n == 1 { return rt_fail(rt_concat(m, " item")) }
+    return rt_fail(rt_concat(m, " items"))
+}
+
+fn rt_form_kind(v) {
+    if band(v, 1) == 1 or rt_tag(v) == T_BIGINT { return 3 }
+    if rt_tag(v) == T_FLOAT { return 5 }
+    return 1
+}
+
+fn rt_lib_contains(c, x) {
+    let t = rt_tag(c)
+    if t != T_LIST and t != T_MAP and t != T_STR and t != T_RANGE {
+        return rt_fail(rt_concat(rt_concat("std.collections.contains: argument of type ", rt_quote(rt_type_name(c))), " is not iterable"))
+    }
+    if t == T_STR and rt_tag(x) != T_STR {
+        return rt_fail(rt_concat("std.collections.contains: 'in <string>' requires string as left operand, not ", rt_type_name(x)))
+    }
+    lib_name = "std.collections.contains: "
+    let r = rt_contains(c, x)
+    lib_name = 0
+    return r
+}
+
+fn rt_lib_sorted(xs) {
+    lib_name = "std.collections.sorted: "
+    let r = rt_sorted(xs)
+    lib_name = 0
+    return r
+}
+
+fn rt_lib_unique(xs) {
+    lib_name = "std.collections.unique: "
+    let r = rt_unique(xs)
+    lib_name = 0
+    return r
+}
+
+// reversed(x): lists, strings, ranges and maps (the keys) are reversible; a set is not (it has no order), like the reference
+fn rt_reversed(xs) {
+    let tx = rt_tag(xs)
+    if tx != T_LIST and tx != T_STR and tx != T_RANGE and (tx != T_MAP or band(ld(xs, 0), 2048) != 0) {
+        return rt_fail(rt_concat(rt_concat("std.collections.reversed: ", rt_quote(rt_type_name(xs))), " object is not reversible"))
+    }
+    let it = rt_iter(xs)
+    let n = ld(it, 8)
+    let r = rt_list_new(n)
+    var i = 0
+    while i < n {
+        st(ld(r, 24), i * 8, ld(ld(it, 24), (n - 1 - i) * 8))
+        i = i + 1
+    }
+    rt_share_all(ld(r, 24), n)
+    return r
+}
+
+fn rt_unique(xs) {
+    let it = rt_iter(xs)
+    let m = rt_map_new()
+    let n = ld(it, 8)
+    var i = 0
+    while i < n {
+        rt_map_put(m, ld(ld(it, 24), i * 8), TRUE)
+        i = i + 1
+    }
+    return rt_map_keys(m)
+}
+
+// merge sort (stable) with the reference's ordering
+// what the n > 1 items at d are: 1 small ints only, 2 texts only, 3 floats only (none of them nan), 0 anything else
+fn rt_sort_kind(d, n) {
+    let first = ld(d, 0)
+    var i = 0
+    if band(first, 1) == 1 {
+        while i < n {
+            if band(ld(d, i * 8), 1) == 0 { return 0 }
+            i = i + 1
+        }
+        return 1
+    }
+    let t = rt_tag(first)
+    if t != T_STR and t != T_FLOAT { return 0 }
+    while i < n {
+        let v = ld(d, i * 8)
+        if rt_tag(v) != t { return 0 }
+        if t == T_FLOAT { if feq(ld(v, 8), ld(v, 8)) == 0 { return 0 } }
+        if t == T_STR { if band(ld(v, 0), 8192) != 0 { return 0 } }       // a decimal is ordered by its value, not by its digits
+        i = i + 1
+    }
+    if t == T_STR { return 2 }
+    return 3
+}
+
+// does y come before x?
+fn rt_sort_less(y, x, kind) {
+    if kind == 2 { return rt_str_cmp(y, x) < 0 }
+    if kind == 3 { return flt(ld(y, 8), ld(x, 8)) == 1 }
+    return rt_compare(y, x, "<") < 0
+}
+
+// small ints by their digits in base 2048, lowest first (one pass per digit of the distance between the smallest and the largest); the sorted items are at the result, which is
+// src or tmp.  0: comparing is cheaper
+fn rt_sort_digits(src0, tmp0, n) {
+    var low = ld(src0, 0)
+    var high = low
+    var i = 1
+    var steps = 0
+    while i < n {
+        let v = ld(src0, i * 8)
+        if v < low { low = v }
+        if v > high { high = v }
+        if v < ld(src0, i * 8 - 8) { steps = steps + 1 }
+        i = i + 1
+    }
+    if steps == 0 { return src0 }
+    let range = high - low
+    if range < 0 { return 0 }
+    var passes = 0
+    while passes < 6 and shr(range, 1 + 11 * passes) != 0 { passes = passes + 1 }
+    var rounds = 0
+    while shr(n, rounds) != 0 { rounds = rounds + 1 }
+    if n < 64 or passes * (n + 2048) > n * rounds { return 0 }
+    var src = src0
+    var tmp = tmp0
+    let count = rt_blk_alloc_raw(16384, 0)
+    var k = 0
+    while k < passes {
+        let shift = 1 + 11 * k
+        sys(-4, count, 2048)
+        i = 0
+        while i < n {
+            let digit = band(shr(ld(src, i * 8) - low, shift), 2047)
+            st(count, digit * 8, ld(count, digit * 8) + 1)
+            i = i + 1
+        }
+        var at = 0
+        i = 0
+        while i < 2048 {
+            let here = ld(count, i * 8)
+            st(count, i * 8, at)
+            at = at + here
+            i = i + 1
+        }
+        i = 0
+        while i < n {
+            let v = ld(src, i * 8)
+            let digit = band(shr(v - low, shift), 2047)
+            let to = ld(count, digit * 8)
+            st(tmp, to * 8, v)
+            st(count, digit * 8, to + 1)
+            i = i + 1
+        }
+        let swap = src
+        src = tmp
+        tmp = swap
+        k = k + 1
+    }
+    rt_blk_free(count, 16384)
+    return src
+}
+
+fn rt_sorted(xs) {
+    let it = rt_iter(xs)
+    let n = ld(it, 8)
+    let r = rt_list_new(n)
+    memcpy(ld(r, 24), ld(it, 24), n * 8)
+    rt_share_all(ld(r, 24), n)
+    if n < 2 { return r }
+    var src = ld(r, 24)
+    let scratch = rt_blk_alloc(n * 8, 0)
+    let kind = rt_sort_kind(src, n)
+    if kind == 1 {
+        let done = rt_sort_digits(src, scratch, n)
+        if done != 0 {
+            st(r, 24, done)
+            if done != scratch { rt_blk_free(scratch, n * 8) }
+            return r
+        }
+    }
+    if kind == 0 {
+        // two neighbours that have no order are the error, before anything moves: the same one in every executor
+        var k = 1
+        while k < n {
+            rt_sort_less(ld(src, k * 8), ld(src, k * 8 - 8), 0)
+            k = k + 1
+        }
+    }
+    var tmp = scratch
+    var width = 1
+    while width < n {
+        var lo = 0
+        while lo < n {
+            var mid = lo + width
+            if mid > n { mid = n }
+            var hi = lo + width * 2
+            if hi > n { hi = n }
+            var a = lo
+            var b = mid
+            var o = lo
+            if kind == 1 {
+                while a < mid and b < hi {
+                    let x = ld(src, a * 8)
+                    let y = ld(src, b * 8)
+                    if y < x {
+                        st(tmp, o * 8, y)
+                        b = b + 1
+                    } else {
+                        st(tmp, o * 8, x)
+                        a = a + 1
+                    }
+                    o = o + 1
+                }
+            } else if b < hi and rt_sort_less(ld(src, b * 8), ld(src, b * 8 - 8), kind) {
+                while a < mid and b < hi {
+                    let x = ld(src, a * 8)
+                    let y = ld(src, b * 8)
+                    if rt_sort_less(y, x, kind) {
+                        st(tmp, o * 8, y)
+                        b = b + 1
+                    } else {
+                        st(tmp, o * 8, x)
+                        a = a + 1
+                    }
+                    o = o + 1
+                }
+            }
+            while a < mid {
+                st(tmp, o * 8, ld(src, a * 8))
+                a = a + 1
+                o = o + 1
+            }
+            while b < hi {
+                st(tmp, o * 8, ld(src, b * 8))
+                b = b + 1
+                o = o + 1
+            }
+            lo = lo + width * 2
+        }
+        let swap = src
+        src = tmp
+        tmp = swap
+        width = width * 2
+    }
+    st(r, 24, src)
+    if src != scratch { rt_blk_free(scratch, n * 8) }
+    return r
+}
+
+// the items in the order of their keys, a list beside them; equal keys keep their order, also when it is turned round.  null when the keys are not all small ints, all texts or all
+// floats that are numbers: then the library compares them one by one and says what cannot be compared (std/_values.yus)
+fn rt_sort_by(keys, items, turned) {
+    if rt_tag(keys) != T_LIST or rt_tag(items) != T_LIST or ld(keys, 8) != ld(items, 8) { return 0 }
+    let n = ld(keys, 8)
+    if n < 2 { return 0 }
+    let kind = rt_sort_kind(ld(keys, 24), n)
+    if kind == 0 or n > 268435456 or rt_mem_can(n * 32) == 0 { return 0 }
+    // [key, item] side by side: nothing is allocated while they move
+    let block = rt_blk_alloc_raw(n * 32, 0)
+    var src = block
+    var tmp = block + n * 16
+    var i = 0
+    while i < n {
+        var key = ld(ld(keys, 24), i * 8)
+        if kind == 3 { key = ld(key, 8) }
+        st(src + i * 16, 0, key)
+        st(src + i * 16, 8, ld(ld(items, 24), i * 8))
+        i = i + 1
+    }
+    let size = n * 16
+    var width = 16
+    while width < size {
+        var lo = 0
+        while lo < size {
+            var mid = lo + width
+            if mid > size { mid = size }
+            var hi = lo + width * 2
+            if hi > size { hi = size }
+            var a = lo
+            var b = mid
+            var o = lo
+            while a < mid and b < hi {
+                let x = ld(src, a)
+                let y = ld(src, b)
+                var second = 0
+                if turned == TRUE {
+                    if kind == 1 { second = x < y } else if kind == 2 { second = rt_str_cmp(x, y) < 0 } else { second = flt(x, y) }
+                } else {
+                    if kind == 1 { second = y < x } else if kind == 2 { second = rt_str_cmp(y, x) < 0 } else { second = flt(y, x) }
+                }
+                if second == 1 {
+                    st(tmp, o, y)
+                    st(tmp, o + 8, ld(src, b + 8))
+                    b = b + 16
+                } else {
+                    st(tmp, o, x)
+                    st(tmp, o + 8, ld(src, a + 8))
+                    a = a + 16
+                }
+                o = o + 16
+            }
+            if a < mid { rt_move(tmp + o, src + a, mid - a) }
+            if b < hi { rt_move(tmp + o, src + b, hi - b) }
+            lo = lo + width * 2
+        }
+        let swap = src
+        src = tmp
+        tmp = swap
+        width = width * 2
+    }
+    let out = rt_list_new(n)
+    i = 0
+    while i < n {
+        st(ld(out, 24), i * 8, rt_share(ld(src + i * 16, 8)))
+        i = i + 1
+    }
+    rt_blk_free(block, n * 32)
+    return out
+}
+
+fn rt_items(m) {
+    if rt_tag(m) != T_MAP or band(ld(m, 0), 2048) != 0 { return rt_fail("std.collections.items: expected map") }
+    let n = ld(m, 8)
+    let r = rt_list_new(n)
+    var i = 0
+    while i < n {
+        let ent = ld(m, 24) + i * 24
+        let pair = rt_list_new(2)
+        st(ld(pair, 24), 0, ld(ent, 0))
+        st(ld(pair, 24), 8, rt_share(ld(ent, 8)))
+        st(ld(r, 24), i * 8, pair)
+        i = i + 1
+    }
+    return r
+}
+
+fn rt_lib_get(m, k, dflt) {
+    if rt_value_kind(m) != 3 { return rt_coll_get(m, k, dflt) }
+    lib_name = "std.collections.get: "
+    let v = rt_coll_get(m, k, dflt)
+    lib_name = 0
+    return v
+}
+
+fn rt_coll_get(m, k, dflt) {
+    if rt_tag(m) != T_MAP or band(ld(m, 0), 2048) != 0 { return rt_fail("std.collections.get: expected map") }
+    let e = rt_map_find(m, k, rt_hash(k))
+    if e < 0 { return rt_share(dflt) }
+    return rt_share(ld(ld(m, 24) + e * 24, 8))
+}
+
+// ---- list_builder: [header][length][capacity][data pointer]; push grows geometrically
+
+fn rt_lb_new() {
+    let b = alloc(32)
+    st(b, 0, 4)
+    return b
+}
+
+fn rt_lb_grow(b, need) {
+    let cap = ld(b, 16)
+    if need <= cap { return 0 }
+    var want = cap * 2
+    if want < 8 { want = 8 }
+    if want < need { want = need }
+    if rt_mem_can(want * 8) == 0 { return rt_fail("out of memory") }
+    let bytes = rt_class_size(want * 8)
+    let d = rt_blk_alloc(want * 8, 0)
+    memcpy(d, ld(b, 24), ld(b, 8) * 8)
+    rt_blk_free(ld(b, 24), cap * 8)
+    st(b, 16, shr(bytes, 3))
+    st(b, 24, d)
+    return 0
+}
+
+fn rt_lb_push(b, v) {
+    let n = ld(b, 8)
+    rt_lb_grow(b, n + 1)
+    st(ld(b, 24), n * 8, v)
+    st(b, 8, n + 1)
+    return 0
+}
+
+fn rt_lb_extend(b, xs) {
+    let it = rt_iter(xs)
+    let k = ld(it, 8)
+    let n = ld(b, 8)
+    rt_lb_grow(b, n + k)
+    memcpy(ld(b, 24) + n * 8, ld(it, 24), k * 8)
+    rt_share_all(ld(b, 24) + n * 8, k)
+    st(b, 8, n + k)
+    return 0
+}
+
+fn rt_lb_to_list(b) {
+    let n = ld(b, 8)
+    let r = rt_list_new(n)
+    memcpy(ld(r, 24), ld(b, 24), n * 8)
+    rt_share_all(ld(r, 24), n)
+    return r
+}
+
+fn rt_lb_take(b) {
+    let r = alloc(32)
+    st(r, 0, 2)
+    st(r, 8, ld(b, 8))
+    st(r, 16, ld(b, 16))
+    st(r, 24, ld(b, 24))
+    st(b, 8, 0)
+    st(b, 16, 0)
+    st(b, 24, 0)
+    return r
+}
+
+fn rt_lb_index(b, k, what) {
+    if band(k, 1) == 0 { return rt_fail(rt_concat(what, ": index must be an integer")) }
+    let i = sar(k, 1)
+    if i < 0 or i >= ld(b, 8) { return rt_fail(rt_concat(what, ": index out of range")) }
+    return i
+}

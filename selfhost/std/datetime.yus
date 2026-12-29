@@ -1,0 +1,710 @@
+// std.datetime in YumiScript: utc(seconds) and timestamp(text) -- the behaviour of the reference module (Python's datetime.fromtimestamp(seconds, UTC).isoformat()
+// and datetime.fromisoformat(text with "Z" read as "+00:00").timestamp()).
+//
+// utc: "YYYY-MM-DDTHH:MM:SS[.ffffff]+00:00" for an int / float / bool (microseconds rounded half to even like CPython); years outside 1..9999 are errors.
+// timestamp: the ISO 8601 forms of Python 3.13 (YYYY-MM-DD, YYYYMMDD, week dates YYYY-Www-D, time HH[:MM[:SS[.f]]] with a fraction of any length, offsets
+// +HH, +HHMM, +HH:MM, +HH:MM:SS[.f], separator any single character), a timezone is required; the result is the float seconds since 1970-01-01 UTC.
+// Errors carry Python's texts ("Invalid isoformat string: '...'", "month must be in 1..12", "ISO timestamp requires a timezone", ...).
+// Not done: nan and inf as the argument of utc (YumiScript has no literal for them).
+import std.math as math
+import std.string as native
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.system as system
+import std.time as time
+import "_py.yus" as py
+import "_num.yus" as num
+
+fn _leap(y) { return y % 4 == 0 and (y % 100 != 0 or y % 400 == 0) }
+
+fn _days_in_month(y, m) {
+    if m == 2 {
+        if _leap(y) { return 29 }
+        return 28
+    }
+    if m == 4 or m == 6 or m == 9 or m == 11 { return 30 }
+    return 31
+}
+
+// days since 1970-01-01 of a civil date (proleptic Gregorian)
+fn _days_from_civil(year, month, day) {
+    var y = year
+    if month <= 2 { y = y - 1 }
+    let era = num.floordiv(y, 400)
+    let yoe = y - era * 400
+    var mp = month + 9
+    if month > 2 { mp = month - 3 }
+    let doy = num.floordiv(153 * mp + 2, 5) + day - 1
+    let doe = yoe * 365 + num.floordiv(yoe, 4) - num.floordiv(yoe, 100) + doy
+    return era * 146097 + doe - 719468
+}
+
+// [year, month, day] of a day number since 1970-01-01
+fn _civil_from_days(days) {
+    let z = days + 719468
+    let era = num.floordiv(z, 146097)
+    let doe = z - era * 146097
+    let yoe = num.floordiv(doe - num.floordiv(doe, 1460) + num.floordiv(doe, 36524) - num.floordiv(doe, 146096), 365)
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + num.floordiv(yoe, 4) - num.floordiv(yoe, 100))
+    let mp = num.floordiv(5 * doy + 2, 153)
+    let d = doy - num.floordiv(153 * mp + 2, 5) + 1
+    var m = mp + 3
+    if mp >= 10 { m = mp - 9 }
+    var year = y
+    if m <= 2 { year = y + 1 }
+    return [year, m, d]
+}
+
+fn _pad(n, width) {
+    var s = str(n)
+    while len(native.chars(s)) < width { s = "0" + s }
+    return s
+}
+
+fn _round_half_even(x) {
+    let r = math.floor(x)
+    let d = x - float(r)
+    if d > 0.5 { return r + 1 }
+    if d == 0.5 {
+        if r % 2 == 1 { return r + 1 }
+        return r
+    }
+    return r
+}
+
+fn utc(seconds) {
+    var t = 0
+    var us = 0
+    if py.is_int(seconds) or py.is_bool(seconds) {
+        t = seconds + 0
+    } else if py.is_float(seconds) {
+        if not math.is_finite(seconds) { py.fail("datetime.utc", "timestamp out of range for platform time_t") }
+        t = int(seconds)
+        us = _round_half_even((seconds - float(t)) * 1000000.0)
+        if us >= 1000000 {
+            us = us - 1000000
+            t = t + 1
+        } else if us < 0 {
+            us = us + 1000000
+            t = t - 1
+        }
+    } else {
+        py.fail("datetime.utc", "'" + py.type_name(seconds) + "' object cannot be interpreted as an integer")
+    }
+    if t >= 2 ** 63 or t < -(2 ** 63) { py.fail("datetime.utc", "timestamp out of range for platform time_t") }
+    let days = num.floordiv(t, 86400)
+    let rest = t - days * 86400
+    let civil = _civil_from_days(days)
+    // gmtime of the C library fails when the year does not fit a 32-bit tm_year
+    if civil[0] < -2147481748 or civil[0] > 2147485547 { py.fail("datetime.utc", "[Errno 75] Value too large for defined data type") }
+    if civil[0] < 1 or civil[0] > 9999 { py.fail("datetime.utc", "year " + str(civil[0]) + " is out of range") }
+    var out = _pad(civil[0], 4) + "-" + _pad(civil[1], 2) + "-" + _pad(civil[2], 2) + "T"
+    out = out + _pad(num.floordiv(rest, 3600), 2) + ":" + _pad(num.floordiv(rest % 3600, 60), 2) + ":" + _pad(rest % 60, 2)
+    if us != 0 { out = out + "." + _pad(us, 6) }
+    return out + "+00:00"
+}
+
+// ---------------------------------------------------------------------------------------------------------------- fromisoformat
+
+fn _sub(cs, a, b) {
+    let out = collections.string_builder()
+    var i = a
+    while i < b and i < len(cs) {
+        out.push(cs[i])
+        i = i + 1
+    }
+    return out.to_string()
+}
+
+fn _digit(c) { return c >= "0" and c <= "9" }
+
+fn _all_digits(s) {
+    if s == "" { return false }
+    for c in native.chars(s) {
+        if not _digit(c) { return false }
+    }
+    return true
+}
+
+fn _ascii(s) {
+    for c in native.chars(s) {
+        if ord(c) > 127 { return false }
+    }
+    return true
+}
+
+fn _invalid() { throw "invalid" }
+
+// the integer of exactly n digits
+fn _component(s, n) {
+    if len(native.chars(s)) != n or not _all_digits(s) { _invalid() }
+    return int(s)
+}
+
+fn _separator(cs) {
+    let n = len(cs)
+    if n == 7 { return 7 }
+    if cs[4] == "-" {
+        if cs[5] == "W" {
+            if n > 8 and cs[8] == "-" {
+                if n == 9 { _invalid() }
+                if n > 10 and _digit(cs[10]) { return 8 }
+                return 10
+            }
+            return 8
+        }
+        return 10
+    }
+    if cs[4] == "W" {
+        var idx = 7
+        while idx < n {
+            if not _digit(cs[idx]) { break }
+            idx = idx + 1
+        }
+        if idx < 9 { return idx }
+        if idx % 2 == 0 { return 7 }
+        return 8
+    }
+    return 8
+}
+
+fn _isoweek(year, week, day) {
+    if year < 1 or year > 9999 { _invalid() }
+    if week < 1 or week > 52 {
+        var out_of_range = true
+        if week == 53 {
+            let first = (_days_from_civil(year, 1, 1) + 719163) % 7
+            // ordinal of January 1st modulo 7: 4 is a Thursday
+            if first == 4 or (first == 3 and _leap(year)) { out_of_range = false }
+        }
+        if out_of_range { _invalid() }
+    }
+    if day < 1 or day > 7 { _invalid() }
+    // the Monday of ISO week 1: the week that holds January 4th
+    let jan4 = _days_from_civil(year, 1, 4)
+    let weekday = (jan4 + 3) % 7
+    let monday = jan4 - weekday
+    return _civil_from_days(monday + (week - 1) * 7 + (day - 1))
+}
+
+fn _parse_date(d) {
+    let cs = native.chars(d)
+    let n = len(cs)
+    if n != 7 and n != 8 and n != 10 { _invalid() }
+    if not _ascii(d) { _invalid() }
+    let year = _component(_sub(cs, 0, 4), 4)
+    var has_sep = 0
+    if cs[4] == "-" { has_sep = 1 }
+    var pos = 4 + has_sep
+    if _sub(cs, pos, pos + 1) == "W" {
+        pos = pos + 1
+        let week = _component(_sub(cs, pos, pos + 2), 2)
+        pos = pos + 2
+        var day = 1
+        if n > pos {
+            var dash = 0
+            if _sub(cs, pos, pos + 1) == "-" { dash = 1 }
+            if dash != has_sep { _invalid() }
+            pos = pos + has_sep
+            day = _component(_sub(cs, pos, pos + 1), 1)
+        }
+        return _isoweek(year, week, day)
+    }
+    let month = _component(_sub(cs, pos, pos + 2), 2)
+    pos = pos + 2
+    var dash = 0
+    if _sub(cs, pos, pos + 1) == "-" { dash = 1 }
+    if dash != has_sep { _invalid() }
+    pos = pos + has_sep
+    let day = _component(_sub(cs, pos, pos + 2), 2)
+    return [year, month, day]
+}
+
+// `n` digits at a[p ..]: [value, next position], or null (the C parser's parse_digits)
+fn _digits_at(a, p, n) {
+    var value = 0
+    var i = 0
+    while i < n {
+        let c = a[p + i]
+        if not _digit(c) { return null }
+        value = value * 10 + (ord(c) - 48)
+        i = i + 1
+    }
+    return [value, p + n]
+}
+
+// the C parser's parse_hh_mm_ss_ff over a[start .. end) (a ends with a "\0" sentinel): [code, h, m, s, us] with code < 0 for an error,
+// 1 when characters are left over (acceptable only when a time zone follows), 0 for a clean end
+fn _hms_ff(a, start, end) {
+    var vals = [0, 0, 0, 0]
+    var p = start
+    var has_sep = true
+    var i = 0
+    while i < 3 {
+        let r = _digits_at(a, p, 2)
+        if r == null { return [-3, 0, 0, 0, 0] }
+        vals[i] = r[0]
+        p = r[1]
+        let c = a[p]
+        p = p + 1
+        if i == 0 { has_sep = c == ":" }
+        if p >= end {
+            var left = 0
+            if c != "\0" { left = 1 }
+            return [left, vals[0], vals[1], vals[2], 0]
+        } else if has_sep and c == ":" {
+            i = i + 1
+            continue
+        } else if c == "." or c == "," {
+            break
+        } else if not has_sep {
+            p = p - 1
+        } else {
+            return [-4, 0, 0, 0, 0]
+        }
+        i = i + 1
+    }
+    let remains = end - p
+    if remains <= 0 { return [-3, 0, 0, 0, 0] }
+    var take = remains
+    if remains >= 6 { take = 6 }
+    let f = _digits_at(a, p, take)
+    if f == null { return [-3, 0, 0, 0, 0] }
+    var micro = f[0]
+    if take < 6 { micro = micro * 10 ** (6 - take) }
+    p = f[1]
+    while _digit(a[p]) { p = p + 1 }
+    var left = 0
+    if a[p] != "\0" { left = 1 }
+    return [left, vals[0], vals[1], vals[2], micro]
+}
+
+// the C parser's parse_isoformat_time: [h, m, s, us, offset in microseconds or null]; an error is thrown
+fn _parse_time(t) {
+    let cs = native.chars(t)
+    let n = len(cs)
+    let a = cs + ["\0"]
+    var tz = 0
+    while tz < n and a[tz] != "+" and a[tz] != "-" and a[tz] != "Z" { tz = tz + 1 }
+    let r = _hms_ff(a, 0, tz)
+    if r[0] < 0 { _invalid() }
+    if tz == n {
+        if r[0] == 1 { _invalid() }
+        return [r[1], r[2], r[3], r[4], null]
+    }
+    var sign = 1
+    if a[tz] == "-" { sign = -1 }
+    let z = _hms_ff(a, tz + 1, n)
+    if z[0] != 0 { _invalid() }
+    let offset = sign * (((z[1] * 60 + z[2]) * 60 + z[3]) * 1000000 + z[4])
+    return [r[1], r[2], r[3], r[4], offset]
+}
+
+// repr of a datetime.timedelta of microseconds
+fn _timedelta_repr(us) {
+    let days = num.floordiv(us, 86400000000)
+    let rest = us - days * 86400000000
+    let seconds = num.floordiv(rest, 1000000)
+    let micro = rest % 1000000
+    var parts = []
+    if days != 0 { parts = parts + ["days=" + str(days)] }
+    if seconds != 0 { parts = parts + ["seconds=" + str(seconds)] }
+    if micro != 0 { parts = parts + ["microseconds=" + str(micro)] }
+    if len(parts) == 0 { return "datetime.timedelta(0)" }
+    return "datetime.timedelta(" + native.join(", ", parts) + ")"
+}
+
+fn timestamp(text) {
+    if not py.is_str(text) { py.fail("datetime.timestamp", "'" + py.type_name(text) + "' object has no attribute 'replace'") }
+    let s = native.replace(text, "Z", "+00:00")
+    let cs = native.chars(s)
+    let n = len(cs)
+    var date = null
+    var time = [0, 0, 0, 0, null]
+    if n < 7 { py.fail("datetime.timestamp", "Invalid isoformat string: " + py.shown(s)) }
+    try {
+        let at = _separator(cs)
+        date = _parse_date(_sub(cs, 0, at))
+        if n > at {
+            time = _parse_time(_sub(cs, at + 1, n))
+        }
+    } catch problem {
+        py.fail("datetime.timestamp", "Invalid isoformat string: " + py.shown(s))
+    }
+    // CPython builds the time zone while it parses the time (its range error comes first), then the constructor checks the fields
+    let offset = time[4]
+    if offset != null and (offset >= 86400000000 or offset <= -86400000000) {
+        py.fail("datetime.timestamp", "offset must be a timedelta strictly between -timedelta(hours=24) and timedelta(hours=24), not " + _timedelta_repr(offset) + ".")
+    }
+    if date[0] < 1 or date[0] > 9999 { py.fail("datetime.timestamp", "year " + str(date[0]) + " is out of range") }
+    if date[1] < 1 or date[1] > 12 { py.fail("datetime.timestamp", "month must be in 1..12") }
+    if date[2] < 1 or date[2] > _days_in_month(date[0], date[1]) { py.fail("datetime.timestamp", "day is out of range for month") }
+    if time[0] > 23 { py.fail("datetime.timestamp", "hour must be in 0..23") }
+    if time[1] > 59 { py.fail("datetime.timestamp", "minute must be in 0..59") }
+    if time[2] > 59 { py.fail("datetime.timestamp", "second must be in 0..59") }
+    if offset == null { py.fail("datetime.timestamp", "ISO timestamp requires a timezone") }
+    let days = _days_from_civil(date[0], date[1], date[2])
+    let micros = ((days * 86400 + time[0] * 3600 + time[1] * 60 + time[2]) * 1000000 + time[3]) - offset
+    return num.ratio_to_float(micros, 1000000)
+}
+
+// ---------------------------------------------------------------------------------------------------------------- days and local time
+// A day is the text "2026-12-23", a moment the text "2026-12-23T14:05:09+08:00": they can be compared with <, sorted, printed, put into JSON or a database as they are.
+//   date(value)       the day of a day, of a moment or of seconds since 1970 (the last one in local time); refuses a day that does not exist
+//   today()  now()  local(value)      the local day; the local moment, whole seconds; seconds or a moment as a local moment
+//   add(day, days = 0, months = 0, years = 0)      a month that is too short ends the day early: 31 January + 1 month is 28 or 29 February
+//   days(from, to)    how many days later `to` is
+//   weekday(value)    "Monday" ... "Sunday"
+//   parts(value)      {"year", "month", "day", "hour", "minute", "second", "weekday": 1 for Monday ... 7}
+//   format(value, pattern)            YYYY YY MMMM MMM MM M DD D dddd ddd HH H mm ss; what stands in [ ] is kept as it is
+// Local time: the variable TZ (a name such as Europe/Berlin, a file, or a POSIX rule such as CET-1CEST,M3.5.0,M10.5.0/3), else /etc/localtime; UTC when a Unix system has neither.
+let _WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+let _MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+let _ZONES = "/usr/share/zoneinfo/"
+// what the local time is made of, read once: {"times", "offsets", "first", "rule"}
+var _zone = null
+
+fn _bad(name, detail) { py.fail("datetime." + name, detail) }
+
+fn _day_text(number) {
+    let c = _civil_from_days(number)
+    return _pad(c[0], 4) + "-" + _pad(c[1], 2) + "-" + _pad(c[2], 2)
+}
+
+// "YYYY-MM-DD" at the start of the text -> the day number; null when it is none
+fn _day_number(text) {
+    if len(text) < 10 or text[4] != "-" or text[7] != "-" { return null }
+    let digits = native.slice(text, 0, 4) + native.slice(text, 5, 7) + native.slice(text, 8, 10)
+    if not _all_digits(digits) { return null }
+    let year = int(native.slice(text, 0, 4))
+    let month = int(native.slice(text, 5, 7))
+    let day = int(native.slice(text, 8, 10))
+    if year < 1 or month < 1 or month > 12 or day < 1 or day > _days_in_month(year, month) { return null }
+    return _days_from_civil(year, month, day)
+}
+
+// [day number, hour, minute, second] of a day or a moment, as it is written (its own zone)
+fn _read(name, value) {
+    if not py.is_str(value) { _bad(name, "expected a day such as \"2026-12-23\"") }
+    let day = _day_number(value)
+    if day == null { _bad(name, "no such day: " + value) }
+    if len(value) == 10 { return [day, 0, 0, 0] }
+    try {
+        timestamp(value)
+    } catch problem {
+        _bad(name, "expected a day or a moment with its time zone, got " + value)
+    }
+    let time = _parse_time(native.slice(value, 11, len(native.replace(value, "Z", ""))))
+    return [day, time[0], time[1], time[2]]
+}
+
+fn _only_day(name, value) {
+    if not py.is_str(value) or len(value) != 10 { _bad(name, "expected a day such as \"2026-12-23\"") }
+    return _read(name, value)[0]
+}
+
+fn _in_years(name, number) {
+    if number < -719162 or number > 2932896 { _bad(name, "the year is out of range 1..9999") }
+    return _day_text(number)
+}
+
+fn date(value) {
+    if py.is_int(value) or py.is_float(value) { return native.slice(local(value), 0, 10) }
+    return _day_text(_read("date", value)[0])
+}
+
+fn today() { return native.slice(now(), 0, 10) }
+
+fn now() { return _local_text(int(time.unix())) }
+
+fn local(value) {
+    if py.is_int(value) or py.is_float(value) { return _local_text(math.floor(value)) }
+    if not py.is_str(value) { _bad("local", "expected seconds or a moment with its time zone") }
+    var seconds = 0.0
+    try { seconds = timestamp(value) } catch problem { _bad("local", native.replace(py.strip_position(problem), "std.datetime.timestamp: ", "")) }
+    return _local_text(math.floor(seconds))
+}
+
+fn _local_text(seconds) {
+    let offset = _offset(seconds)
+    let shifted = seconds + offset
+    let day = num.floordiv(shifted, 86400)
+    let rest = shifted - day * 86400
+    var sign = "+"
+    var away = offset
+    if offset < 0 {
+        sign = "-"
+        away = -offset
+    }
+    var out = _in_years("local", day) + "T" + _pad(num.floordiv(rest, 3600), 2) + ":" + _pad(num.floordiv(rest % 3600, 60), 2) + ":" + _pad(rest % 60, 2)
+    out = out + sign + _pad(num.floordiv(away, 3600), 2) + ":" + _pad(num.floordiv(away % 3600, 60), 2)
+    if away % 60 != 0 { out = out + ":" + _pad(away % 60, 2) }
+    return out
+}
+
+fn add(day, days = 0, months = 0, years = 0) {
+    for n in [days, months, years] { if not py.is_int(n) { _bad("add", "days, months and years are whole numbers") } }
+    let c = _civil_from_days(_only_day("add", day))
+    let month = c[0] * 12 + c[1] - 1 + years * 12 + months
+    let y = num.floordiv(month, 12)
+    let m = month - y * 12 + 1
+    if y < 1 or y > 9999 { _bad("add", "the year is out of range 1..9999") }
+    return _in_years("add", _days_from_civil(y, m, min(c[2], _days_in_month(y, m))) + days)
+}
+
+fn days(from, to) { return _only_day("days", to) - _only_day("days", from) }
+
+fn weekday(value) { return _WEEKDAYS[(_read("weekday", value)[0] + 3) % 7] }
+
+fn parts(value) {
+    let r = _read("parts", value)
+    let c = _civil_from_days(r[0])
+    return {"year": c[0], "month": c[1], "day": c[2], "hour": r[1], "minute": r[2], "second": r[3], "weekday": (r[0] + 3) % 7 + 1}
+}
+
+fn format(value, pattern) {
+    if not py.is_str(pattern) { _bad("format", "the pattern is text such as \"DD.MM.YYYY\"") }
+    let r = _read("format", value)
+    let c = _civil_from_days(r[0])
+    let name = _WEEKDAYS[(r[0] + 3) % 7]
+    let month = _MONTHS[c[1] - 1]
+    // the longest first
+    let words = ({"YYYY": _pad(c[0], 4), "MMMM": month, "dddd": name, "MMM": native.slice(month, 0, 3), "ddd": native.slice(name, 0, 3), "YY": _pad(c[0] % 100, 2), "MM": _pad(c[1], 2), "DD": _pad(c[2], 2), "HH": _pad(r[1], 2),
+            "mm": _pad(r[2], 2), "ss": _pad(r[3], 2), "M": str(c[1]), "D": str(c[2]), "H": str(r[1])})
+    let out = collections.string_builder()
+    var i = 0
+    while i < len(pattern) {
+        var step = 1
+        var piece = pattern[i]
+        if piece == "[" {
+            var end = i + 1
+            while end < len(pattern) and pattern[end] != "]" { end = end + 1 }
+            if end == len(pattern) { _bad("format", "a [ without its ]") }
+            piece = native.slice(pattern, i + 1, end)
+            step = end + 1 - i
+        } else {
+            for word in words {
+                if native.starts_with(native.slice(pattern, i, min(i + 4, len(pattern))), word) {
+                    piece = words[word]
+                    step = len(word)
+                    break
+                }
+            }
+        }
+        out.push(piece)
+        i = i + step
+    }
+    return out.to_string()
+}
+
+// ---------------------------------------------------------------- the local time zone: TZif files (RFC 9636) and POSIX rules
+fn _offset(seconds) {
+    if _zone == null { _zone = _find_zone() }
+    let z = _zone
+    let times = z["times"]
+    if len(times) == 0 or seconds >= times[len(times) - 1] {
+        if z["rule"] != null { return _rule_offset(z["rule"], seconds) }
+        if len(times) == 0 { return z["first"] }
+        return z["offsets"][len(times) - 1]
+    }
+    if seconds < times[0] { return z["first"] }
+    var low = 0
+    var high = len(times) - 1
+    while high - low > 1 {
+        let middle = int((low + high) / 2)
+        if times[middle] <= seconds { low = middle } else { high = middle }
+    }
+    return z["offsets"][low]
+}
+
+fn _find_zone() {
+    let given = system.getenv("TZ")
+    if given == null {
+        if files.exists("/etc/localtime") { return _zone_file("/etc/localtime") }
+        if system.platform() == "windows" { throw "std.datetime: the local time zone is not known here: set the variable TZ, for example TZ=CET-1CEST,M3.5.0,M10.5.0/3" }
+        return _plain_rule("UTC0")
+    }
+    var name = given
+    if native.starts_with(name, ":") { name = native.slice(name, 1, len(name)) }
+    if name == "" { return _plain_rule("UTC0") }
+    if native.starts_with(name, "/") { return _zone_file(name) }
+    if not collections.contains(name, "..") and not collections.contains(name, ",") and files.exists(_ZONES + name) { return _zone_file(_ZONES + name) }
+    return _plain_rule(name)
+}
+
+fn _plain_rule(text) {
+    var rule = null
+    try { rule = _parse_rule(text) } catch problem { throw "std.datetime: unknown time zone in TZ: " + text }
+    return {"times": [], "offsets": [], "first": rule["offset"], "rule": rule}
+}
+
+fn _big(data, at, size) { return encoding.bytes_to_int(_bytes(data, at, at + size), "big", true) }
+
+fn _bytes(data, from, to) {
+    if to > len(data) { throw "short" }
+    let out = collections.list_builder()
+    for i in range(from, to) { out.push(data[i]) }
+    return out.to_list()
+}
+
+fn _zone_file(file) {
+    try { return _read_zone(files.read_bytes(file)) } catch problem { throw "std.datetime: " + file + " is not a time zone file" }
+}
+
+fn _read_zone(data) {
+    var at = 0
+    var size = 4
+    var counts = _zone_head(data, 0)
+    if data[4] >= 50 {
+        // version 2 and later: the block with 32-bit times comes first and is passed over
+        at = 44 + counts[3] * 5 + counts[4] * 6 + counts[5] + counts[2] * 8 + counts[1] + counts[0]
+        size = 8
+        counts = _zone_head(data, at)
+    }
+    at = at + 44
+    let types = at + counts[3] * size
+    let table = types + counts[3]
+    let times = collections.list_builder()
+    let offsets = collections.list_builder()
+    for i in range(counts[3]) {
+        times.push(_big(data, at + i * size, size))
+        offsets.push(_big(data, table + data[types + i] * 6, 4))
+    }
+    // before the first change: the first type that is not summer time
+    var first = _big(data, table, 4)
+    for i in range(counts[4]) {
+        if data[table + i * 6 + 4] == 0 {
+            first = _big(data, table + i * 6, 4)
+            break
+        }
+    }
+    var rule = null
+    if size == 8 {
+        var from = table + counts[4] * 6 + counts[5] + counts[2] * 12 + counts[1] + counts[0] + 1
+        let text = collections.string_builder()
+        while from < len(data) and data[from] != 10 {
+            text.push(chr(data[from]))
+            from = from + 1
+        }
+        if text.to_string() != "" { rule = _parse_rule(text.to_string()) }
+    }
+    return {"times": times.to_list(), "offsets": offsets.to_list(), "first": first, "rule": rule}
+}
+
+// the six counts of a header: ttisut, ttisstd, leap, time, type, char
+fn _zone_head(data, at) {
+    if _bytes(data, at, at + 4) != [84, 90, 105, 102] { throw "no TZif" }
+    var out = []
+    for i in range(6) { out = out + [_big(data, at + 20 + i * 4, 4)] }
+    return out
+}
+
+// NAME offset [NAME [offset] , start [/time] , end [/time]]
+var _rt = ""
+var _ri = 0
+
+fn _rule_name() {
+    let from = _ri
+    if _ri < len(_rt) and _rt[_ri] == "<" {
+        while _rt[_ri] != ">" { _ri = _ri + 1 }
+        _ri = _ri + 1
+    } else {
+        while _ri < len(_rt) and (_rt[_ri] >= "a" and _rt[_ri] <= "z" or _rt[_ri] >= "A" and _rt[_ri] <= "Z") { _ri = _ri + 1 }
+        if _ri - from < 3 { throw "name" }
+    }
+    return null
+}
+
+fn _rule_number() {
+    let from = _ri
+    while _ri < len(_rt) and _digit(_rt[_ri]) { _ri = _ri + 1 }
+    return int(native.slice(_rt, from, _ri))
+}
+
+fn _rule_seconds() {
+    var sign = 1
+    if _rt[_ri] == "-" { sign = -1 }
+    if _rt[_ri] == "-" or _rt[_ri] == "+" { _ri = _ri + 1 }
+    var total = _rule_number() * 3600
+    if _rule_takes(":") {
+        total = total + _rule_number() * 60
+        if _rule_takes(":") { total = total + _rule_number() }
+    }
+    return sign * total
+}
+
+fn _rule_takes(sign) {
+    if _ri < len(_rt) and _rt[_ri] == sign {
+        _ri = _ri + 1
+        return true
+    }
+    return false
+}
+
+// [kind, numbers, seconds after midnight]
+fn _rule_day() {
+    if not _rule_takes(",") { throw "comma" }
+    var day = null
+    if _rule_takes("M") {
+        let month = _rule_number()
+        _rule_takes(".")
+        let week = _rule_number()
+        _rule_takes(".")
+        day = ["M", [month, week, _rule_number()]]
+        if month < 1 or month > 12 or week < 1 or week > 5 or day[1][2] > 6 { throw "day" }
+    } else if _rule_takes("J") { day = ["J", [_rule_number()]] } else { day = ["n", [_rule_number()]] }
+    var after = 7200
+    if _rule_takes("/") { after = _rule_seconds() }
+    return day + [after]
+}
+
+fn _parse_rule(text) {
+    _rt = text
+    _ri = 0
+    _rule_name()
+    let offset = -_rule_seconds()
+    if _ri == len(_rt) { return {"offset": offset, "summer": null} }
+    _rule_name()
+    var summer = offset + 3600
+    if _ri < len(_rt) and _rt[_ri] != "," { summer = -_rule_seconds() }
+    if _ri == len(_rt) {
+        _rt = _rt + ",M3.2.0,M11.1.0"
+    }
+    let start = _rule_day()
+    let end = _rule_day()
+    if _ri != len(_rt) { throw "rest" }
+    return {"offset": offset, "summer": summer, "start": start, "end": end}
+}
+
+// the second of the local clock (counted from 1970 as if it were UTC) at which a rule day of a year begins to hold
+fn _rule_moment(year, day) {
+    let n = day[1]
+    let first = _days_from_civil(year, 1, 1)
+    var number = 0
+    if day[0] == "M" {
+        let start = _days_from_civil(year, n[0], 1)
+        // 0 is a Sunday; 1970-01-01 was a Thursday
+        number = start + (n[2] - (start + 4) % 7 + 7) % 7 + (n[1] - 1) * 7
+        if number >= start + _days_in_month(year, n[0]) { number = number - 7 }
+    } else if day[0] == "J" {
+        number = first + n[0] - 1
+        if _leap(year) and n[0] >= 60 { number = number + 1 }
+    } else {
+        number = first + n[0]
+    }
+    return number * 86400 + day[2]
+}
+
+fn _rule_offset(rule, seconds) {
+    if rule["summer"] == null { return rule["offset"] }
+    let year = _civil_from_days(num.floordiv(seconds + rule["offset"], 86400))[0]
+    let start = _rule_moment(year, rule["start"]) - rule["offset"]
+    let end = _rule_moment(year, rule["end"]) - rule["summer"]
+    var summer = seconds >= start and seconds < end
+    // the southern half of the earth: summer goes over the new year
+    if end < start { summer = seconds >= start or seconds < end }
+    if summer { return rule["summer"] }
+    return rule["offset"]
+}

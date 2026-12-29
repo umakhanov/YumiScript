@@ -1,0 +1,574 @@
+// Dynamic tests of std.database written in YumiScript (no Python): real SQL against a real SQLite file (through the yhp-sqlite helper) and against a REAL PostgreSQL server that THIS test
+// starts (initdb + pg_ctl, a throw-away cluster on loopback; as the OS user YUMI_PG_USER when the test runs as root, because PostgreSQL refuses root).  The programs under test are
+// db_sqlite_probe.yus and db_pg_probe.yus, built here with the same compiler and run with the environment the test chooses; the expected lines are written below from what the SQL
+// means (rows, empty results, NUL bytes, error texts and codes of the servers, transactions that roll back, nesting) and are NOT taken from a reference implementation.  Oracles
+// outside std.database: the `sqlite3` program reads back the file the probe wrote; the PostgreSQL server itself refuses what is invalid (23505, 42P01, ...); `openssl` makes the
+// certificates of the TLS server; pg_dump / pg_restore are the tools of the backup.
+// Covers what test_native_database.DatabaseCase.test_postgres_url_without_a_server_is_an_explicit_error and test_native_database_pg.* check with a Python harness (psycopg and a
+// Python peer are replaced), and the SQL side of test_native_database / test_native_sqlite (listed in tests/manifests/equiv.json as partial: the argument checks of the whole API are not repeated).
+// NOT MEASURED (a SKIP with the reason, never a pass): no sqlite3 / openssl / PostgreSQL server binaries / compiler on the machine.   Nothing compares a speed (the 100001-row test has
+// a ceiling of minutes).   Run: testrun --yus tests/g2_programs
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.crypto as crypto
+import std.files as files
+import std.net as net
+import std.string as string
+import std.system as system
+import std.time as time
+
+var DIR = ""
+
+// the reference's `FILE:LINE:COL: ` prefix of an error raised by a std.database call at LINE:COL of tests/g2_programs/db_pg_probe.yus
+fn pg_at(line, col) { return pl.at("tests/g2_programs/db_pg_probe.yus", line, col) }
+
+fn dir() {
+    if DIR == "" { DIR = pl.scratch("database-dynamic") }
+    return DIR
+}
+
+fn first_existing(paths) {
+    for p in paths {
+        if files.exists(p) { return p }
+    }
+    return null
+}
+
+fn sqlite3_program() { return first_existing(["/usr/bin/sqlite3", "/bin/sqlite3", "/usr/local/bin/sqlite3"]) }
+fn openssl_program() { return first_existing(["/usr/bin/openssl", "/bin/openssl", "/usr/local/bin/openssl"]) }
+
+fn sub(xs, from, to) {
+    var out = []
+    var i = from
+    while i < to {
+        out = out + [xs[i]]
+        i = i + 1
+    }
+    return out
+}
+
+fn lines_of(text) {
+    var parts = string.split(text, "\n")
+    if len(parts) > 0 and parts[len(parts) - 1] == "" { parts = sub(parts, 0, len(parts) - 1) }
+    return parts
+}
+
+fn sqlite_probe() { return pl.build_program(dir(), "tests/g2_programs/db_sqlite_probe.yus", "db_sqlite_probe", paths = "absolute") }
+fn pg_probe() { return pl.build_program(dir(), "tests/g2_programs/db_pg_probe.yus", "db_pg_probe", paths = "absolute") }
+
+// the probe alone in a directory of its own: a helper is also found in helpers/ NEXT TO the executable
+fn lonely_pg_probe() {
+    let d = dir() + "/alone-pg"
+    files.mkdir_p(d)
+    return pl.build_program(d, "tests/g2_programs/db_pg_probe.yus", "db_pg_probe_alone", paths = "absolute")
+}
+
+fn helper_dir() {
+    let d = dir() + "/helpers"
+    files.mkdir_p(d)
+    pl.build_program(d, "selfhost/helpers/yhp_sqlite.yus", "yhp-sqlite")
+    pl.build_program(d, "selfhost/helpers/yhp_tls.yus", "yhp-tls")
+    return d
+}
+
+// every line of `lines` that starts with LABEL + " "; exactly one is expected
+fn line_of(lines, label) {
+    var found = []
+    for l in lines {
+        if l == label or string.starts_with(l, label + " ") { found = found + [l] }
+    }
+    mt.assert_equal(len(found), 1, "the line '" + label + "' in: " + string.join("\n", lines))
+    return found[0]
+}
+
+fn assert_lines(lines, expected) {
+    var i = 0
+    while i < len(expected) {
+        let want = expected[i]
+        // the label is the part before the first space that is followed by the value; compare whole lines
+        mt.assert_true(collections.contains(lines, want), "missing line: " + want + "\nin:\n" + string.join("\n", lines))
+        i = i + 1
+    }
+}
+
+// ================================================================== SQLite
+fn run_sqlite_probe(db_file, env) {
+    return procs.run([sqlite_probe(), db_file], {"env": env, "timeout_ms": 300000})
+}
+
+// the probe alone in a directory of its own: a helper is also found in helpers/ NEXT TO the executable, so the directory of the shared probe cannot be used for "no helper"
+fn lonely_probe() {
+    let d = dir() + "/alone"
+    files.mkdir_p(d)
+    return pl.build_program(d, "tests/g2_programs/db_sqlite_probe.yus", "db_sqlite_probe_alone", paths = "absolute")
+}
+
+fn sqlite_env() { return {"YUMI_HELPER_DIR": helper_dir(), "YUMI_SQLITE": sqlite3_program(), "PATH": "/usr/bin:/bin"} }
+
+fn need_sqlite() {
+    if sqlite3_program() == null { mt.skip("the system program sqlite3 is not installed: yhp-sqlite needs it (NOT MEASURED)") }
+}
+
+var SQLITE_RUN = null
+
+fn sqlite_run() {
+    if SQLITE_RUN == null {
+        let r = run_sqlite_probe(dir() + "/main.db", sqlite_env())
+        mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+        SQLITE_RUN = lines_of(r["out"])
+    }
+    return SQLITE_RUN
+}
+
+fn test_sqlite_rows_empty_results_and_the_clauses_of_find() {
+    need_sqlite()
+    let L = sqlite_run()
+    assert_lines(L, [
+        "kind sqlite",
+        "empty select []", "empty find []", "empty get null", "empty count 0",
+        "insert a 1", "insert b 2", "insert c 3", "insert d 4",
+        "all [{id: 1, name: a, n: 1, f: 1.5, note: null, b: null}, {id: 2, name: b, n: 2, f: null, note: x, b: null}, {id: 3, name: c, n: null, f: null, note: null, b: null}, {id: 4, name: d, n: 4, f: null, note: null, b: [0, 1, 255]}]",
+        "where n > 1 [{id: 2, name: b, n: 2, f: null, note: x, b: null}, {id: 4, name: d, n: 4, f: null, note: null, b: [0, 1, 255]}]",
+        "where n is null [{id: 3, name: c, n: null, f: null, note: null, b: null}]",
+        "where n is not null [{id: 1}, {id: 2}, {id: 4}]",
+        "like [{name: b}]",
+        "in [{id: 1}, {id: 3}]",
+        "not in [{id: 2}, {id: 4}]",
+        "in empty ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 31, 56) + "std.database.any_of: expected a list of 1 to 1000 values",
+        "a list is no condition ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 42, 40) + "std.database.find: the condition of n is a list, expected one value, or database.is_not(\"\"), database.more(5), database.any_of([1, 2]) and the like",
+        "order desc limit offset [{id: 3}, {id: 2}]",
+        "count n > 1 2", "get b b", "blob back [0, 1, 255]",
+        "find unknown column ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 96, 37) + "std.database.find: database error SQLITE_ERROR: no such column: zzz",
+        "find unknown column in order ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 97, 46) + "std.database.find: database error SQLITE_ERROR: no such column: zzz",
+        "find unknown column in columns ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 98, 48) + "std.database.find: database error SQLITE_ERROR: no such column: zzz",
+        "count unknown column ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 99, 38) + "std.database.count: database error SQLITE_ERROR: no such column: zzz",
+        "find known column still works [{id: 1}]",
+        "update 1", "update none 0", "update after 10", "delete 1", "delete none 0", "count after delete 3"
+    ])
+}
+
+fn test_sqlite_values_of_every_type_and_text_with_a_nul_byte() {
+    need_sqlite()
+    let L = sqlite_run()
+    assert_lines(L, [
+        "types [{i: 1, f: 2.5, s: é中, z: null, b: [1, 2], big: 9007199254740993, e: 1e+22}]",
+        "params [{a: 7, b: 0.25, c: é, d: null, e: 1}]",
+        "big param [{a: 9007199254740993}]",
+        // the value is kept whole (hex shows the three bytes 61 00 62); SQLite's length() of a text stops at the first NUL, so it says 1
+        "nul param [{n: 1, h: 610062}]",
+        "nul insert 5", "nul back true", "nul length [{n: 1}]"
+    ])
+    mt.assert_true(string.starts_with(line_of(L, "overflow param"), "overflow param ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 46, 32) + "std.database.query: database error: "), "an integer above 64 bits is an error, not a wrong number")
+}
+
+fn test_sqlite_empty_results_of_every_kind_of_statement() {
+    need_sqlite()
+    assert_lines(sqlite_run(), ["select none []", "select none columns 0", "update 0 rows 0", "delete 0 rows 0", "ddl -1"])
+}
+
+fn test_sqlite_errors_are_the_text_of_sqlite_with_its_name() {
+    need_sqlite()
+    assert_lines(sqlite_run(), [
+        "unique ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 59, 24) + "std.database.insert: database error SQLITE_CONSTRAINT_UNIQUE: UNIQUE constraint failed: t.note",
+        "not null ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 60, 26) + "std.database.insert: database error SQLITE_CONSTRAINT_NOTNULL: NOT NULL constraint failed: t.name",
+        "no table ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 61, 26) + "std.database.query: database error SQLITE_ERROR: no such table: nope",
+        "syntax ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 62, 24) + "std.database.query: database error SQLITE_ERROR: near \"SELEC\": syntax error",
+        "bad column name ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 63, 33) + "std.database.find: invalid SQL identifier 'a b'",
+        "too few params ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 64, 32) + "std.database.query: database error: Incorrect number of bindings supplied. The current statement uses 1, and there are 0 supplied.",
+        "too many params ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 65, 33) + "std.database.query: database error: Incorrect number of bindings supplied. The current statement uses 0, and there are 1 supplied.",
+        "two statements ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 66, 32) + "std.database.query: database error: You can only execute one statement at a time.",
+        "update without where ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 67, 38) + "std.database.update: update needs a where condition (use database.execute for a whole-table update)",
+        "delete without where ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 68, 38) + "std.database.delete: delete needs a where condition (use database.execute for a whole-table delete)",
+        "foreign key ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 94, 29) + "std.database.execute: database error SQLITE_CONSTRAINT_FOREIGNKEY: FOREIGN KEY constraint failed",
+        "closed ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 102, 24) + "std.database.query: database is closed"
+    ])
+}
+
+fn test_sqlite_transactions_roll_back_and_atomic_blocks_nest() {
+    need_sqlite()
+    assert_lines(sqlite_run(), [
+        "transaction [1, 1]", "tx1 7",
+        "transaction rolls back ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 72, 40) + "std.database.transaction: database error SQLITE_CONSTRAINT_NOTNULL: NOT NULL constraint failed: t.name",
+        "tx2 absent 0",
+        "atomic ok 1", "atomic kept 1",
+        "atomic throws ERR boom", "atomic rolled back 0",
+        "inner failed boom", "atomic nested 1", "nested kept 1",
+        "sql error in atomic ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 93, 67) + "std.database.execute: database error SQLITE_ERROR: no such table: nope"
+    ])
+}
+
+fn test_sqlite_the_file_that_was_written_is_what_the_sqlite3_program_reads() {
+    need_sqlite()
+    sqlite_run()
+    let q = fn(sql) => procs.run([sqlite3_program(), "-separator", "|", dir() + "/main.db", sql], {"env": {}})
+    // the committed state: a (n = 10), b, d, the NUL name (hex), tx1, at1, n1; c was deleted, tx2 and at2 were rolled back
+    let r = q("SELECT id || ':' || hex(name) || ':' || ifnull(n, '-') FROM t ORDER BY id")
+    mt.assert_equal(r["code"], 0, r["err"])
+    mt.assert_equal(lines_of(r["out"]), ["1:61:10", "2:62:2", "4:64:4", "5:6E00756C:-", "6:747831:7", "7:617431:-", "8:6E31:-"])
+    mt.assert_equal(lines_of(q("SELECT hex(b), typeof(b) FROM t WHERE id = 4")["out"]), ["0001FF|blob"])
+    mt.assert_equal(lines_of(q("PRAGMA integrity_check")["out"]), ["ok"])
+}
+
+fn test_sqlite_without_the_helper_or_the_program_the_error_is_named_and_nothing_is_faked() {
+    need_sqlite()
+    let nohelper = procs.run([lonely_probe(), dir() + "/none.db"], {"env": {"PATH": "/usr/bin:/bin", "YUMI_HELPER_DIR": dir() + "/no-such-directory"}, "timeout_ms": 300000})
+    mt.assert_true(nohelper["code"] != 0, "the probe went on without a helper")
+    mt.assert_in("helper yhp-sqlite not found", nohelper["out"] + nohelper["err"])
+    let noprog = procs.run([lonely_probe(), dir() + "/none2.db"], {"env": {"PATH": "/nonexistent", "YUMI_HELPER_DIR": helper_dir(), "YUMI_SQLITE": "/nonexistent/sqlite3"}, "timeout_ms": 300000})
+    mt.assert_true(noprog["code"] != 0, "the probe went on without sqlite3")
+    mt.assert_in("sqlite3 program not found", noprog["out"] + noprog["err"])
+}
+
+fn test_a_postgresql_url_without_a_server_is_an_explicit_error() {
+    need_sqlite()
+    let L = sqlite_run()
+    let l = line_of(L, "open pg without server")
+    mt.assert_true(string.starts_with(l, "open pg without server ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 104, 40) + "std.database.open: database error: connection failed: "), l)
+    mt.assert_in("Connection refused", l)
+    mt.assert_equal(line_of(L, "open unknown scheme"), "open unknown scheme ERR " + pl.at("tests/g2_programs/db_sqlite_probe.yus", 105, 37) + "std.database.open: unsupported database URL scheme")
+}
+
+// ================================================================== PostgreSQL
+fn uid_is_root() {
+    if not pl.have_proc() { return false }
+    for l in string.split(files.read_text("/proc/self/status"), "\n") {
+        if string.starts_with(l, "Uid:") { return string.split(l, "\t")[1] == "0" }
+    }
+    return false
+}
+
+fn pg_bindir() {
+    let given = system.getenv("YUMI_PG_BINDIR")
+    if given != null and given != "" and files.exists(given + "/initdb") { return given }
+    var versions = []
+    try { versions = files.list_dir("/usr/lib/postgresql") } catch e { }
+    var best = null
+    for v in versions {
+        if files.exists("/usr/lib/postgresql/" + v + "/bin/initdb") { best = "/usr/lib/postgresql/" + v + "/bin" }
+    }
+    return best
+}
+
+fn pg_user() {
+    let u = system.getenv("YUMI_PG_USER")
+    if u != null and u != "" { return u }
+    return "postgres"
+}
+
+fn user_exists(name) {
+    try {
+        for l in string.split(files.read_text("/etc/passwd"), "\n") {
+            if string.starts_with(l, name + ":") { return true }
+        }
+    } catch e { }
+    return false
+}
+
+fn need_pg() {
+    if pg_bindir() == null { mt.skip("PostgreSQL server binaries (initdb, pg_ctl) are not installed: YUMI_PG_BINDIR or /usr/lib/postgresql/*/bin (NOT MEASURED)") }
+    if uid_is_root() and not user_exists(pg_user()) { mt.skip("running as root and no OS user " + pg_user() + " exists: PostgreSQL refuses root (NOT MEASURED)") }
+}
+
+fn pg_env() {
+    var env = {"PATH": pg_bindir() + ":/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C.UTF-8"}
+    let lib = system.getenv("LD_LIBRARY_PATH")
+    if lib != null and lib != "" { env["LD_LIBRARY_PATH"] = lib }
+    return env
+}
+
+// a command as the PostgreSQL OS user (when this test runs as root)
+fn pg_run(argv, ms) {
+    var full = argv
+    if uid_is_root() { full = ["runuser", "-u", pg_user(), "--"] + argv }
+    return procs.run(full, {"env": pg_env(), "merge": true, "timeout_ms": ms})
+}
+
+fn free_port() {
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    net.close(l)
+    return port
+}
+
+var SERVERS = []
+
+// a throw-away cluster; hba = the text of pg_hba.conf or null (trust); tls = {"cert", "key"} names of files to make in the cluster directory, or null
+fn pg_start(hba, tls) {
+    var base = pl.scratch_base()
+    if uid_is_root() { base = "/tmp" }
+    let d = base + "/yumi-pg-" + crypto.token_hex(5)
+    let made = pg_run(["mkdir", "-m", "700", d], 60000)
+    mt.assert_equal(made["code"], 0, made["out"])
+    let init = pg_run([pg_bindir() + "/initdb", "-D", d + "/data", "-A", "trust", "-U", "postgres", "--no-sync", "-E", "UTF8"], 300000)
+    mt.assert_equal(init["code"], 0, init["out"])
+    if hba != null {
+        // the file has to belong to the server's OS user: it is copied by that user from a world-readable file
+        let staged = base + "/yumiscript-hba-" + crypto.token_hex(5)
+        files.write_text(staged, hba)
+        files.chmod(staged, 420)
+        let copied = pg_run(["cp", staged, d + "/data/pg_hba.conf"], 60000)
+        mt.assert_equal(copied["code"], 0, copied["out"])
+        files.remove(staged)
+    }
+    let port = free_port()
+    var options = "-p " + str(port) + " -c listen_addresses=127.0.0.1 -c unix_socket_directories=" + d + " -c fsync=off -c max_connections=60"
+    if tls != null {
+        let made_cert = pg_run([openssl_program(), "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", d + "/server.key", "-out", d + "/server.crt", "-days", "2", "-subj", "/CN=127.0.0.1",
+                                "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost"], 120000)
+        mt.assert_equal(made_cert["code"], 0, made_cert["out"])
+        options = options + " -c ssl=on -c ssl_cert_file=" + d + "/server.crt -c ssl_key_file=" + d + "/server.key"
+    }
+    let started = pg_run([pg_bindir() + "/pg_ctl", "-D", d + "/data", "-o", options, "-w", "-l", d + "/log", "start"], 300000)
+    if started["code"] != 0 {
+        var log = ""
+        if files.exists(d + "/log") { log = files.read_text(d + "/log") }
+        mt.fail("pg_ctl start failed: " + started["out"] + "\n" + log)
+    }
+    let s = {"dir": d, "port": port, "url": "postgresql://postgres@127.0.0.1:" + str(port) + "/postgres"}
+    SERVERS = SERVERS + [s]
+    return s
+}
+
+fn pg_stop(s) {
+    pg_run([pg_bindir() + "/pg_ctl", "-D", s["dir"] + "/data", "-m", "immediate", "-w", "stop"], 120000)
+    procs.rmtree(s["dir"])
+}
+
+let HBA = "local all all trust\nhost all postgres 127.0.0.1/32 trust\nhost all scram_user 127.0.0.1/32 scram-sha-256\nhost all md5_user 127.0.0.1/32 md5\nhost all clear_user 127.0.0.1/32 password\n"
+
+var PLAIN = null
+
+fn plain_server() {
+    if PLAIN == null { PLAIN = pg_start(HBA, null) }
+    return PLAIN
+}
+
+// the probe in a mode against the server; the environment names the helper directory and the client tools
+fn test_postgres_a_big_result_costs_time_in_proportion_to_its_rows() {
+    need_pg()
+    let L = pg_probe_run("scale", [plain_server()["url"]], {})
+    assert_lines(L, ["scale linear true", "scale rows 100000 5000050000 true", "scale last {g: 100000, s: row 100000}"])
+}
+
+fn pg_probe_run(mode, args, env_extra) {
+    var env = pg_env()
+    env["YUMI_HELPER_DIR"] = helper_dir()
+    for k in env_extra { env[k] = env_extra[k] }
+    let r = procs.run([pg_probe(), mode] + args, {"env": env, "timeout_ms": 900000})
+    mt.assert_equal(r["code"], 0, "mode " + mode + ": " + r["out"] + r["err"])
+    return lines_of(r["out"])
+}
+
+fn test_postgres_rows_nulls_arrays_blobs_and_the_errors_of_the_server() {
+    need_pg()
+    let L = pg_probe_run("api", [plain_server()["url"]], {})
+    assert_lines(L, [
+        "kind postgres", "empty select []", "empty get null", "empty count 0",
+        "insert a 1", "insert b 2", "insert c 3", "insert returning name r", "insert blob 5",
+        "find in [{id: 1, name: a}, {id: 3, name: c}]",
+        "find not in limit [{id: 4}, {id: 5}]",
+        "find bool [{id: 2, b: true}]",
+        "find blob [{id: 5, c: [0, 1, 255]}]",
+        "find ilike [{name: a}]",
+        "count 2", "update 1", "update none 0", "delete 1",
+        "query params [{id: 1}, {id: 4}]", "query named [{id: 1}, {id: 4}]",
+        "query named missing ERR " + pg_at(37, 41) + "std.database.query: database error: query parameter missing: b",
+        "query array any [{id: 1}, {id: 2}]",
+        "query array roundtrip [{a: [1, 2, 3]}]",
+        "query str utf8 [{a: é€😀, n: 3}]",
+        // the SQLSTATE codes and the texts are the SERVER's: 23505 unique, 23502 not null, 42P01 no table, 42601 syntax, 22012 division by zero, 22P02 bad input
+        "insert dup ERR " + pg_at(42, 32) + "std.database.insert: database error 23505: duplicate key value violates unique constraint \"t_note_key\"",
+        "insert notnull ERR " + pg_at(43, 36) + "std.database.insert: database error 23502: null value in column \"name\" of relation \"t\" violates not-null constraint",
+        "no table ERR " + pg_at(44, 30) + "std.database.query: database error 42P01: relation \"nope\" does not exist",
+        "syntax ERR " + pg_at(45, 28) + "std.database.query: database error 42601: syntax error at or near \"SELEC\"",
+        "div zero ERR " + pg_at(46, 30) + "std.database.query: database error 22012: division by zero",
+        "bad cast ERR " + pg_at(47, 30) + "std.database.query: database error 22P02: invalid input syntax for type integer: \"x\"",
+        "count mismatch ERR " + pg_at(48, 36) + "std.database.query: database error: the query has 2 placeholders but 1 parameters were passed",
+        "transaction [1, 1]",
+        "transaction rollback ERR " + pg_at(50, 42) + "std.database.transaction: database error 42P01: relation \"nope\" does not exist",
+        "t2 absent 0",
+        "atomic aborted ERR " + pg_at(54, 9) + "std.database.execute: database error 42P01: relation \"nope\" does not exist",
+        "at2 absent 0",
+        "inner " + pg_at(59, 15) + "std.database.execute: database error 42P01: relation \"nope\" does not exist",
+        // after an error inside a transaction the server refuses everything until it ends: that is the server's rule, and it is reported
+        "atomic after error ERR " + pg_at(60, 16) + "std.database.query: database error 25P02: current transaction is aborted, commands ignored until end of transaction block",
+        "closed ERR " + pg_at(64, 28) + "std.database.query: database is closed"
+    ])
+}
+
+fn test_postgres_value_types() {
+    need_pg()
+    let L = pg_probe_run("types", [plain_server()["url"]], {})
+    assert_lines(L, [
+        "literals [{i: 1, big: 9007199254740993, f: 2.5, s: é中, z: null, t: true, u: false}]",
+        "numeric [{a: 12.50}]",
+        "array [{a: [1, 2, 3], b: [x, y]}]",
+        "bytea [{a: [0, 1, 255]}]",
+        "long text [{n: 1000000}]",
+        "empty text [{a: }]",
+        "nul text ERR " + pg_at(75, 30) + "std.database.query: database error: NUL in a text parameter",
+        "big int param [{a: 2147483648, b: 9007199254740993}]"
+    ])
+}
+
+fn test_postgres_row_limit() {
+    need_pg()
+    let L = pg_probe_run("rows", [plain_server()["url"]], {})
+    assert_lines(L, ["rows many 1000", "rows too many ERR " + pg_at(84, 39) + "std.database.query: query returned too many rows; add LIMIT", "rows limited 10"])
+}
+
+fn test_postgres_open_urls_and_connection_errors() {
+    need_pg()
+    let s = plain_server()
+    let L = pg_probe_run("open", [s["url"]], {})
+    assert_in_line(L, "refused", "ERR " + pg_at(127, 29) + "std.database.open: database error: connection failed: connection to server at \"127.0.0.1\", port 1 failed: Connection refused")
+    assert_in_line(L, "no database", "FATAL:  database \"nodb\" does not exist")
+    assert_lines(L, [
+        "postgres scheme [{n: 1}]",
+        "bad port ERR " + pg_at(131, 30) + "std.database.open: database error: connection is bad: invalid integer value \"x\" for connection option \"port\"",
+        "bad sslmode ERR " + pg_at(132, 33) + "std.database.open: database error: connection is bad: invalid sslmode value: \"sometimes\"",
+        "bad timeout ERR " + pg_at(133, 33) + "std.database.open: database error: invalid connect_timeout value: \"x\"",
+        "unknown parameter ERR " + pg_at(134, 39) + "std.database.open: database error: unsupported connection parameter \"application_name\" in the URL",
+        "no host ERR " + pg_at(135, 29) + "std.database.open: database error: the URL needs a host (unix sockets are not supported by the native std.database)"
+    ])
+}
+
+fn assert_in_line(lines, label, fragment) {
+    mt.assert_in(fragment, line_of(lines, label))
+}
+
+fn test_postgres_authentication_methods() {
+    need_pg()
+    let s = plain_server()
+    let made = pg_probe_run("admin", [s["url"]], {})
+    assert_lines(made, ["roles 3"])
+    let L = pg_probe_run("auth", [s["url"], str(s["port"])], {})
+    assert_lines(L, ["scram [{u: scram_user}]", "md5 [{u: md5_user}]", "clear [{u: clear_user}]", "trust [{u: postgres}]"])
+    let port = str(s["port"])
+    let refused = "ERR " + pg_at(143, 17) + "std.database.open: database error: connection failed: connection to server at \"127.0.0.1\", port " + port + " failed: "
+    assert_lines(L, [
+        "scram none " + refused + "fe_sendauth: no password supplied",
+        "scram wrong " + refused + "FATAL:  password authentication failed for user \"scram_user\"",
+        "md5 wrong " + refused + "FATAL:  password authentication failed for user \"md5_user\"",
+        "clear wrong " + refused + "FATAL:  password authentication failed for user \"clear_user\""
+    ])
+}
+
+
+fn have_dump_tools() { return files.exists(pg_bindir() + "/pg_dump") and files.exists(pg_bindir() + "/pg_restore") }
+
+fn test_postgres_backup_and_restore() {
+    need_pg()
+    if not have_dump_tools() { mt.skip("pg_dump / pg_restore are not installed (NOT MEASURED)") }
+    let out = dir() + "/backup"
+    files.mkdir_p(out)
+    let L = pg_probe_run("backup", [plain_server()["url"], out], {})
+    assert_lines(L, [
+        "backup null",
+        "backup exists ERR " + pg_at(176, 35) + "std.database.backup: backup target already exists",
+        "restore no replace ERR " + pg_at(179, 40) + "std.database.restore: restoring into PostgreSQL drops existing objects; pass replace=true",
+        "restore null",
+        "rows after restore [{a: 1, b: x}, {a: 2, b: é}]"
+    ])
+    mt.assert_in("No such file or directory", line_of(L, "backup missing parent"))
+    mt.assert_true(files.exists(out + "/b.dump"), "the dump file is not there")
+}
+
+fn test_postgres_backup_without_the_client_tools_is_a_named_error() {
+    need_pg()
+    // a dump file that is not a dump, and a PATH without pg_dump / pg_restore (YUMI_PG_BINDIR is not given to the probe either)
+    let out = dir() + "/nobackup"
+    files.mkdir_p(out)
+    files.write_text(out + "/b.dump", "not a dump")
+    let r = procs.run([lonely_pg_probe(), "backup", plain_server()["url"], out], {"env": {"PATH": "/nonexistent", "YUMI_HELPER_DIR": helper_dir()}, "timeout_ms": 300000})
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+    let L = lines_of(r["out"])
+    assert_lines(L, ["backup ERR " + pg_at(175, 28) + "std.database.backup: pg_dump is not installed (install the PostgreSQL client tools)",
+                     "restore ERR " + pg_at(180, 29) + "std.database.restore: pg_restore is not installed (install the PostgreSQL client tools)"])
+}
+
+fn test_postgres_prefer_uses_the_plain_connection_when_the_server_has_no_tls() {
+    need_pg()
+    let L = pg_probe_run("plain", [plain_server()["url"]], {})
+    mt.assert_equal(len(L), 3)
+    for l in L { mt.assert_in("[{ssl: false", l) }
+}
+
+var SECURE = null
+
+fn secure_server() {
+    if SECURE == null { SECURE = pg_start(null, {"cert": "server.crt", "key": "server.key"}) }
+    return SECURE
+}
+
+fn need_tls() {
+    need_pg()
+    if openssl_program() == null { mt.skip("the system program openssl is not installed (NOT MEASURED)") }
+}
+
+fn test_postgres_tls_through_the_helper_with_a_verified_certificate() {
+    need_tls()
+    let s = secure_server()
+    // another self-signed certificate that is NOT the server's
+    let other = dir() + "/other.pem"
+    let made = procs.run([openssl_program(), "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", dir() + "/other.key", "-out", other, "-days", "2", "-subj", "/CN=other"], {"env": {}, "merge": true, "timeout_ms": 120000})
+    mt.assert_equal(made["code"], 0, made["out"])
+    let L = pg_probe_run("tls", [s["url"], s["dir"] + "/server.crt", other, dir() + "/no-such-file.pem"], {})
+    for label in ["verify-full ca", "verify-ca ca", "require ca", "prefer ca"] {
+        mt.assert_true(string.starts_with(line_of(L, label), label + " [{ssl: true, version: TLSv1."), line_of(L, label))
+    }
+    mt.assert_true(string.starts_with(line_of(L, "disable"), "disable [{ssl: false"), line_of(L, "disable"))
+    assert_in_line(L, "wrong ca", "x509: certificate signed by unknown authority")
+    assert_in_line(L, "no ca file", "no such file")
+    assert_in_line(L, "untrusted default roots", "x509: certificate signed by unknown authority")
+    assert_in_line(L, "prefer untrusted", "x509: certificate signed by unknown authority")
+}
+
+fn test_postgres_without_the_helper_nothing_is_downgraded() {
+    need_tls()
+    let s = secure_server()
+    // no YUMI_HELPER_DIR in the environment of the probe, and nothing next to it
+    let r = procs.run([lonely_pg_probe(), "nohelper", plain_server()["url"], s["url"]], {"env": pg_env(), "timeout_ms": 300000})
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+    let L = lines_of(r["out"])
+    assert_lines(L, [
+        "plain server, prefer [{ssl: false, version: null, has_cipher: false}]",
+        "plain server, disable [{ssl: false, version: null, has_cipher: false}]",
+        "tls server, disable [{ssl: false, version: null, has_cipher: false}]"
+    ])
+    // the three modes that need encryption are refused with the reason (a hint follows); none of them connects without it
+    mt.assert_true(string.starts_with(line_of(L, "tls server, prefer"), "tls server, prefer ERR " + pg_at(188, 13) + "std.database.open: database error: the server offers TLS but the yhp-tls helper was not found"), line_of(L, "tls server, prefer"))
+    mt.assert_true(string.starts_with(line_of(L, "tls server, require"), "tls server, require ERR " + pg_at(188, 13) + "std.database.open: database error: sslmode=require needs the yhp-tls helper"), line_of(L, "tls server, require"))
+    mt.assert_true(string.starts_with(line_of(L, "tls server, verify-full"), "tls server, verify-full ERR " + pg_at(188, 13) + "std.database.open: database error: sslmode=verify-full needs the yhp-tls helper"), line_of(L, "tls server, verify-full"))
+}
+
+fn test_the_servers_are_stopped_and_their_directories_removed() {
+    // the last test: every cluster this program started is stopped (pg_ctl) and removed
+    for s in SERVERS { pg_stop(s) }
+    for s in SERVERS { mt.assert_false(files.exists(s["dir"]), "the cluster directory is still there: " + s["dir"]) }
+    SERVERS = []
+}
+
+mt.test("test_sqlite_rows_empty_results_and_the_clauses_of_find", test_sqlite_rows_empty_results_and_the_clauses_of_find)
+mt.test("test_sqlite_values_of_every_type_and_text_with_a_nul_byte", test_sqlite_values_of_every_type_and_text_with_a_nul_byte)
+mt.test("test_sqlite_empty_results_of_every_kind_of_statement", test_sqlite_empty_results_of_every_kind_of_statement)
+mt.test("test_sqlite_errors_are_the_text_of_sqlite_with_its_name", test_sqlite_errors_are_the_text_of_sqlite_with_its_name)
+mt.test("test_sqlite_transactions_roll_back_and_atomic_blocks_nest", test_sqlite_transactions_roll_back_and_atomic_blocks_nest)
+mt.test("test_sqlite_the_file_that_was_written_is_what_the_sqlite3_program_reads", test_sqlite_the_file_that_was_written_is_what_the_sqlite3_program_reads)
+mt.test("test_sqlite_without_the_helper_or_the_program_the_error_is_named_and_nothing_is_faked", test_sqlite_without_the_helper_or_the_program_the_error_is_named_and_nothing_is_faked)
+mt.test("test_a_postgresql_url_without_a_server_is_an_explicit_error", test_a_postgresql_url_without_a_server_is_an_explicit_error)
+mt.test("test_postgres_rows_nulls_arrays_blobs_and_the_errors_of_the_server", test_postgres_rows_nulls_arrays_blobs_and_the_errors_of_the_server)
+mt.test("test_postgres_value_types", test_postgres_value_types)
+mt.test("test_postgres_row_limit", test_postgres_row_limit)
+mt.test("test_postgres_a_big_result_costs_time_in_proportion_to_its_rows", test_postgres_a_big_result_costs_time_in_proportion_to_its_rows)
+mt.test("test_postgres_open_urls_and_connection_errors", test_postgres_open_urls_and_connection_errors)
+mt.test("test_postgres_authentication_methods", test_postgres_authentication_methods)
+mt.test("test_postgres_backup_and_restore", test_postgres_backup_and_restore)
+mt.test("test_postgres_backup_without_the_client_tools_is_a_named_error", test_postgres_backup_without_the_client_tools_is_a_named_error)
+mt.test("test_postgres_prefer_uses_the_plain_connection_when_the_server_has_no_tls", test_postgres_prefer_uses_the_plain_connection_when_the_server_has_no_tls)
+mt.test("test_postgres_tls_through_the_helper_with_a_verified_certificate", test_postgres_tls_through_the_helper_with_a_verified_certificate)
+mt.test("test_postgres_without_the_helper_nothing_is_downgraded", test_postgres_without_the_helper_nothing_is_downgraded)
+mt.test("test_the_servers_are_stopped_and_their_directories_removed", test_the_servers_are_stopped_and_their_directories_removed)
+system.exit(mt.run())

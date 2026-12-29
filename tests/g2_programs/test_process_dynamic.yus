@@ -1,0 +1,368 @@
+// Dynamic tests of std.process written in YumiScript (no recording, no Python, no shell): spawn / pipes / wait / poll / kill over REAL processes.  The children are the helper program
+// proc_probe.yus, built by this test with the same compiler (probe_lib.yus), so nothing of the system is needed except what a test names and skips (/bin/cat and printf for
+// the binary-data check, /proc for the checks that read it): the operating system is the oracle (exit statuses, signals, the end of a pipe).
+// Covers what tests/test_native_process.py, test_native_pdeathsig.py and test_native_limits.py check with a Python harness: exit codes, signals (-15, -9), wait with a timeout,
+// poll reports the status once, the three stderr modes, the environment, the working directory, a megabyte through a pipe, twenty children at once, error texts, a timeout
+// that kills the whole process group, a child that dies with its parent (normal end and SIGKILL of the parent; seen as the END of a pipe that the child holds).
+// Nothing compares a speed: every wait has a large ceiling and is by events.   Run: testrun --yus tests/g2_programs
+import "../../selfhost/build/mtest.yus" as mt
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.files as files
+import std.net as net
+import std.process as process
+import std.string as string
+import std.system as system
+import std.time as time
+
+var DIR = ""
+
+fn dir() {
+    if DIR == "" { DIR = pl.scratch("process-dynamic") }
+    return DIR
+}
+
+fn P() { return pl.probe(dir()) }
+
+fn now_ms() { return int(time.monotonic() * 1000) }
+
+fn wait_for(f, what, ceiling_ms) {
+    let start = now_ms()
+    while not f() {
+        if now_ms() - start > ceiling_ms { mt.fail("did not happen within " + str(ceiling_ms) + " ms: " + what) }
+        time.sleep(0.01)
+    }
+    return true
+}
+
+fn lines_of(handle, stream) {
+    var seen = []
+    while true {
+        let l = process.read_line(handle, stream)
+        if l == null { break }
+        seen = seen + [l]
+    }
+    return seen
+}
+
+fn quiet() { return {"stdin": "null", "stdout": "null", "stderr": "null"} }
+
+// true when the stream (stdout of the child) reaches its END within ms; false when it is still open (data is read and dropped)
+fn ends_within(p, ms) {
+    let start = now_ms()
+    while now_ms() - start < ms {
+        net.poll([p], 50)
+        let chunk = process.read_some(p, 4096, 1)
+        if chunk == null { return true }
+    }
+    return false
+}
+
+fn test_exit_codes_are_what_the_program_returned() {
+    for code in [0, 1, 7, 255] {
+        let p = process.spawn([P(), "exit", str(code)], quiet())
+        mt.assert_equal(process.wait(p), code)
+    }
+}
+
+fn test_the_echo_round_trip_and_the_end_of_the_stream() {
+    let p = process.spawn([P(), "echo"])
+    process.write(p, "hello\nworld é\n")
+    process.close_stdin(p)
+    mt.assert_equal(process.read_line(p), "hello")
+    mt.assert_equal(process.read_line(p), "world é")
+    mt.assert_null(process.read_line(p))
+    mt.assert_equal(process.wait(p), 0)
+}
+
+fn test_signals_poll_and_wait_with_a_timeout() {
+    let start = now_ms()
+    let p = process.spawn([P(), "sleep", "30"], quiet())
+    mt.assert_null(process.poll(p))
+    mt.assert_null(process.wait(p, 50))
+    process.kill(p, 15)
+    mt.assert_equal(process.wait(p), -15)
+    let q = process.spawn([P(), "sleep", "30"], quiet())
+    process.kill(q, 9)
+    mt.assert_equal(process.wait(q, 20000), -9)
+    mt.assert_true(now_ms() - start < 60000, "kill must not wait for the 30 s sleep")
+}
+
+fn test_poll_reports_the_status_once() {
+    let p = process.spawn([P(), "exit", "3"], quiet())
+    var r = null
+    let start = now_ms()
+    while r == null {
+        r = process.poll(p)
+        if r == null and now_ms() - start > 20000 { mt.fail("the child did not finish") }
+        if r == null { time.sleep(0.005) }
+    }
+    mt.assert_equal(r, 3)
+    mt.assert_raises_with(fn() => process.poll(p), "invalid or closed handle")
+}
+
+fn test_a_waited_handle_is_closed_and_the_pid_is_gone_from_proc() {
+    let p = process.spawn([P(), "exit", "0"], quiet())
+    let pid = process.pid(p)
+    process.wait(p)
+    if pl.have_proc() { mt.assert_false(files.exists("/proc/" + str(pid)), "a waited child is still in /proc") }
+    mt.assert_raises_with(fn() => process.wait(p), "invalid or closed handle")
+    mt.assert_raises_with(fn() => process.read_line(p), "invalid or closed handle")
+    if not pl.have_proc() { mt.skip("the handle part passed; /proc is not mounted, so 'gone from /proc' is NOT MEASURED") }
+}
+
+fn test_the_three_stderr_modes() {
+    let p = process.spawn([P(), "streams", "0"], {"stdin": "null", "stderr": "pipe"})
+    mt.assert_equal(process.read_line(p), "out")
+    mt.assert_equal(process.read_line(p, 2), "err")
+    mt.assert_null(process.read_line(p))
+    mt.assert_null(process.read_line(p, 2))
+    mt.assert_equal(process.wait(p), 0)
+    let m = process.spawn([P(), "merge"], {"stdin": "null", "stderr": "stdout"})
+    mt.assert_equal(collections.sorted(lines_of(m, 1)), ["a", "b"])
+    mt.assert_equal(process.wait(m), 0)
+    let n = process.spawn([P(), "streams", "0"], {"stdin": "null", "stderr": "null"})
+    mt.assert_equal(lines_of(n, 1), ["out"])
+    mt.assert_equal(process.wait(n), 0)
+}
+
+fn test_the_environment_is_inherited_extended_or_replaced() {
+    let only = process.spawn([P(), "getenv", "ONLY", "TXT", "HOME", "PATH"], {"stdin": "null", "env": {"ONLY": "yes", "TXT": "a bé"}})
+    mt.assert_equal(process.read_line(only), "[yes][a bé][][]")
+    process.wait(only)
+    let extra = process.spawn([P(), "getenv", "A", "NEW"], {"stdin": "null", "env_extra": {"A": "override", "NEW": "2"}})
+    mt.assert_equal(process.read_line(extra), "[override][2]")
+    process.wait(extra)
+    // inherited: a variable of our own environment is the child's too
+    let mine = system.getenv("TMPDIR")
+    let inherit = process.spawn([P(), "getenv", "TMPDIR", "NO_SUCH_VARIABLE_HERE"], {"stdin": "null"})
+    var want = "[]"
+    if mine != null { want = "[" + mine + "]" }
+    mt.assert_equal(process.read_line(inherit), want + "[]")
+    process.wait(inherit)
+}
+
+fn test_the_working_directory_and_the_program_lookup() {
+    let where = dir()
+    let p = process.spawn([P(), "pwd"], {"stdin": "null", "cwd": where})
+    mt.assert_equal(process.read_line(p), files.realpath(where))
+    mt.assert_equal(process.wait(p), 0)
+    // the program is looked up in the PATH of the CHILD's environment
+    let q = process.spawn(["proc_probe", "out", "found"], {"stdin": "null", "env": {"PATH": "/nonexistent:" + where}})
+    mt.assert_equal(process.read_line(q), "found")
+    mt.assert_equal(process.wait(q), 0)
+}
+
+fn test_failures_are_error_texts_with_the_reason() {
+    mt.assert_raises_with(fn() => process.spawn(["/nonexistent/prog"]), "No such file or directory")
+    mt.assert_raises_with(fn() => process.spawn([dir()]), "Permission denied")
+    let data = dir() + "/not-a-program"
+    files.write_text(data, "plain text\n")
+    mt.assert_raises_with(fn() => process.spawn([data]), "Permission denied")
+    mt.assert_raises_with(fn() => process.spawn([]), "argv must be a nonempty list of text")
+    mt.assert_raises_with(fn() => process.spawn("ls"), "argv must be a nonempty list of text")
+    mt.assert_raises_with(fn() => process.spawn([P(), "exit", "0"], {"nope": 1}), "unknown option 'nope'")
+    mt.assert_raises_with(fn() => process.spawn([P(), "exit", "0"], {"stdout": "tty"}), "must be \"pipe\", \"null\" or \"inherit\"")
+    mt.assert_raises_with(fn() => process.spawn([P(), "exit", "0"], {"cwd": "/nonexistent/dir"}), "No such file or directory")
+    mt.assert_raises_with(fn() => process.spawn([P(), "exit", "0"], {"env": {"A=B": "x"}}), "environment names cannot contain '='")
+    mt.assert_raises_with(fn() => process.wait(12345), "invalid or closed handle")
+    let q = process.spawn([P(), "echo"], {"stdout": "null"})
+    mt.assert_raises_with(fn() => process.read_line(q), "not a pipe or is already closed")
+    process.close_stdin(q)
+    mt.assert_raises_with(fn() => process.write(q, "x"), "stdin is not a pipe or is already closed")
+    process.wait(q)
+    let t = process.spawn([P(), "out", "abc"], {"stdin": "null"})
+    mt.assert_raises_with(fn() => process.read_exact(t, 10), "unexpected end of stream after 3 of 10 bytes")
+    process.wait(t)
+    mt.assert_raises_with(fn() => process.spawn([P(), "exit", "0"], {"die_with_parent": 1}), "option 'die_with_parent' must be true or false")
+}
+
+fn test_binary_data_and_invalid_utf8_through_the_system_tools() {
+    // bytes that are not text need a program that writes them: /usr/bin/printf and /bin/cat, if the machine has them (NOT MEASURED otherwise)
+    if not files.exists("/usr/bin/printf") or not files.exists("/bin/cat") { mt.skip("/usr/bin/printf or /bin/cat is not there (NOT MEASURED)") }
+    let q = process.spawn(["/usr/bin/printf", "\\377\\376abc\\000z"], {"stdin": "null"})
+    mt.assert_equal(process.read_bytes(q, 100), [255, 254, 97, 98, 99, 0, 122])
+    mt.assert_equal(process.read_bytes(q, 100), [])
+    mt.assert_equal(process.wait(q), 0)
+    let r = process.spawn(["/bin/cat"])
+    process.write(r, [104, 105, 10, 0, 255])
+    process.close_stdin(r)
+    var got = []
+    var more = true
+    while more {
+        let part = process.read_bytes(r, 2)
+        if len(part) == 0 { more = false } else { got = got + part }
+    }
+    mt.assert_equal(got, [104, 105, 10, 0, 255])
+    mt.assert_equal(process.wait(r), 0)
+    let t = process.spawn(["/usr/bin/printf", "a\\377b\\n"], {"stdin": "null"})
+    mt.assert_equal(len(process.read_line(t)), 3)
+    process.wait(t)
+}
+
+fn test_a_mebibyte_through_a_pipe_while_the_consumer_reads() {
+    var chunk = "0123456789abcdef"
+    var k = 0
+    while k < 12 {
+        chunk = chunk + chunk
+        k = k + 1
+    }
+    // 65536 bytes ending with a newline (the helper reads by lines)
+    chunk = string.slice(chunk, 0, 65535) + "\n"
+    mt.assert_equal(len(chunk), 65536)
+    let p = process.spawn([P(), "count"])
+    var sent = 0
+    while sent < 16 {
+        process.write(p, chunk)
+        sent = sent + 1
+    }
+    process.close_stdin(p)
+    mt.assert_equal(string.trim(process.read_line(p)), "1048576")
+    mt.assert_equal(process.wait(p), 0)
+    // exact reads across the buffer of the runtime
+    let s = process.spawn([P(), "echo"])
+    process.write(s, chunk)
+    process.close_stdin(s)
+    let a = process.read_exact(s, 20000)
+    let b = process.read_exact(s, 45536)
+    mt.assert_equal(len(a), 20000)
+    mt.assert_equal(len(b), 45536)
+    mt.assert_equal(string.slice(a, 0, 1), "0")
+    mt.assert_equal(string.slice(b, len(b) - 1, len(b)), "\n")
+    mt.assert_null(process.read_line(s))
+    mt.assert_equal(process.wait(s), 0)
+}
+
+fn test_twenty_children_are_alive_at_once_and_keep_their_own_pipes() {
+    var hs = []
+    var i = 0
+    while i < 20 {
+        hs = hs + [process.spawn([P(), "echo"])]
+        i = i + 1
+    }
+    i = 0
+    while i < 20 {
+        process.write(hs[i], "child " + str(i) + "\n")
+        process.close_stdin(hs[i])
+        i = i + 1
+    }
+    i = 19
+    while i >= 0 {
+        mt.assert_equal(process.read_line(hs[i]), "child " + str(i))
+        i = i - 1
+    }
+    for h in hs { mt.assert_equal(process.wait(h), 0) }
+}
+
+fn test_a_write_to_a_dead_reader_is_an_error_text_and_not_a_kill() {
+    // the child ends at once: its end of the pipe is closed, the writes end in EPIPE (an error text), they must not kill this program
+    let r = process.spawn([P(), "exit", "0"], {"stdout": "null"})
+    var failed = ""
+    var tries = 0
+    while failed == "" and tries < 2000000 {
+        try {
+            process.write(r, "0123456789012345678901234567890123456789012345678901234567890123")
+        } catch e {
+            failed = str(e)
+        }
+        tries = tries + 1
+    }
+    mt.assert_in("Broken pipe", failed)
+    mt.assert_equal(process.wait(r), 0)
+}
+
+fn proc_state(pid) {
+    // "gone" when /proc has no entry, else the state letter of /proc/PID/stat (Z: a zombie that nobody reaped yet, dead for every purpose here)
+    let path = "/proc/" + str(pid) + "/stat"
+    if not files.exists(path) { return "gone" }
+    var text = ""
+    try { text = files.read_text(path) } catch e { return "gone" }
+    let parts = string.split(text, ") ")
+    return string.slice(parts[len(parts) - 1], 0, 1)
+}
+
+fn test_a_timeout_of_run_kills_the_grandchild_too() {
+    if not pl.have_proc() { mt.skip("/proc is not mounted: the state of the grandchild cannot be read (NOT MEASURED)") }
+    // the helper starts a sleeping grandchild, writes its pid and waits: the kill of the process group on a timeout must reach the grandchild as well (std.process.run, 1 s)
+    let pidfile = dir() + "/grandchild.pid"
+    let t0 = time.monotonic()
+    mt.assert_raises_with(fn() => process.run([P(), "grandchild", P(), pidfile], 1), "TimeoutExpired")
+    mt.assert_true(time.monotonic() - t0 < 25.0, "the timeout was not enforced")
+    let pid = int(string.trim(files.read_text(pidfile)))
+    mt.assert_true(pid > 1)
+    wait_for(fn() => proc_state(pid) == "gone" or proc_state(pid) == "Z", "the grandchild " + str(pid) + " is still running", 20000)
+}
+
+fn test_a_kill_of_a_new_session_child_reaches_its_grandchild() {
+    if not pl.have_proc() { mt.skip("/proc is not mounted: the state of the grandchild cannot be read (NOT MEASURED)") }
+    // spawn with new_session: the child leads a session of its own, so std.process.kill signals its whole process group, the grandchild it started included
+    let pidfile = dir() + "/session-grandchild.pid"
+    let p = process.spawn([P(), "grandchild", P(), pidfile], {"stdin": "null", "stdout": "null", "stderr": "null", "new_session": true})
+    wait_for(fn() => files.exists(pidfile) and string.trim(files.read_text(pidfile)) != "", "the helper did not write the pid of its grandchild", 20000)
+    let pid = int(string.trim(files.read_text(pidfile)))
+    mt.assert_true(pid > 1)
+    mt.assert_true(proc_state(pid) != "gone" and proc_state(pid) != "Z", "the grandchild is not running before the kill")
+    process.kill(p, 9)
+    mt.assert_equal(process.wait(p, 20000), -9)
+    wait_for(fn() => proc_state(pid) == "gone" or proc_state(pid) == "Z", "the grandchild " + str(pid) + " is still running after the kill of its parent's group", 20000)
+}
+
+fn test_the_option_new_session_is_checked() {
+    mt.assert_raises_with(fn() => process.spawn([P(), "exit", "0"], {"new_session": "yes"}), "option 'new_session' must be true or false")
+    let p = process.spawn([P(), "exit", "3"], {"stdin": "null", "stdout": "null", "stderr": "null", "new_session": true})
+    mt.assert_equal(process.wait(p, 20000), 3)
+    // false is the default: kill reaches the child only (the handle works as before)
+    let q = process.spawn([P(), "sleep", "30"], {"stdin": "null", "stdout": "null", "stderr": "null", "new_session": false})
+    process.kill(q, 9)
+    mt.assert_equal(process.wait(q, 20000), -9)
+}
+
+fn test_a_child_dies_with_the_parent_even_when_the_parent_is_killed() {
+    // the parent starts a child that holds the standard output it inherited (the pipe to us) and uses die_with_parent; we SIGKILL the parent: the pipe ends only when the child is gone
+    let p = process.spawn([P(), "parent-die", P()], {"stdin": "null"})
+    mt.assert_equal(process.read_line(p), "ready")
+    mt.assert_false(ends_within(p, 300), "the stream ended while parent and child are alive")
+    process.kill(p, 9)
+    mt.assert_true(ends_within(p, 20000), "the child of a killed parent is still alive (the pipe it holds did not end)")
+    mt.assert_equal(process.wait(p, 20000), -9)
+}
+
+fn test_a_child_dies_when_the_parent_ends_normally() {
+    let p = process.spawn([P(), "parent-exit", P()], {"stdin": "null"})
+    mt.assert_equal(process.read_line(p), "ready")
+    mt.assert_true(ends_within(p, 20000), "the child outlived its parent that ended normally")
+    mt.assert_equal(process.wait(p, 20000), 0)
+}
+
+fn test_a_child_without_the_option_survives_the_parent() {
+    let p = process.spawn([P(), "parent-free", P()], {"stdin": "null"})
+    mt.assert_equal(process.read_line(p), "ready")
+    process.kill(p, 9)
+    // the child holds on for 8 s: for the next 1.5 s the stream is still open (what the kernel would have done by then it has done), then it ends by itself
+    mt.assert_false(ends_within(p, 1500), "a child without die_with_parent died with its parent")
+    mt.assert_true(ends_within(p, 60000), "the child that holds for 8 s never ended")
+    mt.assert_equal(process.wait(p, 20000), -9)
+}
+
+mt.test("test_exit_codes_are_what_the_program_returned", test_exit_codes_are_what_the_program_returned)
+mt.test("test_the_echo_round_trip_and_the_end_of_the_stream", test_the_echo_round_trip_and_the_end_of_the_stream)
+mt.test("test_signals_poll_and_wait_with_a_timeout", test_signals_poll_and_wait_with_a_timeout)
+mt.test("test_poll_reports_the_status_once", test_poll_reports_the_status_once)
+mt.test("test_a_waited_handle_is_closed_and_the_pid_is_gone_from_proc", test_a_waited_handle_is_closed_and_the_pid_is_gone_from_proc)
+mt.test("test_the_three_stderr_modes", test_the_three_stderr_modes)
+mt.test("test_the_environment_is_inherited_extended_or_replaced", test_the_environment_is_inherited_extended_or_replaced)
+mt.test("test_the_working_directory_and_the_program_lookup", test_the_working_directory_and_the_program_lookup)
+mt.test("test_failures_are_error_texts_with_the_reason", test_failures_are_error_texts_with_the_reason)
+mt.test("test_binary_data_and_invalid_utf8_through_the_system_tools", test_binary_data_and_invalid_utf8_through_the_system_tools)
+mt.test("test_a_mebibyte_through_a_pipe_while_the_consumer_reads", test_a_mebibyte_through_a_pipe_while_the_consumer_reads)
+mt.test("test_twenty_children_are_alive_at_once_and_keep_their_own_pipes", test_twenty_children_are_alive_at_once_and_keep_their_own_pipes)
+mt.test("test_a_write_to_a_dead_reader_is_an_error_text_and_not_a_kill", test_a_write_to_a_dead_reader_is_an_error_text_and_not_a_kill)
+mt.test("test_a_timeout_of_run_kills_the_grandchild_too", test_a_timeout_of_run_kills_the_grandchild_too)
+mt.test("test_a_kill_of_a_new_session_child_reaches_its_grandchild", test_a_kill_of_a_new_session_child_reaches_its_grandchild)
+mt.test("test_the_option_new_session_is_checked", test_the_option_new_session_is_checked)
+mt.test("test_a_child_dies_with_the_parent_even_when_the_parent_is_killed", test_a_child_dies_with_the_parent_even_when_the_parent_is_killed)
+mt.test("test_a_child_dies_when_the_parent_ends_normally", test_a_child_dies_when_the_parent_ends_normally)
+mt.test("test_a_child_without_the_option_survives_the_parent", test_a_child_without_the_option_survives_the_parent)
+let code = mt.run()
+if DIR != "" { pl.finish(DIR) }
+system.exit(code)

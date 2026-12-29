@@ -1,0 +1,166 @@
+// A local imitator of the Gemini API (generateContent, streamGenerateContent, batchEmbedContents; discovery document v1beta of 2026-12-22) for tests.  Not the real service.
+// Run:  yumiscript run examples/ai_imitators/gemini.yus      then  ai.client("gemini", "fake-key-0123456789", "any-model", "http://127.0.0.1:PORT/v1beta")
+import std.web as web
+import std.encoding as encoding
+import "common.yus" as im
+
+fn error(status, message, extra) {
+    let names = {"400": "INVALID_ARGUMENT", "401": "UNAUTHENTICATED", "404": "NOT_FOUND", "429": "RESOURCE_EXHAUSTED", "500": "INTERNAL", "503": "UNAVAILABLE"}
+    var e = {"code": status, "message": message, "status": names[str(status)]}
+    // Google names the wait in the body, not in a header
+    if status == 429 { e["details"] = [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "6.5s"}] }
+    return web.json({"error": e}, status)
+}
+
+fn call(req) {
+    if im.has(req["query"], "key") { im.refuse("this imitator takes the key only in the x-goog-api-key header") }
+    let key = im.header(req, "x-goog-api-key")
+    if key != im.KEY { return error(401, "API key not valid: " + key, {}) }
+    let halves = req["params"]["call"].split(":")
+    if len(halves) != 2 { return error(404, "not found", {}) }
+    let model = halves[0]
+    let bad = im.fault(model, key)
+    if bad != null { return error(bad[0], bad[1], bad[2]) }
+    if halves[1] == "batchEmbedContents" { return embed(req["body"], model) }
+    if halves[1] == "generateContent" { return generate(req["body"], model, false) }
+    if halves[1] == "streamGenerateContent" {
+        if not im.has(req["query"], "alt") or req["query"]["alt"][0] != "sse" { im.refuse("this imitator streams only with alt=sse") }
+        return generate(req["body"], model, true)
+    }
+    return error(404, "unknown method " + halves[1], {})
+}
+
+fn embed(body, model) {
+    im.strict(body, {"requests": "list!"}, "body")
+    var out = []
+    for r in body["requests"] {
+        im.strict(r, {"model": "str!", "content": "map!", "embedContentConfig": "map"}, "requests")
+        if r["model"] != "models/" + model { im.refuse("the model of a request must be the model of the path") }
+        var size = 3
+        if im.has(r, "embedContentConfig") {
+            im.strict(r["embedContentConfig"], {"outputDimensionality": "int", "taskType": "str"}, "embedContentConfig")
+            size = r["embedContentConfig"]["outputDimensionality"]
+        }
+        var values = []
+        for i in range(0, size) { values = values + [len(r["content"]["parts"][0]["text"]) + i * 0.5] }
+        out = out + [{"values": values}]
+    }
+    return web.json({"embeddings": out})
+}
+
+fn generate(body, model, streaming) {
+    if model == "fault-json" { return web.text("<html>proxy error</html>") }
+    if model == "fault-shape" { return web.json({"candidate": 1}) }
+    im.strict(body, {"contents": "list!", "systemInstruction": "map", "generationConfig": "map", "tools": "list", "toolConfig": "map", "safetySettings": "list", "store": "bool"}, "body")
+    var last = ""
+    var result = null
+    var pictures = []
+    var sounds = []
+    var signed = false
+    var side = "model"
+    for turn in body["contents"] {
+        im.strict(turn, {"role": "str!", "parts": "list!"}, "contents")
+        if turn["role"] != "user" and turn["role"] != "model" { im.refuse("Please use a valid role: user, model.") }
+        if turn["role"] == side { im.refuse("this imitator wants alternating turns") }
+        side = turn["role"]
+        if len(turn["parts"]) == 0 { im.refuse("contents.parts must not be empty.") }
+        for p in turn["parts"] {
+            im.strict(p, {"text": "str", "inlineData": "map", "functionCall": "map", "functionResponse": "map", "thoughtSignature": "str", "thought": "bool"}, "parts")
+            if im.has(p, "inlineData") {
+                im.strict(p["inlineData"], {"mimeType": "str!", "data": "str!"}, "inlineData")
+                let shown = im.size_of(p["inlineData"]["data"]) + " bytes, " + p["inlineData"]["mimeType"]
+                if p["inlineData"]["mimeType"].starts("audio/") { sounds = sounds + [shown] } else { pictures = pictures + [shown] }
+            }
+            if im.has(p, "functionCall") {
+                im.strict(p["functionCall"], {"name": "str!", "args": "map", "id": "str"}, "functionCall")
+                if im.has(p, "thoughtSignature") and p["thoughtSignature"] == "U0lHTg==" { signed = true }
+            }
+            if im.has(p, "functionResponse") {
+                im.strict(p["functionResponse"], {"name": "str!", "response": "map!", "id": "str"}, "functionResponse")
+                if not signed { return error(400, "Function call is missing a thought_signature in functionCall parts.", {}) }
+                let r = p["functionResponse"]["response"]
+                var shown = ""
+                if im.has(r, "error") { shown = "error: " + r["error"] } else { shown = r["result"] }
+                if result == null { result = shown } else { result = result + ", " + shown }
+            } else if turn["role"] == "user" and im.has(p, "text") {
+                last = p["text"]
+                result = null
+            }
+        }
+    }
+    var names = []
+    if im.has(body, "tools") {
+        for t in body["tools"] {
+            im.strict(t, {"functionDeclarations": "list!"}, "tools")
+            for f in t["functionDeclarations"] {
+                im.strict(f, {"name": "str!", "description": "str!", "parameters": "map", "parametersJsonSchema": "map"}, "functionDeclarations")
+                names = names + [f["name"]]
+            }
+        }
+    }
+    if im.has(body, "toolConfig") { im.strict(body["toolConfig"]["functionCallingConfig"], {"mode": "str!", "allowedFunctionNames": "list"}, "functionCallingConfig") }
+    var schema = null
+    var modalities = []
+    var limit = 1000
+    if im.has(body, "generationConfig") {
+        let g = body["generationConfig"]
+        im.strict(g, {"maxOutputTokens": "int", "temperature": "number", "stopSequences": "list", "responseFormat": "map", "responseModalities": "list", "speechConfig": "map", "imageConfig": "map"}, "generationConfig")
+        if im.has(g, "maxOutputTokens") { limit = g["maxOutputTokens"] }
+        if im.has(g, "responseFormat") {
+            im.strict(g["responseFormat"], {"text": "map", "audio": "map", "image": "map"}, "responseFormat")
+            if im.has(g["responseFormat"], "text") {
+                im.strict(g["responseFormat"]["text"], {"mimeType": "str!", "schema": "map"}, "responseFormat.text")
+                if g["responseFormat"]["text"]["mimeType"] != "APPLICATION_JSON" { im.refuse("responseFormat.text.mimeType") }
+                if im.has(g["responseFormat"]["text"], "schema") { schema = g["responseFormat"]["text"]["schema"] } else { schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}} }
+            }
+        }
+        if im.has(g, "responseModalities") { modalities = g["responseModalities"] }
+        if im.has(g, "speechConfig") { im.strict(g["speechConfig"]["voiceConfig"], {"voice": "str!"}, "voiceConfig") }
+    }
+    if len(modalities) == 1 and modalities[0] == "AUDIO" {
+        return web.json({"candidates": [{"content": {"role": "model", "parts": [{"inlineData": {"mimeType": "audio/wav", "data": encoding.base64([82, 73, 70, 70] + encoding.utf8(last))}}]}, "finishReason": "STOP"}]})
+    }
+    if model.starts("picture") {
+        return web.json({"candidates": [{"content": {"role": "model", "parts": [{"text": "Here it is"}, {"inlineData": {"mimeType": "image/png", "data": encoding.base64([137, 80, 78, 71] + encoding.utf8(last))}}]}, "finishReason": "STOP"}]})
+    }
+    if last == "forbidden" { return web.json({"promptFeedback": {"blockReason": "SAFETY"}, "usageMetadata": {"promptTokenCount": 3, "totalTokenCount": 3}}) }
+    var system = ""
+    if im.has(body, "systemInstruction") { system = body["systemInstruction"]["parts"][0]["text"] }
+    let answer = im.think({"text": last, "system": system, "tools": names, "result": result, "schema": schema, "pictures": pictures, "sounds": sounds})
+    var calls = []
+    for c in answer["calls"] {
+        var one = {"functionCall": {"name": c[0], "args": c[1], "id": "fc-" + str(len(calls) + 1)}}
+        if len(calls) == 0 { one["thoughtSignature"] = "U0lHTg==" }
+        calls = calls + [one]
+    }
+    var stop = "STOP"
+    if limit < 5 { stop = "MAX_TOKENS" }
+    let usage = {"promptTokenCount": 11, "candidatesTokenCount": 3, "thoughtsTokenCount": 2, "totalTokenCount": 16}
+    if streaming { return web.sse(fn(out) => stream(out, model, answer["text"], calls, stop, usage)) }
+    var parts = [{"text": "hidden thought", "thought": true}]
+    if answer["text"] != "" { parts = parts + [{"text": answer["text"]}] }
+    return web.json({"candidates": [{"content": {"role": "model", "parts": parts + calls}, "finishReason": stop, "index": 0}], "usageMetadata": usage, "modelVersion": model + "-2026"})
+}
+
+fn stream(out, model, text, calls, stop, usage) {
+    var n = 0
+    for piece in im.pieces(text) {
+        im.sse(out, {"candidates": [{"content": {"role": "model", "parts": [{"text": piece}]}, "index": 0}], "modelVersion": model + "-2026"})
+        n = n + 1
+        if n == 1 {
+            if model == "fault-cut" { im.cut(out) }
+            if model == "fault-early" { return null }
+            if model == "fault-late" {
+                im.sse(out, {"error": {"code": 503, "message": "The model is overloaded " + im.KEY, "status": "UNAVAILABLE"}})
+                return null
+            }
+            if model == "timed" { web.pause(out, 0.4) }
+        }
+    }
+    for c in calls { im.sse(out, {"candidates": [{"content": {"role": "model", "parts": [c]}, "index": 0}]}) }
+    im.sse(out, {"candidates": [{"content": {"role": "model", "parts": [{"text": ""}]}, "finishReason": stop, "index": 0}], "usageMetadata": usage, "modelVersion": model + "-2026"})
+}
+
+let app = web.app()
+web.post(app, "/v1beta/models/:call", fn(req) => im.guarded(req, error, call))
+im.start(app)

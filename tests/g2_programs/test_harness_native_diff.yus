@@ -1,0 +1,328 @@
+// The harness checks of tests/test_native_diff_manifest.py (classes Replay and NativeCorpus) as a YumiScript test program: selfhost/build/replay_native.yus is built with the seed,
+// a slice of three quick sessions of a recorded native manifest (tests/manifests/native/*.json) is written into a scratch directory unchanged and with one mutation, and the
+// replay must be green on the unchanged slice and turn exactly the mutated session red (exit 1, `... FAIL` for it, `... ok` for the others); usage errors give exit 2 and the
+// usage text; tests/g2_programs/test_native_corpus_dynamic.yus turns red on a corpus with an unlisted unsupported program and on one with too few v3 programs.
+// The inputs and the expectations are those of the Python methods (same selection of the sessions, same mutations).  The whole-set replay is test_harness_native_full.yus.
+import "../../selfhost/build/mtest.yus" as mt
+import "harness_lib.yus" as h
+import std.collections as collections
+import std.files as files
+import std.string as string
+import std.system as system
+
+var MANIFESTS = []
+var CHOSEN = null
+var PICKS = []
+
+fn manifest_paths() { return h.sorted_json(h.root() + "/tests/manifests/native") }
+
+fn all_manifests() {
+    if len(MANIFESTS) == 0 {
+        var found = []
+        for p in manifest_paths() { found = found + [h.load(p)] }
+        MANIFESTS = found
+    }
+    return MANIFESTS
+}
+
+fn replay_tool() { return h.tool("selfhost/build/replay_native.yus", "replay_native") }
+
+fn truthy_text(v) { return v != null and v != "" }
+
+// sessions with few steps that build one program and run it, with output (the `quick` of the Python module)
+fn quick(manifest, count) {
+    var picks = []
+    for s in manifest["sessions"] {
+        if len(picks) < count {
+            let steps = s["steps"]
+            var output = false
+            var builds_ok = true
+            for st in steps {
+                if collections.contains(st, "build") {
+                    if st["code"] != 0 { builds_ok = false }
+                } else if truthy_text(st["stdout"]) {
+                    output = true
+                }
+            }
+            if len(steps) >= 2 and len(steps) <= 4 and collections.contains(steps[0], "build") and output and builds_ok and s["roots"] == 1 { picks = picks + [s] }
+        }
+    }
+    return picks
+}
+
+fn any_prefix(mapping, prefix) {
+    for pair in collections.items(mapping) {
+        if string.starts_with(pair[1], prefix) { return true }
+    }
+    return false
+}
+
+// three quick sessions; the first has a text file in its last step and an executable file in its first step (the `suits` of the Python setUpClass)
+fn suits(m) {
+    let picks = quick(m, 3)
+    if len(picks) < 3 { return false }
+    let steps = picks[0]["steps"]
+    return any_prefix(steps[len(steps) - 1]["after"]["0"], "t:") and any_prefix(steps[0]["after"]["0"], "x:")
+}
+
+fn chosen() {
+    if CHOSEN == null {
+        for m in all_manifests() {
+            if CHOSEN == null and suits(m) { CHOSEN = m }
+        }
+        if CHOSEN == null { mt.skip("no manifest has quick sessions (NOT MEASURED)") }
+        PICKS = quick(CHOSEN, 3)
+    }
+    return CHOSEN
+}
+
+// a manifest with only these sessions (their blobs and programs stay)
+fn small(manifest, sessions) {
+    var data = h.copy(manifest)
+    data["sessions"] = h.copy(sessions)
+    data["excluded"] = []
+    return data
+}
+
+fn replay(paths, extra, timeout_ms) {
+    return h.run([replay_tool()] + paths + ["--compiler", h.seed(), "--root", h.root()] + extra, h.root(), timeout_ms)
+}
+
+fn session_key(name) {
+    let parts = string.split(name, ":")
+    return parts[len(parts) - 1]
+}
+
+// {session id: verdict} of the lines `MANIFEST:sN [test] ... VERDICT`
+fn verdicts(text) {
+    let whole = h.verdict_map(text, fn(n) => h.ends_with_number(n, ":s") and h.has(n, ":"))
+    var found = {}
+    for pair in collections.items(whole) { found[session_key(pair[0])] = pair[1] }
+    return found
+}
+
+fn base_slice() {
+    let m = chosen()
+    return small(m, PICKS)
+}
+
+fn run_slice(data, name) {
+    let done = replay([h.write_json(data, name + ".json")], [], 3000000)
+    mt.assert_false(done["timed_out"], "the replay timed out")
+    return done
+}
+
+fn only_first_red(done, data) {
+    let seen = verdicts(done["out"])
+    let sessions = data["sessions"]
+    let first = sessions[0]["id"]
+    mt.assert_equal(done["code"], 1, done["out"])
+    mt.assert_true(collections.contains(seen, first), "no verdict for " + first + ": " + done["out"])
+    mt.assert_equal(seen[first], "FAIL", done["out"])
+    var i = 1
+    while i < len(sessions) {
+        let sid = sessions[i]["id"]
+        mt.assert_true(collections.contains(seen, sid), "no verdict for " + sid + ": " + done["out"])
+        mt.assert_equal(seen[sid], "ok", done["out"])
+        i = i + 1
+    }
+}
+
+// the index of the first step of the first session that is not a build (with output when `with_output`)
+fn first_run_step(data, with_output) {
+    let steps = data["sessions"][0]["steps"]
+    var i = 0
+    while i < len(steps) {
+        let st = steps[i]
+        if not collections.contains(st, "build") and (not with_output or truthy_text(st["stdout"])) { return i }
+        i = i + 1
+    }
+    mt.fail("no run step in the first session")
+}
+
+fn test_unchanged_slice_is_green() {
+    let done = run_slice(base_slice(), "same")
+    mt.assert_equal(done["code"], 0, done["out"])
+    var values = []
+    for pair in collections.items(verdicts(done["out"])) {
+        if not collections.contains(values, pair[1]) { values = values + [pair[1]] }
+    }
+    mt.assert_equal(values, ["ok"], done["out"])
+}
+
+fn test_changed_expected_stdout_is_red() {
+    var data = base_slice()
+    let i = first_run_step(data, true)
+    data["sessions"][0]["steps"][i]["stdout"] = data["sessions"][0]["steps"][i]["stdout"] + "x"
+    only_first_red(run_slice(data, "m_out"), data)
+}
+
+fn test_changed_expected_standard_error_is_red() {
+    var data = base_slice()
+    let i = first_run_step(data, false)
+    data["sessions"][0]["steps"][i]["stderr"] = data["sessions"][0]["steps"][i]["stderr"] + "x"
+    only_first_red(run_slice(data, "m_err"), data)
+}
+
+fn test_changed_expected_exit_status_is_red() {
+    var data = base_slice()
+    let i = first_run_step(data, false)
+    data["sessions"][0]["steps"][i]["code"] = data["sessions"][0]["steps"][i]["code"] + 3
+    only_first_red(run_slice(data, "m_code"), data)
+}
+
+fn test_a_build_that_should_have_failed_is_red() {
+    var data = base_slice()
+    data["sessions"][0]["steps"][0]["code"] = 1
+    data["sessions"][0]["steps"][0]["stderr"] = "native: unsupported: nothing at 1:1\n"
+    only_first_red(run_slice(data, "m_buildcode"), data)
+}
+
+// the program is part of the check: with another text the binary prints something else
+fn test_a_changed_program_text_changes_the_result() {
+    var data = base_slice()
+    let key = data["sessions"][0]["steps"][0]["build"]
+    let program = data["programs"][key]
+    if collections.contains(program, "files") {
+        data["programs"][key]["files"][program["main"]] = program["files"][program["main"]] + "\nprint(\"added by the mutation\")\n"
+    } else {
+        var replaced = {}
+        for pair in collections.items(program) {
+            if pair[0] != "path" { replaced[pair[0]] = pair[1] }
+        }
+        replaced["main"] = "m.yus"
+        replaced["files"] = {"m.yus": "print(\"added by the mutation\")\n"}
+        data["programs"][key] = replaced
+    }
+    only_first_red(run_slice(data, "m_program"), data)
+}
+
+fn test_a_file_the_program_no_longer_writes_is_red() {
+    var data = base_slice()
+    let last = len(data["sessions"][0]["steps"]) - 1
+    data["sessions"][0]["steps"][last]["after"]["0"]["never_written_by_the_program.txt"] = "t:644:0000000000000000000"
+    only_first_red(run_slice(data, "m_missing"), data)
+}
+
+fn test_an_extra_file_is_red() {
+    var data = base_slice()
+    let last = len(data["sessions"][0]["steps"]) - 1
+    let after = data["sessions"][0]["steps"][last]["after"]["0"]
+    var name = null
+    for pair in collections.items(after) {
+        if name == null and string.starts_with(pair[1], "t:") { name = pair[0] }
+    }
+    var kept = {}
+    for pair in collections.items(after) {
+        if pair[0] != name { kept[pair[0]] = pair[1] }
+    }
+    data["sessions"][0]["steps"][last]["after"]["0"] = kept
+    only_first_red(run_slice(data, "m_extra"), data)
+}
+
+fn test_a_changed_permission_bit_is_red() {
+    var data = base_slice()
+    let after = data["sessions"][0]["steps"][0]["after"]["0"]
+    var done = false
+    for pair in collections.items(after) {
+        if not done and string.starts_with(pair[1], "x:") {
+            var parts = string.split(pair[1], ":")
+            parts[1] = "644"
+            data["sessions"][0]["steps"][0]["after"]["0"][pair[0]] = string.join(":", parts)
+            done = true
+        }
+    }
+    only_first_red(run_slice(data, "m_mode"), data)
+}
+
+// a refusal of the compiler is a recorded result too: its construct and position are compared
+fn test_a_changed_compiler_diagnostic_is_red() {
+    for m in all_manifests() {
+        for s in m["sessions"] {
+            var refused = false
+            for st in s["steps"] {
+                if collections.contains(st, "build") and st["code"] != 0 and h.has(st["stderr"], "native: unsupported") { refused = true }
+            }
+            if len(s["steps"]) <= 2 and refused {
+                var data = small(m, [s])
+                data["sessions"][0]["steps"][0]["stderr"] = string.replace(data["sessions"][0]["steps"][0]["stderr"], "native: unsupported: ", "native: unsupported: not ")
+                let done = run_slice(data, "m_diag")
+                mt.assert_equal(done["code"], 1, done["out"])
+                let clean = run_slice(small(m, [s]), "m_diag_clean")
+                mt.assert_equal(clean["code"], 0, clean["out"])
+                return null
+            }
+        }
+    }
+    mt.skip("no recorded refusal in a small session (NOT MEASURED)")
+}
+
+fn test_usage_errors() {
+    let first = manifest_paths()[0]
+    for argv in [[], [first], [first, "--compiler"], [first, "--bogus", "x"]] {
+        let done = h.run([replay_tool()] + argv, h.root(), 600000)
+        mt.assert_equal(done["code"], 2, string.join(" ", argv))
+        mt.assert_in("usage", done["err"])
+    }
+    let bad = h.write_json({"format": 1, "cases": []}, "old.json")
+    let done = replay([bad], [], 600000)
+    mt.assert_equal(done["code"], 2, done["out"] + done["err"])
+}
+
+// tests/g2_programs/test_native_corpus_dynamic.yus run on a copied corpus
+fn corpus_binary() { return h.tool("tests/g2_programs/test_native_corpus_dynamic.yus", "test_native_corpus_dynamic") }
+
+fn run_in(dir) {
+    return h.run_env([corpus_binary()], dir, {"PATH": "/usr/bin:/bin", "YUMI_ROOT": dir}, 300000)
+}
+
+fn corpus_copy(name) {
+    h.need_tools()
+    let top = h.work() + "/" + name
+    files.mkdir_p(top + "/examples")
+    h.ln(h.root() + "/tests", top + "/tests")
+    h.copytree(h.root() + "/examples/native", top + "/examples/native")
+    return top
+}
+
+fn test_an_unlisted_unsupported_program_is_red() {
+    let top = corpus_copy("corpus_root")
+    files.write_text(top + "/examples/native/v2/unsupported_added_without_a_test.yus", "print(1)\n")
+    let done = run_in(top)
+    let text = done["out"] + done["err"]
+    mt.assert_equal(done["code"], 1, text)
+    mt.assert_true(h.has_line(text, "test_every_unsupported_v2_example_is_listed", ["FAIL"]), text)
+}
+
+fn test_too_few_programs_are_red() {
+    let top = corpus_copy("corpus_few")
+    let dir = top + "/examples/native/v3"
+    for name in collections.sorted(files.list_dir(dir)) {
+        if string.ends_with(name, ".yus") {
+            var keep = false
+            for prefix in ["trap_", "unsupported_", "native_only_", "bench_"] {
+                if string.starts_with(name, prefix) { keep = true }
+            }
+            if not keep { files.remove(dir + "/" + name) }
+        }
+    }
+    let done = run_in(top)
+    let text = done["out"] + done["err"]
+    mt.assert_equal(done["code"], 1, text)
+    mt.assert_true(h.has_line(text, "test_there_are_at_least_7_v3_programs", ["FAIL"]), text)
+}
+
+mt.test("test_unchanged_slice_is_green", test_unchanged_slice_is_green)
+mt.test("test_changed_expected_stdout_is_red", test_changed_expected_stdout_is_red)
+mt.test("test_changed_expected_standard_error_is_red", test_changed_expected_standard_error_is_red)
+mt.test("test_changed_expected_exit_status_is_red", test_changed_expected_exit_status_is_red)
+mt.test("test_a_build_that_should_have_failed_is_red", test_a_build_that_should_have_failed_is_red)
+mt.test("test_a_changed_program_text_changes_the_result", test_a_changed_program_text_changes_the_result)
+mt.test("test_a_file_the_program_no_longer_writes_is_red", test_a_file_the_program_no_longer_writes_is_red)
+mt.test("test_an_extra_file_is_red", test_an_extra_file_is_red)
+mt.test("test_a_changed_permission_bit_is_red", test_a_changed_permission_bit_is_red)
+mt.test("test_a_changed_compiler_diagnostic_is_red", test_a_changed_compiler_diagnostic_is_red)
+mt.test("test_usage_errors", test_usage_errors)
+mt.test("test_an_unlisted_unsupported_program_is_red", test_an_unlisted_unsupported_program_is_red)
+mt.test("test_too_few_programs_are_red", test_too_few_programs_are_red)
+system.exit(mt.run())

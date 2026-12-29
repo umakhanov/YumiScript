@@ -1,0 +1,159 @@
+// Orders and invoices.
+import std.web as web
+import std.ui as ui
+import std.http as http
+import "../core/money.yus" as money
+import "../core/days.yus" as days
+import "../core/problems.yus" as problems
+import "../people/audit.yus" as audit
+import "../customers/customers.yus" as customers
+import "../sales/orders.yus" as orders
+import "../sales/invoices.yus" as invoices
+import "../sales/invoice_pdf.yus" as invoice_pdf
+import "asked.yus" as asked
+import "layout.yus" as layout
+import "look.yus" as look
+import "pages_goods.yus" as goods
+
+fn _orders(a) {
+    let words = a.query("q")
+    let status = if a.query("status") in orders.STATUSES { a.query("status") } else { "" }
+    let found = orders.search(status, words, 0, a.page())
+    let rows = found.rows.map(fn(o) => [ui.link(f"${o["id"]}", f"/orders/${o["id"]}"), o["customer"], look.badge(o["status"]), look.day(o["day"]), look.amount(o["net"]), o["who"]])
+    var parts = [
+        layout.search("/orders", words, [ui.choice("State", [["", "All"]] + orders.STATUSES.items(), status, name = "status")]),
+        look.card("", [look.table(["Order", "Customer", "State", "Day", "Net", "Written by"], rows, "No orders were found."), layout.pager(found, f"/orders?q=${http.quote(words)}&status=$status&page=")])
+    ]
+    let known = customers.names()
+    if a.may("orders.change") and len(known) > 0 {
+        parts.add(look.card("New order", [layout.form(a, "/orders", [ui.row([ui.choice("Customer", known.map(fn(c) => [c["id"], c["name"]]), known[0]["id"], name = "customer"), ui.submit("Begin", look.BUTTON)], {"align": "end"})])]))
+    }
+    return web.page(layout.page(a, "Orders", parts))
+}
+
+fn _new(a) -> str { return f"/orders/${orders.create(a.user, a.form().whole("customer", 1, 1000000000))}" }
+
+fn _sums(totals) {
+    return look.facts([["Net", look.amount(totals["net"])]] + totals["rates"].map(fn(r) => ["VAT " + money.percent(r["rate"]), look.amount(r["tax"])]) + [["Total", ui.mark(look.amount(totals["total"]), "total")]])
+}
+
+fn _order(a) {
+    let id = a.id()
+    let o = orders.by_id(id)
+    let lines = orders.lines(id)
+    let state = o["status"]
+    let change = a.may("orders.change")
+    var actions = []
+    if change and state == "draft" { actions.add(layout.button(a, "Confirm", f"/orders/$id/confirm", look.BUTTON)) }
+    if a.may("orders.ship") and state == "confirmed" { actions.add(layout.button(a, "Ship and write the invoice", f"/orders/$id/ship", look.BUTTON)) }
+    if change and state in ["draft", "confirmed"] { actions.add(layout.button(a, "Cancel", f"/orders/$id/cancel", look.DANGER, "Cancel this order?")) }
+    if change and state in ["shipped", "cancelled"] { actions.add(layout.button(a, "Order again", f"/orders/$id/repeat")) }
+    let customer = customers.by_id(o["customer_id"])
+    let rows = lines.map(fn(l) => [ui.link(l["name"], f"/products/${l["product_id"]}"), l["sku"], str(l["count"]), look.amount(l["price"]), if l["discount"] == 0 { "" } else { money.percent(l["discount"]) }, look.amount(l["net"])])
+    let bills = invoices.search("", "", o["customer_id"], "", 1, 500).rows.keep(fn(i) => i["order_id"] == id)
+    var facts = [["Customer", if a.may("customers") { ui.link(customer["name"], f"/customers/${customer["id"]}") } else { customer["name"] }], ["State", look.badge(state)], ["Day", look.day(o["day"])], ["Written by", o["who"]]]
+    if o["note"] != "" { facts.add(["Note", o["note"]]) }
+    if a.may("invoices") { for bill in bills { facts.add([bill["kind"], ui.link(bill["number"], f"/invoices/${bill["id"]}")]) } }
+    var parts = [
+        ui.grid([look.card("Order", [look.facts(facts)]), look.card("Sums", [_sums(orders.totals(lines))])], {"columns": 320}),
+        look.card("Lines", [look.table(["Product", "Article", "Pieces", "Price", "Discount", "Net"], rows, "The order is empty.")])
+    ]
+    if change and state == "draft" {
+        parts.add(look.card("Add or change a line", [layout.form(a, f"/orders/$id/lines", [ui.row([goods.product_choice(), ui.field("Pieces (0: remove)", "1", name = "count"), ui.submit("Set", look.QUIET)], {"align": "end"})])]))
+    }
+    parts.add(look.card("What was done", [look.table(["When", "Who", "What", "Note"], audit.of_thing("order", id).map(fn(r) => [r["moment"], r["who"], r["action"], r["note"]]), "Nothing.")]))
+    return web.page(layout.page(a, f"Order $id", parts, actions))
+}
+
+fn _line(a) -> str {
+    let f = a.form()
+    let product = f.whole("product", 1, 1000000000)
+    let count = f.whole("count", 0)
+    if not f.good() { problems.refused(f.told()) }
+    orders.set_line(a.id(), product, count)
+    return f"/orders/${a.id()}"
+}
+
+fn _ship(a) -> str {
+    let bill = orders.ship(a.user, a.id())
+    a.say("Shipped. The invoice is " + invoices.by_id(bill)["number"] + ".")
+    return if a.may("invoices") { f"/invoices/$bill" } else { f"/orders/${a.id()}" }
+}
+
+fn _invoices(a) {
+    let words = a.query("q")
+    let only = if a.query("only") in ["open", "late"] { a.query("only") } else { "" }
+    let found = invoices.search(only, words, 0, "", a.page())
+    let today = days.today()
+    let rows = found.rows.map(fn(i) => [ui.link(i["number"], f"/invoices/${i["id"]}"), i["customer"], look.badge(invoices.status(i, i["paid"], today)), look.day(i["day"]), look.day(i["due"]), look.amount(i["total"]), look.amount(i["total"] - i["paid"])])
+    return web.page(layout.page(a, "Invoices", [
+        layout.search("/invoices", words, [ui.choice("Show", [["", "All"], ["open", "Not paid"], ["late", "Late"]], only, name = "only")]),
+        look.card("", [look.table(["Number", "Customer", "State", "Day", "Due", "Total", "Open"], rows, "No invoices were found."), layout.pager(found, f"/invoices?q=${http.quote(words)}&only=$only&page=")])
+    ]))
+}
+
+fn _invoice(a) {
+    let id = a.id()
+    let i = invoices.by_id(id)
+    let paid = invoices.paid(id)
+    let left = i["total"] - paid
+    let customer = customers.by_id(i["customer_id"])
+    let change = a.may("invoices.change") and i["kind"] == "invoice"
+    var parts = [ui.grid([
+        look.card("Invoice", [look.facts([["Customer", ui.link(customer["name"], f"/customers/${customer["id"]}")], ["Order", ui.link(str(i["order_id"]), f"/orders/${i["order_id"]}")], ["Day", look.day(i["day"])], ["Due", look.day(i["due"])]])]),
+        look.card("Money", [look.facts([["Total", look.amount(i["total"])], ["Paid", look.amount(paid)], ["Open", ui.mark(look.amount(left), "open")], ["State", look.badge(invoices.status(i, paid, days.today()))]])])
+    ], {"columns": 320})]
+    if change and left > 0 {
+        parts.add(look.card("A payment arrived", [layout.form(a, f"/invoices/$id/pay", [ui.row([
+            ui.field("Amount", money.plain(left), name = "amount", rules = {"required": true}),
+            ui.date("Day", days.today(), name = "day"),
+            ui.choice("How", [["bank", "Bank transfer"], ["card", "Card"], ["cash", "Cash"]], "bank", name = "method"),
+            ui.field("Reference", "", name = "reference"),
+            ui.submit("Save", look.BUTTON)
+        ], {"align": "end"})])]))
+    }
+    parts.add(look.card("Payments", [look.table(["Day", "Amount", "How", "Reference", "Who"], invoices.payments(id).map(fn(p) => [look.day(p["day"]), look.amount(p["amount"]), invoices.METHODS[p["method"]], p["reference"], p["who"]]), "Nothing has been paid yet.")]))
+    var actions = [look.quiet("PDF", f"/invoices/$id/pdf")]
+    if change {
+        parts.add(look.card("Take the invoice back", [
+            ui.text("A credit note is written for the whole amount.", look.SMALL),
+            layout.form(a, f"/invoices/$id/credit", [ui.row([ui.toggle("The goods came back", true, name = "goods"), ui.submit("Write a credit note", look.DANGER)], {"gap": 16})], "Take this invoice back?")
+        ]))
+    }
+    return web.page(layout.page(a, (if i["kind"] == "credit" { "Credit note " } else { "Invoice " }) + i["number"], parts, actions))
+}
+
+fn _pay(a) -> str {
+    let f = a.form()
+    let amount = f.money("amount", 1)
+    let day = f.day("day", true)
+    let method = f.one_of("method", ["bank", "card", "cash"])
+    let reference = f.text("reference", 0, 100)
+    if not f.good() { problems.refused(f.told()) }
+    invoices.pay(a.user, a.id(), amount, method, day, reference)
+    a.say("The payment was saved.")
+    return f"/invoices/${a.id()}"
+}
+
+fn _credit(a) -> str { return f"/invoices/${invoices.credit(a.user, a.id(), a.form().yes("goods"))}" }
+
+fn _pdf(a) { return asked.file(invoices.by_id(a.id())["number"] + ".pdf", "application/pdf", invoice_pdf.build(a.id())) }
+
+fn _step(work) { return fn(a) { work(a.user, a.id()) ; return f"/orders/${a.id()}" } }
+
+fn routes(app) {
+    web.get(app, "/orders", asked.show("orders", _orders))
+    web.post(app, "/orders", asked.act("orders.change", _new))
+    web.post(app, "/orders/new/:id", asked.act("orders.change", fn(a) => f"/orders/${orders.create(a.user, a.id())}"))
+    web.get(app, "/orders/:id", asked.show("orders", _order))
+    web.post(app, "/orders/:id/lines", asked.act("orders.change", _line))
+    web.post(app, "/orders/:id/confirm", asked.act("orders.change", _step(orders.confirm)))
+    web.post(app, "/orders/:id/cancel", asked.act("orders.change", _step(orders.cancel)))
+    web.post(app, "/orders/:id/ship", asked.act("orders.ship", _ship))
+    web.post(app, "/orders/:id/repeat", asked.act("orders.change", fn(a) => f"/orders/${orders.repeat(a.user, a.id())}"))
+    web.get(app, "/invoices", asked.show("invoices", _invoices))
+    web.get(app, "/invoices/:id", asked.show("invoices", _invoice))
+    web.get(app, "/invoices/:id/pdf", asked.show("invoices", _pdf))
+    web.post(app, "/invoices/:id/pay", asked.act("invoices.change", _pay))
+    web.post(app, "/invoices/:id/credit", asked.act("invoices.change", _credit))
+}

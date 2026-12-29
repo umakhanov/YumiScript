@@ -1,0 +1,188 @@
+// What the five imitators share: the strict check of a request, the "model" (a few fixed rules, no intelligence), and the faults.
+//
+// The model answers by rules on the last user text: "use NAME {json}" calls the tool NAME (when the request offers it), "loop" calls the first tool again and again, a tool result is
+// repeated as "Tool said: ...", a schema gets the smallest value that fits it, pictures and sound are described by their size, everything else is "You said: ...".
+// A model name that starts with "fault-" switches a fault on: fault-401 (repeats the key in its message, as careless servers do), fault-429 (with Retry-After: 7), fault-500, fault-503,
+// fault-once (503 for the first request, then normal), fault-json (no JSON), fault-shape (JSON of a wrong shape), fault-slow (waits 5 s), fault-cut (the stream breaks off),
+// fault-early (the stream ends without its last event), fault-late (an error event inside the stream).
+import std.web as web
+import std.json as json
+import std.encoding as encoding
+import std.system as system
+import std.time as time
+
+let KEY = system.getenv("IMITATOR_KEY", "fake-key-0123456789")
+var tries = 0
+var seen = []
+
+fn has(m, k) { return k in m }
+
+fn kind(v) {
+    if v == null { return "null" }
+    try {
+        let x: bool = v
+        return "bool"
+    } catch e { }
+    try {
+        let x: int = v
+        return "int"
+    } catch e { }
+    try {
+        let x: float = v
+        return "float"
+    } catch e { }
+    try {
+        let x: str = v
+        return "str"
+    } catch e { }
+    try {
+        let x: list[any] = v
+        return "list"
+    } catch e { }
+    return "map"
+}
+
+fn refuse(text) { throw "refuse: " + text }
+
+// every key of the map must be known and of its kind ("str", "int", "number", "bool", "list", "map", "any"); a kind that ends with "!" is required
+fn strict(m, known, where) {
+    if kind(m) != "map" { refuse(where + " must be an object") }
+    for pair in m.items() {
+        if not has(known, pair[0]) { refuse("Unknown parameter: " + where + "." + pair[0]) }
+        let want = known[pair[0]].replace("!", "")
+        let got = kind(pair[1])
+        if want != "any" and got != want and not (want == "number" and (got == "int" or got == "float")) { refuse(where + "." + pair[0] + " must be " + want + ", not " + got) }
+    }
+    for pair in known.items() {
+        if pair[1].ends("!") and not has(m, pair[0]) { refuse("Missing required parameter: " + where + "." + pair[0]) }
+    }
+}
+
+fn check_schema(s, where) {
+    if kind(s) != "map" { refuse(where + " must be a JSON Schema object") }
+}
+
+// the smallest value that fits a schema
+fn example(s) {
+    if has(s, "enum") { return s["enum"][0] }
+    if not has(s, "type") { return "anything" }
+    var type = s["type"]
+    if kind(type) == "list" { type = type[0] }
+    if type == "object" {
+        var out = {}
+        if has(s, "properties") {
+            for pair in s["properties"].items() { out[pair[0]] = example(pair[1]) }
+        }
+        return out
+    }
+    if type == "array" {
+        if has(s, "items") { return [example(s["items"])] }
+        return []
+    }
+    if type == "string" { return "text" }
+    if type == "integer" { return 7 }
+    if type == "number" { return 1.5 }
+    if type == "boolean" { return true }
+    return null
+}
+
+// about: {"text": last user text, "system", "tools": names, "result": text of the tool results after the last user text or null, "schema" or null, "pictures": [sizes], "sounds": [sizes]}
+// -> {"text"} or {"calls": [[name, arguments]]}
+fn think(about) {
+    let text = about["text"]
+    if text == "loop" and len(about["tools"]) > 0 { return {"text": "", "calls": [[about["tools"][0], {}]]} }
+    if about["result"] != null { return {"text": "Tool said: " + about["result"], "calls": []} }
+    if about["schema"] != null { return {"text": json.encode(example(about["schema"])), "calls": []} }
+    var calls = []
+    for line in text.split("\n") {
+        if line.starts("use ") {
+            let parts = line.split(" ", 2)
+            for name in about["tools"] { if name == parts[1] { calls = calls + [[name, json.parse(parts[2])]] } }
+        }
+    }
+    if len(calls) > 0 { return {"text": "Let me look. ", "calls": calls} }
+    if len(about["pictures"]) > 0 { return {"text": "I see a picture of " + about["pictures"].join(" and "), "calls": []} }
+    if len(about["sounds"]) > 0 { return {"text": "I hear " + about["sounds"].join(" and "), "calls": []} }
+    var out = "You said: " + text
+    if about["system"] != "" { out = out + " [system: " + about["system"] + "]" }
+    return {"text": out, "calls": []}
+}
+
+fn size_of(base64_text) {
+    try {
+        return str(len(encoding.unbase64(base64_text)))
+    } catch e {
+        refuse("invalid Base64 data")
+    }
+}
+
+// the text in pieces, as a stream delivers it
+fn pieces(text) {
+    let words = text.split(" ")
+    var out = []
+    var i = 0
+    while i < len(words) {
+        if i < len(words) - 1 { out = out + [words[i] + " "] } else { if words[i] != "" { out = out + [words[i]] } }
+        i = i + 1
+    }
+    return out
+}
+
+fn remember(req) {
+    seen = seen + [{"path": req["path"], "query": req["query"], "body": req["body"]}]
+}
+
+// the status of a fault that needs no provider shape beyond its error object: [status, message, extra headers], or null
+fn fault(model, key) {
+    if model == "fault-401" { return [401, "Incorrect API key provided: " + key + ". Check your key.", {}] }
+    if model == "fault-429" { return [429, "Too many requests", {"Retry-After": "7"}] }
+    if model == "fault-500" { return [500, "Internal error for key " + key, {}] }
+    if model == "fault-503" { return [503, "Overloaded", {}] }
+    if model == "fault-once" {
+        tries = tries + 1
+        if tries % 2 == 1 { return [503, "Try again", {}] }
+    }
+    if model == "fault-slow" { time.sleep(5) }
+    return null
+}
+
+// handler(req) with the refusals of `strict` answered as error(status, message)
+fn guarded(req, error, handler) {
+    try {
+        remember(req)
+        return handler(req)
+    } catch problem {
+        let text = str(problem)
+        let at = text.split("refuse: ", 1)
+        if len(at) == 2 { return error(400, at[1], {}) }
+        throw problem
+    }
+}
+
+fn bearer(req) {
+    if not has(req["headers"], "authorization") { return "" }
+    return req["headers"]["authorization"].replace("Bearer ", "")
+}
+
+fn header(req, name) {
+    if has(req["headers"], name) { return req["headers"][name] }
+    return ""
+}
+
+// a server for tests: /seen gives the requests so far (no headers: a key must not be stored), then forgets them
+fn start(app) {
+    web.limits(app, 67108864, 67108864)
+    web.get(app, "/seen", take_seen)
+    web.run(app, int(system.getenv("IMITATOR_PORT", "0")))
+}
+
+fn take_seen(req) {
+    let out = web.json(seen)
+    seen = []
+    return out
+}
+
+fn sse(out, value) { web.event(out, json.encode(value)) }
+
+// breaks the connection in the middle of the answer
+fn cut(out) { throw "the imitator breaks the stream (fault-cut)" }

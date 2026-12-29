@@ -1,0 +1,225 @@
+// Direct YumiScript ports of the shared SQLite cases of tests/test_database.py (class Cases): every assertion of the Python method is made here with the NATIVE std.database against a
+// real SQLite file (through the yhp-sqlite helper).  The expected values are the ones of the Python test (rows, counts, error classes and texts).  Python's assertRaises(ValueError)
+// becomes "the call throws" (and the text is checked where the Python test checks it).  The threads of the Python concurrency tests are std.threading.map workers.
+// NOT MEASURED (never a pass): no sqlite3 program on the machine (the helper cannot be built).  The PostgreSQL variants of the same methods run only with a server (see test_database_dynamic.yus).
+import "../../selfhost/build/mtest.yus" as mt
+import "apiruns_lib.yus" as lib
+import std.collections as collections
+import std.database as D
+import std.files as files
+import std.string as string
+import std.system as system
+import std.threading as threading
+
+var PK = "INTEGER PRIMARY KEY AUTOINCREMENT"
+
+fn open_db() {
+    lib.fresh()
+    return D.open(lib.scratch_path("app.sqlite"))
+}
+
+fn table(db) {
+    D.execute(db, "CREATE TABLE t (id " + PK + ", name TEXT NOT NULL UNIQUE, n INTEGER NOT NULL DEFAULT 0)")
+}
+
+fn names_of(rows) {
+    var out = []
+    for r in rows { out = out + [r["name"]] }
+    return out
+}
+
+fn migrations(extra) {
+    let dir = lib.scratch() + "/migrations"
+    files.mkdir_p(dir)
+    for name in extra { files.write_text(dir + "/" + name, extra[name]) }
+    return dir
+}
+
+fn default_migrations() {
+    return migrations({"001_init.sql": "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\nINSERT INTO users (id, name) VALUES (1, 'semi;colon');", "001_init.down.sql": "DROP TABLE users;", "002_age.sql": "ALTER TABLE users ADD COLUMN age INTEGER NOT NULL DEFAULT 18;\n-- comment; with semicolon\nCREATE INDEX users_name ON users (name);", "002_age.down.sql": "DROP INDEX users_name;\nALTER TABLE users DROP COLUMN age;"})
+}
+
+fn test_sql_with_placeholders_and_injection_safety() {
+    let db = open_db()
+    table(db)
+    let evil = "x'); DROP TABLE t; --"
+    D.execute(db, "INSERT INTO t (name, n) VALUES (?, ?)", [evil, 5])
+    D.execute(db, "INSERT INTO t (name, n) VALUES (:name, :n)", {"name": "100% ok ?", "n": 7})
+    let rows = D.query(db, "SELECT name, n FROM t WHERE n >= ? AND name LIKE '%' ORDER BY n", [0])
+    mt.assert_equal(names_of(rows), [evil, "100% ok ?"])
+    mt.assert_equal(D.query(db, "SELECT name FROM t WHERE name = ?", ["100% ok ?"])[0]["name"], "100% ok ?")
+    mt.assert_equal(D.count(db, "t"), 2)
+    for bad in ["t; DROP TABLE t", "t\" --", "a b", "1t", ""] {
+        mt.assert_raises(fn() => D.find(db, bad))
+    }
+    mt.assert_raises(fn() => D.find(db, "t", {"name; DROP": 1}))
+    mt.assert_raises(fn() => D.find(db, "t", {"n": ["; DROP TABLE t; --", 1]}))
+}
+
+fn test_builder_and_simple_orm() {
+    let db = open_db()
+    table(db)
+    let first = D.insert(db, "t", {"name": "a", "n": 1})
+    D.insert(db, "t", {"name": "b", "n": 2})
+    D.insert(db, "t", {"name": "c", "n": 3})
+    mt.assert_equal(D.get(db, "t", {"id": first})["name"], "a")
+    mt.assert_equal(names_of(D.find(db, "t", {"n": D.at_least(2)}, "-n")), ["c", "b"])
+    mt.assert_equal(names_of(D.find(db, "t", {"name": D.any_of(["a", "c"])}, "id", 1, 1)), ["c"])
+    mt.assert_equal(D.update(db, "t", {"n": 9}, {"name": "a"}), 1)
+    mt.assert_equal(D.delete(db, "t", {"name": "b"}), 1)
+    mt.assert_raises(fn() => D.delete(db, "t", {}))
+    mt.assert_raises(fn() => D.update(db, "t", {"n": 1}, null))
+    let note = D.model(db, "notes", {"title": "text", "done": "bool", "meta": "json?", "score": "float?"})
+    let note_id = D.save(note, {"title": "write", "done": false, "meta": {"tags": ["x"]}})
+    mt.assert_equal(D.load(note, note_id)["meta"], {"tags": ["x"]})
+    D.save(note, {"id": note_id, "done": true})
+    mt.assert_equal(D.load(note, note_id)["done"], true)
+    mt.assert_equal(len(D.all(note)), 1)
+    D.remove(note, note_id)
+    mt.assert_equal(D.load(note, note_id), null)
+}
+
+fn test_transactions_commit_rollback_and_savepoints() {
+    let db = open_db()
+    table(db)
+    fn joined(tx) {
+        D.execute(tx, "INSERT INTO t (name) VALUES ('kept')")
+        D.execute(db, "INSERT INTO t (name) VALUES ('joined')")
+    }
+    D.atomic(db, joined)
+    mt.assert_equal(D.count(db, "t"), 2)
+    fn failing(tx) {
+        D.execute(tx, "INSERT INTO t (name) VALUES ('lost')")
+        throw "boom"
+    }
+    var boom = false
+    try {
+        D.atomic(db, failing)
+    } catch e {
+        boom = true
+    }
+    mt.assert_true(boom, "the error of the work is passed on")
+    mt.assert_equal(D.count(db, "t", {"name": "lost"}), 0)
+    fn inside(inner) {
+        D.execute(inner, "INSERT INTO t (name) VALUES ('inner')")
+        throw "zero"
+    }
+    fn nested(tx) {
+        D.execute(tx, "INSERT INTO t (name) VALUES ('outer')")
+        try {
+            D.atomic(tx, inside)
+        } catch e {
+        }
+        return D.count(tx, "t")
+    }
+    let counted = D.atomic(db, nested)
+    mt.assert_equal(counted, 3)
+    mt.assert_equal(D.count(db, "t", {"name": "inner"}), 0)
+    let before = D.count(db, "t")
+    mt.assert_raises(fn() => D.transaction(db, [["INSERT INTO t (name) VALUES (?)", ["batch"]], ["INSERT INTO t (name) VALUES (?)", ["kept"]]]))
+    mt.assert_equal(D.count(db, "t"), before)
+    mt.assert_equal(D.transaction(db, [["UPDATE t SET n = n + 1", []]]), [before])
+}
+
+fn test_errors_do_not_leak_connection_details() {
+    let db = open_db()
+    table(db)
+    D.execute(db, "INSERT INTO t (name) VALUES ('dup')")
+    let message = mt.assert_raises(fn() => D.execute(db, "INSERT INTO t (name) VALUES (?)", ["dup"]))
+    mt.assert_true(collections.contains(message, "database error"), "message: " + message)
+    for secret in [lib.scratch(), "postgresql://", "password"] {
+        mt.assert_true(not collections.contains(message, secret), "the message leaks " + secret + ": " + message)
+    }
+    mt.assert_raises(fn() => D.query(db, "SELEKT 1"))
+}
+
+fn test_migrations_apply_verify_roll_back_and_keep_data() {
+    let db = open_db()
+    let folder = default_migrations()
+    mt.assert_equal(D.migrate(db, folder, 1), [1])
+    D.execute(db, "INSERT INTO users (id, name) VALUES (2, 'second')")
+    mt.assert_equal(D.schema_version(db), 1)
+    mt.assert_equal(D.migrate(db, folder), [2])
+    mt.assert_equal(D.query(db, "SELECT name, age FROM users ORDER BY id"), [{"name": "semi;colon", "age": 18}, {"name": "second", "age": 18}])
+    mt.assert_equal(D.migrate(db, folder), [])
+    var applied = []
+    for m in D.migration_status(db, folder) { applied = applied + [m["applied"]] }
+    mt.assert_equal(applied, [true, true])
+    mt.assert_equal(D.rollback(db, folder), [2])
+    mt.assert_equal(D.schema_version(db), 1)
+    mt.assert_equal(D.query(db, "SELECT name FROM users WHERE id = 2"), [{"name": "second"}])
+    mt.assert_raises(fn() => D.query(db, "SELECT age FROM users"))
+    D.migrate(db, folder)
+    files.write_text(folder + "/001_init.sql", "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);")
+    mt.assert_raises_with(fn() => D.migrate(db, folder), "changed after it was applied")
+}
+
+fn test_failed_migration_leaves_no_trace_and_order_is_enforced() {
+    let db = open_db()
+    let folder = migrations({"001_a.sql": "CREATE TABLE a (id INTEGER PRIMARY KEY);", "002_bad.sql": "CREATE TABLE b (id INTEGER PRIMARY KEY);\nINSERT INTO nowhere VALUES (1);"})
+    mt.assert_raises(fn() => D.migrate(db, folder))
+    mt.assert_equal(D.schema_version(db), 1)
+    mt.assert_equal(D.query(db, "SELECT COUNT(*) AS n FROM a"), [{"n": 0}])
+    mt.assert_raises(fn() => D.query(db, "SELECT * FROM b"))
+    files.remove(folder + "/002_bad.sql")
+    files.write_text(folder + "/000_late.sql", "SELECT 1;")
+    mt.assert_raises_with(fn() => D.migrate(db, folder), "older than applied")
+}
+
+fn test_concurrent_migrators_apply_each_version_once() {
+    let db = open_db()
+    let folder = migrations({"001_a.sql": "CREATE TABLE a (id INTEGER PRIMARY KEY);\nINSERT INTO a VALUES (1);"})
+    fn run(i) { return D.migrate(db, folder) }
+    var results = threading.map(run, [0, 1, 2, 3, 4, 5], workers = 6)
+    var all = []
+    for r in results { all = all + r }
+    mt.assert_equal(all, [1])
+    mt.assert_equal(D.query(db, "SELECT COUNT(*) AS n FROM a"), [{"n": 1}])
+}
+
+fn test_concurrent_transactions_do_not_lose_updates() {
+    let db = open_db()
+    table(db)
+    D.execute(db, "INSERT INTO t (name, n) VALUES ('c', 0)")
+    fn work(tx) {
+        let value = D.query(tx, "SELECT n FROM t WHERE name = 'c'")[0]["n"]
+        D.execute(tx, "UPDATE t SET n = ? WHERE name = 'c'", [value + 1])
+    }
+    fn bump(i) {
+        D.atomic(db, work)
+        return 1
+    }
+    var items = []
+    for i in range(60) { items = items + [i] }
+    threading.map(bump, items, workers = 12)
+    mt.assert_equal(D.query(db, "SELECT n FROM t WHERE name = 'c'")[0]["n"], 60)
+}
+
+fn test_backup_and_restore_round_trip() {
+    let db = open_db()
+    table(db)
+    for name in ["a", "b", "c"] { D.insert(db, "t", {"name": name}) }
+    let snapshot = lib.scratch() + "/snapshot.bak"
+    D.backup(db, snapshot)
+    mt.assert_equal(files.stat(snapshot)["mode"] % 512, 384)
+    D.execute(db, "DELETE FROM t WHERE name <> 'a'")
+    D.execute(db, "INSERT INTO t (name) VALUES ('after')")
+    mt.assert_raises(fn() => D.restore(db, snapshot))
+    D.restore(db, snapshot, true)
+    let again = D.open(lib.scratch() + "/app.sqlite")
+    mt.assert_equal(names_of(D.query(again, "SELECT name FROM t ORDER BY name")), ["a", "b", "c"])
+    mt.assert_raises(fn() => D.backup(db, snapshot))
+}
+
+let child = lib.helpers()
+if child >= 0 { system.exit(child) }
+mt.test("test_sql_with_placeholders_and_injection_safety", test_sql_with_placeholders_and_injection_safety)
+mt.test("test_builder_and_simple_orm", test_builder_and_simple_orm)
+mt.test("test_transactions_commit_rollback_and_savepoints", test_transactions_commit_rollback_and_savepoints)
+mt.test("test_errors_do_not_leak_connection_details", test_errors_do_not_leak_connection_details)
+mt.test("test_migrations_apply_verify_roll_back_and_keep_data", test_migrations_apply_verify_roll_back_and_keep_data)
+mt.test("test_failed_migration_leaves_no_trace_and_order_is_enforced", test_failed_migration_leaves_no_trace_and_order_is_enforced)
+mt.test("test_concurrent_migrators_apply_each_version_once", test_concurrent_migrators_apply_each_version_once)
+mt.test("test_concurrent_transactions_do_not_lose_updates", test_concurrent_transactions_do_not_lose_updates)
+mt.test("test_backup_and_restore_round_trip", test_backup_and_restore_round_trip)
+system.exit(mt.run())

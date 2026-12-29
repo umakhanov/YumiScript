@@ -1,0 +1,95 @@
+// Direct YumiScript ports of the observable cases of tests/test_database_pool.py (class PoolCase) with the NATIVE std.database and a real SQLite file (yhp-sqlite helper).
+// The Python test looks inside the Python pool (self.db.idle, checkout(), conn.in_transaction, fork); the native handle has ONE helper connection, so each port makes the same
+// observation through SQL and the file system: PRAGMAs read back on the handle, a second handle on the same file that has to be able to write (no lock left behind), rows read
+// back from the file by another handle after the writer was killed with signal 9, and 8 green-thread workers sharing one handle.
+// NOT MEASURED (never a pass): no sqlite3 program (no helper); no compiler for the child of the kill test (a SKIP with the reason).
+import "../../selfhost/build/mtest.yus" as mt
+import "apiruns_lib.yus" as lib
+import "probe_lib.yus" as pl
+import std.database as D
+import std.files as files
+import std.process as process
+import std.system as system
+import std.threading as threading
+
+fn open_db() {
+    lib.fresh()
+    let db = D.open(lib.scratch() + "/pool.sqlite")
+    D.execute(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+    return db
+}
+
+fn pragma(db, name) {
+    let rows = D.query(db, "PRAGMA " + name)
+    let row = rows[0]
+    for k in row { return row[k] }
+    return null
+}
+
+fn test_commits_are_synced() {
+    let db = open_db()
+    D.insert(db, "t", {"name": "x"})
+    mt.assert_equal(pragma(db, "synchronous"), 2, "FULL: every commit is synced")
+    mt.assert_equal(pragma(db, "foreign_keys"), 1)
+    mt.assert_equal(pragma(db, "journal_mode"), "wal")
+}
+
+fn test_a_failed_transaction_leaves_nothing_open() {
+    let db = open_db()
+    fn failing(tx) {
+        D.insert(tx, "t", {"name": "a"})
+        throw "division by zero"
+    }
+    mt.assert_raises(fn() => D.atomic(db, failing))
+    mt.assert_equal(D.count(db, "t"), 0)
+    D.insert(db, "t", {"name": "b"})
+    mt.assert_equal(D.count(db, "t"), 1)
+    // no transaction is left open on the connection: a plain BEGIN works (inside an open one it would fail) and a second handle on the file can write at once
+    D.execute(db, "BEGIN")
+    D.execute(db, "ROLLBACK")
+    let other = D.open(lib.scratch() + "/pool.sqlite")
+    D.insert(other, "t", {"name": "c"})
+    mt.assert_equal(D.count(db, "t"), 2)
+}
+
+fn test_threads_share_one_handle() {
+    let db = open_db()
+    fn work(worker) {
+        for index in range(25) {
+            let name = str(worker) + "-" + str(index)
+            D.insert(db, "t", {"name": name})
+            D.get(db, "t", {"name": name})
+        }
+        return worker
+    }
+    let done = threading.map(work, [0, 1, 2, 3, 4, 5, 6, 7], workers = 8)
+    mt.assert_equal(done, [0, 1, 2, 3, 4, 5, 6, 7])
+    mt.assert_equal(D.count(db, "t"), 200)
+}
+
+fn test_a_committed_row_survives_a_killed_process() {
+    lib.fresh()
+    let dir = lib.scratch()
+    let text = "import std.database as D\nimport std.system as system\nimport std.time as time\nlet db = D.open(system.getenv(\"KILL_DB\"))\nD.execute(db, \"CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT)\")\nfor i in range(20) { D.insert(db, \"k\", {\"v\": str(i)}) }\nprint(\"committed\")\ntime.sleep(60)\n"
+    let exe = pl.build_text(dir, "pool_kill_child", text)
+    var env = {"KILL_DB": dir + "/kill.sqlite", "PATH": "/usr/bin:/bin"}
+    for name in ["YUMI_HELPER_DIR", "YUMI_SQLITE", "TMPDIR", "HOME"] {
+        let v = system.getenv(name, "")
+        if v != "" { env[name] = v }
+    }
+    let child = process.spawn([exe], {"env": env, "stdin": "null", "stderr": "null"})
+    let line = process.read_line(child, 1, 30000)
+    mt.assert_equal(line, "committed")
+    process.kill(child, 9)
+    process.wait(child)
+    let db = D.open(dir + "/kill.sqlite")
+    mt.assert_equal(D.query(db, "SELECT COUNT(*) AS n FROM k"), [{"n": 20}])
+}
+
+let child = lib.helpers()
+if child >= 0 { system.exit(child) }
+mt.test("test_commits_are_synced", test_commits_are_synced)
+mt.test("test_a_failed_transaction_leaves_nothing_open", test_a_failed_transaction_leaves_nothing_open)
+mt.test("test_threads_share_one_handle", test_threads_share_one_handle)
+mt.test("test_a_committed_row_survives_a_killed_process", test_a_committed_row_survives_a_killed_process)
+system.exit(mt.run())

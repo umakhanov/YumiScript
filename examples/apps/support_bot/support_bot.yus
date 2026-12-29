@@ -1,0 +1,861 @@
+// support_bot: a support / subscription bot in ONE native ELF on ONE poll loop (no Python at run time).
+//   support_bot --db FILE --token BOT_TOKEN --session-secret S --tg-secret S --payment-secret S --admin NAME=RECORD
+//               [--api URL] [--tls-helper FILE] [--ca FILE] [--port N] [--insecure-cookie] [--price N] [--days N] [--init-max-age S] [--ttl S]
+//               [--kdf-workers N (default 2; 0 = derive inline, only sensible for tiny iteration counts)] [--kdf-queue N (default 8: more simultaneous logins get 503)]
+//   Prints "PORT n", then "READY" once the schema exists.  Secrets are private configuration (service manager), never committed; tests use throw-away values.
+// Pieces (each one is a library of this repository):
+//   POST /tg/webhook      Telegram updates (header X-Telegram-Bot-Api-Secret-Token checked, constant-time); /start registers the user, /status shows the plan, /help, any other text
+//                         opens a support ticket; answers go out as non-blocking sendMessage calls (--api; without it the bot only records)        [ecosystem/telegram, http.fetch]
+//   GET  /app             the Mini App page (views.yus; GET /app/hello, GET /app/plan and POST /app/logout answer its pieces)       POST /api/session  header "Authorization: tma <initData>" -> initData validated (bot-token HMAC method, freshness),
+//                         user upserted, signed session cookie "sid" + CSRF token       GET /api/me, /api/tickets (cookie)       POST /api/logout (cookie + X-CSRF-Token)
+//   /admin/login (form), /admin (users, tickets, payments), POST /admin/ticket/close, POST /admin/logout: separate signed cookie "adm", CSRF in forms,
+//                         password record "pbkdf2-sha256$ITER$salt$hash" (native PBKDF2; ITER 600000 = OWASP, ~0.9 s), derived in WORKER processes (this same ELF started with --kdf-worker,
+//                         ecosystem/session/kdf.yus) so the loop keeps serving; failure limit per name counted when the attempt STARTS (parallel guessing is limited too)
+//   Sessions are signed cookies AND rows of the SQLite table `sessions` (sid, kind, subject, expires, revoked): every authenticated request checks the row, logout sets revoked,
+//                         POST /admin/revoke (kind + subject, CSRF) revokes all sessions of a user or an admin; the admin page lists the active sessions
+//   POST /pay/webhook     a payment provider's notification: header X-Signature = hex(HMAC-SHA256(payment secret, raw body)) (constant-time), body JSON
+//                         {"id", "tg_id", "amount", "currency", "status": "paid", "ts"}; ts within 300 s; idempotent by id (a repeat changes nothing); price*N amount buys N*days
+//   GET  /static/...      files below --public (static.yus: GET/HEAD, no "..", no dot files); off without --public
+//   GET  /health          storage: SQLite through the yhp-sqlite helper driven by the loop (ecosystem/sqlite/sqlite_async)
+// A crashed database helper ends the process with status 1 (let the service manager restart it).
+import std.cli as cli
+import std.json as json
+import std.system as system
+import std.time as time
+import "../../../ecosystem/http/http.yus" as http
+import "../../../ecosystem/sqlite/sqlite_async.yus" as adb
+import "../../../ecosystem/http/static.yus" as static
+import "views.yus" as views
+import "../../../ecosystem/session/session.yus" as session
+import "../../../ecosystem/telegram/telegram.yus" as tg
+import "../../../ecosystem/telegram/webapp.yus" as webapp
+import std.crypto as nc
+import "../../../ecosystem/codec.yus" as codec
+import "../../../ecosystem/session/kdf.yus" as kdf
+import "../../../ecosystem/appconfig.yus" as appconfig
+import "../../../ecosystem/http/log.yus" as log
+import std.files as files
+
+if kdf.is_worker() {
+    kdf.worker_main()
+    system.exit(0)
+}
+
+var port = 8080
+var host = "127.0.0.1"
+var db_path = ""
+var token = ""
+var session_secret = ""
+var tg_secret = ""
+var payment_secret = ""
+var admins = {}
+var api = ""
+var public_dir = ""
+var secure_cookie = true
+var price = 500
+var days = 30
+var init_max_age = 86400
+var ttl = 3600
+var topts = {}
+var kdf_workers = 2
+var kdf_queue = 8
+var kdf_inflight = 0
+var stop_file = ""
+var control_token = ""
+var drain_ms = 10000
+var access_log = 1
+var started_at = int(time.unix())
+var db_ready = false
+var draining = false
+var closing = false
+var drain_deadline = 0
+var close_deadline = 0
+var last_stop_check = 0
+
+let SPEC = [
+    {"name": "db", "kind": "str", "required": true, "help": "SQLite database file"},
+    {"name": "token", "kind": "str", "required": true, "secret": true, "minlen": 1, "help": "bot token"},
+    {"name": "session-secret", "kind": "str", "required": true, "secret": true, "minlen": 16, "help": "key of the signed cookies"},
+    {"name": "tg-secret", "kind": "str", "required": true, "secret": true, "minlen": 8, "help": "X-Telegram-Bot-Api-Secret-Token of the webhook"},
+    {"name": "payment-secret", "kind": "str", "required": true, "secret": true, "minlen": 16, "help": "HMAC key of the payment provider"},
+    {"name": "admin", "kind": "list", "secret": true, "help": "NAME=RECORD (pbkdf2-sha256$ITER$salt$hash), repeatable; in the environment separated by ;"},
+    {"name": "host", "kind": "str", "default": "127.0.0.1", "help": "address to listen on (TLS and the public side belong to a reverse proxy)"},
+    {"name": "port", "kind": "int", "default": 8080, "min": 0, "max": 65535, "help": "TCP port (0 = any)"},
+    {"name": "api", "kind": "str", "default": "", "help": "Bot API base URL (empty: only record)"},
+    {"name": "tls-helper", "kind": "str", "default": "", "help": "path of yhp-tls for https:// calls"},
+    {"name": "ca", "kind": "str", "default": "", "help": "CA file for the TLS helper"},
+    {"name": "public", "kind": "str", "default": "", "help": "directory served below /static/ (GET and HEAD; empty = off)"},
+    {"name": "insecure-cookie", "kind": "flag", "help": "no Secure attribute (plain-HTTP localhost only)"},
+    {"name": "price", "kind": "int", "default": 500, "min": 1, "max": 1000000000, "help": "price of one period"},
+    {"name": "days", "kind": "int", "default": 30, "min": 1, "max": 3650, "help": "days per period"},
+    {"name": "init-max-age", "kind": "int", "default": 86400, "min": 1, "max": 604800, "help": "freshness limit of Mini App initData, seconds"},
+    {"name": "ttl", "kind": "int", "default": 3600, "min": 60, "max": 2592000, "help": "session lifetime, seconds"},
+    {"name": "kdf-workers", "kind": "int", "default": 2, "min": 0, "max": 16, "help": "password worker processes (0 = derive inside the loop)"},
+    {"name": "kdf-queue", "kind": "int", "default": 8, "min": 1, "max": 1000, "help": "simultaneous logins before 503"},
+    {"name": "max-conns", "kind": "int", "default": 200, "min": 1, "max": 1000, "help": "open client connections (more get 503)"},
+    {"name": "rate-per-sec", "kind": "int", "default": 0, "min": 0, "max": 100000, "help": "requests per second per client address (0 = off); needs --ip-header"},
+    {"name": "rate-burst", "kind": "int", "default": 0, "min": 0, "max": 100000, "help": "bucket size of the rate limit (0 = the rate)"},
+    {"name": "ip-header", "kind": "str", "default": "", "help": "header a TRUSTED reverse proxy sets (x-forwarded-for): its last entry is the client address"},
+    {"name": "access-log", "kind": "int", "default": 1, "min": 0, "max": 1, "help": "one JSON line per request on stdout"},
+    {"name": "stop-file", "kind": "str", "default": "", "help": "when this file appears the service drains and exits 0"},
+    {"name": "control-token", "kind": "str", "default": "", "secret": true, "minlen": 16, "help": "enables POST /control/shutdown with header X-Control-Token"},
+    {"name": "drain-ms", "kind": "int", "default": 10000, "min": 100, "max": 600000, "help": "longest wait for running requests when shutting down"},
+    {"name": "print-config", "kind": "flag", "help": "print the effective configuration (secrets as ***) and exit"},
+    {"name": "help", "kind": "flag", "help": "print this list and exit"}
+]
+
+var limits = http.default_limits()
+limits["max_body"] = 65536
+
+fn parse_args() {
+    let argv = cli.args()
+    let r = appconfig.load(SPEC, argv, "SUPPORT_BOT")
+    if "help" in r["values"] and r["values"]["help"] {
+        print("support_bot options (environment variable SUPPORT_BOT_<NAME> works too):")
+        print(appconfig.usage(SPEC, "SUPPORT_BOT"))
+        system.exit(0)
+    }
+    var errors = r["errors"]
+    let v = r["values"]
+    if r["ok"] {
+        for rec in v["admin"] {
+            let at = session.index_of(rec, "=")
+            if at < 1 {
+                errors = errors + ["admin: expected NAME=RECORD"]
+            } else if session.record_params(rec[at + 1:]) == null {
+                errors = errors + ["the password record of admin " + rec[:at] + " is malformed (pbkdf2-sha256$ITER$32 hex$64 hex)"]
+            } else {
+                admins[rec[:at]] = rec[at + 1:]
+            }
+        }
+    }
+    if len(errors) > 0 {
+        for e in errors { print("support_bot: " + e) }
+        print("support_bot: run with --help for the list of options")
+        system.exit(2)
+    }
+    if v["print-config"] {
+        let shown = appconfig.redacted(SPEC, v)
+        print(json.encode(shown))
+        system.exit(0)
+    }
+    db_path = v["db"]
+    token = v["token"]
+    session_secret = v["session-secret"]
+    tg_secret = v["tg-secret"]
+    payment_secret = v["payment-secret"]
+    host = v["host"]
+    port = v["port"]
+    api = v["api"]
+    public_dir = v["public"]
+    secure_cookie = not v["insecure-cookie"]
+    price = v["price"]
+    days = v["days"]
+    init_max_age = v["init-max-age"]
+    ttl = v["ttl"]
+    kdf_workers = v["kdf-workers"]
+    kdf_queue = v["kdf-queue"]
+    stop_file = v["stop-file"]
+    control_token = v["control-token"]
+    drain_ms = v["drain-ms"]
+    access_log = v["access-log"]
+    if v["tls-helper"] != "" { topts["tls_helper"] = v["tls-helper"] }
+    if v["ca"] != "" { topts["ca"] = v["ca"] }
+    limits["max_conns"] = v["max-conns"]
+    limits["rate_per_sec"] = v["rate-per-sec"]
+    limits["rate_burst"] = v["rate-burst"]
+    limits["ip_header"] = v["ip-header"]
+    limits["access_log"] = v["access-log"]
+}
+parse_args()
+
+let srv = http.server_new(host, port, limits)
+print("PORT " + str(srv["port"]))
+let bot = tg.new(api, token, topts)
+let db = adb.open(srv, db_path, {"timeout_ms": 15000})
+var pool = null
+if kdf_workers > 0 { pool = kdf.pool_new(srv, kdf.worker_argv(), kdf_workers) }
+// a record nobody can match, with the same cost as the most expensive real one: unknown names take as long as wrong passwords
+var dummy_iters = 1
+for pair in admins.items() {
+    let rp = session.record_params(pair[1])
+    if rp["iterations"] > dummy_iters { dummy_iters = rp["iterations"] }
+}
+let dummy_record = session.make_record(dummy_iters, session.new_salt_hex(), "0000000000000000000000000000000000000000000000000000000000000000")
+var last_gc = 0
+
+var parked = {}        // key -> the HTTP exchange waiting for a database / outbound answer
+var gather = {}        // key -> partial results of the admin page
+var next_key = 0
+var failures = {}      // admin login failures: name -> [count, since]
+
+// ---------------------------------------------------------------- small helpers
+fn now() {
+    return int(time.unix())
+}
+
+fn without(m, k) {
+    var out = {}
+    for pair in m.items() {
+        if pair[0] != k { out[pair[0]] = pair[1] }
+    }
+    return out
+}
+
+fn park(ex) {
+    next_key = next_key + 1
+    let k = "k" + str(next_key)
+    parked[k] = ex
+    return k
+}
+
+fn unpark(k) {
+    if k not in parked { return null }
+    let ex = parked[k]
+    parked = without(parked, k)
+    return ex
+}
+
+fn cookie_opts() {
+    return {"secure": secure_cookie}
+}
+
+fn json_error(status, message) {
+    return http.json_response(status, {"ok": false, "error": message})
+}
+
+fn is_int(v) {
+    try {
+        let x: int = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_str(v) {
+    try {
+        let x: str = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_map(v) {
+    try {
+        let x: map[any, any] = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+// the signed session of kind ("user" / "admin") from the Cookie header, or null
+fn current(req, cookie_name, kind) {
+    let jar = session.cookies(req["headers"])
+    if cookie_name not in jar { return null }
+    let s = session.verify(session_secret, jar[cookie_name], now())
+    if s == null or "kind" not in s or s["kind"] != kind { return null }
+    return s
+}
+
+fn say(chat, text) {
+    if api == "" { return null }
+    tg.fetch(srv, bot, "sendMessage", {"chat_id": chat, "text": text}, 15000, {"op": "notify"})
+    return null
+}
+
+fn date_text(unix) {
+    if unix <= 0 { return "-" }
+    return http.http_date(unix)
+}
+
+// ---------------------------------------------------------------- Telegram webhook
+fn tg_webhook(ex) {
+    let req = ex["req"]
+    if "x-telegram-bot-api-secret-token" not in req["headers"] { return json_error(401, "bad secret token") }
+    if not nc.equal(req["headers"]["x-telegram-bot-api-secret-token"], tg_secret) { return json_error(401, "bad secret token") }
+    var update = null
+    try {
+        update = json.parse(http.body_text(req))
+        let m: map[any, any] = update
+        let id: int = update["update_id"]
+    } catch e {
+        return json_error(400, "not an Update")
+    }
+    if "message" not in update { return http.json_response(200, {}) }
+    let m = update["message"]
+    if not is_map(m) or "chat" not in m or not is_map(m["chat"]) or "id" not in m["chat"] or not is_int(m["chat"]["id"]) { return http.json_response(200, {}) }
+    let chat = m["chat"]["id"]
+    var text = ""
+    if "text" in m and is_str(m["text"]) { text = m["text"] }
+    var name = ""
+    if "from" in m and is_map(m["from"]) and "first_name" in m["from"] and is_str(m["from"]["first_name"]) { name = m["from"]["first_name"] }
+    if text == "/start" or text.starts("/start ") {
+        adb.exec(srv, db, "insert into users (tg_id, name, created, plan, expires) values (?, ?, ?, 'free', 0) on conflict (tg_id) do update set name = excluded.name", [chat, name, now()], {"op": "tg_start", "chat": chat})
+    } else if text == "/status" {
+        adb.query(srv, db, "select plan, expires from users where tg_id = ?", [chat], {"op": "tg_status", "chat": chat})
+    } else if text == "/help" {
+        say(chat, "/start - register\n/status - your subscription\nany other text - opens a support ticket")
+    } else if text == "" {
+        say(chat, "I only understand text messages.")
+    } else {
+        var t = text
+        if len(t) > 1000 { t = t[:1000] }
+        adb.exec(srv, db, "insert into tickets (tg_id, text, created, status) values (?, ?, ?, 'open')", [chat, t, now()], {"op": "tg_ticket", "chat": chat})
+    }
+    return http.json_response(200, {})
+}
+
+// ---------------------------------------------------------------- Mini App
+fn piece_answer(status, text, cookie) {
+    var headers = {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store"}
+    if cookie != "" { headers["Set-Cookie"] = cookie }
+    return http.response(status, headers, text)
+}
+
+// the login of the page (GET /app/hello) and of the API (POST /api/session): the same check, another form of the answer
+fn refused(req, message) {
+    if req["path"] == "/app/hello" { return piece_answer(401, views.stranger(message), "") }
+    return json_error(401, message)
+}
+
+fn app_session(ex) {
+    let req = ex["req"]
+    if "authorization" not in req["headers"] or not req["headers"]["authorization"].starts("tma ") { return refused(req, "send Authorization: tma <initData>") }
+    let h = req["headers"]["authorization"]
+    let r = webapp.validate(h[4:], token, now(), init_max_age)
+    if not r["ok"] { return refused(req, r["error"]) }
+    if r["user"] == null or "id" not in r["user"] { return refused(req, "initData has no user") }
+    let u = r["user"]
+    var name = ""
+    if "first_name" in u and is_str(u["first_name"]) { name = u["first_name"] }
+    adb.exec(srv, db, "insert into users (tg_id, name, created, plan, expires) values (?, ?, ?, 'free', 0) on conflict (tg_id) do update set name = excluded.name", [u["id"], name, now()], {"op": "session", "key": park(ex), "uid": u["id"], "name": name})
+    return null
+}
+
+fn api_me(ex, s) {
+    adb.query(srv, db, "select name, plan, expires, (select count(*) from tickets where tg_id = ?1) from users where tg_id = ?1", [s["uid"]], {"op": "me", "key": park(ex), "page": ex["req"]["path"] == "/app/plan", "csrf": session.csrf_token(session_secret, s)})
+    return null
+}
+
+fn api_tickets(ex, s) {
+    adb.query(srv, db, "select id, text, status, created from tickets where tg_id = ? order by id desc limit 50", [s["uid"]], {"op": "tickets", "key": park(ex)})
+    return null
+}
+
+// ---------------------------------------------------------------- admin
+fn too_many(name) {
+    if name not in failures { return false }
+    let f = failures[name]
+    if now() - f[1] > 60 { return false }
+    return f[0] >= 5
+}
+
+fn note_failure(name) {
+    if name in failures and now() - failures[name][1] <= 60 {
+        failures[name] = [failures[name][0] + 1, failures[name][1]]
+    } else {
+        failures[name] = [1, now()]
+    }
+}
+
+fn login_page(status, error) {
+    return http.response(status, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}, views.login(error))
+}
+
+// the login decision is known: a wrong one is answered, a right one opens a server-side session (parked until the insert is done)
+fn login_finish(ex, name, good) {
+    if not good { return login_page(401, "invalid credentials") }
+    failures = without(failures, name)
+    return issue_session(ex, "admin", name, {"kind": "admin", "name": name})
+}
+
+fn admin_login(ex) {
+    let req = ex["req"]
+    let form = http.parse_query(req["body"])
+    if form == null or "username" not in form or "password" not in form { return login_page(400, "enter a user and a password") }
+    let name = form["username"]
+    if too_many(name) { return login_page(429, "too many failures, try later") }
+    var record = dummy_record
+    var known = false
+    if name in admins {
+        record = admins[name]
+        known = true
+    }
+    note_failure(name)
+    if pool == null {
+        return login_finish(ex, name, known and session.check_password(form["password"], record))
+    }
+    if kdf_inflight >= kdf_queue { return login_page(503, "busy, try again in a moment") }
+    kdf_inflight = kdf_inflight + 1
+    kdf.check(srv, pool, form["password"], record, {"op": "login", "key": park(ex), "name": name, "known": known, "hash": session.record_params(record)["hash_hex"]})
+    return null
+}
+
+// a server-side session row for a freshly signed cookie; the reply (with the cookie) follows when the row is stored
+fn issue_session(ex, kind, subject, data) {
+    let value = session.sign(session_secret, data, now(), ttl)
+    let s = session.verify(session_secret, value, now())
+    adb.exec(srv, db, "insert into sessions (sid, kind, subject, created, expires, revoked) values (?, ?, ?, ?, ?, 0)", [s["sid"], kind, subject, now(), s["exp"]], {"op": "sess_new", "key": park(ex), "page": ex["req"]["path"] == "/app/hello", "name": data["name"], "kind": kind, "value": value, "csrf": session.csrf_token(session_secret, s)})
+    return null
+}
+
+// the cookie is signed and of the right kind; the server-side row decides whether it is still alive (answered in on_db, "authz")
+fn authz(ex, s) {
+    adb.query(srv, db, "select revoked, expires from sessions where sid = ?", [s["sid"]], {"op": "authz", "key": park(ex), "s": s})
+    return null
+}
+
+fn denied(ex) {
+    let p = ex["req"]["path"]
+    if p.starts("/admin") {
+        if ex["req"]["method"] == "GET" { return http.response(303, {"Location": "/admin/login", "Set-Cookie": session.clear_cookie("adm", cookie_opts()), "Content-Type": "text/plain"}, "sign in\n") }
+        return http.text(401, "not signed in\n")
+    }
+    if p == "/app/plan" { return piece_answer(401, views.stranger("session revoked or expired"), session.clear_cookie("sid", cookie_opts())) }
+    return http.response(401, {"Content-Type": "application/json", "Set-Cookie": session.clear_cookie("sid", cookie_opts())}, json.encode({"ok": false, "error": "session revoked or expired"}))
+}
+
+fn dispatch_authed(ex, s) {
+    let p = ex["req"]["path"]
+    if p == "/api/me" or p == "/app/plan" { return api_me(ex, s) }
+    if p == "/api/tickets" { return api_tickets(ex, s) }
+    if p == "/admin" { return admin_page(ex, s) }
+    return admin_post(ex, s)
+}
+
+fn admin_page(ex, s) {
+    let key = park(ex)
+    gather[key] = {"left": 4, "failed": false, "s": s}
+    adb.query(srv, db, "select tg_id, name, plan, expires from users order by created desc, tg_id limit 200", [], {"op": "admin", "key": key, "part": "users"})
+    adb.query(srv, db, "select id, tg_id, text, status from tickets order by id desc limit 200", [], {"op": "admin", "key": key, "part": "tickets"})
+    adb.query(srv, db, "select id, tg_id, amount, currency from payments order by created desc limit 200", [], {"op": "admin", "key": key, "part": "payments"})
+    adb.query(srv, db, "select kind, subject, count(*) as n from sessions where revoked = 0 and expires > ? group by kind, subject order by kind, subject limit 200", [now()], {"op": "admin", "key": key, "part": "sessions"})
+    return null
+}
+
+fn admin_post(ex, s) {
+    let req = ex["req"]
+    let form = http.parse_query(req["body"])
+    if form == null or "csrf" not in form or not session.safe_equal(form["csrf"], session.csrf_token(session_secret, s)) { return http.text(403, "missing or wrong CSRF token\n") }
+    if req["path"] == "/admin/logout" {
+        adb.exec(srv, db, "update sessions set revoked = 1 where sid = ?", [s["sid"]], {"op": "logout", "key": park(ex), "kind": "admin"})
+        return null
+    }
+    if req["path"] == "/admin/revoke" {
+        if "kind" not in form or "subject" not in form { return http.text(400, "kind and subject are required\n") }
+        if (form["kind"] != "user" and form["kind"] != "admin") or len(form["subject"]) < 1 or len(form["subject"]) > 64 { return http.text(400, "bad kind or subject\n") }
+        adb.exec(srv, db, "update sessions set revoked = 1 where kind = ? and subject = ? and revoked = 0", [form["kind"], form["subject"]], {"op": "revoke", "key": park(ex)})
+        return null
+    }
+    if "id" not in form or not http.all_digits(form["id"]) or len(form["id"]) > 12 { return http.text(400, "bad ticket id\n") }
+    adb.exec(srv, db, "update tickets set status = 'closed' where id = ?", [int(form["id"])], {"op": "close", "key": park(ex)})
+    return null
+}
+
+// ---------------------------------------------------------------- payments
+fn pay_webhook(ex) {
+    let req = ex["req"]
+    if "x-signature" not in req["headers"] { return json_error(401, "missing signature") }
+    let want = nc.hmac_sha256(payment_secret, req["body_bytes"])
+    if not session.safe_equal(req["headers"]["x-signature"].lower(), want) { return json_error(401, "bad signature") }
+    var p = null
+    try {
+        p = json.parse(http.body_text(req))
+        let m: map[any, any] = p
+        let a: int = p["amount"]
+        let t: int = p["tg_id"]
+        let s: int = p["ts"]
+        let i: str = p["id"]
+        let c: str = p["currency"]
+    } catch e {
+        return json_error(400, "bad payment notification")
+    }
+    if abs_diff(p["ts"], now()) > 300 { return json_error(400, "stale or future timestamp") }
+    if p["amount"] <= 0 or len(p["id"]) < 1 or len(p["id"]) > 64 or len(p["currency"]) > 8 { return json_error(400, "bad payment fields") }
+    if "status" not in p or p["status"] != "paid" { return http.json_response(200, {"ok": true, "ignored": "status is not paid"}) }
+    adb.exec(srv, db, "insert or ignore into payments (id, tg_id, amount, currency, created) values (?, ?, ?, ?, ?)", [p["id"], p["tg_id"], p["amount"], p["currency"], now()], {"op": "pay1", "key": park(ex), "p": p})
+    return null
+}
+
+fn abs_diff(a, b) {
+    if a > b { return a - b }
+    return b - a
+}
+
+// ---------------------------------------------------------------- routing
+fn method_not_allowed(allow) {
+    return http.response(405, {"Allow": allow, "Content-Type": "text/plain"}, "method not allowed\n")
+}
+
+fn route(ex) {
+    let req = ex["req"]
+    let p = req["path"]
+    let m = req["method"]
+    if p == "/health" { return http.json_response(200, {"ok": true}) }
+    if p == "/ready" {
+        let ok = db_ready and not draining
+        var st = 503
+        if ok { st = 200 }
+        return http.json_response(st, {"ok": ok, "database": db_ready, "draining": draining, "uptime_s": now() - started_at, "conns": http.conn_count(srv), "inflight": len(parked), "kdf_inflight": kdf_inflight})
+    }
+    if p == "/control/shutdown" {
+        if control_token == "" { return http.text(404, "not found\n") }
+        if m != "POST" { return method_not_allowed("POST") }
+        if "x-control-token" not in req["headers"] or not nc.equal(req["headers"]["x-control-token"], control_token) { return json_error(403, "bad control token") }
+        begin_shutdown("control endpoint")
+        return http.response(202, {"Content-Type": "application/json"}, json.encode({"ok": true, "draining": true}))
+    }
+    if public_dir != "" and (p == "/static" or p.starts("/static/")) {
+        // the same static server as notes_api (traversal, dot files, MIME): the prefix is cut, the rest is looked up below --public
+        var inner = p[7:]
+        if inner == "" { inner = "/" }
+        return static.serve(public_dir, {"method": m, "path": inner, "raw_query": req["raw_query"]})
+    }
+    if p == "/app" {
+        if m != "GET" and m != "HEAD" { return method_not_allowed("GET") }
+        return http.html(200, views.app())
+    }
+    if p == "/app/hello" {
+        if m != "GET" { return method_not_allowed("GET") }
+        return app_session(ex)
+    }
+    if p == "/app/plan" {
+        if m != "GET" { return method_not_allowed("GET") }
+        let s = current(req, "sid", "user")
+        if s == null { return piece_answer(401, views.stranger("the session is over"), "") }
+        return authz(ex, s)
+    }
+    if p == "/app/logout" {
+        if m != "POST" { return method_not_allowed("POST") }
+        let s = current(req, "sid", "user")
+        let form = http.parse_query(req["body"])
+        if s == null or form == null or "csrf" not in form or not session.safe_equal(form["csrf"], session.csrf_token(session_secret, s)) { return http.text(403, "The form expired. Open the app again.\n") }
+        adb.exec(srv, db, "update sessions set revoked = 1 where sid = ?", [s["sid"]], {"op": "logout", "key": park(ex), "kind": "page"})
+        return null
+    }
+    if p == "/api/session" {
+        if m != "POST" { return method_not_allowed("POST") }
+        return app_session(ex)
+    }
+    if p == "/api/me" or p == "/api/tickets" {
+        if m != "GET" { return method_not_allowed("GET") }
+        let s = current(req, "sid", "user")
+        if s == null { return json_error(401, "not logged in") }
+        return authz(ex, s)
+    }
+    if p == "/api/logout" {
+        if m != "POST" { return method_not_allowed("POST") }
+        let s = current(req, "sid", "user")
+        if s == null { return json_error(401, "not logged in") }
+        var sent = ""
+        if "x-csrf-token" in req["headers"] { sent = req["headers"]["x-csrf-token"] }
+        if not session.safe_equal(sent, session.csrf_token(session_secret, s)) { return json_error(403, "missing or wrong X-CSRF-Token") }
+        adb.exec(srv, db, "update sessions set revoked = 1 where sid = ?", [s["sid"]], {"op": "logout", "key": park(ex), "kind": "user"})
+        return null
+    }
+    if p == "/tg/webhook" {
+        if m != "POST" { return method_not_allowed("POST") }
+        return tg_webhook(ex)
+    }
+    if p == "/pay/webhook" {
+        if m != "POST" { return method_not_allowed("POST") }
+        return pay_webhook(ex)
+    }
+    if p == "/admin/login" {
+        if m == "GET" { return login_page(200, "") }
+        if m != "POST" { return method_not_allowed("GET, POST") }
+        return admin_login(ex)
+    }
+    if p == "/admin" or p == "/admin/ticket/close" or p == "/admin/logout" or p == "/admin/revoke" {
+        let s = current(req, "adm", "admin")
+        if s == null {
+            if m == "GET" { return http.response(303, {"Location": "/admin/login", "Content-Type": "text/plain"}, "sign in\n") }
+            return http.text(401, "not signed in\n")
+        }
+        if p == "/admin" and m != "GET" { return method_not_allowed("GET") }
+        if p != "/admin" and m != "POST" { return method_not_allowed("POST") }
+        return authz(ex, s)
+    }
+    return http.text(404, "not found\n")
+}
+
+// ---------------------------------------------------------------- database / outbound answers
+fn reply_parked(key, resp) {
+    let ex = unpark(key)
+    if ex != null { http.reply(ex, resp) }
+    return null
+}
+
+fn db_failed(tag, r) {
+    print("ERROR db " + str(tag["op"]) + ": " + r["error"])
+    if "key" in tag {
+        if tag["op"] == "admin" {
+            if tag["key"] in gather {
+                gather = without(gather, tag["key"])
+                reply_parked(tag["key"], http.text(500, "database error\n"))
+            }
+        } else {
+            reply_parked(tag["key"], json_error(500, "database error"))
+        }
+    }
+    return null
+}
+
+fn on_db(ev) {
+    let tag = ev["tag"]
+    if not is_map(tag) {
+        // the reply to the helper's "open" request carries the text tag "open"
+        if ev["ok"] == false { print("ERROR database open failed: " + str(adb.decode(ev)["error"])) }
+        return null
+    }
+    let r = adb.decode(ev)
+    let op = tag["op"]
+    if not r["ok"] { return db_failed(tag, r) }
+    if op == "init" {
+        db_ready = true
+        print("READY")
+    } else if op == "tg_start" {
+        say(tag["chat"], "Welcome! Send /status to see your subscription, or just write your question and I will open a ticket.")
+    } else if op == "tg_status" {
+        let rows = adb.maps(r)
+        if len(rows) == 0 {
+            say(tag["chat"], "You are not registered yet: send /start")
+        } else if rows[0]["plan"] == "pro" and rows[0]["expires"] > now() {
+            say(tag["chat"], "Subscription active until " + date_text(rows[0]["expires"]))
+        } else {
+            say(tag["chat"], "No active subscription.")
+        }
+    } else if op == "tg_ticket" {
+        say(tag["chat"], "Ticket #" + str(r["rowid"]) + " opened. We will answer here.")
+    } else if op == "session" {
+        let ex = unpark(tag["key"])
+        if ex != null { issue_session(ex, "user", str(tag["uid"]), {"kind": "user", "uid": tag["uid"], "name": tag["name"]}) }
+    } else if op == "sess_new" {
+        let ex = unpark(tag["key"])
+        if ex != null {
+            var o = cookie_opts()
+            o["max_age"] = ttl
+            if tag["kind"] == "admin" {
+                http.reply(ex, http.response(303, {"Location": "/admin", "Set-Cookie": session.cookie("adm", tag["value"], o), "Content-Type": "text/plain"}, "signed in\n"))
+            } else if tag["page"] {
+                http.reply(ex, piece_answer(200, views.hello(tag["name"]), session.cookie("sid", tag["value"], o)))
+            } else {
+                http.reply(ex, http.response(200, {"Content-Type": "application/json", "Set-Cookie": session.cookie("sid", tag["value"], o), "Cache-Control": "no-store"}, json.encode({"ok": true, "csrf": tag["csrf"]})))
+            }
+        }
+    } else if op == "authz" {
+        let ex = unpark(tag["key"])
+        if ex != null {
+            let rows = adb.maps(r)
+            var resp = null
+            if len(rows) == 1 and rows[0]["revoked"] == 0 and rows[0]["expires"] > now() {
+                try {
+                    resp = dispatch_authed(ex, tag["s"])
+                } catch e {
+                    print("ERROR dispatch: " + str(e))
+                    resp = json_error(500, "internal error")
+                }
+            } else {
+                resp = denied(ex)
+            }
+            if resp != null { http.reply(ex, resp) }
+        }
+    } else if op == "logout" {
+        if tag["kind"] == "admin" {
+            reply_parked(tag["key"], http.response(303, {"Location": "/admin/login", "Set-Cookie": session.clear_cookie("adm", cookie_opts()), "Content-Type": "text/plain"}, "bye\n"))
+        } else if tag["kind"] == "page" {
+            reply_parked(tag["key"], piece_answer(200, views.goodbye(), session.clear_cookie("sid", cookie_opts())))
+        } else {
+            reply_parked(tag["key"], http.response(200, {"Content-Type": "application/json", "Set-Cookie": session.clear_cookie("sid", cookie_opts())}, json.encode({"ok": true})))
+        }
+    } else if op == "revoke" {
+        reply_parked(tag["key"], http.response(303, {"Location": "/admin", "Content-Type": "text/plain", "X-Revoked": str(r["changes"])}, "revoked " + str(r["changes"]) + "\n"))
+    } else if op == "gc" {
+        // expired rows removed
+    } else if op == "me" {
+        let rows = adb.maps(r)
+        if len(rows) == 0 {
+            reply_parked(tag["key"], json_error(404, "no such user"))
+        } else {
+            let row = r["rows"][0]
+            if tag["page"] {
+                reply_parked(tag["key"], piece_answer(200, views.plan(row[1] == "pro" and row[2] > now(), date_text(row[2]), tag["csrf"]), ""))
+                return null
+            }
+            reply_parked(tag["key"], http.json_response(200, {"ok": true, "name": row[0], "plan": row[1], "expires": row[2], "tickets": row[3]}))
+        }
+    } else if op == "tickets" {
+        reply_parked(tag["key"], http.json_response(200, {"ok": true, "tickets": adb.maps(r)}))
+    } else if op == "close" {
+        reply_parked(tag["key"], http.response(303, {"Location": "/admin", "Content-Type": "text/plain"}, "closed\n"))
+    } else if op == "admin" {
+        admin_part(tag, r)
+    } else if op == "pay1" {
+        pay_step1(tag, r)
+    } else if op == "pay2" {
+        reply_parked(tag["key"], http.json_response(200, {"ok": true, "credited": true, "days": tag["days"]}))
+        say(tag["p"]["tg_id"], "Payment " + tag["p"]["id"] + " received: subscription extended by " + str(tag["days"]) + " days.")
+    }
+    return null
+}
+
+fn pay_step1(tag, r) {
+    let p = tag["p"]
+    if r["changes"] == 0 {
+        reply_parked(tag["key"], http.json_response(200, {"ok": true, "duplicate": true}))
+        return null
+    }
+    let n = int(p["amount"] / price)
+    if n < 1 {
+        reply_parked(tag["key"], http.json_response(200, {"ok": true, "credited": false, "reason": "amount below the price"}))
+        return null
+    }
+    let seconds = n * days * 86400
+    let t = now()
+    adb.exec(srv, db, "insert into users (tg_id, name, created, plan, expires) values (?, '', ?, 'pro', ?) on conflict (tg_id) do update set plan = 'pro', expires = max(expires, ?) + ?", [p["tg_id"], t, t + seconds, t, seconds], {"op": "pay2", "key": tag["key"], "p": p, "days": n * days})
+    return null
+}
+
+fn admin_part(tag, r) {
+    let key = tag["key"]
+    if key not in gather { return null }
+    var g = gather[key]
+    g[tag["part"]] = adb.maps(r)
+    g["left"] = g["left"] - 1
+    gather[key] = g
+    if g["left"] > 0 { return null }
+    gather = without(gather, key)
+    var users = []
+    for u in g["users"] {
+        var row = u
+        row["until"] = date_text(u["expires"])
+        users = users + [row]
+    }
+    let page = views.admin(g["s"]["name"], session.csrf_token(session_secret, g["s"]), users, g["tickets"], g["payments"], g["sessions"])
+    reply_parked(key, http.response(200, {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}, page))
+    return null
+}
+
+fn mono_ms() {
+    return int(time.monotonic() * 1000)
+}
+
+// graceful shutdown: stop accepting, let running requests finish (answered with Connection: close), then close the helpers and exit 0
+fn begin_shutdown(reason) {
+    if draining { return null }
+    draining = true
+    drain_deadline = mono_ms() + drain_ms
+    log.event("info", "shutdown requested", {"reason": reason, "conns": http.conn_count(srv), "inflight": len(parked)})
+    http.drain_begin(srv)
+    return null
+}
+
+fn maybe_stop_file() {
+    if stop_file == "" or draining { return null }
+    let t = mono_ms()
+    if t - last_stop_check < 100 { return null }
+    last_stop_check = t
+    if files.exists(stop_file) { begin_shutdown("stop file") }
+    return null
+}
+
+fn busy_count() {
+    return len(parked) + kdf_inflight + http.job_kind_count(srv, 0)
+}
+
+// called every loop round while draining
+fn drain_step() {
+    let t = mono_ms()
+    if not closing {
+        let quiet = http.drained(srv) and busy_count() == 0
+        if not quiet and t < drain_deadline { return null }
+        log.event("info", "drained", {"clean": quiet, "conns": http.conn_count(srv), "inflight": busy_count()})
+        closing = true
+        close_deadline = t + 2000
+        adb.close(srv, db)
+        if pool != null {
+            for id in pool["ids"].to_list() { http.pipe_close(srv, id) }
+        }
+        return null
+    }
+    if http.job_kind_count(srv, 1) == 0 or t > close_deadline {
+        log.event("info", "stopped", {"helpers_left": http.job_kind_count(srv, 1)})
+        http.server_close(srv)
+        system.exit(0)
+    }
+    return null
+}
+
+// the answer of a worker process to a login
+fn on_kdf(ev) {
+    let tag = ev["tag"]
+    kdf_inflight = kdf_inflight - 1
+    let ex = unpark(tag["key"])
+    if ex == null { return null }
+    if not kdf.result(ev)["ok"] {
+        print("ERROR kdf: " + kdf.result(ev)["error"])
+        http.reply(ex, login_page(500, "sign-in is temporarily unavailable"))
+        return null
+    }
+    let resp = login_finish(ex, tag["name"], tag["known"] and kdf.matches(ev, tag["hash"]))
+    if resp != null { http.reply(ex, resp) }
+    return null
+}
+
+// expired sessions are deleted (a day after they ran out) every ten minutes
+fn maybe_gc() {
+    if draining { return null }
+    let t = now()
+    if t - last_gc < 600 { return null }
+    last_gc = t
+    adb.exec(srv, db, "delete from sessions where expires < ?", [t - 86400], {"op": "gc"})
+    return null
+}
+
+fn on_fetch(ev) {
+    let r = tg.decode(ev)
+    if not r["ok"] { print("ERROR " + r["error"]) }
+    return null
+}
+
+adb.script(srv, db, "create table if not exists users (tg_id integer primary key, name text not null, created integer not null, plan text not null, expires integer not null); create table if not exists tickets (id integer primary key, tg_id integer not null, text text not null, created integer not null, status text not null); create table if not exists payments (id text primary key, tg_id integer not null, amount integer not null, currency text not null, created integer not null); create table if not exists sessions (sid text primary key, kind text not null, subject text not null, created integer not null, expires integer not null, revoked integer not null); create index if not exists sessions_subject on sessions (kind, subject)", {"op": "init"})
+
+while true {
+    let ev = http.next_event(srv, 200)
+    let t = ev["type"]
+    if t == "request" {
+        var resp = null
+        try {
+            resp = route(ev)
+        } catch e {
+            print("ERROR route: " + str(e))
+            resp = json_error(500, "internal error")
+        }
+        if resp != null { http.reply(ev, resp) }
+    } else if kdf.is_kdf_event(ev) {
+        if t == "pipe_reply" {
+            on_kdf(ev)
+        } else if t == "pipe_closed" {
+            print("NOTE a kdf worker ended: " + str(ev["error"]))
+        }
+    } else if t == "pipe_reply" {
+        try {
+            on_db(ev)
+        } catch e {
+            print("ERROR on_db: " + str(e))
+        }
+    } else if t == "fetch" {
+        on_fetch(ev)
+    } else if t == "pipe_closed" {
+        if not closing {
+            print("ERROR the database helper ended: " + str(ev["error"]))
+            system.exit(1)
+        }
+    }
+    maybe_gc()
+    maybe_stop_file()
+    if draining { drain_step() }
+}

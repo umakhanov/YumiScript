@@ -1,0 +1,107 @@
+// Long values in a database: written, read back, and what stands after an error (tests/apps/test_long_values.py).  Arguments: the file, then what to do
+import std.cli
+import std.tasks
+let args = cli.args()
+let db = database.open(args[0])
+
+fn fill(sign, n) {
+    var s = sign
+    while len(s) < n { s = s + s }
+    return s[:n]
+}
+
+fn say(name, work) {
+    var got = ""
+    try { got = str(work()) } catch problem { got = "ERROR " + str(problem) }
+    print(name + ": " + if len(got) > 300 { got[:300] } else { got })
+}
+
+fn alive() { return database.query(db, "SELECT 1 AS one")[0]["one"] }
+
+database.execute(db, "CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, a, b)")
+
+// the same value back, whole
+fn there_and_back(value, bytes = false) {
+    let id = database.insert(db, "t", {"a": if bytes { database.blob(value) } else { value }})
+    let got = database.query(db, "SELECT a FROM t WHERE id = ?", [id])[0]["a"]
+    database.execute(db, "DELETE FROM t WHERE id = ?", [id])
+    return got == value
+}
+
+if args[1] == "sizes" {
+    for n in args[2:] {
+        let size = int(n)
+        say(f"text $n", fn() => there_and_back(fill("abc'd\"\\e", size)))
+        say(f"lines $n", fn() => there_and_back(fill("one; two\nthree\t\r\n", size)))
+        say(f"russian $n", fn() => there_and_back(fill("Привет, мир ☃ ", size)))
+        say(f"blob $n", fn() => there_and_back([0, 255, 39, 10, 13, 7, 128, 65] * int(size / 8), true))
+    }
+    say("text with 0", fn() => there_and_back("a\u0000b" * 40000))
+}
+
+if args[1] == "wide" {
+    // many middling columns: each is small, the row is not
+    let one = fill("w", int(args[2]))
+    let many = int(args[3])
+    var names = []
+    for i in range(many) { names.add(f"? AS c$i") }
+    let sql = "SELECT " + names.join(", ")
+    say("wide", fn() => sum(database.query(db, sql, [one] * many)[0].values().map(fn(v) => len(v))))
+    say("after", alive)
+}
+
+if args[1] == "limit" {
+    say("largest text", fn() => there_and_back(fill("x", 66999999)))
+    say("text +1", fn() => there_and_back(fill("x", 67000000)))
+    say("after", alive)
+    say("russian +1", fn() => there_and_back(fill("Ж", 33500000)))
+    say("row + 1", fn() => len(database.query(db, "SELECT ? AS a, ? AS b", [fill("x", 40000000), fill("y", 40000000)])[0]["a"]))
+    say("after", alive)
+    say("kept", fn() {
+        database.insert(db, "t", {"a": fill("x", 40000000), "b": fill("y", 40000000)})
+        return database.query(db, "SELECT length(a) AS n, substr(b, 1, 3) AS part FROM t")
+    })
+    say("whole row", fn() => len(database.query(db, "SELECT * FROM t")))
+    say("after", alive)
+    say("one column", fn() => len(database.query(db, "SELECT b FROM t")[0]["b"]))
+}
+
+if args[1] == "atomic" {
+    database.insert(db, "t", {"a": "kept"})
+    say("caught inside", fn() => database.atomic(db, fn(tx) {
+        database.insert(tx, "t", {"a": "first"})
+        try { database.insert(tx, "t", {"a": fill("x", 70000000)}) } catch problem { print("refused") }
+        database.insert(tx, "t", {"a": "second"})
+        return "done"
+    }))
+    say("rows", fn() => database.query(db, "SELECT a FROM t").map(fn(r) => r["a"]))
+    // an answer that cannot be read is an error of this query alone
+    say("not read inside", fn() => database.atomic(db, fn(tx) {
+        database.insert(tx, "t", {"a": "third"})
+        try { database.query(tx, "SELECT zeroblob(40000000) AS z") } catch problem { print("not read:", problem) }
+        database.insert(tx, "t", {"a": "fourth"})
+    }))
+    say("rows", fn() => database.query(db, "SELECT a FROM t").map(fn(r) => r["a"]))
+}
+
+if args[1] == "tasks" {
+    fn work(k) {
+        var good = 0
+        for i in range(6) {
+            if k == 1 and i % 2 == 1 {
+                try { database.query(db, "SELECT zeroblob(40000000) AS z") } catch problem { good += 1 }
+            } else if there_and_back(fill("ab" + str(k), 200000)) { good += 1 }
+        }
+        return good
+    }
+    print("tasks:", tasks.gather([fn() => work(1), fn() => work(2)]))
+}
+
+if args[1] == "list" {
+    let rows = range(6).map(fn(i) => {"a": fill(f"$i-", 1000000), "b": fill("я", 50000)})
+    say("inserted", fn() => database.insert(db, "t", rows))
+    say("same", fn() => database.query(db, "SELECT a, b FROM t ORDER BY id") == rows)
+    say("too large", fn() => database.insert(db, "t", [{"a": "small", "b": 1}, {"a": fill("x", 67000000), "b": 2}]))
+    say("count", fn() => database.query(db, "SELECT count(*) AS n FROM t"))
+}
+database.close(db)

@@ -1,0 +1,237 @@
+// The OpenAI-shaped endpoints for the imitators of OpenAI and of llama.cpp: Chat Completions, Embeddings, Images, Speech, Transcriptions.
+// Fields and their kinds from developers.openai.com/api/reference (read 2026-12-22) and llama.cpp tools/server/README.md.
+import std.web as web
+import std.json as json
+import std.string as string
+import std.collections as collections
+import std.encoding as encoding
+import "common.yus" as im
+
+fn error(status, message, extra) {
+    var type = "invalid_request_error"
+    if status == 401 { type = "authentication_error" }
+    if status == 429 { type = "rate_limit_error" }
+    if status >= 500 { type = "server_error" }
+    return web.headers(web.json({"error": {"message": message, "type": type, "param": null, "code": null}}, status), extra)
+}
+
+fn part_text(content, where, found) {
+    // the text of a content value; pictures and sound go into `found` (list builders)
+    if im.kind(content) == "str" { return content }
+    if im.kind(content) != "list" { im.refuse(where + " must be a string or an array") }
+    var text = ""
+    for part in content {
+        if part["type"] == "text" {
+            im.strict(part, {"type": "str!", "text": "str!"}, where + ".text")
+            text = text + part["text"]
+        } else if part["type"] == "image_url" {
+            im.strict(part, {"type": "str!", "image_url": "map!"}, where + ".image_url")
+            im.strict(part["image_url"], {"url": "str!", "detail": "str"}, where + ".image_url")
+            let url = part["image_url"]["url"]
+            let halves = url.split(";base64,", 1)
+            if len(halves) == 2 { found["pictures"].push(im.size_of(halves[1]) + " bytes, " + halves[0].replace("data:", "")) } else { found["pictures"].push(url) }
+        } else if part["type"] == "input_audio" {
+            im.strict(part, {"type": "str!", "input_audio": "map!"}, where + ".input_audio")
+            im.strict(part["input_audio"], {"data": "str!", "format": "str!"}, where + ".input_audio")
+            if part["input_audio"]["format"] != "wav" and part["input_audio"]["format"] != "mp3" { im.refuse("format must be wav or mp3") }
+            found["sounds"].push(im.size_of(part["input_audio"]["data"]) + " bytes, " + part["input_audio"]["format"])
+        } else {
+            im.refuse("unknown content part type")
+        }
+    }
+    return text
+}
+
+// flavor: "openai" or "llamacpp"
+fn chat(req, flavor) {
+    let body = req["body"]
+    let key = im.bearer(req)
+    if key != im.KEY { return error(401, "Incorrect API key provided: " + key, {}) }
+    var known = {"model": "str!", "messages": "list!", "stream": "bool", "stream_options": "map", "temperature": "number", "stop": "any", "tools": "list", "tool_choice": "any", "response_format": "map", "seed": "int"}
+    if flavor == "openai" {
+        known["max_completion_tokens"] = "int"
+        known["modalities"] = "list"
+        known["audio"] = "map"
+    } else {
+        known["max_tokens"] = "int"
+    }
+    im.strict(body, known, "body")
+    let bad = im.fault(body["model"], key)
+    if bad != null { return error(bad[0], bad[1], bad[2]) }
+    if body["model"] == "fault-json" { return web.text("<html>proxy error</html>") }
+    if body["model"] == "fault-shape" { return web.json({"object": "chat.completion", "choices": "none"}) }
+    let streaming = im.has(body, "stream") and body["stream"]
+    if im.has(body, "stream_options") {
+        if not streaming { im.refuse("stream_options is only allowed when stream is enabled") }
+        im.strict(body["stream_options"], {"include_usage": "bool"}, "stream_options")
+    }
+    let found = {"pictures": collections.list_builder(), "sounds": collections.list_builder()}
+    var last = ""
+    var system = ""
+    var result = null
+    var open_calls = {}
+    for m in body["messages"] {
+        im.strict(m, {"role": "str!", "content": "any", "tool_calls": "list", "tool_call_id": "str", "refusal": "any"}, "messages")
+        if m["role"] == "tool" {
+            if not im.has(m, "tool_call_id") or not im.has(open_calls, m["tool_call_id"]) { im.refuse("messages with role 'tool' must be a response to a preceding message with 'tool_calls'") }
+            open_calls = without(open_calls, m["tool_call_id"])
+            if result == null { result = m["content"] } else { result = result + ", " + m["content"] }
+        } else {
+            if len(open_calls) > 0 { im.refuse("An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'") }
+            if m["role"] == "user" {
+                last = part_text(m["content"], "content", found)
+                result = null
+            } else if m["role"] == "system" or m["role"] == "developer" {
+                system = system + part_text(m["content"], "content", found)
+            } else if m["role"] == "assistant" {
+                if im.has(m, "tool_calls") {
+                    for call in m["tool_calls"] {
+                        im.strict(call, {"id": "str!", "type": "str!", "function": "map!"}, "tool_calls")
+                        im.strict(call["function"], {"name": "str!", "arguments": "str!"}, "function")
+                        open_calls[call["id"]] = true
+                    }
+                }
+            } else {
+                im.refuse("unknown role")
+            }
+        }
+    }
+    if len(open_calls) > 0 { im.refuse("tool calls without an answer") }
+    var names = []
+    if im.has(body, "tools") {
+        for t in body["tools"] {
+            im.strict(t, {"type": "str!", "function": "map!"}, "tools")
+            im.strict(t["function"], {"name": "str!", "description": "str", "parameters": "map", "strict": "bool"}, "function")
+            names = names + [t["function"]["name"]]
+        }
+    } else if im.has(body, "tool_choice") {
+        im.refuse("tool_choice is only allowed when tools are specified")
+    }
+    var schema = null
+    if im.has(body, "response_format") {
+        let f = body["response_format"]
+        if f["type"] == "json_object" {
+            im.strict(f, {"type": "str!"}, "response_format")
+            schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+        } else if flavor == "openai" {
+            im.strict(f, {"type": "str!", "json_schema": "map!"}, "response_format")
+            im.strict(f["json_schema"], {"name": "str!", "schema": "map!", "strict": "bool"}, "json_schema")
+            schema = f["json_schema"]["schema"]
+            if f["json_schema"]["strict"] and im.has(schema, "properties") and len(schema["properties"]) != len(schema["required"]) { im.refuse("Invalid schema for response_format: 'required' must include every key in properties") }
+        } else {
+            im.strict(f, {"type": "str!", "schema": "map!"}, "response_format")
+            if len(names) > 0 { im.refuse("Cannot use response_format or json_schema with tools.") }
+            schema = f["schema"]
+        }
+    }
+    if im.has(body, "modalities") {
+        im.strict(body["audio"], {"voice": "str!", "format": "str!"}, "audio")
+        if not body["model"].starts("gpt-audio") { im.refuse("this model does not support audio output") }
+        if im.kind(last) != "str" or not last.ends("\n\nHi") { im.refuse("the text to speak must be at the end of the message") }
+        return web.json({"id": "c1", "object": "chat.completion", "created": 1, "model": body["model"], "choices": [{"index": 0, "message": {"role": "assistant", "content": null, "audio": {"id": "a1", "data": encoding.base64([1, 2, 3, 250]), "expires_at": 1, "transcript": "ok"}}, "finish_reason": "stop"}]})
+    }
+    let answer = im.think({"text": last, "system": system, "tools": names, "result": result, "schema": schema, "pictures": found["pictures"].to_list(), "sounds": found["sounds"].to_list()})
+    var calls = []
+    for c in answer["calls"] { calls = calls + [{"id": "call_" + str(len(calls) + 1), "type": "function", "function": {"name": c[0], "arguments": json.encode(c[1])}}] }
+    var stop = "stop"
+    if len(calls) > 0 { stop = "tool_calls" }
+    for name in ["max_tokens", "max_completion_tokens"] { if im.has(body, name) and body[name] < 5 { stop = "length" } }
+    if last == "forbidden" { stop = "content_filter" }
+    let usage = {"prompt_tokens": 11, "completion_tokens": 5, "total_tokens": 16}
+    if streaming { return web.sse(fn(out) => stream(out, body, answer["text"], calls, stop, usage)) }
+    var message = {"role": "assistant", "content": answer["text"], "refusal": null}
+    if len(calls) > 0 { message["tool_calls"] = calls }
+    return web.json({"id": "chatcmpl-1", "object": "chat.completion", "created": 1, "model": body["model"] + "-2026", "choices": [{"index": 0, "message": message, "logprobs": null, "finish_reason": stop}], "usage": usage})
+}
+
+fn without(m, key) {
+    var out = {}
+    for pair in m.items() { if pair[0] != key { out[pair[0]] = pair[1] } }
+    return out
+}
+
+fn chunk(body, delta, stop) {
+    return {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": body["model"] + "-2026", "choices": [{"index": 0, "delta": delta, "logprobs": null, "finish_reason": stop}]}
+}
+
+fn stream(out, body, text, calls, stop, usage) {
+    im.sse(out, chunk(body, {"role": "assistant", "content": ""}, null))
+    web.write(out, ": a comment line\n\n")
+    var n = 0
+    for piece in im.pieces(text) {
+        im.sse(out, chunk(body, {"content": piece}, null))
+        n = n + 1
+        if n == 1 {
+            if body["model"] == "fault-cut" { im.cut(out) }
+            if body["model"] == "fault-early" { return null }
+            if body["model"] == "fault-late" {
+                im.sse(out, {"error": {"message": "The server had an error, key " + im.KEY, "type": "server_error", "param": null, "code": null}})
+                return null
+            }
+            if body["model"] == "timed" { web.pause(out, 0.4) }
+        }
+    }
+    var i = 0
+    for call in calls {
+        im.sse(out, chunk(body, {"tool_calls": [{"index": i, "id": call["id"], "type": "function", "function": {"name": call["function"]["name"], "arguments": ""}}]}, null))
+        for c in string.chars(call["function"]["arguments"]) { im.sse(out, chunk(body, {"tool_calls": [{"index": i, "function": {"arguments": c}}]}, null)) }
+        i = i + 1
+    }
+    im.sse(out, chunk(body, {}, stop))
+    if im.has(body, "stream_options") { im.sse(out, {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": body["model"], "choices": [], "usage": usage}) }
+    web.event(out, "[DONE]")
+}
+
+fn embeddings(req) {
+    if im.bearer(req) != im.KEY { return error(401, "Incorrect API key provided: " + im.bearer(req), {}) }
+    let body = req["body"]
+    im.strict(body, {"model": "str!", "input": "any!", "dimensions": "int", "encoding_format": "str"}, "body")
+    let bad = im.fault(body["model"], im.KEY)
+    if bad != null { return error(bad[0], bad[1], bad[2]) }
+    var size = 3
+    if im.has(body, "dimensions") { size = body["dimensions"] }
+    var data = []
+    // the last input comes first: a client must look at "index"
+    for i in range(0, len(body["input"])) { data = [{"object": "embedding", "index": i, "embedding": vector(body["input"][i], size)}] + data }
+    return web.json({"object": "list", "data": data, "model": body["model"], "usage": {"prompt_tokens": 8, "total_tokens": 8}})
+}
+
+fn vector(text, size) {
+    var out = []
+    for i in range(0, size) { out = out + [len(text) + i * 0.5] }
+    return out
+}
+
+// a local Ollama takes requests without a key
+fn denied(req, flavor) {
+    let key = im.bearer(req)
+    return key != im.KEY and not (key == "" and flavor == "ollama")
+}
+
+fn speech(req, flavor) {
+    if denied(req, flavor) { return error(401, "Incorrect API key provided: " + im.bearer(req), {}) }
+    let body = req["body"]
+    var known = {"model": "str!", "input": "str!", "voice": "str", "response_format": "str", "speed": "number"}
+    if flavor == "openai" { known["voice"] = "str!" }
+    im.strict(body, known, "body")
+    let bad = im.fault(body["model"], im.KEY)
+    if bad != null { return error(bad[0], bad[1], bad[2]) }
+    var type = "audio/mpeg"
+    if flavor != "openai" { type = "audio/wav" }
+    let sound = [255, 0, 13, 10, 128] + encoding.utf8(body["input"])
+    return web.stream(fn(out) => web.write(out, sound), type)
+}
+
+fn transcription(req, flavor) {
+    if denied(req, flavor) { return error(401, "Incorrect API key provided: " + im.bearer(req), {}) }
+    let fields = req["body"]
+    if not im.has(fields, "model") { im.refuse("Missing required parameter: model") }
+    if not im.has(req["files"], "file") { im.refuse("Missing required parameter: file") }
+    var model = fields["model"]
+    if im.kind(model) == "list" { model = model[0] }
+    let bad = im.fault(model, im.KEY)
+    if bad != null { return error(bad[0], bad[1], bad[2]) }
+    var file = req["files"]["file"]
+    if im.kind(file) == "list" { file = file[0] }
+    return web.json({"text": "heard " + str(len(file["data"])) + " bytes of " + file["filename"]})
+}

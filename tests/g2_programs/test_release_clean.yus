@@ -1,0 +1,246 @@
+// The public delivery carries no internal data: every file of the release inventory (selfhost/build/inventory.yus, the list `release inventory`, `release zip` and
+// `release package` use, the same as scripts/release.py) is read byte by byte and must not contain
+//   * the working directory of the development server, its host name, or the owner's GitHub handle (the name of the private repository);
+//   * an IPv4 address (the pattern of scripts/ci_check.py: (?<![\d.])octet(\.octet){3}(?![\d.])) outside IP_ALLOWED, the address ranges that tests and docs use on purpose;
+//   * the private-key marker (the words PRIVATE and KEY with one space), a GitHub token (gh[pousr]_ + 30 alphanumerics, github_pat_ + 30) or an AWS key id (AKIA + 16) outside KEY_FIXTURES, the
+//     documented fake fixtures of the secret scanners themselves.
+// Binary files are scanned as bytes too (the seed compiler, the vendored zip). The forbidden words are assembled at run time so that this file does not contain them.
+// The scanner is checked on known positive inputs first (each kind must be found), so an empty result means the inventory is clean, not that the scanner is blind.
+// Run: testrun --yus tests/g2_programs/test_release_clean.yus (YUMI_ROOT = the repository or an unpacked source archive).
+import "../../selfhost/build/zipwriter.yus" as large
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/inventory.yus" as inv
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.string as string
+import std.system as system
+
+let DEV_DIR = "/opt/" + "yumiscript" + "-dev"
+let HOST = "wise" + "prep"
+let OWNER = "um" + "kh7"
+let KEY_MARK = "PRIVATE" + " KEY"
+
+// [prefix or exact address, reason]: an entry that ends with "." is a prefix, any other entry is one address
+let IP_ALLOWED = [["127.", "loopback (servers of the tests and examples listen on it)"], ["0.0.0.0", "the unspecified address (bind to all interfaces)"], ["10.", "RFC 1918 private range: proxy, trust and network parsing vectors of the tests"], ["192.168.", "RFC 1918 private range: test vectors"], ["172.16.", "RFC 1918 private range: test vectors"], ["172.31.", "RFC 1918 private range: test vectors"], ["100.64.0.1", "RFC 6598 shared range: test vector of the refused addresses"], ["224.0.0.1", "multicast: test vector of the refused addresses"], ["12.0.0.1", "how one program reads 012.0.0.1: the note at the check of std.api, SEC-46"], ["255.", "netmasks and broadcast (network parsing tests, the runtime's constants)"], ["169.254.", "link-local range: test vectors"], ["1.2.3.", "placeholder vector of the network and packaging tests"], ["8.8.8.8", "well-known public resolver, used as a fake address by the scanner fixtures and parsing tests"], ["192.0.2.", "RFC 5737 documentation range TEST-NET-1"], ["198.51.100.", "RFC 5737 documentation range TEST-NET-2"], ["203.0.113.", "RFC 5737 documentation range TEST-NET-3"]]
+
+// the documented fake fixtures of the secret scanners (scripts/ci_check.py and its YumiScript port cicheck.yus, their tests and recordings, the template and manifest leak tests):
+// they hold the patterns and defanged look-alike strings on purpose and no real key
+let KEY_FIXTURES = ["scripts/ci_check.py", "selfhost/build/cicheck.yus", "tests/test_cicheck_yumiscript.py", "tests/manifests/tools/test_cicheck_yumiscript.json", "tests/manifests/tools/test_cicheck_yumiscript_more.json", "tests/test_templates.py", "tests/test_native_manifest_net.py"]
+
+// The marker stands here as words only: a message that says how the file of a key begins, and keys that a test makes or that belong to it alone.  How often, exactly: one more is a finding
+let KEY_WORDS = {
+    "bootstrap/yumic-seed": 2, "selfhost/hints_general.yus": 2, "selfhost/native/rtbundle.yus": 2, "selfhost/std/_p256.yus": 2,       // the advice for a wrong file, the note at from_pem
+    "tests/apps/test_login.py": 4, "tests/test_native_p256.py": 2,                                                                      // a broken key, a key made in the test, a key of no account
+    "tests/manifests/tools/test_build_yumiscript_g3c.json": 2                                                                              // the sources above in a recording
+}
+
+fn is_digit(b) { return b >= 48 and b <= 57 }
+fn is_upper(b) { return b >= 65 and b <= 90 }
+fn is_alnum(b) { return is_digit(b) or is_upper(b) or (b >= 97 and b <= 122) }
+
+fn lower_byte(b) {
+    if is_upper(b) { return b + 32 }
+    return b
+}
+
+// raw[i..] starts with the bytes of pat (case-insensitive for ASCII letters when fold)
+fn at(raw, i, pat, fold) {
+    if i + len(pat) > len(raw) { return false }
+    var k = 0
+    while k < len(pat) {
+        var b = raw[i + k]
+        if fold { b = lower_byte(b) }
+        if b != pat[k] { return false }
+        k = k + 1
+    }
+    return true
+}
+
+// the digit run raw[a..k) is an octet of the ci_check pattern (25[0-5]|2[0-4]\d|1?\d?\d)
+fn octet_ok(raw, a, k) {
+    let n = k - a
+    if n == 1 or n == 2 { return true }
+    if n != 3 { return false }
+    let c0 = raw[a]
+    if c0 == 49 { return true }
+    if c0 == 50 {
+        if raw[a + 1] >= 48 and raw[a + 1] <= 52 { return true }
+        return raw[a + 1] == 53 and raw[a + 2] >= 48 and raw[a + 2] <= 53
+    }
+    return false
+}
+
+// (?<![\d.])octet(\.octet){3}(?![\d.]) at i: the end, or -1
+fn match_ipv4(raw, i) {
+    if i > 0 and (is_digit(raw[i - 1]) or raw[i - 1] == 46) { return -1 }
+    var pos = i
+    var count = 0
+    while count < 4 {
+        var k = pos
+        while k < len(raw) and is_digit(raw[k]) { k = k + 1 }
+        if k == pos or not octet_ok(raw, pos, k) { return -1 }
+        count = count + 1
+        if count == 4 {
+            if k < len(raw) and (raw[k] == 46 or is_digit(raw[k])) { return -1 }
+            return k
+        }
+        if k >= len(raw) or raw[k] != 46 { return -1 }
+        pos = k + 1
+    }
+    return -1
+}
+
+fn run_length(raw, i, underscore) {
+    var k = i
+    while k < len(raw) and (is_alnum(raw[k]) or (underscore and raw[k] == 95)) { k = k + 1 }
+    return k - i
+}
+
+fn text_of(raw, a, b) {
+    var out = collections.list_builder()
+    var k = a
+    while k < b {
+        out.push(raw[k])
+        k = k + 1
+    }
+    return encoding.text(out.to_list())
+}
+
+fn ip_allowed(address) {
+    for entry in IP_ALLOWED {
+        let p = entry[0]
+        if string.ends_with(p, ".") {
+            if string.starts_with(address, p) { return true }
+        } else if address == p {
+            return true
+        }
+    }
+    return false
+}
+
+// the findings in the bytes of one file: ["kind value", ...]; fixture = the file is one of KEY_FIXTURES
+fn scan(raw, fixture) {
+    let dev = encoding.utf8(DEV_DIR)
+    let host = encoding.utf8(HOST)
+    let owner = encoding.utf8(OWNER)
+    let key = encoding.utf8(KEY_MARK)
+    let gh = encoding.utf8("gh")
+    let pat = encoding.utf8("github_pat_")
+    let aws = encoding.utf8("AKIA")
+    var found = collections.list_builder()
+    var next_ip = 0
+    var i = 0
+    let n = len(raw)
+    while i < n {
+        let b = raw[i]
+        if b == 47 {
+            if at(raw, i, dev, false) { found.push("development server path") }
+        } else if b == 119 or b == 87 {
+            if at(raw, i, host, true) { found.push("development server name") }
+        } else if b == 117 {
+            if at(raw, i, owner, false) { found.push("owner handle") }
+        } else if b == 80 {
+            if not fixture and at(raw, i, key, false) { found.push("private key marker") }
+        } else if b == 103 {
+            if not fixture and at(raw, i, gh, false) and i + 3 < n and raw[i + 3] == 95 and collections.contains([112, 111, 117, 115, 114], raw[i + 2]) and run_length(raw, i + 4, false) >= 30 { found.push("GitHub token") }
+            if not fixture and at(raw, i, pat, false) and run_length(raw, i + 11, true) >= 30 { found.push("GitHub token") }
+        } else if b == 65 {
+            if not fixture and at(raw, i, aws, false) and i + 20 <= n {
+                var ok = true
+                var k = i + 4
+                while k < i + 20 {
+                    if not (is_digit(raw[k]) or is_upper(raw[k])) { ok = false }
+                    k = k + 1
+                }
+                if ok { found.push("AWS key id") }
+            }
+        } else if is_digit(b) and i >= next_ip {
+            let e = match_ipv4(raw, i)
+            if e >= 0 {
+                let address = text_of(raw, i, e)
+                if not ip_allowed(address) { found.push("IPv4 address " + address) }
+                next_ip = e
+            }
+        }
+        i = i + 1
+    }
+    return found.to_list()
+}
+
+fn scan_text(t) { return scan(encoding.utf8(t), false) }
+
+fn bytes_of(path) {
+    try {
+        return encoding.utf8(files.read_text(path))
+    } catch problem {
+        return large.read_whole(path)
+    }
+}
+
+fn root_dir() {
+    let r = pl.root()
+    if r == "" { mt.skip("NOT MEASURED: the repository (YUMI_ROOT) was not found") }
+    if string.ends_with(r, "/") { return r }
+    return r + "/"
+}
+
+fn test_the_scanner_finds_each_kind() {
+    mt.assert_equal(scan_text("see " + DEV_DIR + "/tools"), ["development server path"])
+    mt.assert_equal(scan_text("host " + string.upper(HOST) + " and " + HOST), ["development server name", "development server name"])
+    mt.assert_equal(scan_text("github.com/" + OWNER + "/x"), ["owner handle"])
+    mt.assert_equal(scan_text("-----BEGIN RSA " + KEY_MARK + "-----"), ["private key marker"])
+    mt.assert_equal(scan(encoding.utf8("-----BEGIN RSA " + KEY_MARK + "-----"), true), [])
+    mt.assert_equal(scan_text("t=gh" + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6"), ["GitHub token"])
+    mt.assert_equal(scan_text("t=github" + "_pat_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6"), ["GitHub token"])
+    mt.assert_equal(scan_text("id AK" + "IA" + "ABCDEFGH23456789 end"), ["AWS key id"])
+    mt.assert_equal(scan_text("id AK" + "IA" + "abcdefgh23456789 end"), [])
+}
+
+fn test_ipv4_follows_the_ci_check_pattern_and_the_allow_list() {
+    let quad = "100" + ".64" + ".7" + ".9"
+    mt.assert_equal(scan_text("server " + quad + ":22"), ["IPv4 address " + quad])
+    mt.assert_equal(scan_text("x 127" + ".0.0" + ".1 and 198" + ".51.100" + ".7 and 8.8" + ".8.8"), [])
+    mt.assert_equal(scan_text("11" + "00.64" + ".7.9"), [], "a digit before: not an address")
+    mt.assert_equal(scan_text(quad + ".1"), [], "five parts: not an address")
+    mt.assert_equal(scan_text("30" + "0.64" + ".7.9 and 1.2" + ".3.0004"), [], "octets out of range")
+    mt.assert_equal(scan_text("8.8" + ".8.88"), ["IPv4 address 8.8" + ".8.88"], "an exact entry is not a prefix")
+    for entry in IP_ALLOWED { mt.assert_true(len(entry[1]) > 10, "every allowed range has a reason: " + entry[0]) }
+}
+
+fn test_the_inventory_leaves_out_the_internal_files() {
+    let names = inv.inventory(root_dir())
+    mt.assert_true(len(names) > 1000, "the inventory has " + str(len(names)) + " files")
+    for internal in ["HANDOFF.md", "AGENTS.md", "TASKS.md", "COORDINATION.md", "STAGE_G_FINAL_REPORT.md"] { mt.assert_false(collections.contains(names, internal), internal) }
+    for name in names { mt.assert_false(string.starts_with(name, "docs/history/"), name) }
+    for fixture in KEY_FIXTURES { mt.assert_true(collections.contains(names, fixture), "the documented fixture is shipped: " + fixture) }
+    mt.assert_true(collections.contains(names, "bootstrap/yumic-seed"), "binary files are part of the scan")
+}
+
+fn test_the_public_inventory_carries_no_internal_data() {
+    let root = root_dir()
+    var bad = collections.list_builder()
+    var count = 0
+    for name in inv.inventory(root) {
+        let fixture = collections.contains(KEY_FIXTURES, name)
+        let found = scan(bytes_of(root + name), fixture)
+        let words = found.keep(fn(one) => one == "private key marker")
+        let known = len(words) > 0 and KEY_WORDS.get(name, 0) == len(words)
+        for finding in found { if not (known and finding == "private key marker") { bad.push(name + ": " + finding) } }
+        count = count + 1
+    }
+    let all = bad.to_list()
+    var shown = []
+    for line in all {
+        if len(shown) < 40 { shown = shown + [line] }
+    }
+    mt.assert_true(count > 1000, "scanned " + str(count) + " files")
+    mt.assert_equal(len(all), 0, string.join("\n", shown))
+}
+
+mt.test("the_scanner_finds_each_kind", test_the_scanner_finds_each_kind)
+mt.test("ipv4_follows_the_ci_check_pattern_and_the_allow_list", test_ipv4_follows_the_ci_check_pattern_and_the_allow_list)
+mt.test("the_inventory_leaves_out_the_internal_files", test_the_inventory_leaves_out_the_internal_files)
+mt.test("the_public_inventory_carries_no_internal_data", test_the_public_inventory_carries_no_internal_data)
+system.exit(mt.run())

@@ -1,0 +1,314 @@
+// A small assembler for DEX files (Android's executable format, version 035), written for selfhost/cli/android_code.yus.
+//
+//   build(classes) -> bytes      class:  {"name", "super", "fields": [[name, type]], "methods": [...]}         types as in the format: "I", "Z", "Lapp/yumiscript/Main;", "[B"
+//                                method: {"name", "returns", "takes": [types], "access": 1 public, 4 protected, "locals": n, "code": [...]}
+//   code: lists that begin with the name of the instruction; registers are numbers (locals) or "p0", "p1" ... (this, then the parameters)
+//     ["call", kind, owner, name, returns, takes, registers]          kind: virtual, super, direct, static, interface
+//     ["result", r] ["result-object", r] ["int", r, number] ["text", r, text] ["new", r, type] ["cast", r, type] ["array", r, length register, type] ["put-item", r, array, index]
+//     ["get", r, object, owner, field, type] ["set", r, object, owner, field, type] ["static", r, owner, field, type]
+//     ["label", name] ["goto", name] ["if-zero", r, name] ["if-not-zero", r, name] ["if-equal", r, r, name] ["if-not-equal", r, r, name] ["if-less", r, r, name] ["return"] ["return", r]
+//     ["try"] ... ["catch", name]: any exception between the two continues at the label `name` (one per method)
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import "p256.yus" as p256
+
+let KINDS = {"virtual": 0x6e, "super": 0x6f, "direct": 0x70, "static": 0x71, "interface": 0x72}
+let SIZES = {"call": 3, "result": 1, "result-object": 1, "int": 3, "text": 2, "new": 2, "cast": 2, "array": 2, "put-item": 2, "get": 2, "set": 2, "static": 2, "label": 0, "goto": 2, "if-zero": 2, "if-not-zero": 2, "if-equal": 2, "if-not-equal": 2, "if-less": 2, "return": 1, "try": 0, "catch": 0}
+
+fn _u16(n) { return encoding.int_to_bytes(n, 2) }
+fn _u32(n) { return encoding.int_to_bytes(n, 4) }
+fn _uleb(n) {
+    var out = []
+    var rest = n
+    while rest >= 128 {
+        out = out + [rest % 128 + 128]
+        rest = int(rest / 128)
+    }
+    return out + [rest]
+}
+
+fn _places(items) {
+    var out = {}
+    var i = 0
+    for x in items {
+        out[x] = i
+        i = i + 1
+    }
+    return out
+}
+
+fn _short(type) {
+    if type[0] == "L" or type[0] == "[" { return "L" }
+    return type
+}
+fn _shorty(returns, takes) {
+    var out = _short(returns)
+    for t in takes { out = out + _short(t) }
+    return out
+}
+// keys that sort as the format wants: numbers of equal width
+fn _wide(n) { return str(100000 + n) }
+fn _proto_key(types, returns, takes) {
+    var key = _wide(types[returns])
+    for t in takes { key = key + _wide(types[t]) }
+    return key
+}
+
+fn build(classes) {
+    // what the classes name
+    var texts = []
+    var types = []
+    var protos = []
+    var fields = []
+    var methods = []
+    for c in classes {
+        types = types + [c["name"], c["super"]]
+        for f in c["fields"] { fields = fields + [[c["name"], f[0], f[1]]] }
+        for m in c["methods"] {
+            methods = methods + [[c["name"], m["name"], m["returns"], m["takes"]]]
+            for x in m["code"] {
+                if x[0] == "call" { methods = methods + [[x[2], x[3], x[4], x[5]]] }
+                if x[0] == "text" { texts = texts + [x[2]] }
+                if x[0] == "new" or x[0] == "cast" { types = types + [x[2]] }
+                if x[0] == "array" { types = types + [x[3]] }
+                if x[0] == "get" or x[0] == "set" { fields = fields + [[x[3], x[4], x[5]]] }
+                if x[0] == "static" { fields = fields + [[x[2], x[3], x[4]]] }
+            }
+        }
+    }
+    for f in fields {
+        types = types + [f[0], f[2]]
+        texts = texts + [f[1]]
+    }
+    for m in methods {
+        types = types + [m[0], m[2]] + m[3]
+        texts = texts + [m[1], _shorty(m[2], m[3])]
+    }
+    types = collections.sorted(collections.unique(types))
+    texts = collections.sorted(collections.unique(texts + types))
+    let text_at = _places(texts)
+    let type_at = _places(types)
+    var proto_of = {}
+    for m in methods { proto_of[_proto_key(type_at, m[2], m[3])] = [m[2], m[3]] }
+    let proto_keys = collections.sorted(_names(proto_of))
+    let proto_at = _places(proto_keys)
+    var field_of = {}
+    for f in fields { field_of[_wide(type_at[f[0]]) + _wide(text_at[f[1]]) + _wide(type_at[f[2]])] = f }
+    let field_keys = collections.sorted(_names(field_of))
+    let field_at = _places(field_keys)
+    var method_of = {}
+    for m in methods { method_of[_method_key(type_at, text_at, proto_at, m)] = m }
+    let method_keys = collections.sorted(_names(method_of))
+    let method_at = _places(method_keys)
+    let at = {"text": text_at, "type": type_at, "proto": proto_at, "field": field_at, "method": method_at}
+
+    let strings_from = 112
+    let types_from = strings_from + 4 * len(texts)
+    let protos_from = types_from + 4 * len(types)
+    let fields_from = protos_from + 12 * len(proto_keys)
+    let methods_from = fields_from + 8 * len(field_keys)
+    let classes_from = methods_from + 8 * len(method_keys)
+    let data_from = classes_from + 32 * len(classes)
+    let data = collections.byte_buffer()
+
+    var code_at = {}
+    var codes = 0
+    for c in classes {
+        for m in c["methods"] {
+            _align(data)
+            code_at[c["name"] + " " + m["name"]] = data_from + data.len()
+            data.extend(_code(m, at))
+            codes = codes + 1
+        }
+    }
+    _align(data)
+    let lists_from = data_from + data.len()
+    var list_at = {}
+    for key in proto_keys {
+        let takes = proto_of[key][1]
+        let name = _list_key(takes)
+        if len(takes) > 0 and not collections.contains(list_at, name) {
+            _align(data)
+            list_at[name] = data_from + data.len()
+            data.extend(_u32(len(takes)))
+            for t in takes { data.extend(_u16(type_at[t])) }
+        }
+    }
+    let texts_from = data_from + data.len()
+    let tables = collections.byte_buffer()
+    for t in texts {
+        tables.extend(_u32(data_from + data.len()))
+        data.extend(_uleb(len(t)) + encoding.utf8(t) + [0])
+    }
+    let bodies_from = data_from + data.len()
+    var body_at = {}
+    for c in classes {
+        body_at[c["name"]] = data_from + data.len()
+        data.extend(_class_data(c, at, code_at))
+    }
+    _align(data)
+    let map_from = data_from + data.len()
+    let sections = [[0, 1, 0], [1, len(texts), strings_from], [2, len(types), types_from], [3, len(proto_keys), protos_from], [4, len(field_keys), fields_from], [5, len(method_keys), methods_from], [6, len(classes), classes_from], [0x2001, codes, data_from], [0x1001, len(list_at), lists_from], [0x2002, len(texts), texts_from], [0x2000, len(classes), bodies_from], [0x1000, 1, map_from]]
+    data.extend(_u32(len(sections)))
+    for s in sections { data.extend(_u16(s[0]) + [0, 0] + _u32(s[1]) + _u32(s[2])) }
+
+    for t in types { tables.extend(_u32(text_at[t])) }
+    for key in proto_keys {
+        let p = proto_of[key]
+        var takes = 0
+        if len(p[1]) > 0 { takes = list_at[_list_key(p[1])] }
+        tables.extend(_u32(text_at[_shorty(p[0], p[1])]) + _u32(type_at[p[0]]) + _u32(takes))
+    }
+    for key in field_keys {
+        let f = field_of[key]
+        tables.extend(_u16(type_at[f[0]]) + _u16(type_at[f[2]]) + _u32(text_at[f[1]]))
+    }
+    for key in method_keys {
+        let m = method_of[key]
+        tables.extend(_u16(type_at[m[0]]) + _u16(proto_at[_proto_key(type_at, m[2], m[3])]) + _u32(text_at[m[1]]))
+    }
+    for c in classes { tables.extend(_u32(type_at[c["name"]]) + _u32(1) + _u32(type_at[c["super"]]) + _u32(0) + _u32(4294967295) + _u32(0) + _u32(body_at[c["name"]]) + _u32(0)) }
+
+    let size = data_from + data.len()
+    var rest = _u32(size) + _u32(112) + _u32(0x12345678) + _u32(0) + _u32(0) + _u32(map_from)
+    for pair in [[len(texts), strings_from], [len(types), types_from], [len(proto_keys), protos_from], [len(field_keys), fields_from], [len(method_keys), methods_from], [len(classes), classes_from], [size - data_from, data_from]] { rest = rest + _u32(pair[0]) + _u32(pair[1]) }
+    rest = rest + tables.to_list() + data.to_list()
+    let signed = p256.unhex(crypto.sha1_bytes(rest)) + rest
+    var a = 1
+    var b = 0
+    for x in signed {
+        a = (a + x) % 65521
+        b = (b + a) % 65521
+    }
+    return [0x64, 0x65, 0x78, 0x0a, 0x30, 0x33, 0x35, 0] + _u32(b * 65536 + a) + signed
+}
+
+fn _align(data) { while data.len() % 4 != 0 { data.push(0) } }
+fn _names(m) {
+    var out = []
+    for k in m { out = out + [k] }
+    return out
+}
+fn _list_key(takes) {
+    var key = ""
+    for t in takes { key = key + t + "," }
+    return key
+}
+fn _method_key(type_at, text_at, proto_at, m) { return _wide(type_at[m[0]]) + _wide(text_at[m[1]]) + _wide(proto_at[_proto_key(type_at, m[2], m[3])]) }
+
+fn _class_data(c, at, code_at) {
+    var numbers = {}
+    for f in c["fields"] { numbers[at["field"][_wide(at["type"][c["name"]]) + _wide(at["text"][f[0]]) + _wide(at["type"][f[1]])]] = true }
+    var direct = {}
+    var virtual = {}
+    for m in c["methods"] {
+        let number = at["method"][_method_key(at["type"], at["text"], at["proto"], [c["name"], m["name"], m["returns"], m["takes"]])]
+        if m["name"] == "<init>" { direct[number] = m } else { virtual[number] = m }
+    }
+    var out = _uleb(0) + _uleb(len(numbers)) + _uleb(len(direct)) + _uleb(len(virtual))
+    var last = 0
+    for n in collections.sorted(_names(numbers)) {
+        out = out + _uleb(n - last) + _uleb(0)
+        last = n
+    }
+    for group in [direct, virtual] {
+        last = 0
+        for n in collections.sorted(_names(group)) {
+            let m = group[n]
+            var access = m["access"]
+            if m["name"] == "<init>" { access = access + 0x10000 }
+            out = out + _uleb(n - last) + _uleb(access) + _uleb(code_at[c["name"] + " " + m["name"]])
+            last = n
+        }
+    }
+    return out
+}
+
+fn _code(m, at) {
+    let locals = m["locals"]
+    let incoming = 1 + len(m["takes"])
+    // where the labels are, in units of 16 bits
+    var labels = {}
+    var place = 0
+    var outgoing = 0
+    for x in m["code"] {
+        if x[0] == "label" { labels[x[1]] = place }
+        if x[0] == "call" and len(x[6]) > outgoing { outgoing = len(x[6]) }
+        place = place + SIZES[x[0]]
+    }
+    let units = collections.list_builder()
+    var guard_from = -1
+    var guard_to = -1
+    var handler = 0
+    for x in m["code"] {
+        let o = x[0]
+        let here = units.len()
+        let r = fn(i) { return _register(x[i], locals) }
+        if o == "call" {
+            var g = []
+            for v in x[6] { g = g + [_register(v, locals)] }
+            while len(g) < 5 { g = g + [0] }
+            let method = at["method"][_method_key(at["type"], at["text"], at["proto"], [x[2], x[3], x[4], x[5]])]
+            units.push(KINDS[x[1]] + 256 * g[4] + 4096 * len(x[6]))
+            units.push(method)
+            units.push(g[0] + 16 * g[1] + 256 * g[2] + 4096 * g[3])
+        } else if o == "result" { units.push(0x0a + 256 * r(1)) } else if o == "result-object" { units.push(0x0c + 256 * r(1)) } else if o == "int" {
+            let n = (x[2] + 4294967296) % 4294967296
+            units.push(0x14 + 256 * r(1))
+            units.push(n % 65536)
+            units.push(int(n / 65536))
+        } else if o == "text" {
+            units.push(0x1a + 256 * r(1))
+            units.push(at["text"][x[2]])
+        } else if o == "new" or o == "cast" {
+            units.push({"new": 0x22, "cast": 0x1f}[o] + 256 * r(1))
+            units.push(at["type"][x[2]])
+        } else if o == "array" {
+            units.push(0x23 + 256 * r(1) + 4096 * r(2))
+            units.push(at["type"][x[3]])
+        } else if o == "put-item" {
+            units.push(0x4d + 256 * r(1))
+            units.push(r(2) + 256 * r(3))
+        } else if o == "get" or o == "set" {
+            units.push({"get": 0x54, "set": 0x5b}[o] + 256 * r(1) + 4096 * r(2))
+            units.push(at["field"][_wide(at["type"][x[3]]) + _wide(at["text"][x[4]]) + _wide(at["type"][x[5]])])
+        } else if o == "static" {
+            units.push(0x60 + 256 * r(1))
+            units.push(at["field"][_wide(at["type"][x[2]]) + _wide(at["text"][x[3]]) + _wide(at["type"][x[4]])])
+        } else if o == "goto" {
+            units.push(0x29)
+            units.push(_jump(labels[x[1]] - here))
+        } else if o == "if-zero" or o == "if-not-zero" {
+            units.push({"if-zero": 0x38, "if-not-zero": 0x39}[o] + 256 * r(1))
+            units.push(_jump(labels[x[2]] - here))
+        } else if o == "if-equal" or o == "if-not-equal" or o == "if-less" {
+            units.push({"if-equal": 0x32, "if-not-equal": 0x33, "if-less": 0x34}[o] + 256 * r(1) + 4096 * r(2))
+            units.push(_jump(labels[x[3]] - here))
+        } else if o == "return" {
+            if len(x) == 1 { units.push(0x0e) } else { units.push(0x0f + 256 * r(1)) }
+        } else if o == "try" { guard_from = here } else if o == "catch" {
+            guard_to = here
+            handler = labels[x[1]]
+        }
+    }
+    var tries = 0
+    if guard_from >= 0 { tries = 1 }
+    var out = _u16(locals + incoming) + _u16(incoming) + _u16(outgoing) + _u16(tries) + _u32(0) + _u32(units.len())
+    for u in units.to_list() { out = out + _u16(u) }
+    if tries == 1 {
+        if units.len() % 2 == 1 { out = out + [0, 0] }
+        // one guarded range; the list of handlers has one entry: no typed catches, only the one for everything
+        out = out + _u32(guard_from) + _u16(guard_to - guard_from) + _u16(1) + [1, 0] + _uleb(handler)
+    }
+    return out
+}
+
+fn _jump(distance) { return (distance + 65536) % 65536 }
+
+fn _register(v, locals) {
+    var number = -1
+    try { number = v + 0 } catch problem { number = locals + ord(v[1]) - 48 }
+    if number < 0 or number > 15 { throw "dex: register " + str(v) + " cannot be named here" }
+    return number
+}

@@ -1,0 +1,621 @@
+// Local releases of an application (yumiscript_core.releases): `deploy --to DIR` writes an immutable snapshot of the project under DIR/releases/<digest>
+// and selects it in DIR/selection.json, `rollback --to DIR` selects the previous one again, `release-entry DIR` verifies the selected snapshot and prints
+// its entry file (what `yumiscript run --release DIR` runs).  A port of the reference: the same digests (sha256 of the package archive, with "\0" and the
+// packed lock added when there are dependencies), the same files, the same messages ("YumiScript error: ..." on standard error, status 1), the same
+// syntax check of every source file before anything is written (selfhost/parser.yus, error text and excerpt of yumiscript_core.diagnostic.describe).
+//
+// Differences, each documented in docs/stages/g.md: the write lock of DIR is created and left in place like the reference's, but it is not held with
+// flock (the runtime has no file locks) but by a lock directory taken with an atomic rename (lock.yus): native tools serialise among themselves, not with the reference; a selection.json that is not valid JSON, a source
+// file with an escape the native lexer does not read ("\N{...}", lone surrogates), or a file that is not UTF-8 end with status 3 and the reason; an
+// operating system failure is reported with the runtime's wording, not Python's "[Errno N] ...".
+import "../build/zipwriter.yus" as bytes_of
+import "package.yus" as pkg
+import "fsutil.yus" as fs
+import "sync.yus" as sync
+import "lock.yus" as mlock
+import "../lexer.yus" as lexer
+import "../parser.yus" as parser
+import std.collections as collections
+import std.crypto as crypto
+import std.files as files
+import std.io as io
+import std.json as json
+import std.path as path
+import std.regex as regex
+import std.string as string
+import std.system as system
+import "../errtext.yus" as et
+import "../hints.yus" as hints
+
+
+fn require(condition, text) { pkg.require(condition, text) }
+
+fn byte_count(text) { return sync.byte_length(text) }
+
+// ---- paths
+// Path(given).resolve(): relative to the working directory, links of the part that exists followed, the rest kept
+fn resolve(given) {
+    var joined = given
+    if not string.starts_with(given, "/") { joined = path.join(files.realpath("."), given) }
+    try {
+        return files.realpath(joined)
+    } catch e {
+    }
+    var current = path.normalize(joined)
+    var tail = ""
+    while current != "/" and current != "" {
+        let up = path.parent(current)
+        var piece = path.name(current)
+        if tail == "" { tail = piece } else { tail = piece + "/" + tail }
+        current = up
+        var real = null
+        try {
+            real = files.realpath(current)
+        } catch e {
+            real = null
+        }
+        if real != null { return path.join(real, tail) }
+    }
+    return "/" + tail
+}
+
+// ---- the selection of a deployment directory
+fn selection(base) {
+    let file = path.join(base, "selection.json")
+    if fs.kind_of(file, false) == "missing" { return null }
+    let text = pkg.read_regular(file, 4096)
+    var status = null
+    try {
+        status = json.parse(text)
+    } catch e {
+        pkg.unsupported("selection.json that is not valid JSON (the reference's decoder wording is not ported): " + et.plain(e))
+    }
+    require(pkg.is_dict(status) and len(status) == 2 and collections.contains(status, "current") and collections.contains(status, "previous"), "invalid deployment selection")
+    var ids_ok = status["current"] != null
+    for key in ["current", "previous"] {
+        let v = status[key]
+        if v != null and not pkg.digest_ok(v) { ids_ok = false }
+    }
+    require(ids_ok, "invalid deployment release ID")
+    return status
+}
+
+fn locate(base, revision) {
+    require(revision != null and pkg.digest_ok(revision), "no previous release")
+    let store = path.join(base, "releases")
+    let root = path.join(store, revision)
+    require(fs.kind_of(store, false) != "symlink" and fs.kind_of(root, false) != "symlink" and fs.kind_of(root, true) == "dir", "release directory missing or invalid")
+    return root
+}
+
+// ---- dependencies: only what is pinned and already in the local cache; [lock, {name: [raw, obj, local]}] ({} and no lock without dependencies)
+fn dependency_bundle(project, info) {
+    if len(info["dependencies"]) == 0 { return [null, {}] }
+    let lock = pkg.load_lock(project)
+    require(lock["manifest"] == sync.sha(pkg.packed_manifest(info)), "manifest changed; run update")
+    let state = path.join(project, ".yumiscript")
+    let cache = path.join(state, "cache")
+    require(fs.kind_of(state, true) == "dir" and fs.kind_of(cache, true) == "dir" and fs.kind_of(state, false) != "symlink" and fs.kind_of(cache, false) != "symlink", "run yumiscript install before deployment")
+    for pair in collections.items(lock["packages"]) {
+        let file = path.join(cache, pair[1]["sha256"] + ".ypkg")
+        require(fs.kind_of(file, true) == "file" and fs.kind_of(file, false) != "symlink", "run yumiscript install to restore the package cache")
+    }
+    let cached = sync.locked_packages(project, state, path.join(state, "no-registry"), info, lock)
+    return [lock, cached]
+}
+
+// What goes with the program besides src.  Always: these five folders.  Never by itself: any other folder, folders with what people and tools put there (uploads, data, node_modules) and
+// files over 20 MB, also inside of the five; yumiscript.toml names those that the program needs: [deploy] take = "fonts, public/film.mp4".  Never at all: a database or a key.
+let TAKEN = ["locales", "migrations", "public", "static", "templates"]
+let NOT_BY_ITSELF = ["data", "node_modules", "uploads"]
+let BIG = 20971520
+let SECRET = "\\.(sqlite|sqlite3|db)(-wal|-shm|-journal)?$|\\.(key|pem)$"
+
+fn asked_for(info) {
+    var asked = []
+    if not collections.contains(info, "deploy") { return asked }
+    for given in info["deploy"]["take"].split(",") {
+        var one = given.trim()
+        while one.ends("/") { one = one[:len(one) - 1] }
+        if one == "" { continue }
+        for part in one.split("/") {
+            require(part != "" and not part.starts(".") and "\\" not in one, "[deploy] take in yumiscript.toml: expected a folder or a file of the project, not " + pkg.jstr(one))
+        }
+        asked.add(one)
+    }
+    return asked
+}
+
+var found = {}        // what the walk has met so far: path -> sha256
+var left = []
+
+fn visit(project, short, named, asked) {
+    let full = path.join(project, short)
+    let last = path.name(full)
+    if fs.kind_of(full, false) == "dir" {
+        if last in NOT_BY_ITSELF and short not in asked {
+            left.add(short + "/")
+            return null
+        }
+        for name in collections.sorted(files.list_dir(full)) {
+            if not name.starts(".") { visit(project, short + "/" + name, named, asked) }
+        }
+        return null
+    }
+    require(fs.kind_of(full, false) == "file", "not an ordinary file: " + short)
+    let size = files.size(full)
+    if regex.has(SECRET, last) {
+        require(short not in asked, "a database or a key does not go into a release: " + short)
+        left.add(short)
+    } else if size > BIG and not named and short not in asked {
+        left.add(short + " (" + str(size div 1048576) + " MB)")
+    } else {
+        found[short] = crypto.sha256_file(full)
+    }
+}
+
+// {"found": {path: sha256}, "taken": [name], "left": [name]}
+fn beside_of(project, info) {
+    let asked = asked_for(info)
+    found = {}
+    left = []
+    var taken = []
+    for one in asked {
+        var full = project
+        for part in one.split("/") {
+            full = path.join(full, part)
+            require(fs.kind_of(full, false) != "symlink", "not an ordinary file: " + one)
+        }
+        require(fs.kind_of(full, false) != "missing", "[deploy] take in yumiscript.toml: there is no " + one)
+    }
+    for name in collections.sorted(files.list_dir(project)) {
+        if fs.kind_of(path.join(project, name), false) != "dir" { continue }
+        if name in TAKEN {
+            taken.add(name)
+            visit(project, name, false, asked)
+        } else if name not in ["src", "tests", "build"] and not name.starts(".") and len(asked.keep(fn(a) => a == name or a.starts(name + "/"))) == 0 {
+            left.add(name + "/")
+        }
+    }
+    for one in asked {
+        if one in taken { continue }
+        taken.add(one)
+        visit(project, one, true, asked)
+    }
+    left = left.keep(fn(one) => not (one.ends("/") and one[:len(one) - 1] in asked))
+    require(len(found) <= 5000, "more than 5000 files beside src")
+    return {"found": found, "taken": taken, "left": left}
+}
+
+// what `yumiscript deploy` says about it
+fn report(all) {
+    let count = len(all["found"])
+    let left = all["left"]
+    if count > 0 { print("Goes with the program: " + all["taken"].join(", ") + " (" + str(count) + (if count == 1 { " file)" } else { " files)" })) }
+    if len(left) > 0 {
+        var more = ""
+        if len(left) > 8 { more = " and " + str(len(left) - 8) + " more" }
+        print("Not taken: " + left[:8].join(", ") + more)
+        print("If the program needs one of them, write in yumiscript.toml:  [deploy]  and on the next line  take = \"NAME, NAME\"")
+    }
+}
+
+// every file of a snapshot that is not the package itself: {path: sha256}
+fn held_beside(root, folder, before) {
+    var held = before
+    for name in files.list_dir(folder) {
+        let full = path.join(folder, name)
+        let short = full[len(root) + 1:]
+        if name.starts(".") or short == "yumiscript.toml" or short == "yumiscript.lock" or short.starts("src/") and short.ends(".yus") { continue }
+        let kind = fs.kind_of(full, false)
+        if kind == "dir" {
+            held = held_beside(root, full, held)
+        } else {
+            require(kind == "file", "release snapshot was modified")
+            held[short] = crypto.sha256_file(full)
+        }
+    }
+    return held
+}
+
+fn copy_whole(from, to) {
+    files.mkdir_p(path.parent(to))
+    bytes_of.copy_file(from, to)
+}
+
+fn digest_of(raw, lock, more) {
+    var whole = raw
+    if lock != null { whole = whole + "\u0000" + sync.packed(lock) }
+    if len(more) > 0 { whole = whole + "\u0000files" + collections.sorted(more.keys()).map(fn(name) => "\n" + more[name] + " " + name).join("") }
+    return sync.sha(whole)
+}
+
+// the entry file of a snapshot whose files, lock and installed packages are what its digest says
+fn verify_snapshot(root, revision) {
+    let raw = sync.project_archive(root)
+    let info = sync.decode(raw)
+    let bundle = dependency_bundle(root, sync.manifest_of(root))
+    let lock = bundle[0]
+    let packages = bundle[1]
+    require(digest_of(raw, lock, held_beside(root, root, {})) == revision, "release snapshot was modified")
+    if len(packages) > 0 {
+        let store = path.join(path.join(root, ".yumiscript"), "packages")
+        require(fs.kind_of(store, false) != "symlink", "invalid package store")
+        for pair in collections.items(packages) {
+            let item = pair[1]
+            sync.check_tree(path.join(store, sync.sha(item[0])), item[1]["files"])
+        }
+    }
+    return pkg.check_source(root, info["package"]["entry"])
+}
+
+// ---- the syntax check of deploy: the first error of a file, as `yumiscript` prints it (yumiscript_core.diagnostic.describe)
+fn spaces(n) {
+    var out = ""
+    var i = 0
+    while i < n {
+        out = out + " "
+        i = i + 1
+    }
+    return out
+}
+
+fn py_expandtabs(text) {
+    var out = ""
+    var column = 0
+    var i = 0
+    while i < len(text) {
+        let c = text[i]
+        if c == "\t" {
+            let pad = 4 - column % 4
+            out = out + spaces(pad)
+            column = column + pad
+        } else {
+            out = out + c
+            column = column + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn printable(c) {
+    if c == "\t" { return true }
+    if c < " " or c == "\u007f" { return false }
+    if c <= "~" { return true }
+    return lexer.is_printable(ord(c))
+}
+
+fn bracket_hint(detail) {
+    // re.search(r"expected [)\]}](?:,|$)", detail)
+    let needle = "expected "
+    var i = 0
+    while i + len(needle) < len(detail) {
+        if string.slice(detail, i, i + len(needle)) == needle {
+            let c = detail[i + len(needle)]
+            if c == ")" or c == "]" or c == "}" {
+                let after = i + len(needle) + 1
+                if after == len(detail) or detail[after] == "," { return true }
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn excerpt_line(file, line) {
+    if line > 100000 or not string.ends_with(file, ".yus") { return null }
+    if fs.kind_of(file, true) != "file" { return null }
+    var text = null
+    try {
+        if files.stat(file)["size"] > 1048576 { return null }
+        text = files.read_text(file)
+    } catch e {
+        return null
+    }
+    text = string.replace(string.replace(text, "\r\n", "\n"), "\r", "\n")
+    var lines = string.split(text, "\n")
+    var count = len(lines)
+    if count > 0 and lines[count - 1] == "" { count = count - 1 }
+    if line < 1 or line > count { return null }
+    return lines[line - 1]
+}
+
+fn describe(file, line, col, detail) {
+    var result = file + ":" + str(line) + ":" + str(col) + ": " + detail
+    let source = excerpt_line(file, line)
+    if source != null {
+        var offset = col - 1
+        if offset < 0 { offset = 0 }
+        if offset > len(source) { offset = len(source) }
+        var start = offset - 60
+        if start < 0 { start = 0 }
+        var stop = start + 160
+        if stop > len(source) { stop = len(source) }
+        let rest = string.slice(source, start, stop)
+        var clean = ""
+        var i = 0
+        while i < len(rest) {
+            if printable(rest[i]) { clean = clean + rest[i] } else { clean = clean + "?" }
+            i = i + 1
+        }
+        let width = len(py_expandtabs(string.slice(rest, 0, offset - start)))
+        result = result + "\n  " + py_expandtabs(clean) + "\n  " + spaces(width) + "^"
+    }
+    var general = ""
+    if bracket_hint(detail) {
+        general = "\n  Hint: check the matching opening and closing brackets."
+    } else if string.ends_with(detail, ", incompatible value of type list") and collections.contains(detail, "list[float]") {
+        general = "\n  Hint: a list that exists keeps its whole numbers. Write xs.map(float) to give a list of floats."
+    } else if string.ends_with(detail, ", incompatible value of type dict") and collections.contains(detail, "map[") and collections.contains(detail, "float]") {
+        general = "\n  Hint: a map that exists keeps its whole numbers. Where it is made, write them as 1.0 or float(n)."
+    } else if collections.contains(detail, "incompatible value of type") {
+        general = "\n  Hint: check the annotation and the value. Convert it explicitly if needed."
+    } else if string.starts_with(detail, "unknown standard module") {
+        general = "\n  Hint: check the name after std. See STANDARD_LIBRARY.md."
+    } else if collections.contains(detail, "No such file or directory") {
+        general = "\n  Hint: check the file path. Relative imports start in the importing file's directory."
+    }
+    // a person at a terminal reads the hint in the own language (selfhost/hints_ru.yus)
+    return result + hints.together(general, "")
+}
+
+// Parser(content, str(project / name)).program() for every file, in the order of the archive
+fn check_syntax(project, table) {
+    for pair in collections.items(table) {
+        let file = path.join(project, pair[0])
+        try {
+            parser.parse(lexer.lex(pair[1]))
+        } catch problem {
+            if pkg.is_dict(problem) and collections.contains(problem, "detail") and collections.contains(problem, "line") and collections.contains(problem, "col") {
+                if string.starts_with(problem["detail"], "unsupported") {
+                    pkg.unsupported("a source file with something the native lexer does not read (" + problem["detail"] + "): " + file)
+                }
+                pkg.fail(describe(file, problem["line"], problem["col"], problem["detail"]))
+            }
+            throw problem
+        }
+    }
+}
+
+// ---- the commands
+fn selection_text(current, previous) {
+    var shown = "null"
+    if previous != null { shown = pkg.jstr(previous) }
+    return "{\"current\": " + pkg.jstr(current) + ", \"previous\": " + shown + "}"
+}
+
+fn is_inside(child, parent) { return pkg.is_relative_to(child, parent) }
+
+fn deploy(given) {
+    let base = resolve(given)
+    let project = resolve(pkg.root_of("."))
+    require(not is_inside(base, project) and not is_inside(project, base), "deployment directory and working project must be separate")
+    let raw = sync.project_archive(project)
+    let info = sync.decode(raw)
+    let bundle = dependency_bundle(project, sync.manifest_of(project))
+    let lock = bundle[0]
+    let packages = bundle[1]
+    require(lock == null or lock["manifest"] == sync.sha(pkg.packed_manifest(info)), "manifest changed during deployment")
+    var size = 0
+    for pair in collections.items(packages) { size = size + byte_count(pair[1][0]) }
+    require(size <= 8 * sync.MAX_BYTES, "deployment package bundle too large")
+    check_syntax(project, info["files"])
+    let all = beside_of(project, sync.manifest_of(project))
+    let revision = digest_of(raw, lock, all["found"])
+    if fs.kind_of(base, true) == "missing" {
+        try { files.mkdir_p(base) } catch problem { throw "the folder " + base + " cannot be made: it belongs to another user, or its place is read-only" }
+    } else {
+        require(fs.kind_of(base, true) == "dir", "[Errno 17] File exists: " + pkg.pyrepr(base))
+    }
+    fs.take_lock(base)
+    let held = mlock.acquire(base)
+    var done = ""
+    try {
+        done = deploy_locked(base, info, lock, packages, revision, project, all["found"])
+    } catch e {
+        mlock.release(base, held)
+        throw e
+    }
+    mlock.release(base, held)
+    report(all)
+    return done
+}
+
+// the part of deploy that needs the lock of the deployment directory
+fn deploy_locked(base, info, lock, packages, revision, project, beside) {
+    let store = fs.make_directory(base, "releases")
+    // scratch directories of a deployment that was killed: only a deployment holding the lock makes them, and none is running
+    for name in files.list_dir(store) {
+        if string.starts_with(name, "tmp") and fs.kind_of(path.join(store, name), false) == "dir" { fs.remove_tree(path.join(store, name)) }
+    }
+    // and the unfinished copy of selection.json that such a deployment left (std.files.write_text writes beside the file, then renames)
+    for name in files.list_dir(base) {
+        if regex.whole("tmp[a-z0-9_]{8}", name) and fs.kind_of(path.join(base, name), false) == "file" { files.remove(path.join(base, name)) }
+    }
+    let selected = selection(base)
+    let target = path.join(store, revision)
+    if fs.kind_of(target, false) != "missing" {
+        verify_snapshot(locate(base, revision), revision)
+    } else {
+        let scratch = path.join(store, "tmp" + crypto.token_hex(4))
+        try {
+            let stage = path.join(scratch, "snapshot")
+            files.mkdir_p(stage)
+            for pair in collections.items(info["files"]) {
+                let file = path.join(stage, pair[0])
+                files.mkdir_p(path.parent(file))
+                files.write_text(file, pair[1])
+            }
+            files.write_text(path.join(stage, "yumiscript.toml"), fs.manifest_text(info))
+            for name in beside { copy_whole(path.join(project, name), path.join(stage, name)) }
+            if lock != null {
+                files.write_text(path.join(stage, "yumiscript.lock"), sync.packed(lock) + "\n")
+                let state = fs.make_directory(stage, ".yumiscript")
+                for pair in collections.items(packages) {
+                    let item = pair[1]
+                    sync.install_snapshot(state, item[0], item[1], sync.sha(item[0]))
+                }
+            }
+            files.rename(stage, target)
+            files.remove_dir(scratch)
+        } catch e {
+            if fs.kind_of(scratch, false) == "dir" { fs.remove_tree(scratch) }
+            throw e
+        }
+    }
+    var current = null
+    if selected != null { current = selected["current"] }
+    if current != revision { fs.atomic(path.join(base, "selection.json"), selection_text(revision, current)) }
+    return revision
+}
+
+fn rollback(given) {
+    let base = resolve(given)
+    require(fs.kind_of(base, true) == "dir", "deployment directory missing")
+    fs.take_lock(base)
+    let held = mlock.acquire(base)
+    var done = ""
+    try {
+        done = rollback_locked(base)
+    } catch e {
+        mlock.release(base, held)
+        throw e
+    }
+    mlock.release(base, held)
+    return done
+}
+
+fn rollback_locked(base) {
+    let selected = selection(base)
+    var previous = null
+    if selected != null { previous = selected["previous"] }
+    let root = locate(base, previous)
+    verify_snapshot(root, previous)
+    fs.atomic(path.join(base, "selection.json"), selection_text(previous, selected["current"]))
+    return previous
+}
+
+fn release_entry(given) {
+    let base = resolve(given)
+    let selected = selection(base)
+    require(selected != null, "no application deployed")
+    let root = locate(base, selected["current"])
+    return verify_snapshot(root, selected["current"])
+}
+
+// ---- the command line (argparse of the reference: prog "yumiscript deploy" / "yumiscript rollback")
+fn usage_of(command) { return "usage: yumiscript " + command + " [-h] --to TO\n" }
+
+fn help_of(command) {
+    return usage_of(command) + "\noptions:\n  -h, --help  show this help message and exit\n  --to TO     explicit local deployment directory\n"
+}
+
+fn arg_error(command, message) {
+    io.write_err(usage_of(command) + "yumiscript " + command + ": error: " + message + "\n")
+    system.exit(2)
+}
+
+// argparse reads an argument that starts with "-" as an option unless it is "-", holds a space or is a negative number
+fn looks_like_option(a) {
+    if not string.starts_with(a, "-") or a == "-" { return false }
+    if collections.contains(a, " ") { return false }
+    var digits = true
+    var seen = false
+    var i = 1
+    while i < len(a) {
+        let c = a[i]
+        if c >= "0" and c <= "9" { seen = true } else if c != "." { digits = false }
+        i = i + 1
+    }
+    if digits and seen { return false }
+    return true
+}
+
+fn is_prefix(a, full) { return len(a) >= 3 and len(a) <= len(full) and string.slice(full, 0, len(a)) == a }
+
+fn parse_args(command, args) {
+    var to = null
+    var extra = []
+    var i = 0
+    var only = false
+    while i < len(args) {
+        let a = args[i]
+        var name = a
+        var inline = null
+        if not only and string.starts_with(a, "--") and collections.contains(a, "=") {
+            let parts = string.split(a, "=", 1)
+            name = parts[0]
+            inline = parts[1]
+        }
+        if only {
+            extra = extra + [a]
+            i = i + 1
+        } else if a == "--" {
+            only = true
+            i = i + 1
+        } else if a == "-h" or (string.starts_with(name, "--") and is_prefix(name, "--help")) {
+            if inline != null and a != "-h" { arg_error(command, "argument -h/--help: ignored explicit argument " + pkg.pyrepr(inline)) }
+            io.write(help_of(command))
+            system.exit(0)
+        } else if string.starts_with(name, "--") and is_prefix(name, "--to") {
+            if inline != null {
+                to = inline
+                i = i + 1
+            } else {
+                if i + 1 >= len(args) or looks_like_option(args[i + 1]) { arg_error(command, "argument --to: expected one argument") }
+                to = args[i + 1]
+                i = i + 2
+            }
+        } else {
+            extra = extra + [a]
+            i = i + 1
+        }
+    }
+    if to == null { arg_error(command, "the following arguments are required: --to") }
+    if len(extra) > 0 { arg_error(command, "unrecognized arguments: " + string.join(" ", extra)) }
+    return to
+}
+
+fn finish(e) {
+    if pkg.is_text(e) {
+        io.write_err("YumiScript error: " + e + "\n")
+        system.exit(1)
+    }
+    if pkg.is_dict(e) and collections.contains(e, "error") {
+        io.write_err("YumiScript error: " + e["error"] + "\n")
+        system.exit(1)
+    }
+    if pkg.is_dict(e) and collections.contains(e, "unsupported") {
+        io.write_err("yumiscript: not available in the YumiScript package manager: " + e["unsupported"] + "\n")
+        system.exit(3)
+    }
+    io.write_err("YumiScript error: " + str(e) + "\n")
+    system.exit(1)
+}
+
+// yumiscript-ypm deploy|rollback --to DIR, release-entry DIR
+fn run(command, args) {
+    if command == "release-entry" {
+        if len(args) != 1 {
+            io.write_err("usage: yumiscript-ypm release-entry DIRECTORY\n")
+            system.exit(2)
+        }
+        try {
+            print(release_entry(args[0]))
+        } catch e {
+            finish(e)
+        }
+        system.exit(0)
+    }
+    let to = parse_args(command, args)
+    try {
+        var revision = null
+        if command == "deploy" { revision = deploy(to) } else { revision = rollback(to) }
+        print("Selected " + revision + ". Restart the application to use it.")
+        if hints.enabled() { io.write_err(hints.started_with(to) + "\n") }
+    } catch e {
+        finish(e)
+    }
+    system.exit(0)
+}

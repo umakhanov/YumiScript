@@ -1,0 +1,241 @@
+// ecosystem/api/client: one client for web APIs on top of std.http.json (REST), ecosystem/websocket/sse_client (streams) and ecosystem/websocket/client (WebSocket):
+// a base address with default headers, retries with back-off, pagination, checked (typed) answers.
+//
+//   import "ecosystem/api/client.yus" as api
+//   let c = api.client("http://127.0.0.1:8080/v1", {"Authorization": "Bearer " + token}, timeout = 10, retries = 2)
+//   let r = api.get(c, "/items", {"limit": 20})        # {"ok": true, "status": 200, "json": ..., "body": text, "headers": map, "attempts": 1}
+//   let made = api.post(c, "/items", {"name": "x"})    # JSON body; api.put / api.patch / api.delete the same way
+//   let item = api.must(made)                          # the JSON of an ok answer, or a thrown "std.api: HTTP 404 on POST /items" (the body text follows, up to 200 characters)
+//   let all = api.paginate_page(c, "/items", {"limit": 50}, "items")                  # follows ?page=1,2,... until an empty page (at most max_pages = 100)
+//   let all2 = api.paginate_cursor(c, "/events", null, "data", "next_cursor", "cursor") # follows the cursor of every answer until it is null or empty
+//   api.check(item, {"id": "int", "name": "str", "tags": ["str"], "note?": "str"})    # throws "std.api.check: $.tags[1]: expected str, got int" when the shape differs
+//   # streams and WebSocket of the same client: ecosystem/api/live.yus (live.stream(c, "/events"), live.websocket(c, "/live")): native programs only, they need std.net
+//
+// Retries: a connection error or an answer 429, 500, 502, 503, 504 is tried again up to `retries` times (default 2) for GET, PUT, DELETE, HEAD and OPTIONS; POST and PATCH
+// are retried only when the client was made with retry_unsafe = true (a repeated POST can create a second object).  The wait before try n is backoff * 2^(n-1) seconds
+// (default backoff 0.2) or the Retry-After header of the answer (whole seconds, at most 30), whichever is longer.  4xx answers other than 429 are never retried.
+// An answer with a bad status is RETURNED with "ok": false (not thrown): look at r["status"], or call must(r).  A failure of the connection itself after the last try is thrown with
+// the text of std.http.
+//
+// Limits (explicit): http:// to localhost or an IPv4 address through the plain socket, other hosts and https:// through the yhp-tls helper exactly as std.http.
+import std.string as string
+import std.collections as collections
+import std.http as http
+import std.time as time
+import "../../selfhost/std/_py.yus" as py
+
+fn _fail(name, text) {
+    throw "std.api." + name + ": " + text
+}
+
+fn _starts(s, p) {
+    return string.starts_with(s, p)
+}
+
+// client(base, headers = null, timeout = 10, retries = 2, backoff = 0.2, retry_unsafe = false)
+fn client(base, headers = null, timeout = 10, retries = 2, backoff = 0.2, retry_unsafe = false) {
+    if not py.is_str(base) or not (_starts(base, "http://") or _starts(base, "https://")) { _fail("client", "base must start with http:// or https://") }
+    if headers != null and not py.is_map(headers) { _fail("client", "headers must be a map of text") }
+    if not py.is_int(retries) or py.is_bool(retries) or retries < 0 or retries > 10 { _fail("client", "retries must be an integer in 0..10") }
+    if not py.is_real(backoff) or py.is_bool(backoff) or backoff < 0 or backoff > 30 { _fail("client", "backoff must be seconds in 0..30") }
+    var root = base
+    while len(root) > 0 and root[len(root) - 1] == "/" { root = string.slice(root, 0, len(root) - 1) }
+    var given = {}
+    if headers != null { given = headers }
+    return {"base": root, "headers": given, "timeout": timeout, "retries": retries, "backoff": backoff, "retry_unsafe": retry_unsafe}
+}
+
+fn _url(c, path) {
+    if not py.is_str(path) or (path != "" and path[0] != "/") { _fail("request", "the path must start with /") }
+    return c["base"] + path
+}
+
+fn _retry_wait(c, attempt, response) {
+    var wait = c["backoff"]
+    var i = 1
+    while i < attempt {
+        wait = wait * 2
+        i = i + 1
+    }
+    if response != null {
+        for pair in collections.items(response["headers"]) {
+            if string.lower(pair[0]) == "retry-after" {
+                let v = string.trim(pair[1])
+                var digits = len(v) > 0 and len(v) < 5
+                for ch in v { if ord(ch) < 48 or ord(ch) > 57 { digits = false } }
+                if digits {
+                    var given = int(v)
+                    if given > 30 { given = 30 }
+                    if float(given) > wait { wait = float(given) }
+                }
+            }
+        }
+    }
+    return wait
+}
+
+// request(c, method, path, data = null, query = null, headers = null)
+fn request(c, method, path, data = null, query = null, headers = null) {
+    let url = _url(c, path)
+    var merged = {}
+    for pair in collections.items(c["headers"]) { merged[pair[0]] = pair[1] }
+    if headers != null {
+        if not py.is_map(headers) { _fail("request", "headers must be a map of text") }
+        for pair in collections.items(headers) { merged[pair[0]] = pair[1] }
+    }
+    let safe = method == "GET" or method == "PUT" or method == "DELETE" or method == "HEAD" or method == "OPTIONS"
+    let may_retry = safe or c["retry_unsafe"]
+    var attempt = 1
+    while true {
+        var response = null
+        var failure = null
+        try {
+            response = http.json(method, url, data, query, merged, c["timeout"])
+        } catch problem {
+            failure = str(problem)
+        }
+        let retriable = failure != null or response["status"] == 429 or response["status"] == 500 or response["status"] == 502 or response["status"] == 503 or response["status"] == 504
+        if retriable and may_retry and attempt <= c["retries"] {
+            time.sleep(_retry_wait(c, attempt, response))
+            attempt = attempt + 1
+        } else {
+            if failure != null { throw failure }
+            response["ok"] = response["status"] >= 200 and response["status"] < 300
+            response["attempts"] = attempt
+            response["method"] = method
+            response["path"] = path
+            return response
+        }
+    }
+}
+
+fn get(c, path, query = null, headers = null) { return request(c, "GET", path, null, query, headers) }
+fn post(c, path, data = null, query = null, headers = null) { return request(c, "POST", path, data, query, headers) }
+fn put(c, path, data = null, query = null, headers = null) { return request(c, "PUT", path, data, query, headers) }
+fn patch(c, path, data = null, query = null, headers = null) { return request(c, "PATCH", path, data, query, headers) }
+fn delete(c, path, query = null, headers = null) { return request(c, "DELETE", path, null, query, headers) }
+
+// the JSON of an ok answer (null for an empty or non-JSON body); a thrown error for any other status
+fn must(r) {
+    if not r["ok"] {
+        var text = r["body"]
+        if len(text) > 200 { text = string.slice(text, 0, 200) }
+        throw "std.api: HTTP " + str(r["status"]) + " on " + r["method"] + " " + r["path"] + ": " + text
+    }
+    return r["json"]
+}
+
+fn _items(r, key, name) {
+    let value = must(r)
+    if not py.is_map(value) or not collections.contains(value, key) or not py.is_list(value[key]) { _fail(name, "the answer has no list under \"" + key + "\"") }
+    return value
+}
+
+fn _merge(query, extra) {
+    var out = {}
+    if query != null {
+        for pair in collections.items(query) { out[pair[0]] = pair[1] }
+    }
+    for pair in collections.items(extra) { out[pair[0]] = pair[1] }
+    return out
+}
+
+// paginate_page(c, path, query, items_key, page_param = "page", first = 1, max_pages = 100): the items of every page until an empty one
+fn paginate_page(c, path, query, items_key, page_param = "page", first = 1, max_pages = 100) {
+    var all = []
+    var page = first
+    var n = 0
+    while n < max_pages {
+        let value = _items(get(c, path, _merge(query, {page_param: page})), items_key, "paginate_page")
+        if len(value[items_key]) == 0 { return all }
+        all = all + value[items_key]
+        page = page + 1
+        n = n + 1
+    }
+    _fail("paginate_page", "more than " + str(max_pages) + " pages")
+}
+
+// paginate_cursor(c, path, query, items_key, cursor_key, cursor_param, max_pages = 100): follows value[cursor_key] until it is null or empty
+fn paginate_cursor(c, path, query, items_key, cursor_key, cursor_param, max_pages = 100) {
+    var all = []
+    var cursor = null
+    var n = 0
+    while n < max_pages {
+        var q = query
+        if cursor != null { q = _merge(query, {cursor_param: cursor}) }
+        let value = _items(get(c, path, q), items_key, "paginate_cursor")
+        all = all + value[items_key]
+        if not collections.contains(value, cursor_key) or value[cursor_key] == null or value[cursor_key] == "" { return all }
+        cursor = value[cursor_key]
+        n = n + 1
+    }
+    _fail("paginate_cursor", "more than " + str(max_pages) + " pages")
+}
+
+// ---------------------------------------------------------------- checked answers
+fn _kind(v) {
+    if v == null { return "null" }
+    if py.is_bool(v) { return "bool" }
+    if py.is_int(v) { return "int" }
+    if py.is_float(v) { return "float" }
+    if py.is_str(v) { return "str" }
+    if py.is_list(v) { return "list" }
+    if py.is_map(v) { return "map" }
+    return "other"
+}
+
+fn _check(v, shape, path) {
+    if py.is_str(shape) {
+        var want = shape
+        var nullable = false
+        if len(want) > 1 and want[len(want) - 1] == "?" {
+            nullable = true
+            want = string.slice(want, 0, len(want) - 1)
+        }
+        let got = _kind(v)
+        if got == "null" and nullable { return null }
+        if want == "any" { return null }
+        if want == "number" and (got == "int" or got == "float") { return null }
+        if got != want { throw "std.api.check: " + path + ": expected " + want + ", got " + got }
+        return null
+    }
+    if py.is_list(shape) {
+        // [shape, null]: that shape or null
+        if len(shape) == 2 and shape[1] == null {
+            if v == null { return null }
+            return _check(v, shape[0], path)
+        }
+        if _kind(v) != "list" { throw "std.api.check: " + path + ": expected list, got " + _kind(v) }
+        var i = 0
+        while i < len(v) {
+            _check(v[i], shape[0], path + "[" + str(i) + "]")
+            i = i + 1
+        }
+        return null
+    }
+    if py.is_map(shape) {
+        if _kind(v) != "map" { throw "std.api.check: " + path + ": expected map, got " + _kind(v) }
+        for pair in collections.items(shape) {
+            var name = pair[0]
+            var optional = false
+            if len(name) > 1 and name[len(name) - 1] == "?" {
+                optional = true
+                name = string.slice(name, 0, len(name) - 1)
+            }
+            if not collections.contains(v, name) {
+                if not optional { throw "std.api.check: " + path + "." + name + ": missing" }
+            } else {
+                _check(v[name], pair[1], path + "." + name)
+            }
+        }
+        return null
+    }
+    _fail("check", "a shape is a type name, a one-element list or a map")
+}
+
+// check(value, shape) -> value; the type names are int, float, number, str, bool, list, map, any; "name?" in a map makes the field optional, "str?" allows null,
+// [shape] is a list of such values, [shape, null] the shape or null
+fn check(value, shape) {
+    _check(value, shape, "$")
+    return value
+}

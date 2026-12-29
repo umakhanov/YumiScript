@@ -1,0 +1,336 @@
+// Direct YumiScript port of tests/test_hygiene_yumiscript.py (G.3): concurrent `yumiscript deploy` is serialised by the lock of selfhost/ypm/lock.yus, and the tools leave no stray
+// processes or temporary files after SIGTERM, SIGINT, SIGKILL and failures.  The tools are built from this tree by the seed (tools_lib.yus); every child is a real
+// process (std.process.spawn), the sleeper / dead process of the Python test is the helper proc_probe.yus or the system's `sleep` named by the Python test;
+// a signal to one process goes through kill(1), the processes of a session are read from /proc (ps reads the same), ages of files are set with touch(1).
+// The assertions are those of the Python methods, one YumiScript test per method, with the same name.   Run: testrun --yus tests/g2_programs/test_tools_hygiene.yus
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.files as files
+import std.json as json
+import std.process as process
+import std.regex as regex
+import std.string as string
+import std.system as system
+import std.time as time
+
+// ------------------------------------------------------------------------------------------------ DeployLockTests
+
+fn base() {
+    let b = tl.fresh("dl-")
+    files.mkdir_p(b + "/tmp")
+    return b
+}
+
+fn project(b, name, body = "print(1)\n") {
+    let p = b + "/" + name
+    files.mkdir_p(p + "/src")
+    files.write_text(p + "/yumiscript.toml", "[package]\nname = \"" + name + "\"\nversion = \"1.0.0\"\nentry = \"src/main.yus\"\n")
+    files.write_text(p + "/src/main.yus", body)
+    return p
+}
+
+fn deploy(b, proj, wait = -1, command = "deploy") {
+    var env = tl.environment(b + "/tmp")
+    if wait >= 0 { env = tl.with_env(env, "YUMI_LOCK_WAIT", str(wait)) }
+    return tl.start([tl.tool("yumiscript"), command, "--to", b + "/dest"], env, proj)
+}
+
+fn leftovers(b) {
+    var out = []
+    for n in tl.names(b + "/dest") {
+        if not collections.contains(["releases", "selection.json", "write.lock"], n) { out = out + [n] }
+    }
+    return out
+}
+
+fn plant_lock(b, pid, start) {
+    let lock = b + "/dest/write.lock.d"
+    files.mkdir_p(lock)
+    files.write_text(lock + "/owner", str(pid) + " " + start + " deadbeef0000\n" + str(int(time.unix())) + "\n")
+    return lock
+}
+
+fn sleeper() { return tl.start([pl.probe(tl.scratch()), "hold", "60"], {}, "", false, true) }
+
+fn stop(h) {
+    try { process.kill(h, 9) } catch e { }
+    process.wait(h)
+}
+
+fn dead_pid() {
+    let h = tl.start([pl.probe(tl.scratch()), "exit", "0"], {})
+    let pid = process.pid(h)
+    process.wait(h)
+    return pid
+}
+
+fn test_parallel_deploys_of_one_project_all_succeed_and_leave_one_clean_release() {
+    let b = base()
+    let p = project(b, "same")
+    var hs = []
+    for i in range(10) { hs = hs + [deploy(b, p)] }
+    var codes = []
+    var all = ""
+    for h in hs {
+        let r = tl.finish(h)
+        codes = codes + [r["code"]]
+        all = all + r["out"] + r["err"]
+        mt.assert_true(string.starts_with(r["out"], "Selected "), r["out"] + r["err"])
+    }
+    mt.assert_equal(codes, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], all)
+    mt.assert_equal(len(tl.names(b + "/dest/releases")), 1)
+    mt.assert_equal(leftovers(b), [])
+    let selection = json.parse(files.read_text(b + "/dest/selection.json"))
+    mt.assert_null(selection["previous"])
+}
+
+fn test_a_live_owner_holds_the_lock_and_the_message_names_it() {
+    let b = base()
+    let s = sleeper()
+    let spid = process.pid(s)
+    let lock = plant_lock(b, spid, tl.starttime(spid))
+    let p = project(b, "held")
+    let began = tl.now_ms()
+    let r = tl.finish(deploy(b, p, 1))
+    mt.assert_equal(r["code"], 1, r["out"] + r["err"])
+    mt.assert_in("is locked by " + str(spid) + " ", r["err"])
+    mt.assert_true(tl.now_ms() - began >= 1000, "it waited the second it was given")
+    mt.assert_true(files.exists(lock), "a live owner's lock is never broken")
+    mt.assert_false(files.exists(b + "/dest/selection.json"))
+    let rb = tl.finish(deploy(b, p, 1, "rollback"))
+    mt.assert_equal(rb["code"], 1, rb["out"] + rb["err"])
+    mt.assert_in("is locked by", rb["err"])
+    procs.rmtree(lock)
+    let ok = tl.finish(deploy(b, p, 5))
+    mt.assert_equal(ok["code"], 0, ok["out"] + ok["err"])
+    mt.assert_false(files.exists(b + "/dest/write.lock.d"))
+    stop(s)
+}
+
+fn test_a_waiting_deploy_proceeds_as_soon_as_the_owner_lets_go() {
+    let b = base()
+    let s = sleeper()
+    let spid = process.pid(s)
+    let lock = plant_lock(b, spid, tl.starttime(spid))
+    let h = deploy(b, project(b, "waiter"), 30)
+    time.sleep(1.5)
+    mt.assert_null(process.poll(h), "it waits while the owner lives")
+    procs.rmtree(lock)
+    let r = tl.finish(h)
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+    stop(s)
+}
+
+fn test_a_lock_of_a_dead_process_is_recovered() {
+    let b = base()
+    plant_lock(b, dead_pid(), "12345")
+    let r = tl.finish(deploy(b, project(b, "stale"), 10))
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+    mt.assert_false(files.exists(b + "/dest/write.lock.d"))
+    mt.assert_equal(leftovers(b), [])
+}
+
+fn test_a_reused_pid_is_recognised_by_its_start_time() {
+    let b = base()
+    let me = tl.own_pid()
+    plant_lock(b, me, str(int(tl.starttime(me)) + 99999))
+    let r = tl.finish(deploy(b, project(b, "reused"), 10))
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+    mt.assert_false(files.exists(b + "/dest/write.lock.d"))
+}
+
+fn test_concurrent_breakers_of_one_stale_lock_do_not_break_a_new_lock() {
+    let b = base()
+    plant_lock(b, dead_pid(), "1")
+    var hs = []
+    for i in range(6) { hs = hs + [deploy(b, project(b, "b" + str(i), "print(" + str(i) + ")\n"), 60)] }
+    var codes = []
+    var all = ""
+    for h in hs {
+        let r = tl.finish(h)
+        codes = codes + [r["code"]]
+        all = all + r["err"]
+    }
+    mt.assert_equal(codes, [0, 0, 0, 0, 0, 0], all)
+    mt.assert_equal(len(tl.names(b + "/dest/releases")), 6)
+    mt.assert_equal(leftovers(b), [])
+}
+
+fn test_leftovers_of_killed_deployments_are_swept() {
+    let b = base()
+    let d = b + "/dest"
+    files.mkdir_p(d + "/releases/tmpdead0001/snapshot")
+    files.write_text(d + "/releases/tmpdead0001/snapshot/x", "x")
+    let old = d + "/.lock-old000000"
+    files.mkdir_p(old)
+    files.write_text(old + "/owner", "0 0 x\n1\n")
+    tl.age(old, 3600)
+    let fresh = d + "/.lock-fresh0000"
+    files.mkdir_p(fresh)
+    files.mkdir_p(d + "/.stale-half000000")
+    let r = tl.finish(deploy(b, project(b, "sweep")))
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+    mt.assert_false(files.exists(d + "/releases/tmpdead0001"))
+    mt.assert_false(files.exists(old))
+    mt.assert_true(files.exists(fresh), "a scratch directory younger than a minute may be a deployment in progress")
+    mt.assert_false(files.exists(d + "/.stale-half000000"))
+}
+
+fn test_a_failed_deployment_releases_the_lock() {
+    let b = base()
+    let r = tl.finish(deploy(b, project(b, "broken", "let = 1\n")))
+    mt.assert_equal(r["code"], 1, r["out"] + r["err"])
+    mt.assert_false(files.exists(b + "/dest/write.lock.d"))
+    let good = tl.finish(deploy(b, project(b, "good")))
+    mt.assert_equal(good["code"], 0, good["out"] + good["err"])
+}
+
+fn test_a_killed_deployment_does_not_block_the_next_one() {
+    let b = base()
+    var body = ""
+    for i in range(2000) { body = body + "print(1)\n" }
+    let p = project(b, "killed", body)
+    for delay in [0.0, 0.02, 0.05, 0.1, 0.2, 0.4] {
+        let h = deploy(b, p, 30)
+        time.sleep(delay)
+        // os.killpg: the whole group (spawned with new_session, std.process.kill signals the group)
+        process.kill(h, 9)
+        tl.finish(h)
+    }
+    let ok = tl.finish(deploy(b, p, 30))
+    mt.assert_equal(ok["code"], 0, ok["out"] + ok["err"])
+    mt.assert_false(files.exists(b + "/dest/write.lock.d"))
+    var left = []
+    for n in leftovers(b) {
+        if not string.starts_with(n, ".lock-") { left = left + [n] }
+    }
+    mt.assert_equal(left, [])
+    var tmps = []
+    for n in tl.names(b + "/dest/releases") {
+        if string.starts_with(n, "tmp") { tmps = tmps + [n] }
+    }
+    mt.assert_equal(tmps, [])
+}
+
+// ------------------------------------------------------------------------------------------------ ProcessAndTempHygieneTests
+
+let LOOP = "import std.time as time\nprint(\"started\")\nwhile true { time.sleep(0.05) }\n"
+
+fn hbase() {
+    let b = tl.fresh("hy-")
+    files.mkdir_p(b + "/tmp")
+    files.write_text(b + "/loop.yus", LOOP)
+    return b
+}
+
+// (scratch files in a folder, as on macOS and Windows: in memory there is nothing to clean up)
+fn hstart(b, argv) { return tl.start(argv, tl.with_env(tl.environment(b + "/tmp"), "YUMI_SCRATCH", "files"), b, true, true) }
+
+fn wait_started(h) {
+    let line = process.read_line(h, 1)
+    if line == null { return "" }
+    return line
+}
+
+fn need_sigint() {
+    if tl.sigint_ignored() { mt.skip("SIGINT is ignored by this test program (started in the background by a shell): a child would inherit it (NOT MEASURED)") }
+}
+
+fn test_yumiscript_run_cleans_up_on_sigterm_and_sigint() {
+    need_sigint()
+    for sig in ["TERM", "INT"] {
+        let b = hbase()
+        let h = hstart(b, [tl.tool("yumiscript"), "run", "loop.yus"])
+        let pid = process.pid(h)
+        mt.assert_equal(string.trim(wait_started(h)), "started")
+        mt.assert_equal(len(tl.names(b + "/tmp")), 1, "the folder with the program exists while it runs")
+        tl.signal_pid(pid, sig)
+        process.wait(h)
+        time.sleep(0.5)
+        mt.assert_equal(tl.names(b + "/tmp"), [], sig)
+        mt.assert_equal(tl.session_members(pid), [], sig)
+    }
+}
+
+fn test_sigkill_leaves_no_process_and_the_next_run_sweeps_the_file() {
+    let b = hbase()
+    let tmp = b + "/tmp"
+    let h = hstart(b, [tl.tool("yumiscript"), "run", "--vm", "loop.yus"])
+    let pid = process.pid(h)
+    mt.assert_equal(string.trim(wait_started(h)), "started")
+    tl.signal_pid(pid, "KILL")
+    process.wait(h)
+    time.sleep(0.5)
+    mt.assert_equal(tl.session_members(pid), [], "die_with_parent: the VM is gone with its parent")
+    let left = tl.names(tmp)
+    mt.assert_equal(len(left), 1)
+    mt.assert_true(regex.matches("yumiscript-" + str(pid) + "-[0-9a-f]{16}\\.run", left[0]), left[0])
+    let live_name = "yumiscript-" + str(tl.own_pid()) + "-aaaaaaaaaaaaaaaa.ybc"
+    files.write_text(tmp + "/" + live_name, "x")
+    tl.age(tmp + "/" + live_name, 3600)
+    let env = tl.environment(tmp)
+    tl.run([tl.tool("yumiscript"), "run", b + "/hello.yus"], env, b)
+    files.write_text(b + "/hello.yus", "print(\"hi\")\n")
+    mt.assert_in(left[0], tl.names(tmp), "younger than a minute: kept")
+    tl.age(tmp + "/" + left[0], 3600)
+    let done = tl.run([tl.tool("yumiscript"), "run", b + "/hello.yus"], env, b)
+    mt.assert_equal(done["code"], 0, done["out"] + done["err"])
+    mt.assert_equal(tl.names(tmp), [live_name], "the dead owner's file is swept, the live owner's is not")
+}
+
+fn test_testrun_dies_with_its_children_even_on_sigkill() {
+    let b = hbase()
+    var specs = []
+    // the sleeping jobs are a YumiScript program (sleep(1) is not in every root file system)
+    let sleeper = pl.build_text(b, "sleeper", "import std.time as time\ntime.sleep(120)\n")
+    for i in range(3) { specs = specs + [{"name": "sleeper" + str(i), "argv": [sleeper]}] }
+    files.write_text(b + "/spec.json", json.encode(specs))
+    let loop = "import std.csv as csv\nimport std.time as time\nprint(len(csv.parse(\"a,1\")))\nwhile true { time.sleep(0.05) }\n"
+    files.mkdir_p(b + "/tests")
+    files.write_text(b + "/tests/test_csv_loop.yus", loop)
+    let h = hstart(b, [tl.tool("testrun"), "--yumiscript", tl.tool("yumiscript"), "--out", b + "/out", "--spec", b + "/spec.json", "--yus", b + "/tests", "--jobs", "4"])
+    let pid = process.pid(h)
+    let began = tl.now_ms()
+    while tl.now_ms() - began < 60000 and len(tl.session_members(pid)) < 5 { time.sleep(0.2) }
+    let members = tl.session_members(pid)
+    mt.assert_true(len(members) >= 5, string.join("\n", members))
+    var native = false
+    for m in members {
+        if tl.find(m, "native/") >= 0 { native = true }
+    }
+    mt.assert_true(native, "the native executable runs as a job: " + string.join("\n", members))
+    tl.signal_pid(pid, "KILL")
+    process.wait(h)
+    time.sleep(1)
+    mt.assert_equal(tl.session_members(pid), [])
+}
+
+fn test_testrun_leaves_nothing_in_the_temporary_directory() {
+    let b = hbase()
+    files.mkdir_p(b + "/tests")
+    files.write_text(b + "/tests/test_a.yus", "print(1)\n")
+    files.write_text(b + "/tests/test_b.yus", "import std.testing as test\ntest.equal(1, 2)\n")
+    files.write_text(b + "/tests/test_c.yus", "import std.csv as csv\nprint(len(csv.parse(\"a,1\")))\n")
+    let done = tl.run([tl.tool("testrun"), "--yumiscript", tl.tool("yumiscript"), "--out", b + "/out", "--yus", b + "/tests"], tl.environment(b + "/tmp"), b)
+    mt.assert_equal(done["code"], 1, done["out"])
+    mt.assert_equal(tl.names(b + "/tmp"), [])
+    mt.assert_equal(tl.names(b + "/out"), ["SUMMARY", "logs", "native"])
+}
+
+mt.test("test_parallel_deploys_of_one_project_all_succeed_and_leave_one_clean_release", test_parallel_deploys_of_one_project_all_succeed_and_leave_one_clean_release)
+mt.test("test_a_live_owner_holds_the_lock_and_the_message_names_it", test_a_live_owner_holds_the_lock_and_the_message_names_it)
+mt.test("test_a_waiting_deploy_proceeds_as_soon_as_the_owner_lets_go", test_a_waiting_deploy_proceeds_as_soon_as_the_owner_lets_go)
+mt.test("test_a_lock_of_a_dead_process_is_recovered", test_a_lock_of_a_dead_process_is_recovered)
+mt.test("test_a_reused_pid_is_recognised_by_its_start_time", test_a_reused_pid_is_recognised_by_its_start_time)
+mt.test("test_concurrent_breakers_of_one_stale_lock_do_not_break_a_new_lock", test_concurrent_breakers_of_one_stale_lock_do_not_break_a_new_lock)
+mt.test("test_leftovers_of_killed_deployments_are_swept", test_leftovers_of_killed_deployments_are_swept)
+mt.test("test_a_failed_deployment_releases_the_lock", test_a_failed_deployment_releases_the_lock)
+mt.test("test_a_killed_deployment_does_not_block_the_next_one", test_a_killed_deployment_does_not_block_the_next_one)
+mt.test("test_yumiscript_run_cleans_up_on_sigterm_and_sigint", test_yumiscript_run_cleans_up_on_sigterm_and_sigint)
+mt.test("test_sigkill_leaves_no_process_and_the_next_run_sweeps_the_file", test_sigkill_leaves_no_process_and_the_next_run_sweeps_the_file)
+mt.test("test_testrun_dies_with_its_children_even_on_sigkill", test_testrun_dies_with_its_children_even_on_sigkill)
+mt.test("test_testrun_leaves_nothing_in_the_temporary_directory", test_testrun_leaves_nothing_in_the_temporary_directory)
+system.exit(mt.run())

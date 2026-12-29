@@ -1,0 +1,609 @@
+// YumiScript Market: a small shop on std.web, std.ui pages and SQLite.  Catalogue, session cart, checkout, a LOCAL payment simulator (payments.yus) and an admin area.
+//
+// Security, in the order a request meets it:
+//   * std.web: Host check, Origin / Sec-Fetch-Site check of every POST (a form posted from another site gets 403), HttpOnly SameSite=Strict session cookie, security headers, body limit;
+//   * before_request: the admin area needs a signed-in admin session, every POST form repeats the CSRF token of the session (only the signed payment webhook is exempt);
+//   * prices come from the database, never from the browser; stock is taken inside the transaction that creates the order;
+//   * the admin login has a login guard and a rate limit, the password is hashed (PBKDF2 in a child process) and compared in constant time;
+//   * card numbers are checked and handed to the simulator, never stored or logged (only the last four digits are kept).
+import std.web as web
+import std.database as database
+import std.system as system
+import std.files as files
+import std.http as http
+import std.crypto as crypto
+import "../../common/webkit.yus" as kit
+import "tables.yus" as tables
+import "../../common/passwords.yus" as passwords
+import "store.yus" as store
+import "rules.yus" as rules
+import "payments.yus" as payments
+import "views.yus" as views
+
+var shop = null
+var db = null
+var guard = null
+var secret = ""
+var admin_name = ""
+var admin_record = ""
+var pending_seconds = 1800
+var last_sweep = 0
+
+let ID = {"params": {"id": {"type": "int", "min": 1, "max": 1000000000}}}
+let REF = {"params": {"ref": {"type": "str", "pattern": "ord_[0-9a-f]{16}", "max": 20}}}
+let SLUG = {"params": {"slug": {"type": "str", "pattern": "[a-z0-9-]+", "max": 60}}}
+
+// ---------------------------------------------------------------- common
+fn cart_of(req) {
+    return web.session_get(req, "cart", {})
+}
+
+fn cart_count(cart) {
+    var n = 0
+    for key in cart { n = n + cart[key] }
+    return n
+}
+
+fn notice(req, text, bad) {
+    web.session_set(req, "flash", text)
+    if bad { web.session_set(req, "flash_bad", "1") } else { web.session_set(req, "flash_bad", "") }
+    return null
+}
+
+fn is_admin(req) {
+    return web.session_get(req, "admin", 0) == 1
+}
+
+// what every page needs (views.yus); a flash message is shown once
+fn base(req, active) {
+    let flash = web.session_get(req, "flash", "")
+    let bad = web.session_get(req, "flash_bad", "")
+    if flash != "" { notice(req, "", false) }
+    return {"active": active, "csrf": kit.csrf_token(req), "flash": flash, "flash_bad": bad == "1", "cart_count": cart_count(cart_of(req)), "admin": is_admin(req)}
+}
+
+// a product row with the texts that the pages show
+fn shown(p) {
+    var out = p
+    out["price"] = kit.money(p["price_cents"])
+    out["initial"] = p["name"][:1].upper()
+    out["in_stock"] = p["stock"] > 0
+    out["few"] = p["stock"] > 0 and p["stock"] <= 5
+    return out
+}
+
+fn shown_all(rows) {
+    var out = []
+    for p in rows { out = out + [shown(p)] }
+    return out
+}
+
+fn shown_order(o) {
+    var out = o
+    out["total"] = kit.money(o["total_cents"])
+    out["created"] = kit.minute_text(o["created_at"])
+    out["updated"] = kit.minute_text(o["updated_at"])
+    return out
+}
+
+// cancels the unpaid orders that waited too long (at most once a second), so that their goods are on sale again
+fn sweep() {
+    let ts = store.now()
+    if ts != last_sweep {
+        last_sweep = ts
+        store.expire_pending(db, ts - pending_seconds)
+    }
+    return null
+}
+
+fn before_request(req) {
+    let path = req["path"]
+    let method = req["method"]
+    if path.starts("/static/") { return null }
+    sweep()
+    if path == "/webhooks/payment" { return null }
+    if (path == "/admin" or path.starts("/admin/")) and path != "/admin/login" and not is_admin(req) {
+        if method == "GET" { return web.redirect("/admin/login") }
+        return web.redirect("/admin/login")
+    }
+    if method == "POST" and not kit.csrf_ok(req) { web.abort(403, "The form expired. Reload the page and try again.") }
+    return null
+}
+
+fn page_count(total, per) {
+    var pages = int((total + per - 1) / per)
+    if pages < 1 { pages = 1 }
+    return pages
+}
+
+fn page_of(req, pages) {
+    var page = kit.small_int(kit.query(req, "page"), 1)
+    if page < 1 { page = 1 }
+    if page > pages { page = pages }
+    return page
+}
+
+// ---------------------------------------------------------------- catalogue
+fn home(req) {
+    return web.page(views.home(base(req, "home"), shown_all(store.featured(db)), store.categories(db)))
+}
+
+fn catalog_url(category, q, sort, page) {
+    var url = "/catalog?sort=" + sort
+    if category != "" { url = url + "&category=" + http.quote(category) }
+    if q != "" { url = url + "&q=" + http.quote(q) }
+    if page > 1 { url = url + "&page=" + str(page) }
+    return url
+}
+
+fn catalog(req) {
+    let category = rules.category_of(kit.query(req, "category"))
+    var q = kit.query(req, "q").trim()
+    if len(q) > 80 { q = q[:80] }
+    let sort = rules.sort_of(kit.query(req, "sort"))
+    let total = store.count_products(db, category, q)
+    let pages = page_count(total, store.PRODUCT_PAGE)
+    let page = page_of(req, pages)
+    let list = {"products": shown_all(store.list_products(db, category, q, sort, page)), "category": category, "q": q, "sort": sort, "page": page, "pages": pages, "matching": total, "prev": catalog_url(category, q, sort, page - 1), "next": catalog_url(category, q, sort, page + 1)}
+    return web.page(views.catalog(base(req, "catalog"), list, rules.CATEGORIES))
+}
+
+fn product(req) {
+    let p = store.product_by_slug(db, req["valid"]["params"]["slug"])
+    if p == null { web.abort(404) }
+    var most = p["stock"]
+    if most > rules.MAX_LINE_QTY { most = rules.MAX_LINE_QTY }
+    return web.page(views.product(base(req, "catalog"), shown(p), most))
+}
+
+// ---------------------------------------------------------------- cart
+fn cart_page(req) {
+    let view = store.cart_lines(db, cart_of(req))
+    var lines = []
+    for l in view["lines"] {
+        var line = l
+        line["unit"] = kit.money(l["unit_cents"])
+        line["line"] = kit.money(l["line_cents"])
+        line["initial"] = l["name"][:1].upper()
+        var options = []
+        var most = l["left"]
+        if most > rules.MAX_LINE_QTY { most = rules.MAX_LINE_QTY }
+        if l["qty"] > most { most = l["qty"] }
+        for n in range(1, most + 1) { options = options + [n] }
+        line["options"] = options
+        lines = lines + [line]
+    }
+    return web.page(views.cart(base(req, "cart"), lines, kit.money(view["total"]), view["count"], view["ok"]))
+}
+
+fn cart_add(req) {
+    let p = store.product_by_id(db, kit.small_int(kit.field(req, "product"), 0))
+    let qty = rules.parse_qty(kit.field(req, "qty"))
+    if p == null or p["active"] != 1 { web.abort(404) }
+    let back = "/product/" + p["slug"]
+    if qty < 1 {
+        notice(req, "Choose a quantity from 1 to " + str(rules.MAX_LINE_QTY) + ".", true)
+        return web.redirect(back)
+    }
+    var cart = cart_of(req)
+    var have = 0
+    if str(p["id"]) in cart { have = cart[str(p["id"])] }
+    if len(cart) >= rules.MAX_LINES and have == 0 {
+        notice(req, "The cart is full.", true)
+        return web.redirect("/cart")
+    }
+    if have + qty > rules.MAX_LINE_QTY {
+        notice(req, "You can buy at most " + str(rules.MAX_LINE_QTY) + " of one product.", true)
+        return web.redirect(back)
+    }
+    if have + qty > p["stock"] {
+        notice(req, "Only " + str(p["stock"]) + " of " + p["name"] + " left.", true)
+        return web.redirect(back)
+    }
+    cart[str(p["id"])] = have + qty
+    web.session_set(req, "cart", cart)
+    notice(req, p["name"] + " was added to your cart.", false)
+    return web.redirect("/cart")
+}
+
+fn cart_update(req) {
+    let id = kit.small_int(kit.field(req, "product"), 0)
+    let qty = rules.parse_qty(kit.field(req, "qty"))
+    var cart = cart_of(req)
+    if str(id) not in cart { web.abort(404) }
+    if qty < 0 {
+        notice(req, "Choose a quantity from 0 to " + str(rules.MAX_LINE_QTY) + ".", true)
+        return web.redirect("/cart")
+    }
+    if qty == 0 {
+        cart = without(cart, str(id))
+    } else {
+        cart[str(id)] = qty
+    }
+    web.session_set(req, "cart", cart)
+    notice(req, "Cart updated.", false)
+    return web.redirect("/cart")
+}
+
+fn without(cart, key) {
+    var out = {}
+    for k in cart {
+        if k != key { out[k] = cart[k] }
+    }
+    return out
+}
+
+fn cart_remove(req) {
+    let key = str(kit.small_int(kit.field(req, "product"), 0))
+    var cart = cart_of(req)
+    if key not in cart { web.abort(404) }
+    web.session_set(req, "cart", without(cart, key))
+    notice(req, "Removed from your cart.", false)
+    return web.redirect("/cart")
+}
+
+// ---------------------------------------------------------------- checkout and payment
+fn checkout_page(req, values, errors, status) {
+    let view = store.cart_lines(db, cart_of(req))
+    if view["empty"] {
+        notice(req, "Your cart is empty.", true)
+        return web.redirect("/cart")
+    }
+    if not view["ok"] {
+        notice(req, "Some items are no longer available in the quantity you chose. Please check your cart.", true)
+        return web.redirect("/cart")
+    }
+    var lines = []
+    for l in view["lines"] {
+        var line = l
+        line["line"] = kit.money(l["line_cents"])
+        lines = lines + [line]
+    }
+    return web.page(views.checkout(base(req, "cart"), lines, kit.money(view["total"]), values, errors), status)
+}
+
+fn checkout_form(req) {
+    return checkout_page(req, {"name": "", "email": "", "address": "", "city": "", "postcode": ""}, {}, 200)
+}
+
+fn checkout(req) {
+    let r = rules.check_checkout(req["body"])
+    var values = {}
+    for name in ["name", "email", "address", "city", "postcode"] { values[name] = kit.field(req, name) }
+    if not r["ok"] { return checkout_page(req, values, r["errors"], 422) }
+    let view = store.cart_lines(db, cart_of(req))
+    if view["empty"] {
+        notice(req, "Your cart is empty.", true)
+        return web.redirect("/cart")
+    }
+    if not view["ok"] {
+        notice(req, "Some items are no longer available in the quantity you chose. Please check your cart.", true)
+        return web.redirect("/cart")
+    }
+    let ref = "ord_" + crypto.token_hex(8)
+    let made = store.create_order(db, r["value"], view["lines"], ref)
+    if not made["ok"] {
+        notice(req, made["message"], true)
+        return web.redirect("/cart")
+    }
+    web.session_set(req, "cart", {})
+    return web.redirect("/pay/" + ref)
+}
+
+fn pay_page(req, order, errors, status) {
+    return web.page(views.pay(base(req, "cart"), shown_order(order), order_lines(order["id"]), errors), status)
+}
+
+fn order_lines(order_id) {
+    var out = []
+    for it in store.order_items(db, order_id) {
+        var row = it
+        row["unit"] = kit.money(it["unit_cents"])
+        row["line"] = kit.money(it["line_cents"])
+        out = out + [row]
+    }
+    return out
+}
+
+fn pay_form(req) {
+    let order = store.order_by_ref(db, req["valid"]["params"]["ref"])
+    if order == null { web.abort(404) }
+    if order["status"] != "pending" { return web.redirect("/order/" + order["ref"]) }
+    return pay_page(req, order, {}, 200)
+}
+
+// the "provider" tells the shop the result in a signed event; the shop applies it through the same function that serves POST /webhooks/payment
+fn deliver(text, signature) {
+    if not payments.verify(secret, text, signature) { return [401, "bad_signature"] }
+    let event = payments.parse_event(text)
+    if event == null { return [400, "bad_event"] }
+    let result = store.handle_event(db, event)
+    if result == "unknown_order" { return [404, result] }
+    if result == "amount_mismatch" { return [422, result] }
+    return [200, result]
+}
+
+fn pay(req) {
+    let order = store.order_by_ref(db, req["valid"]["params"]["ref"])
+    if order == null { web.abort(404) }
+    if order["status"] != "pending" { return web.redirect("/order/" + order["ref"]) }
+    let number = kit.field(req, "card")
+    let expiry = kit.field(req, "expiry")
+    let cvc = kit.field(req, "cvc")
+    let today = kit.day_text(store.now())
+    let errors = rules.check_card(number, expiry, cvc.trim(), int(today[:4]), int(today[5:7]))
+    if len(errors) > 0 { return pay_page(req, order, errors, 422) }
+    let digits = rules.card_digits(number)
+    let result = payments.charge(digits, order["total_cents"])
+    store.record_payment(db, order["id"], result["outcome"], digits[len(digits) - 4:], result["reference"], order["total_cents"])
+    let text = payments.event_text(order["ref"], order["total_cents"], result)
+    let answer = deliver(text, payments.sign(secret, text))
+    if answer[0] != 200 { web.abort(502, "The payment could not be recorded.") }
+    if result["outcome"] == "succeeded" {
+        notice(req, "Payment received. Thank you for your order.", false)
+    } else {
+        notice(req, result["message"], true)
+    }
+    return web.redirect("/order/" + order["ref"])
+}
+
+fn order_page(req) {
+    let order = store.order_by_ref(db, req["valid"]["params"]["ref"])
+    if order == null { web.abort(404) }
+    return web.page(views.order(base(req, "cart"), shown_order(order), order_lines(order["id"])))
+}
+
+// puts the goods of a failed or cancelled order back into the cart, so that the customer can try again
+fn order_retry(req) {
+    let order = store.order_by_ref(db, req["valid"]["params"]["ref"])
+    if order == null { web.abort(404) }
+    if order["status"] != "failed" and order["status"] != "cancelled" { return web.redirect("/order/" + order["ref"]) }
+    var cart = {}
+    for it in store.order_items(db, order["id"]) { cart[str(it["product_id"])] = it["qty"] }
+    web.session_set(req, "cart", cart)
+    notice(req, "Your items are back in the cart.", false)
+    return web.redirect("/cart")
+}
+
+// POST /webhooks/payment: a signed event from the payment provider (here: the simulator, or any client that knows PAYMENT_WEBHOOK_SECRET)
+fn webhook(req) {
+    if req["content_type"] != "application/json" { return web.json({"error": "unsupported_media_type"}, 415) }
+    var signature = ""
+    if "x-signature" in req["headers"] { signature = req["headers"]["x-signature"] }
+    let answer = deliver(req["raw"], signature)
+    var body = {"result": answer[1]}
+    if answer[0] != 200 { body = {"error": answer[1]} }
+    return web.json(body, answer[0])
+}
+
+// ---------------------------------------------------------------- admin
+fn admin_login_form(req) {
+    if is_admin(req) { return web.redirect("/admin") }
+    return web.page(views.admin_login(base(req, "admin"), ""))
+}
+
+fn admin_login_failed(req, message, status) {
+    return web.page(views.admin_login(base(req, "admin"), message), status)
+}
+
+fn admin_login(req) {
+    if admin_record == "" { return admin_login_failed(req, "The admin area is not configured (set ADMIN_PASSWORD).", 503) }
+    let name = kit.field(req, "username")
+    let password = kit.field(req, "password")
+    let key = "admin|" + req["client"]
+    let wait = web.login_blocked(guard, key)
+    if wait > 0 { return web.headers(admin_login_failed(req, "Too many attempts. Try again in " + str(int((wait + 59) / 60)) + " minute(s).", 429), {"Retry-After": str(wait)}) }
+    if name == "" or password == "" or len(name) > 64 or len(password) > 128 { return admin_login_failed(req, "Enter the name and the password.", 422) }
+    let right = passwords.verify(password, admin_record)
+    let same = crypto.equal(name, admin_name)
+    if not (right and same) {
+        let lock = web.login_failed(guard, key)
+        if lock > 0 { return web.headers(admin_login_failed(req, "Too many attempts. Try again in " + str(int((lock + 59) / 60)) + " minute(s).", 429), {"Retry-After": str(lock)}) }
+        return admin_login_failed(req, "Wrong name or password.", 401)
+    }
+    web.login_succeeded(guard, key)
+    web.session_rotate(req)
+    web.session_set(req, "admin", 1)
+    web.session_set(req, "csrf", crypto.token_hex(16))
+    return web.redirect("/admin")
+}
+
+fn admin_logout(req) {
+    web.session_destroy(req)
+    return web.redirect("/")
+}
+
+fn admin_home(req) {
+    let d = store.dashboard(db)
+    return web.page(views.admin_home(base(req, "admin"), d, kit.money(d["revenue"]), store.all_products(db)))
+}
+
+fn orders_url(status, page) {
+    var url = "/admin/orders?status=" + status
+    if page > 1 { url = url + "&page=" + str(page) }
+    return url
+}
+
+fn admin_orders(req) {
+    let status = rules.status_of(kit.query(req, "status"))
+    let total = store.count_orders(db, status)
+    let pages = page_count(total, store.ORDER_PAGE)
+    let page = page_of(req, pages)
+    var rows = []
+    for o in store.list_orders(db, status, page) { rows = rows + [shown_order(o)] }
+    var tabs = [{"name": "all", "url": "/admin/orders", "current": status == ""}]
+    for s in rules.STATUSES { tabs = tabs + [{"name": s, "url": orders_url(s, 1), "current": status == s}] }
+    return web.page(views.admin_orders(base(req, "admin"), {"orders": rows, "tabs": tabs, "page": page, "pages": pages, "matching": total, "prev": orders_url(status, page - 1), "next": orders_url(status, page + 1)}))
+}
+
+fn admin_order(req) {
+    let order = store.order_by_id(db, req["valid"]["params"]["id"])
+    if order == null { web.abort(404) }
+    var moves = []
+    for to in ["shipped", "cancelled", "refunded"] {
+        if rules.admin_can_set(order["status"], to) { moves = moves + [to] }
+    }
+    var paid = []
+    for p in store.order_payments(db, order["id"]) {
+        var row = p
+        row["amount"] = kit.money(p["amount_cents"])
+        row["at"] = kit.minute_text(p["created_at"])
+        paid = paid + [row]
+    }
+    return web.page(views.admin_order(base(req, "admin"), shown_order(order), order_lines(order["id"]), paid, moves))
+}
+
+fn admin_order_status(req) {
+    let id = req["valid"]["params"]["id"]
+    let to = rules.status_of(kit.field(req, "status"))
+    if to == "" { web.abort(422, "Unknown status.") }
+    let result = store.set_status(db, id, to)
+    if result == "missing" { web.abort(404) }
+    if result == "illegal" {
+        notice(req, "That change is not possible for this order.", true)
+    } else {
+        notice(req, "Order marked as " + to + ".", false)
+    }
+    return web.redirect("/admin/orders/" + str(id))
+}
+
+fn admin_products(req) {
+    var rows = []
+    for p in store.all_products(db) {
+        var row = p
+        row["price"] = kit.money(p["price_cents"])
+        row["is_active"] = p["active"] == 1
+        rows = rows + [row]
+    }
+    return web.page(views.admin_products(base(req, "admin"), rows, rules.CATEGORIES, {"name": "", "category": "Desk", "summary": "", "description": "", "price": "", "stock": "10"}, {}))
+}
+
+fn admin_product_save(req) {
+    let id = req["valid"]["params"]["id"]
+    let r = rules.check_product(req["body"], false)
+    if not r["ok"] {
+        var problems = []
+        for field in r["errors"] { problems = problems + [field + " " + r["errors"][field]] }
+        notice(req, "Product " + str(id) + " not saved: " + problems.join("; "), true)
+        return web.redirect("/admin/products")
+    }
+    var active = 0
+    let sold = kit.field(req, "active")
+    if sold == "yes" or sold == "1" { active = 1 }
+    if store.update_product(db, id, r["value"]["price_cents"], r["value"]["stock"], active) != 1 { web.abort(404) }
+    notice(req, "Product " + str(id) + " saved.", false)
+    return web.redirect("/admin/products")
+}
+
+fn admin_product_create(req) {
+    let r = rules.check_product(req["body"], true)
+    if not r["ok"] {
+        var rows = []
+        for p in store.all_products(db) {
+            var row = p
+            row["price"] = kit.money(p["price_cents"])
+            row["is_active"] = p["active"] == 1
+            rows = rows + [row]
+        }
+        var values = {}
+        for name in ["name", "category", "summary", "description", "price", "stock"] { values[name] = kit.field(req, name) }
+        return web.page(views.admin_products(base(req, "admin"), rows, rules.CATEGORIES, values, r["errors"]), 422)
+    }
+    let slug = store.create_product(db, r["value"])
+    if slug == null { web.abort(500) }
+    notice(req, "Product created: /product/" + slug, false)
+    return web.redirect("/admin/products")
+}
+
+// ---------------------------------------------------------------- misc and errors
+fn health(req) {
+    return web.json({"status": "ok", "products": database.query(db, "SELECT COUNT(*) AS n FROM products")[0]["n"]})
+}
+
+fn failure_page(info) {
+    let status = info["status"]
+    var accept = ""
+    if info["accept"] != null { accept = info["accept"] }
+    var title = "Something went wrong"
+    var hint = "Please try again in a moment."
+    if status == 404 {
+        title = "Not found"
+        hint = "There is nothing at this address."
+    }
+    if status == 403 {
+        title = "Not allowed"
+        hint = "That request was refused. Reload the page and try again."
+    }
+    if status == 413 {
+        title = "Too large"
+        hint = "What you sent is too big."
+    }
+    if status == 429 {
+        title = "Too many requests"
+        hint = "Please wait a little and try again."
+    }
+    var answer = web.text(title, status)
+    if accept.starts("application/json") or info["path"] == "/webhooks/payment" {
+        answer = web.json({"error": title, "status": status}, status)
+    } else if "text/html" in accept.lower() {
+        answer = web.page(views.failure(status, title, hint), status)
+    }
+    if status == 429 { return web.headers(answer, {"Retry-After": "60"}) }
+    return answer
+}
+
+fn build() {
+    let data = system.getenv("DATA_DIR", "./data")
+    files.mkdir(data)
+    db = database.open(data + "/shop.sqlite")
+    tables.make(db)
+    pending_seconds = kit.env_int("PENDING_SECONDS", 1800, 1, 86400)
+    // the secret that signs payment events: from the environment, or a random one that dies with the process (then only the simulator can sign)
+    secret = system.getenv("PAYMENT_WEBHOOK_SECRET", "")
+    if secret == "" { secret = crypto.token_hex(32) }
+    admin_name = system.getenv("ADMIN_USER", "admin")
+    let admin_password = system.getenv("ADMIN_PASSWORD", "")
+    if admin_password != "" { admin_record = passwords.hash(admin_password) }
+    shop = web.app()
+    guard = web.login_guard(kit.env_int("LOGIN_FAILURES", 5, 1, 1000), 300, kit.env_int("LOGIN_LOCKOUT", 900, 1, 86400))
+    web.csp(shop, "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'self'; object-src 'none'")
+    web.session_lifetime(shop, 3600, 28800)
+    web.rate_limit(shop, kit.env_int("RATE_LIMIT", 300, 1, 1000000), 60)
+    web.on_error(shop, failure_page)
+    web.before(shop, before_request)
+    kit.deployment(shop)
+    web.get(shop, "/", home)
+    web.get(shop, "/health", health)
+    web.get(shop, "/catalog", catalog)
+    web.route(shop, "GET", "/product/:slug", product, SLUG)
+    web.get(shop, "/cart", cart_page)
+    web.post(shop, "/cart/add", cart_add)
+    web.post(shop, "/cart/update", cart_update)
+    web.post(shop, "/cart/remove", cart_remove)
+    web.get(shop, "/checkout", checkout_form)
+    web.post(shop, "/checkout", checkout)
+    web.route(shop, "GET", "/pay/:ref", pay_form, REF)
+    web.route(shop, "POST", "/pay/:ref", pay, REF)
+    web.route(shop, "GET", "/order/:ref", order_page, REF)
+    web.route(shop, "POST", "/order/:ref/retry", order_retry, REF)
+    let hooks = web.group(shop, "/webhooks")
+    web.rate_limit(hooks, kit.env_int("WEBHOOK_LIMIT", 120, 1, 1000000), 60)
+    web.post(hooks, "/payment", webhook)
+    let area = web.group(shop, "/admin")
+    web.rate_limit(area, kit.env_int("ADMIN_LIMIT", 120, 1, 1000000), 60)
+    let door = web.group(shop, "/admin/login")
+    web.rate_limit(door, kit.env_int("AUTH_LIMIT", 20, 1, 1000000), 60)
+    web.get(door, "/", admin_login_form)
+    web.post(door, "/", admin_login)
+    web.post(area, "/logout", admin_logout)
+    web.get(area, "/", admin_home)
+    web.get(area, "/orders", admin_orders)
+    web.route(area, "GET", "/orders/:id", admin_order, ID)
+    web.route(area, "POST", "/orders/:id/status", admin_order_status, ID)
+    web.get(area, "/products", admin_products)
+    web.post(area, "/products", admin_product_create)
+    web.route(area, "POST", "/products/:id", admin_product_save, ID)
+    web.look(shop, views.LOOK)
+    web.asset(shop, "/static/favicon.svg", views.icon(), 300)
+    return shop
+}

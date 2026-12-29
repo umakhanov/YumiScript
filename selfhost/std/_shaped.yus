@@ -1,0 +1,207 @@
+// json.parse(text, Class): a value of json.parse as an object of a class (docs/yep/YEP-0026-classes.md); used by _more_json.yus and by the YumiScript VM.
+//
+//   read(value, shape, extra, tools)     shape: a class or [class]; extra: true leaves unknown keys out; "body": the value comes from a visitor (_body.yus), so a field from the body of a
+//                                        class is an unknown key too, at every depth, and no message speaks of the program
+//   plain(value, tools)                  objects as maps of their public fields, members of enums as their names
+//
+// tools: what the program that runs knows about its classes
+//   "info": fn(class) -> {"name", "kind": class abstract interface struct enum, "members": the names of an enum, "fields": [[name, contract, how, default, owner], ...]} or null
+//           how: 0 a caller gives it, 1 `let`, 2 `var` in the body; default: is there one; contract: null or {"type", "args"}, for a class {"type": "nominal", "args": [name, class]}
+//   "make": fn(class, {field: value}) -> the object; what is missing is worked out by the class
+//   "member": fn(enum, name) -> the member
+//   "open": fn(value) -> null, or [name, [[field, value], ...]] of an object, or a text: the name of a member of an enum
+//   "same": fn(a, b) -> is it one object?
+import std.string as string
+import std.collections as collections
+
+fn _got(v) {
+    if v == null { return "null" }
+    if v is bool { return "bool" }
+    if v is int { return "int" }
+    if v is float { return "float" }
+    if v is str { return "str" }
+    if v is list { return "list" }
+    return "map"
+}
+
+fn text_of(spec) {
+    if spec["type"] == "nominal" { return spec["args"][0] }
+    var parts = []
+    for a in spec["args"] { parts = parts + [text_of(a)] }
+    if spec["type"] == "union" { return string.join(" | ", parts) }
+    if len(parts) == 0 { return spec["type"] }
+    return spec["type"] + "[" + string.join(", ", parts) + "]"
+}
+
+// a key of the JSON inside an error: whoever wrote the JSON chose it, so it gets no command of a terminal and no megabyte into a log
+fn _key(name) {
+    let short = len(name) <= 100
+    let letters = if short { name } else { name[:100] }
+    var out = ""
+    for c in letters { out = out + (if ord(c) < 32 or 127 <= ord(c) <= 159 { "?" } else { c }) }
+    return if short { out } else { out + "..." }
+}
+
+// the name that needs the fewest changed letters, when they are at most a third of it
+fn _near(name, names) {
+    if len(name) > 40 { return "" }
+    let word = string.chars(name)
+    var best = (len(word) + 1) div 3
+    var found = ""
+    for other in names {
+        let letters = string.chars(other)
+        var row = []
+        for i in range(len(letters) + 1) { row = row + [i] }
+        for i, a in word {
+            var last = row[0]
+            row[0] = i + 1
+            for j, b in letters {
+                var next = min(row[j + 1], row[j]) + 1
+                let kept = if a == b { last } else { last + 1 }
+                if kept < next { next = kept }
+                last = row[j + 1]
+                row[j + 1] = next
+            }
+        }
+        let far = row[len(letters)]
+        if far < best or far == best and found == "" {
+            best = far
+            found = other
+        }
+    }
+    if found == "" { return "" }
+    return ", did you mean " + found + "?"
+}
+
+fn takes_null(spec) {
+    if spec["type"] == "null" or spec["type"] == "any" { return true }
+    if spec["type"] == "union" { for m in spec["args"] { if takes_null(m) { return true } } }
+    return false
+}
+
+fn _object(value, class, path, extra, tools) {
+    let info = tools["info"](class)
+    let name = info["name"]
+    let kind = info["kind"]
+    if kind == "enum" {
+        if value is str { if value in info["members"] { return tools["member"](class, value) } }
+        throw path + ": expected one of " + string.join(", ", info["members"])
+    }
+    if not value is map { throw path + ": expected " + name + ", got " + _got(value) }
+    if kind == "abstract" { throw path + ": " + name + " is abstract, JSON does not say which class to make" }
+    if kind == "interface" { throw path + ": " + name + " is an interface, JSON does not say which class to make" }
+    var public = []
+    var known = {}
+    for f in info["fields"] {
+        if f[0][0] == "_" {
+            if f[2] == 0 and not f[3] { throw path + ": " + f[4] + " has the private field " + f[0] + " without a default value, so it cannot be made from JSON" }
+        } else {
+            if extra != "body" or f[2] == 0 {
+                public = public + [f[0]]
+                known[f[0]] = f
+            }
+        }
+    }
+    var values = {}
+    for key, item in value {
+        if key in known {
+            let f = known[key]
+            if f[2] != 1 { values[key] = _shaped(item, f[1], path + "." + key, extra, tools) }
+        } else if extra == "body" { throw path + "." + _key(key) + ": " + name + " has no such field" } else if not extra { throw path + "." + _key(key) + ": " + name + " has no field " + _key(key) + _near(key, public) + " (extra = true leaves unknown keys out)" }
+    }
+    for f in info["fields"] {
+        if f[2] == 0 and not f[3] and not f[0] in values {
+            if f[1] == null { throw path + "." + f[0] + ": missing" }
+            if not takes_null(f[1]) { throw path + "." + f[0] + ": missing" }
+            values[f[0]] = null
+        }
+    }
+    return tools["make"](class, values)
+}
+
+fn _plain_fits(value, kind) {
+    if kind == "null" { return value == null }
+    if kind == "int" { return value is int }
+    if kind == "float" { return value is float }
+    if kind == "str" { return value is str }
+    if kind == "bool" { return value is bool }
+    return false
+}
+
+// a value of json.parse as a value of the type
+fn _shaped(value, spec, path, extra, tools) {
+    if spec == null { return value }
+    if spec["type"] == "any" { return value }
+    let members = if spec["type"] == "union" { spec["args"] } else { [spec] }
+    if value is map {
+        var classes = 0
+        for m in members { if m["type"] == "nominal" { classes = classes + 1 } }
+        if classes > 1 { throw path + ": the type " + text_of(spec) + " names two classes, JSON does not say which" }
+    }
+    for m in members { if _plain_fits(value, m["type"]) { return value } }
+    for m in members {
+        let kind = m["type"]
+        if kind == "any" { return value }
+        if kind == "float" and value is int { return float(value) }
+        if kind == "list" and value is list {
+            let out = collections.list_builder()
+            for i, item in value { out.push(_shaped(item, m["args"][0], path + "[" + str(i) + "]", extra, tools)) }
+            return out.to_list()
+        }
+        if kind == "map" and value is map {
+            if len(value) > 0 and m["args"][0]["type"] != "str" and m["args"][0]["type"] != "any" { throw path + ": the type is " + text_of(m) + ", but the keys of JSON are texts" }
+            var out = {}
+            for key, item in value { out[key] = _shaped(item, m["args"][1], path + "." + _key(key), extra, tools) }
+            return out
+        }
+        if kind == "set" or kind == "tuple" { throw path + ": a " + kind + " cannot be made from JSON" }
+        if kind == "nominal" {
+            let class = m["args"][1]
+            var asks = len(members) == 1 or value is map
+            if not asks and value is str { asks = tools["info"](class)["kind"] == "enum" }
+            if asks { return _object(value, class, path, extra, tools) }
+        }
+    }
+    throw path + ": expected " + text_of(spec) + ", got " + _got(value)
+}
+
+fn read(value, shape, extra, tools) {
+    let many = shape is list
+    var class = shape
+    if many { if len(shape) == 1 { class = shape[0] } else { class = null } }
+    var info = null
+    if not class is map and not class is list { info = tools["info"](class) }
+    if info == null { throw "the second argument is a class or a list with one class: User or [User]" }
+    if info["kind"] == "enum" { throw "the second argument is a class or a list with one class: User or [User]" }
+    if not many { return _object(value, class, "$", extra, tools) }
+    if not value is list { throw "$: expected a list of " + info["name"] + ", got " + _got(value) }
+    let out = collections.list_builder()
+    for i, item in value { out.push(_object(item, class, "$[" + str(i) + "]", extra, tools)) }
+    return out.to_list()
+}
+
+fn plain(value, tools) { return _plain(value, "$", [], tools, 0) }
+
+fn _plain(value, path, around, tools, depth) {
+    if depth > 128 { throw "JSON nesting exceeds 128" }
+    let open = tools["open"](value)
+    if open != null {
+        if open is str { return open }
+        for other in around { if tools["same"](value, other) { throw path + ": this " + open[0] + " is already around it" } }
+        var out = {}
+        for pair in open[1] { if pair[0][0] != "_" { out[pair[0]] = _plain(pair[1], path + "." + pair[0], around + [value], tools, depth + 1) } }
+        if len(open[1]) > 0 and len(out) == 0 { throw path + ": " + open[0] + " has only private fields, nothing of it can go into JSON" }
+        return out
+    }
+    if value is list {
+        let out = collections.list_builder()
+        for i, item in value { out.push(_plain(item, path + "[" + str(i) + "]", around, tools, depth + 1)) }
+        return out.to_list()
+    }
+    if value is map {
+        var out = {}
+        for key, item in value { out[key] = _plain(item, path + "." + _key(str(key)), around, tools, depth + 1) }
+        return out
+    }
+    return value
+}

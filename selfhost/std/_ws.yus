@@ -1,0 +1,544 @@
+// selfhost/std/_ws: WebSocket (RFC 6455) building blocks in pure YumiScript: the handshake key, frame encoding, incremental frame decoding,
+// close payloads and message assembly.  Nothing here touches a socket: every function takes and returns byte lists (lists of integers
+// 0..255) and plain maps, so the same code serves a server loop, a client and the tests.  Behaviour of the frame functions follows the
+// reference (yumiscript_core/web_ext.py: ws_accept, ws_valid_key, ws_frame, ws_read_frame) and RFC 6455; tests/test_native_ws_codec.py compares them.
+//
+//   ws_accept_key(key)                     -> text   base64(SHA-1(key + GUID))
+//   ws_valid_key(key)                      -> bool   a Sec-WebSocket-Key: base64 of exactly 16 bytes
+//   ws_frame(opcode, payload)              -> bytes  a server frame: FIN set, unmasked (reference ws_frame)
+//   ws_frame_ex(opcode, payload, fin, mask)-> bytes  any frame; mask is null (server) or a list of 4 bytes (client frame)
+//   ws_decode(buf, pos, max_payload, require_mask)
+//        -> null                                       not enough bytes yet (buf is NOT consumed; call again with more data)
+//         | {"error": 1002|1009, "message": text}      a protocol violation (the close code to send)
+//         | {"opcode", "fin", "payload", "next"}       one frame; payload is unmasked, next = index after the frame
+//   ws_close_payload(code, reason)         -> bytes  the body of a Close frame
+//   ws_parse_close(payload)                -> {"code", "reason"} | {"error": 1002|1007, "message": text}   (1005 = no code given)
+//   ws_valid_close_code(code)              -> bool   a code that may arrive in a Close frame (RFC 6455 7.4); ws_valid_send_close_code(code) is the
+//                                                    narrower rule of the reference's ws_close (1000, 1001, 1008, 1011, 3000..4999)
+//   ws_assembler(max_message)              -> state map for ws_push
+//   ws_push(state, frame)                  -> null (frame consumed, no event) | {"type": "text", "data": text} | {"type": "binary", "data": bytes}
+//                                           | {"type": "ping"|"pong", "data": bytes} | {"type": "close", "code", "reason"}
+//                                           | {"error": code, "message": text}    fragmentation (continuation frames) is handled here; control frames may
+//                                                                                 arrive between the fragments of a message
+//
+// Stage H3 (native only, no counterpart in the reference): subprotocols and permessage-deflate (RFC 6455 4.1 / 4.2.2, RFC 7692).  Everything is pure functions again:
+//
+//   ws_is_token(text)                      -> bool   RFC 7230 token syntax (the characters of subprotocol names and extension names)
+//   ws_parse_protocols(value)              -> list of text | null    a Sec-WebSocket-Protocol value; null when an element is not a token, is empty or is repeated
+//   ws_choose_protocol(offered, supported) -> text | null            the first entry of `supported` (the application's order of preference) that the client offered
+//   ws_parse_extensions(value)             -> list of {"name": text, "params": list of [name, value | null]} | null   a Sec-WebSocket-Extensions value (null: malformed)
+//   ws_negotiate_deflate(value)            -> null (malformed header) | {"accepted": false} | {"accepted": true, "response": text, "bits": 8..15}
+//                                              the server side: the first acceptable permessage-deflate offer; the answer always carries server_no_context_takeover and
+//                                              client_no_context_takeover (every message is compressed on its own: no context takeover is ever used) and echoes
+//                                              server_max_window_bits when the client sent it; `bits` is the window the server compresses with
+//   ws_deflate_offer()                     -> text   the client's Sec-WebSocket-Extensions offer
+//   ws_check_deflate_response(value, offered) -> {"deflate": bool} | {"error": text}   the client side: is the server's answer one this client can use
+//   ws_check_protocol_response(value, offered) -> {"protocol": text | null} | {"error": text}
+//   ws_deflate_message(payload, level, bits) -> bytes   one message, compressed as RFC 7692 7.2.1 says (the 00 00 FF FF tail stripped)
+//   ws_inflate_message(wire, max, ratio)   -> {"data": bytes} | {"error": 1007|1009, "message": text}   RFC 7692 7.2.2; the output is cut at `max` bytes and at
+//                                              max(64 KiB, ratio * wire bytes) (ratio 0 = no ratio limit): decompression bombs end with 1009
+//   ws_frame_rsv(opcode, payload, fin, mask, rsv1) -> bytes   like ws_frame_ex with RSV1 set for a compressed message
+//   ws_decode_ex(buf, pos, max_payload, require_mask, allow_rsv1) -> like ws_decode; RSV1 is accepted on a data frame when allow_rsv1 and shows as "rsv1": bool
+//   ws_assembler_z(max_message, ratio)     -> a ws_assembler whose ws_push also inflates messages that arrived with RSV1 (frames from ws_decode_ex)
+//
+// Limits of this version: payloads are lists of integers (a 1 MiB message is a 1M-element list), masking is a byte loop; sizes above 2^53 are rejected
+// as too large before any arithmetic that would lose precision.
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.string as string
+import "_py.yus" as py
+import "../../ecosystem/codec.yus" as codec
+import "../build/deflate.yus" as df
+
+let GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+// ---------------------------------------------------------------- handshake
+// base64(SHA-1(key + GUID)); std.crypto.sha1 gives HEX text, codec.from_hex turns it into the byte list base64 needs
+fn ws_accept_key(key) {
+    return encoding.base64(codec.from_hex(crypto.sha1(key + GUID)))
+}
+
+fn ws_valid_key(key) {
+    let raw = codec.b64_decode(key)
+    return raw != null and len(raw) == 16
+}
+
+// ---------------------------------------------------------------- encoding
+// a frame with FIN as given; mask = null (unmasked) or a list of 4 bytes
+fn ws_frame_ex(opcode, payload, fin, mask) {
+    return ws_frame_rsv(opcode, payload, fin, mask, false)
+}
+
+// ws_frame_ex with the RSV1 bit (the first frame of a permessage-deflate message)
+fn ws_frame_rsv(opcode, payload, fin, mask, rsv1) {
+    let out = collections.list_builder()
+    var b0 = opcode
+    if fin { b0 = b0 + 128 }
+    if rsv1 { b0 = b0 + 64 }
+    out.push(b0)
+    var flag = 0
+    if mask != null { flag = 128 }
+    let n = len(payload)
+    if n < 126 {
+        out.push(flag + n)
+    } else if n < 65536 {
+        out.push(flag + 126)
+        out.push(int(n / 256))
+        out.push(n % 256)
+    } else {
+        out.push(flag + 127)
+        var shift = 7
+        while shift >= 0 {
+            var d = n
+            var k = 0
+            while k < shift {
+                d = int(d / 256)
+                k = k + 1
+            }
+            out.push(d % 256)
+            shift = shift - 1
+        }
+    }
+    if mask == null {
+        out.extend(payload)
+    } else {
+        out.extend(mask)
+        var i = 0
+        while i < n {
+            out.push(codec.xor8(payload[i], mask[i % 4]))
+            i = i + 1
+        }
+    }
+    return out.to_list()
+}
+
+fn ws_frame(opcode, payload) {
+    return ws_frame_ex(opcode, payload, true, null)
+}
+
+// ---------------------------------------------------------------- decoding
+fn ws_decode(buf, pos, max_payload, require_mask) {
+    let f = ws_decode_ex(buf, pos, max_payload, require_mask, false)
+    if f == null or collections.contains(f, "error") { return f }
+    return {"opcode": f["opcode"], "fin": f["fin"], "payload": f["payload"], "next": f["next"]}
+}
+
+fn ws_decode_ex(buf, pos, max_payload, require_mask, allow_rsv1) {
+    let avail = len(buf) - pos
+    if avail < 2 { return null }
+    let b0 = buf[pos]
+    let b1 = buf[pos + 1]
+    let fin = int(b0 / 128)
+    let rsv = int(b0 / 16) % 8
+    let opcode = b0 % 16
+    let masked = int(b1 / 128)
+    let len7 = b1 % 128
+    if rsv != 0 {
+        // RSV1 (4) belongs to permessage-deflate: data frames only, and only the first frame of a message (checked by ws_push for the continuation frames)
+        if not (rsv == 4 and allow_rsv1 and (opcode == 1 or opcode == 2 or opcode == 0)) { return {"error": 1002, "message": "reserved bits set"} }
+    }
+    if masked == 0 and require_mask { return {"error": 1002, "message": "client frames must be masked"} }
+    var header = 2
+    var n = len7
+    if len7 == 126 {
+        header = 4
+        if avail < header { return null }
+        n = buf[pos + 2] * 256 + buf[pos + 3]
+    } else if len7 == 127 {
+        header = 10
+        if avail < header { return null }
+        if buf[pos + 2] >= 128 { return {"error": 1002, "message": "64-bit length with the top bit set"} }
+        n = 0
+        var i = 2
+        while i < 10 {
+            n = n * 256 + buf[pos + i]
+            if n > 9007199254740992 { return {"error": 1009, "message": "frame too large"} }
+            i = i + 1
+        }
+    }
+    let control = opcode >= 8
+    if control and (fin == 0 or n > 125) { return {"error": 1002, "message": "bad control frame"} }
+    if (opcode >= 3 and opcode <= 7) or opcode >= 11 { return {"error": 1002, "message": "unknown opcode"} }
+    if n > max_payload { return {"error": 1009, "message": "message too big"} }
+    var mask_len = 0
+    if masked == 1 { mask_len = 4 }
+    if avail < header + mask_len + n { return null }
+    let start = pos + header + mask_len
+    let payload = collections.list_builder()
+    var i = 0
+    if masked == 1 {
+        let mk = pos + header
+        while i < n {
+            payload.push(codec.xor8(buf[start + i], buf[mk + i % 4]))
+            i = i + 1
+        }
+    } else {
+        while i < n {
+            payload.push(buf[start + i])
+            i = i + 1
+        }
+    }
+    return {"opcode": opcode, "fin": fin == 1, "payload": payload.to_list(), "next": start + n, "rsv1": rsv == 4}
+}
+
+// ---------------------------------------------------------------- close
+fn ws_valid_close_code(code) {
+    if code >= 1000 and code <= 1003 { return true }
+    if code >= 1007 and code <= 1011 { return true }
+    return code >= 3000 and code <= 4999
+}
+
+fn ws_valid_send_close_code(code) {
+    return code == 1000 or code == 1001 or code == 1008 or code == 1011 or (code >= 3000 and code <= 4999)
+}
+
+fn ws_close_payload(code, reason) {
+    if code == 1005 { return [] }
+    return [int(code / 256), code % 256] + encoding.utf8(reason)
+}
+
+fn _tail(bytes, from) {
+    let out = collections.list_builder()
+    var i = from
+    while i < len(bytes) {
+        out.push(bytes[i])
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+fn ws_parse_close(payload) {
+    if len(payload) == 0 { return {"code": 1005, "reason": ""} }
+    if len(payload) == 1 { return {"error": 1002, "message": "Close payload of one byte"} }
+    let code = payload[0] * 256 + payload[1]
+    if not ws_valid_close_code(code) { return {"error": 1002, "message": "invalid close code"} }
+    let reason = codec.text_strict(_tail(payload, 2))
+    if reason == null { return {"error": 1007, "message": "Close reason is not UTF-8"} }
+    return {"code": code, "reason": reason}
+}
+
+// ---------------------------------------------------------------- message assembly
+// state: {"max": bytes, "st": builder [kind of the message in progress: 0 none, 1 text, 2 binary], "parts": builder of its bytes so far}
+// (builders are the mutable cells of native YumiScript: a map or list bound to a parameter cannot be assigned to)
+fn ws_assembler(max_message) {
+    let st = collections.list_builder()
+    st.push(0)
+    return {"max": max_message, "st": st, "parts": collections.list_builder()}
+}
+
+// an assembler that inflates the messages marked with RSV1 (permessage-deflate, no context takeover); ratio: see ws_inflate_message.  st: [kind, compressed]
+fn ws_assembler_z(max_message, ratio) {
+    let st = collections.list_builder()
+    st.push(0)
+    st.push(0)
+    return {"max": max_message, "st": st, "parts": collections.list_builder(), "z": true, "ratio": ratio}
+}
+
+fn ws_push(state, frame) {
+    let op = frame["opcode"]
+    let payload = frame["payload"]
+    let z = collections.contains(state, "z")
+    var rsv1 = false
+    if collections.contains(frame, "rsv1") and frame["rsv1"] { rsv1 = true }
+    if rsv1 and (not z or op == 0) { return {"error": 1002, "message": "RSV1 on a frame that cannot carry it"} }
+    if op == 8 {
+        let parsed = ws_parse_close(payload)
+        if collections.contains(parsed, "error") { return parsed }
+        return {"type": "close", "code": parsed["code"], "reason": parsed["reason"]}
+    }
+    if op == 9 { return {"type": "ping", "data": payload} }
+    if op == 10 { return {"type": "pong", "data": payload} }
+    let st = state["st"]
+    if op == 0 {
+        if st.get(0) == 0 { return {"error": 1002, "message": "continuation frame without a message"} }
+    } else {
+        if st.get(0) != 0 { return {"error": 1002, "message": "new message inside a fragmented one"} }
+        st.set(0, op)
+        if z {
+            if rsv1 { st.set(1, 1) } else { st.set(1, 0) }
+        }
+    }
+    let parts = state["parts"]
+    var wire_max = state["max"]
+    if z and st.get(1) == 1 { wire_max = ws_wire_limit(state["max"]) }
+    if parts.len() + len(payload) > wire_max { return {"error": 1009, "message": "message too big"} }
+    parts.extend(payload)
+    if not frame["fin"] { return null }
+    let kind = st.get(0)
+    st.set(0, 0)
+    var all = parts.to_list()
+    parts.clear()
+    if z and st.get(1) == 1 {
+        st.set(1, 0)
+        let r = ws_inflate_message(all, state["max"], state["ratio"])
+        if collections.contains(r, "error") { return r }
+        all = r["data"]
+    }
+    if kind == 1 {
+        let text = codec.text_strict(all)
+        if text == null { return {"error": 1007, "message": "text message is not valid UTF-8"} }
+        return {"type": "text", "data": text}
+    }
+    return {"type": "binary", "data": all}
+}
+
+// ---------------------------------------------------------------- subprotocols (RFC 6455 4.1, 4.2.2) and extensions (RFC 6455 9, RFC 7692)
+fn _find_text(s, needle) {
+    let n = len(needle)
+    var i = 0
+    while i + n <= len(s) {
+        if string.slice(s, i, i + n) == needle { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// the characters of an RFC 7230 token: ALPHA DIGIT and !#$%&'*+-.^_`|~
+fn _is_tchar(c) {
+    let o = ord(c)
+    if o >= 48 and o <= 57 { return true }
+    if o >= 65 and o <= 90 { return true }
+    if o >= 97 and o <= 122 { return true }
+    return _find_text("!#$%&'*+-.^_`|~", c) >= 0 and o < 128
+}
+
+fn ws_is_token(s) {
+    if not py.is_str(s) or len(s) == 0 { return false }
+    for c in s {
+        if not _is_tchar(c) { return false }
+    }
+    return true
+}
+
+// the elements of a Sec-WebSocket-Protocol value: every one a token, none empty, none repeated (RFC 6455 4.1); null otherwise
+fn ws_parse_protocols(value) {
+    let out = collections.list_builder()
+    for part in string.split(value, ",") {
+        let t = string.trim(part)
+        if not ws_is_token(t) { return null }
+        for seen in out.to_list() {
+            if seen == t { return null }
+        }
+        out.push(t)
+    }
+    return out.to_list()
+}
+
+// the application's preference decides: the first of `supported` that the client offered (names are compared as they are written: case-sensitive)
+fn ws_choose_protocol(offered, supported) {
+    for s in supported {
+        for o in offered {
+            if o == s { return s }
+        }
+    }
+    return null
+}
+
+fn _skip_ows(s, i) {
+    var j = i
+    while j < len(s) and (s[j] == " " or s[j] == "\t") { j = j + 1 }
+    return j
+}
+
+fn _token_end(s, i) {
+    var j = i
+    while j < len(s) and _is_tchar(s[j]) { j = j + 1 }
+    return j
+}
+
+// extension-list = extension *( "," extension ), extension = token *( ";" param ), param = token [ "=" ( token | quoted-string ) ]; empty list elements are ignored
+// (RFC 7230 7).  A quoted value is returned without its quotes and escapes.
+fn ws_parse_extensions(value) {
+    let n = len(value)
+    let out = collections.list_builder()
+    var i = _skip_ows(value, 0)
+    while i < n {
+        if value[i] == "," {
+            i = _skip_ows(value, i + 1)
+            continue
+        }
+        let e = _token_end(value, i)
+        if e == i { return null }
+        let params = collections.list_builder()
+        let name = string.slice(value, i, e)
+        i = _skip_ows(value, e)
+        while i < n and value[i] == ";" {
+            i = _skip_ows(value, i + 1)
+            let pe = _token_end(value, i)
+            if pe == i { return null }
+            let pname = string.slice(value, i, pe)
+            var pval = null
+            i = pe
+            if i < n and value[i] == "=" {
+                i = i + 1
+                if i < n and value[i] == "\"" {
+                    i = i + 1
+                    var text = ""
+                    var closed = false
+                    while i < n and not closed {
+                        let c = value[i]
+                        if c == "\\" {
+                            if i + 1 >= n { return null }
+                            text = text + value[i + 1]
+                            i = i + 2
+                        } else if c == "\"" {
+                            closed = true
+                            i = i + 1
+                        } else {
+                            text = text + c
+                            i = i + 1
+                        }
+                    }
+                    if not closed { return null }
+                    pval = text
+                } else {
+                    let ve = _token_end(value, i)
+                    if ve == i { return null }
+                    pval = string.slice(value, i, ve)
+                    i = ve
+                }
+            }
+            params.push([pname, pval])
+            i = _skip_ows(value, i)
+        }
+        out.push({"name": name, "params": params.to_list()})
+        if i < n {
+            if value[i] != "," { return null }
+            i = _skip_ows(value, i + 1)
+        }
+    }
+    return out.to_list()
+}
+
+// a window size parameter: "8" .. "15" without a sign or a leading zero; -1 for anything else (also for a missing value)
+fn _window_bits(v) {
+    if v == null or not py.is_str(v) { return 0 - 1 }
+    if len(v) < 1 or len(v) > 2 { return 0 - 1 }
+    for c in v {
+        if ord(c) < 48 or ord(c) > 57 { return 0 - 1 }
+    }
+    if v[0] == "0" { return 0 - 1 }
+    let b = int(v)
+    if b < 8 or b > 15 { return 0 - 1 }
+    return b
+}
+
+// one permessage-deflate offer: null when the server must decline it (RFC 7692 5.1: an unknown parameter, an invalid value, a repeated parameter), else {"bits": n}
+fn _deflate_offer(params) {
+    var seen = []
+    var bits = 15
+    for p in params {
+        let k = string.lower(p[0])
+        let v = p[1]
+        for s in seen {
+            if s == k { return null }
+        }
+        seen = seen + [k]
+        if k == "server_no_context_takeover" or k == "client_no_context_takeover" {
+            if v != null { return null }
+        } else if k == "server_max_window_bits" {
+            let b = _window_bits(v)
+            if b < 0 { return null }
+            bits = b
+        } else if k == "client_max_window_bits" {
+            if v != null and _window_bits(v) < 0 { return null }
+        } else {
+            return null
+        }
+    }
+    return {"bits": bits, "server_bits": _has_param(params, "server_max_window_bits")}
+}
+
+fn _has_param(params, name) {
+    for p in params {
+        if string.lower(p[0]) == name { return true }
+    }
+    return false
+}
+
+fn ws_negotiate_deflate(value) {
+    let offers = ws_parse_extensions(value)
+    if offers == null { return null }
+    for o in offers {
+        if string.lower(o["name"]) != "permessage-deflate" { continue }
+        let ok = _deflate_offer(o["params"])
+        if ok == null { continue }
+        var response = "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
+        if ok["server_bits"] { response = response + "; server_max_window_bits=" + str(ok["bits"]) }
+        return {"accepted": true, "response": response, "bits": ok["bits"]}
+    }
+    return {"accepted": false}
+}
+
+fn ws_deflate_offer() {
+    return "permessage-deflate; client_no_context_takeover; server_no_context_takeover"
+}
+
+// the server's Sec-WebSocket-Extensions answer to our offer (RFC 6455 4.1: an extension that was not offered fails the connection; RFC 7692 7.1)
+fn ws_check_deflate_response(value, offered) {
+    if value == null or string.trim(value) == "" { return {"deflate": false} }
+    let items = ws_parse_extensions(value)
+    if items == null { return {"error": "malformed Sec-WebSocket-Extensions in the answer"} }
+    if len(items) == 0 { return {"deflate": false} }
+    if not offered { return {"error": "the server answered with an extension that was not offered"} }
+    if len(items) != 1 or string.lower(items[0]["name"]) != "permessage-deflate" { return {"error": "the server answered with an extension that was not offered"} }
+    var seen = []
+    var snc = false
+    for p in items[0]["params"] {
+        let k = string.lower(p[0])
+        let v = p[1]
+        for s in seen {
+            if s == k { return {"error": "repeated permessage-deflate parameter " + k} }
+        }
+        seen = seen + [k]
+        if k == "server_no_context_takeover" or k == "client_no_context_takeover" {
+            if v != null { return {"error": "permessage-deflate parameter " + k + " takes no value"} }
+            if k == "server_no_context_takeover" { snc = true }
+        } else if k == "server_max_window_bits" {
+            if _window_bits(v) < 0 { return {"error": "bad server_max_window_bits in the answer"} }
+        } else if k == "client_max_window_bits" {
+            return {"error": "client_max_window_bits in the answer, but it was not offered"}
+        } else {
+            return {"error": "unknown permessage-deflate parameter " + k}
+        }
+    }
+    if not snc { return {"error": "the server did not agree to server_no_context_takeover: context takeover is not supported by this client"} }
+    return {"deflate": true}
+}
+
+// the Sec-WebSocket-Protocol answer to a list of offered names: at most one value, and one that was offered
+fn ws_check_protocol_response(value, offered) {
+    if value == null { return {"protocol": null} }
+    let t = string.trim(value)
+    if not ws_is_token(t) { return {"error": "the Sec-WebSocket-Protocol answer is not a single token"} }
+    for o in offered {
+        if o == t { return {"protocol": t} }
+    }
+    return {"error": "the server chose the subprotocol " + t + ", which was not offered"}
+}
+
+// ---------------------------------------------------------------- permessage-deflate messages
+fn ws_deflate_message(payload, level, bits) {
+    return df.deflate_sync(payload, level, bits)
+}
+
+// the largest compressed message that may be buffered for a decompressed limit of `max`: stored blocks add 5 bytes per 64 KiB, a Huffman block a few bytes
+fn ws_wire_limit(max) {
+    return max + int(max / 1024) + 64
+}
+
+fn ws_inflate_message(wire, max, ratio) {
+    var limit = max
+    if ratio > 0 {
+        var by_ratio = ratio * len(wire)
+        if by_ratio < 65536 { by_ratio = 65536 }
+        if by_ratio < limit { limit = by_ratio }
+    }
+    try {
+        return {"data": df.inflate_message(wire, limit)}
+    } catch problem {
+        if _find_text(str(problem), "output is larger than the limit") >= 0 { return {"error": 1009, "message": "decompressed message too big"} }
+        return {"error": 1007, "message": "invalid compressed data"}
+    }
+}

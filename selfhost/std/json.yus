@@ -1,0 +1,547 @@
+// std.json in YumiScript: parse and encode with the behaviour of the reference module (yumiscript_core/stdlib_data.py:
+// json_parse / json_encode, which wrap CPython's json with parse_constant rejecting NaN/Infinity, a nesting limit of
+// 128 and a finiteness check).  Messages and positions are those of CPython 3.13's C scanner:
+//   "Expecting value: line 1 column 1 (char 0)", "Illegal trailing comma before end of array", ...
+//
+// PORTED (pure YumiScript): parse, encode.  Neither needs a platform primitive beyond std.string.chars and the string/list
+// builders; int(text) and float(text) (language builtins) turn number tokens into numbers.
+//
+// Both are written WITHOUT recursion: the Rust VM allows only 128 nested calls and a document may nest 128 levels, so
+// parse and encode walk their input with explicit stacks.
+//
+// Known differences from the reference (each is tested or listed in selfhost/std/README.md):
+//   - a lone surrogate escape ("\ud800" not followed by a low surrogate) is accepted by CPython and produces a str
+//     holding a surrogate; a YumiScript string cannot hold one, so parse raises
+//     "std.json.parse: lone surrogate escape cannot be represented in a YumiScript string" instead (after all syntax and
+//     validation errors, which are reported first as in the reference);
+//   - nesting deeper than 9998 containers raises "JSON nesting exceeds supported depth" (CPython raises RecursionError
+//     at a depth that depends on the caller's stack; 9998 is what CPython 3.13 gives from a shallow stack);
+//   - parse accepts only text (the reference also accepts bytes, which YumiScript does not have);
+//   - integers with more than 4300 digits fail with CPython's messages without ever being converted (the runtime
+//     cannot print or read them).
+import std.string as native
+import std.collections as collections
+import "_py.yus" as py
+
+let _INF = float("inf")
+let _MAX_DIGITS = 4300
+let _BIG = 10 ** 4300
+let _MAX_NESTING = 128
+let _RECURSION_NESTING = 9998
+
+// ---------------------------------------------------------------- parse
+
+// state of the scanner (module level so that the small helper functions can share it)
+var _cs = []
+var _n = 0
+var _pos = 0
+var _surrogate = false
+
+fn _syntax_error(msg, at) {
+    var line = 1
+    var last = -1
+    var i = 0
+    while i < at {
+        if _cs[i] == "\n" {
+            line = line + 1
+            last = i
+        }
+        i = i + 1
+    }
+    throw "std.json.parse: " + msg + ": line " + str(line) + " column " + str(at - last) + " (char " + str(at) + ")"
+}
+
+fn _skip_ws(start) {
+    var i = start
+    while i < _n {
+        let c = _cs[i]
+        if c == " " or c == "\n" or c == "\t" or c == "\r" {
+            i = i + 1
+        } else {
+            return i
+        }
+    }
+    return i
+}
+
+fn _hexval(c) {
+    let code = ord(c)
+    if code >= 48 and code <= 57 { return code - 48 }
+    if code >= 97 and code <= 102 { return code - 87 }
+    if code >= 65 and code <= 70 { return code - 55 }
+    return -1
+}
+
+// the four hex digits after a \u whose 'u' is at index u: their value, or -1 (also when the text is too short)
+fn _hex4(u) {
+    if u + 5 > _n { return -1 }
+    var code = 0
+    var k = 1
+    while k <= 4 {
+        let h = _hexval(_cs[u + k])
+        if h < 0 { return -1 }
+        code = code * 16 + h
+        k = k + 1
+    }
+    return code
+}
+
+fn _push_run(out, a, b) {
+    var i = a
+    while i < b {
+        out.push(_cs[i])
+        i = i + 1
+    }
+}
+
+// the string literal whose opening quote is at index begin; leaves _pos just after the closing quote
+fn _scan_string(begin) {
+    let cs = _cs
+    let n = _n
+    var i = begin + 1
+    var run = i
+    var out = null
+    while true {
+        if i >= n { _syntax_error("Unterminated string starting at", begin) }
+        let c = cs[i]
+        if c == "\"" {
+            if out == null {
+                let plain = collections.string_builder()
+                _push_run(plain, run, i)
+                _pos = i + 1
+                return plain.to_string()
+            }
+            _push_run(out, run, i)
+            _pos = i + 1
+            return out.to_string()
+        }
+        if c == "\\" {
+            if out == null { out = collections.string_builder() }
+            _push_run(out, run, i)
+            i = i + 1
+            if i >= n { _syntax_error("Unterminated string starting at", begin) }
+            let e = cs[i]
+            if e == "n" {
+                out.push("\n")
+            } else if e == "\"" {
+                out.push("\"")
+            } else if e == "\\" {
+                out.push("\\")
+            } else if e == "t" {
+                out.push("\t")
+            } else if e == "r" {
+                out.push("\r")
+            } else if e == "/" {
+                out.push("/")
+            } else if e == "b" {
+                out.push("\x08")
+            } else if e == "f" {
+                out.push("\x0c")
+            } else if e == "u" {
+                var code = _hex4(i)
+                if code < 0 { _syntax_error("Invalid \\uXXXX escape", i) }
+                i = i + 4
+                if code >= 55296 and code <= 56319 and i + 2 < n and cs[i + 1] == "\\" and cs[i + 2] == "u" {
+                    let low = _hex4(i + 2)
+                    if low < 0 { _syntax_error("Invalid \\uXXXX escape", i + 2) }
+                    if low >= 56320 and low <= 57343 {
+                        code = 65536 + (code - 55296) * 1024 + (low - 56320)
+                        i = i + 6
+                    }
+                }
+                if code >= 55296 and code <= 57343 {
+                    _surrogate = true
+                } else {
+                    out.push(chr(code))
+                }
+            } else {
+                _syntax_error("Invalid \\escape", i - 1)
+            }
+            i = i + 1
+            run = i
+        } else if c < " " {
+            _syntax_error("Invalid control character at", i)
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+fn _is_digit(c) { return c >= "0" and c <= "9" }
+
+// does the literal word (a list of characters) start at index at?
+fn _word_at(at, word) {
+    let m = len(word)
+    if at + m > _n { return false }
+    var k = 0
+    while k < m {
+        if _cs[at + k] != word[k] { return false }
+        k = k + 1
+    }
+    return true
+}
+
+let _W_NULL = ["n", "u", "l", "l"]
+let _W_TRUE = ["t", "r", "u", "e"]
+let _W_FALSE = ["f", "a", "l", "s", "e"]
+let _W_NAN = ["N", "a", "N"]
+let _W_INF = ["I", "n", "f", "i", "n", "i", "t", "y"]
+let _W_MINF = ["-", "I", "n", "f", "i", "n", "i", "t", "y"]
+
+fn _constant_error(name) {
+    throw "std.json.parse: invalid JSON number: " + name
+}
+
+fn _digits_text(a, b) {
+    let out = collections.string_builder()
+    _push_run(out, a, b)
+    return out.to_string()
+}
+
+// A number token starting at index start (a '-' or a digit, checked by the caller). Returns [value, is_nonfinite];
+// leaves _pos after the token.  Raises "Expecting value" for a bare '-'.
+fn _scan_number(start) {
+    let cs = _cs
+    let n = _n
+    var i = start
+    if cs[i] == "-" {
+        i = i + 1
+        if i >= n { _syntax_error("Expecting value", start) }
+    }
+    if cs[i] >= "1" and cs[i] <= "9" {
+        i = i + 1
+        while i < n and _is_digit(cs[i]) { i = i + 1 }
+    } else if cs[i] == "0" {
+        i = i + 1
+    } else {
+        _syntax_error("Expecting value", start)
+    }
+    var is_float = false
+    if i + 1 < n and cs[i] == "." and _is_digit(cs[i + 1]) {
+        i = i + 2
+        while i < n and _is_digit(cs[i]) { i = i + 1 }
+        is_float = true
+    }
+    if i < n and (cs[i] == "e" or cs[i] == "E") {
+        var j = i + 1
+        if j < n and (cs[j] == "-" or cs[j] == "+") { j = j + 1 }
+        if j < n and _is_digit(cs[j]) {
+            while j < n and _is_digit(cs[j]) { j = j + 1 }
+            i = j
+            is_float = true
+        }
+    }
+    _pos = i
+    let token = _digits_text(start, i)
+    if is_float {
+        let v = float(token)
+        return [v, v == _INF or v == -_INF]
+    }
+    var digits = i - start
+    if cs[start] == "-" { digits = digits - 1 }
+    if digits > _MAX_DIGITS {
+        throw "std.json.parse: Exceeds the limit (4300 digits) for integer string conversion: value has " + str(digits) + " digits; split the number into parts first"
+    }
+    return [int(token), false]
+}
+
+// The first validation error of the parsed value in the reference's depth-first order (nesting beyond 128 containers
+// or a non-finite number), or null.  Only used when the scan saw something suspicious; iterative.
+fn _first_problem(root) {
+    let items = collections.list_builder()     // stack of [value, depth]
+    items.push([root, 0])
+    while items.len() > 0 {
+        let top = items.pop()
+        let v = top[0]
+        let depth = top[1]
+        if depth > _MAX_NESTING { return "JSON nesting exceeds 128" }
+        if py.is_float(v) {
+            if v != v or v == _INF or v == -_INF { return "JSON number must be finite" }
+        } else if py.is_list(v) {
+            var i = len(v) - 1
+            while i >= 0 {
+                items.push([v[i], depth + 1])
+                i = i - 1
+            }
+        } else if py.is_map(v) {
+            let keys = collections.list_builder()
+            for k in v { keys.push(k) }
+            var i = keys.len() - 1
+            while i >= 0 {
+                items.push([v[keys.get(i)], depth + 1])
+                i = i - 1
+            }
+        }
+    }
+    return null
+}
+
+fn _make_map(keys, vals) {
+    var m = {}
+    var i = 0
+    let count = keys.len()
+    while i < count {
+        m[keys.get(i)] = vals.get(i)
+        i = i + 1
+    }
+    return m
+}
+
+fn parse(text) {
+    if not py.is_str(text) {
+        py.fail("json.parse", "the JSON object must be str, bytes or bytearray, not " + py.type_name(text))
+    }
+    _cs = native.chars(text)
+    _n = len(_cs)
+    _surrogate = false
+    let cs = _cs
+    let n = _n
+    if n > 0 and cs[0] == "﻿" { _syntax_error("Unexpected UTF-8 BOM (decode using utf-8-sig)", 0) }
+    var pos = _skip_ws(0)
+    // one entry per open (non-empty) container: kind 0 array / 1 object, its values, its keys (objects)
+    let kinds = collections.list_builder()
+    let vals = collections.list_builder()
+    let keys = collections.list_builder()
+    var result = null
+    var have = false           // false: a value starts at pos; true: `result` holds a finished value
+    var suspicious = false     // nesting beyond 128 or a non-finite number was seen
+    while true {
+        if not have {
+            if pos >= n { _syntax_error("Expecting value", pos) }
+            let c = cs[pos]
+            if c == "\"" {
+                result = _scan_string(pos)
+                pos = _pos
+                have = true
+            } else if c == "{" {
+                pos = _skip_ws(pos + 1)
+                if pos < n and cs[pos] == "}" {
+                    result = {}
+                    pos = pos + 1
+                    have = true
+                } else {
+                    if pos >= n or cs[pos] != "\"" { _syntax_error("Expecting property name enclosed in double quotes", pos) }
+                    let key = _scan_string(pos)
+                    pos = _skip_ws(_pos)
+                    if pos >= n or cs[pos] != ":" { _syntax_error("Expecting ':' delimiter", pos) }
+                    pos = _skip_ws(pos + 1)
+                    let ks = collections.list_builder()
+                    ks.push(key)
+                    kinds.push(1)
+                    vals.push(collections.list_builder())
+                    keys.push(ks)
+                    if kinds.len() > _MAX_NESTING { suspicious = true }
+                    if kinds.len() > _RECURSION_NESTING { throw "std.json.parse: JSON nesting exceeds supported depth" }
+                }
+            } else if c == "[" {
+                pos = _skip_ws(pos + 1)
+                if pos < n and cs[pos] == "]" {
+                    result = []
+                    pos = pos + 1
+                    have = true
+                } else {
+                    kinds.push(0)
+                    vals.push(collections.list_builder())
+                    keys.push(null)
+                    if kinds.len() > _MAX_NESTING { suspicious = true }
+                    if kinds.len() > _RECURSION_NESTING { throw "std.json.parse: JSON nesting exceeds supported depth" }
+                }
+            } else if c == "-" or (c >= "0" and c <= "9") {
+                if c == "-" and _word_at(pos, _W_MINF) { _constant_error("-Infinity") }
+                let number = _scan_number(pos)
+                result = number[0]
+                if number[1] { suspicious = true }
+                pos = _pos
+                have = true
+            } else if c == "t" and _word_at(pos, _W_TRUE) {
+                result = true
+                pos = pos + 4
+                have = true
+            } else if c == "f" and _word_at(pos, _W_FALSE) {
+                result = false
+                pos = pos + 5
+                have = true
+            } else if c == "n" and _word_at(pos, _W_NULL) {
+                result = null
+                pos = pos + 4
+                have = true
+            } else if c == "N" and _word_at(pos, _W_NAN) {
+                _constant_error("NaN")
+            } else if c == "I" and _word_at(pos, _W_INF) {
+                _constant_error("Infinity")
+            } else {
+                _syntax_error("Expecting value", pos)
+            }
+        } else {
+            if kinds.len() == 0 { break }
+            let top = kinds.len() - 1
+            let contents = vals.get(top)
+            contents.push(result)
+            pos = _skip_ws(pos)
+            if kinds.get(top) == 0 {
+                if pos >= n { _syntax_error("Expecting ',' delimiter", pos) }
+                let c = cs[pos]
+                if c == "]" {
+                    pos = pos + 1
+                    result = contents.to_list()
+                    kinds.pop()
+                    vals.pop()
+                    keys.pop()
+                } else if c == "," {
+                    let comma = pos
+                    pos = _skip_ws(pos + 1)
+                    if pos < n and cs[pos] == "]" { _syntax_error("Illegal trailing comma before end of array", comma) }
+                    have = false
+                } else {
+                    _syntax_error("Expecting ',' delimiter", pos)
+                }
+            } else {
+                if pos >= n { _syntax_error("Expecting ',' delimiter", pos) }
+                let c = cs[pos]
+                if c == "}" {
+                    pos = pos + 1
+                    result = _make_map(keys.get(top), contents)
+                    kinds.pop()
+                    vals.pop()
+                    keys.pop()
+                } else if c == "," {
+                    let comma = pos
+                    pos = _skip_ws(pos + 1)
+                    if pos < n and cs[pos] == "}" { _syntax_error("Illegal trailing comma before end of object", comma) }
+                    if pos >= n or cs[pos] != "\"" { _syntax_error("Expecting property name enclosed in double quotes", pos) }
+                    let key = _scan_string(pos)
+                    pos = _skip_ws(_pos)
+                    if pos >= n or cs[pos] != ":" { _syntax_error("Expecting ':' delimiter", pos) }
+                    pos = _skip_ws(pos + 1)
+                    keys.get(top).push(key)
+                    have = false
+                } else {
+                    _syntax_error("Expecting ',' delimiter", pos)
+                }
+            }
+        }
+    }
+    pos = _skip_ws(pos)
+    if pos < n { _syntax_error("Extra data", pos) }
+    if suspicious {
+        let problem = _first_problem(result)
+        if problem != null { throw "std.json.parse: " + problem }
+    }
+    if _surrogate {
+        throw "std.json.parse: lone surrogate escape cannot be represented in a YumiScript string"
+    }
+    return result
+}
+
+// ---------------------------------------------------------------- encode
+
+fn _quote(out, s) {
+    out.push("\"")
+    for c in native.chars(s) {
+        if c >= " " and c != "\"" and c != "\\" {
+            out.push(c)
+        } else if c == "\"" {
+            out.push("\\\"")
+        } else if c == "\\" {
+            out.push("\\\\")
+        } else if c == "\n" {
+            out.push("\\n")
+        } else if c == "\r" {
+            out.push("\\r")
+        } else if c == "\t" {
+            out.push("\\t")
+        } else if c == "\x08" {
+            out.push("\\b")
+        } else if c == "\x0c" {
+            out.push("\\f")
+        } else {
+            out.push("\\u00" + py.hex_pad(ord(c), 2))
+        }
+    }
+    out.push("\"")
+}
+
+fn encode(value) {
+    let out = collections.string_builder()
+    // open containers: kind (0 list, 1 map), the container, its keys (maps), how many items, next index
+    let kinds = collections.list_builder()
+    let conts = collections.list_builder()
+    let keysets = collections.list_builder()
+    let counts = collections.list_builder()
+    let nexts = collections.list_builder()
+    var pending = null     // an error CPython only raises while dumping, after validation succeeded
+    fn emit(v, depth) {
+        if depth > _MAX_NESTING { py.fail("json.encode", "JSON nesting exceeds 128") }
+        if v == null {
+            out.push("null")
+        } else if py.is_str(v) {
+            _quote(out, v)
+        } else if py.is_int(v) {
+            if v >= _BIG or v <= -_BIG {
+                if pending == null { pending = "Exceeds the limit (4300 digits) for integer string conversion; split the number into parts first" }
+                out.push("0")
+            } else {
+                out.push(str(v))
+            }
+        } else if py.is_bool(v) {
+            if v { out.push("true") } else { out.push("false") }
+        } else if py.is_float(v) {
+            if v != v or v == _INF or v == -_INF { py.fail("json.encode", "JSON number must be finite") }
+            out.push(str(v))
+        } else if py.is_list(v) {
+            if len(v) == 0 {
+                out.push("[]")
+            } else {
+                out.push("[")
+                kinds.push(0)
+                conts.push(v)
+                keysets.push(null)
+                counts.push(len(v))
+                nexts.push(0)
+            }
+        } else if py.is_map(v) {
+            if len(v) == 0 {
+                out.push("{}")
+            } else {
+                out.push("{")
+                let ks = collections.list_builder()
+                for k in v { ks.push(k) }
+                kinds.push(1)
+                conts.push(v)
+                keysets.push(ks)
+                counts.push(len(v))
+                nexts.push(0)
+            }
+        } else {
+            py.fail("json.encode", "unsupported JSON value")
+        }
+    }
+    emit(value, 0)
+    while kinds.len() > 0 {
+        let top = kinds.len() - 1
+        let at = nexts.get(top)
+        if at >= counts.get(top) {
+            if kinds.get(top) == 0 { out.push("]") } else { out.push("}") }
+            kinds.pop()
+            conts.pop()
+            keysets.pop()
+            counts.pop()
+            nexts.pop()
+        } else {
+            nexts.set(top, at + 1)
+            if at > 0 { out.push(",") }
+            let container = conts.get(top)
+            if kinds.get(top) == 0 {
+                emit(container[at], top + 1)
+            } else {
+                let key = keysets.get(top).get(at)
+                if not py.is_str(key) { py.fail("json.encode", "JSON object keys must be strings") }
+                _quote(out, key)
+                out.push(":")
+                emit(container[key], top + 1)
+            }
+        }
+    }
+    if pending != null { py.fail("json.encode", pending) }
+    return out.to_string()
+}

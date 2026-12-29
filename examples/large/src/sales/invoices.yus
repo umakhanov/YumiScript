@@ -1,0 +1,96 @@
+// Invoices, credit notes and payments.  An invoice is never changed: a mistake is taken back by a credit note.
+import "../data/db.yus" as db
+import "../core/problems.yus" as problems
+import "../core/days.yus" as days
+import "../core/money.yus" as money
+import "../core/paging.yus" as paging
+import "../people/audit.yus" as audit
+import "../stock/stock.yus" as stock
+
+let METHODS = {"bank": "Bank transfer", "card": "Card", "cash": "Cash", "credit": "Credit note"}
+
+let PAID = "(SELECT COALESCE(SUM(p.amount), 0) FROM payments p WHERE p.invoice_id = i.id)"
+
+fn by_id(id: int) { return problems.need(db.get("invoices", {"id": id}), "invoice") }
+
+// numbers have no gaps inside a year: 2026-0001, 2026-0002 ...; credit notes have a row of their own
+fn _number(kind: str, day: str) -> str {
+    let year = day[:4]
+    let sign = if kind == "credit" { "C" } else { "" }
+    return sign + year + f"-${db.next_number(kind + " " + year):04}"
+}
+
+// called inside the step that ships the order
+fn write(actor, order, totals, pay_days: int) -> int {
+    let day = days.today()
+    let number = _number("invoice", day)
+    let id = db.insert("invoices", {"number": number, "order_id": order["id"], "customer_id": order["customer_id"], "kind": "invoice", "day": day, "due": days.later(day, pay_days),
+        "net": totals["net"], "vat": totals["vat"], "total": totals["total"]})
+    audit.note(actor, "wrote", "invoice", id, number)
+    return id
+}
+
+fn paid(id: int) -> int { return db.value("SELECT COALESCE(SUM(amount), 0) FROM payments WHERE invoice_id = ?", [id]) }
+
+fn open_amount(invoice) -> int { return invoice["total"] - paid(invoice["id"]) }
+
+// "paid", "part", "late" or "open"
+fn status(invoice, paid_so_far: int, day: str) -> str {
+    let left = invoice["total"] - paid_so_far
+    if left == 0 { return "paid" }
+    if invoice["kind"] == "invoice" and invoice["due"] < day { return "late" }
+    return if paid_so_far != 0 { "part" } else { "open" }
+}
+
+fn payments(id: int) -> list[any] { return db.find("payments", {"invoice_id": id}, "id") }
+
+fn pay(actor, id: int, amount: int, method: str, day: str, reference: str = "") -> int {
+    let invoice = by_id(id)
+    if method not in METHODS { problems.refused("unknown way to pay: " + method) }
+    if invoice["kind"] != "invoice" { problems.refused("a credit note is not paid") }
+    let left = open_amount(invoice)
+    if amount <= 0 or amount > left { problems.refused(f"the amount must be between 0.01 and ${money.show(left)}") }
+    return db.together(fn() {
+        let row = db.insert("payments", {"invoice_id": id, "day": day, "amount": amount, "method": method, "reference": reference, "who": audit.name_of(actor)})
+        audit.note(actor, "payment", "invoice", id, money.show(amount) + " " + method)
+        return row
+    })
+}
+
+// takes a whole invoice back; with `goods` the pieces return to the shelf.  The open part of the invoice is closed, the rest is owed to the customer.
+fn credit(actor, id: int, goods: bool) -> int {
+    let invoice = by_id(id)
+    if invoice["kind"] != "invoice" { problems.refused("a credit note cannot be taken back") }
+    if db.count("invoices", {"credits": id}) > 0 { problems.refused("this invoice has already been taken back") }
+    return db.together(fn() {
+        let day = days.today()
+        let number = _number("credit", day)
+        let left = open_amount(invoice)
+        let note = db.insert("invoices", {"number": number, "order_id": invoice["order_id"], "customer_id": invoice["customer_id"], "kind": "credit", "credits": id, "day": day, "due": day,
+            "net": -invoice["net"], "vat": -invoice["vat"], "total": -invoice["total"]})
+        if left > 0 {
+            for pair in [[id, left], [note, -left]] {
+                db.insert("payments", {"invoice_id": pair[0], "day": day, "amount": pair[1], "method": "credit", "reference": number, "who": audit.name_of(actor)})
+            }
+        }
+        if goods {
+            for line in db.find("order_lines", {"order_id": invoice["order_id"]}) { stock.move(actor, line["product_id"], line["count"], "return", number, line["cost"]) }
+        }
+        audit.note(actor, "credit note", "invoice", id, number)
+        return note
+    })
+}
+
+// `only`: "" for all, "open" for those with an amount left, "late" for those whose day has passed
+fn search(only: str = "", words: str = "", customer_id: int = 0, day: str = "", number: int = 1, size: int = 25) {
+    var where = "(c.name LIKE ? ESCAPE '\\' OR i.number LIKE ? ESCAPE '\\')"
+    var params = [db.like(words), db.like(words)]
+    if customer_id != 0 { where += " AND i.customer_id = ?" ; params.add(customer_id) }
+    if only != "" { where += " AND i.total <> " + PAID }
+    if only == "late" { where += " AND i.kind = 'invoice' AND i.due < ?" ; params.add(if day == "" { days.today() } else { day }) }
+    let rule = " FROM invoices i JOIN customers c ON c.id = i.customer_id WHERE " + where
+    let given = params
+    return paging.page(number, size,
+        fn() => db.value("SELECT COUNT(*)" + rule, given),
+        fn(limit, offset) => db.query("SELECT i.*, c.name AS customer, c.email AS email, " + PAID + " AS paid" + rule + " ORDER BY i.id DESC LIMIT ? OFFSET ?", given + [limit, offset]))
+}

@@ -1,0 +1,644 @@
+// yhp-tlsd in YumiScript: the HTTPS side of std.web (H1).  A TLS terminator over the UNMODIFIED `openssl s_server` of the system's OpenSSL (>= 3.0): no TLS and no
+// cryptography of our own, like yhp-tls (the client side).  It listens on the public address, and for every client
+//   1. connects to the plain server of the application (a loopback port), writes the PROXY protocol v1 line with the client's address (the application
+//      reads it with limits["proxy_protocol"]: req["ip"] is then the real client, not 127.0.0.1),
+//   2. starts `openssl s_server -quiet -accept 127.0.0.1:EPHEMERAL -naccept 1` whose standard input AND output are that connection (option stdio_socket of
+//      std.process.spawn, the way inetd starts a service), so the decrypted bytes go to the application and its answer comes back without passing this program,
+//   3. copies the still encrypted bytes between the client and that s_server.
+// So there is one openssl process per connection (about 10 MB resident each as `ps` counts it, about 2 MB when the pages shared by the processes are counted once): a default of 256 connections at a time (--max-conns), 64 per client address
+// (--max-per-ip).  More than that is a job for a real proxy (nginx, Caddy, HAProxy) in front of the plain server.  The certificate and key files are read by every
+// new s_server, so replacing them (certbot renew) takes effect for the next connection without a restart.
+//
+//   yhp-tlsd --listen HOST:PORT --upstream HOST:PORT --cert FILE --key FILE [--alpn NAME] [--max-conns N] [--max-per-ip N] [--handshake-timeout S] [--idle-timeout S]
+//            [--allow-loose-key]
+//
+// Standard output: "READY PORT" (the public port, useful with port 0) once it listens, or "ERR message" and exit status 2.  Diagnostics go to standard error.
+// Checks at the start (every one is a named error): the files exist; the key is not readable by group or others (0600; --allow-loose-key only warns); the key is not
+// encrypted (a passphrase cannot be asked for); the certificate is not expired (a warning when it expires within 14 days); the key belongs to the certificate.
+// Protocols: TLS 1.2 and 1.3 (-min_protocol TLSv1.2), no renegotiation, ALPN http/1.1 only; ciphers and groups are the defaults of the installed OpenSSL.
+// The environment of s_server is cleaned: PATH, OPENSSL_CONF and OPENSSL_MODULES only (the application's secrets do not reach it).
+// YUMI_TLSD_DEBUG=1 lets s_server's standard error through (handshake failures); without it they are discarded.
+import std.io as io
+import std.files as files
+import std.cli as cli
+import std.system as system
+import std.process as process
+import std.string as string
+import std.net as net
+import std.encoding as encoding
+import std.collections as collections
+import std.time as time
+import std.signal as signal
+import "../host.yus" as host
+import "../openssl.yus" as openssl
+
+let ST_STATE = 0       // 0 starting (s_server not reached yet), 1 relaying
+let ST_CS = 1          // handle of the connection to s_server (state 1)
+let ST_DEADLINE = 2    // state 0: when to give up; state 1: until the first bytes come back from s_server (handshake), then idle
+let ST_LAST = 3        // last activity
+let ST_EOFC = 4        // the client closed its sending side
+let ST_EOFS = 5        // s_server closed
+let ST_SHUT = 6        // shutdown_write on the s_server side was done
+let ST_TRIES = 7
+let ST_NEXT = 8        // next attempt to reach s_server
+let ST_SEEN = 9        // s_server has sent something
+let ST_PORT = 10       // the port of s_server
+let ST_PROC = 11       // the process of s_server
+let ST_N = 12
+
+let HIGH = 131072      // a direction stops reading when this many bytes wait in its buffer
+let CHUNK = 16384
+
+fn die(message) {
+    io.write("ERR " + string.replace(message, "\n", " ") + "\n")
+    system.exit(2)
+}
+
+fn warn(message) {
+    io.write_err("tlsd: " + message + "\n")
+}
+
+fn now_ms() {
+    return int(time.monotonic() * 1000)
+}
+
+var chosen = ""
+fn program() {
+    if chosen == "" { chosen = openssl.find() }
+    return chosen
+}
+
+fn has(text, needle) { return len(string.split(text, needle)) > 1 }
+
+fn plain(e) {
+    if e == null { return "" }
+    return str(e)
+}
+
+fn run_openssl(args, timeout) {
+    var result = null
+    try {
+        result = process.run([program()] + args, timeout)
+    } catch e {
+        die("openssl program not found or not runnable: " + openssl.absent() + " (" + plain(e) + ")")
+    }
+    return result
+}
+
+fn check_openssl() {
+    // a connection as the input and output of a child process is not there on Windows (selfhost/native/targets/pe): said at the start and not to the first visitor
+    if system.platform() == "Windows" { die("HTTPS of its own is not there on Windows yet: let the program answer http:// on this computer and put Caddy or nginx in front of it") }
+    let result = run_openssl(["version"], 10)
+    let text = string.trim(result["stdout"], " \n\r")
+    let parts = string.split(text, " ")
+    if result["code"] != 0 or len(parts) < 2 or parts[0] != "OpenSSL" { die("openssl program is not OpenSSL 3.x: " + text) }
+    var m = 0
+    try { m = int(string.split(parts[1], ".")[0]) } catch e { m = 0 }
+    if m < 3 { die("openssl program is too old: " + parts[1] + " (need 3.0 or newer)") }
+    return null
+}
+
+fn octal(n) {
+    var s = ""
+    var v = n
+    if v == 0 { return "0" }
+    while v > 0 {
+        s = str(v % 8) + s
+        v = int(v / 8)
+    }
+    return s
+}
+
+// a PEM key with a passphrase: "BEGIN ENCRYPTED ..." (PKCS #8), or the line "Proc-Type: 4,ENCRYPTED" below the first one (the older form)
+fn encrypted_key(key) {
+    var text = ""
+    try { text = files.read_text(key) } catch e { return false }        // no text: openssl says what it is
+    for raw in string.split(text, "\n") {
+        let line = string.trim(raw, " \t\r")
+        if string.starts_with(line, "-----BEGIN ENCRYPTED ") or (string.starts_with(line, "Proc-Type:") and has(line, "ENCRYPTED")) { return true }
+    }
+    return false
+}
+
+// the certificate and the key: exist, key protected, key not encrypted, certificate valid, key matches
+fn check_credentials(cert, key, allow_loose) {
+    if not files.exists(cert) { die("certificate file not found: " + cert) }
+    if not files.exists(key) { die("private key file not found: " + key) }
+    var info = null
+    try { info = files.stat(key) } catch e { die("cannot read the private key file: " + key) }
+    if info["kind"] != "file" { die("private key is not a regular file: " + key) }
+    if info["mode"] % 64 != 0 {
+        let msg = "private key file is accessible to group or others (mode " + octal(info["mode"]) + "): chmod 600 " + key
+        if allow_loose { warn(msg) } else { die(msg) }
+    }
+    let valid = run_openssl(["x509", "-in", cert, "-noout", "-checkend", "0"], 20)
+    if valid["code"] != 0 {
+        let probe = run_openssl(["x509", "-in", cert, "-noout", "-subject"], 20)
+        if probe["code"] != 0 { die("not a readable PEM certificate: " + cert) }
+        die("the certificate has expired: " + cert)
+    }
+    let soon = run_openssl(["x509", "-in", cert, "-noout", "-checkend", "1209600"], 20)
+    if soon["code"] != 0 { warn("the certificate expires within 14 days: renew it (" + cert + ")") }
+    // an encrypted key would make every s_server wait for a passphrase: refuse it here.  The file says it itself; the words of openssl are no measure, an empty passphrase opens
+    // now and then a key by chance and the complaint is another one ("-passin pass:" stays, so that openssl never asks)
+    if encrypted_key(key) {
+        die("the private key is encrypted (a passphrase cannot be asked for): decrypt a copy with `openssl pkey -in KEY -out KEY.new` or use a key without one")
+    }
+    let pub = run_openssl(["pkey", "-in", key, "-passin", "pass:", "-pubout"], 20)
+    if pub["code"] != 0 { die("not a readable PEM private key: " + key) }
+    let leaf = run_openssl(["x509", "-in", cert, "-noout", "-pubkey"], 20)
+    if leaf["code"] != 0 or string.trim(leaf["stdout"], " \n\r") != string.trim(pub["stdout"], " \n\r") {
+        die("the private key does not belong to the certificate")
+    }
+    return null
+}
+
+fn split_hostport(text, what) {
+    let at = string.split(text, ":")
+    if len(at) != 2 { die(what + " must be HOST:PORT (an IPv4 address or a name, no IPv6)") }
+    var p = -1
+    try { p = int(at[1]) } catch e { p = -1 }
+    if p < 0 or p > 65535 { die(what + ": bad port") }
+    return [at[0], p]
+}
+
+fn arg_int(args, i, name, lo, hi) {
+    if i >= len(args) { die(name + " needs a value") }
+    var v = -1
+    try { v = int(args[i]) } catch e { v = -1 }
+    if v < lo or v > hi { die(name + " must be a number from " + str(lo) + " to " + str(hi)) }
+    return v
+}
+
+// slots of the certificate chain copy (see chain_refresh)
+let CH_DIR = 0
+let CH_SIG = 1
+let CH_PATH = 2
+let BEGIN_MARK = "-----BEGIN CERTIFICATE-----"
+let END_MARK = "-----END CERTIFICATE-----"
+
+fn server_argv(cfg, port) {
+    var argv = [program(), "s_server", "-quiet", "-accept", "127.0.0.1:" + str(port), "-naccept", "1", "-cert", cfg["cert"], "-key", cfg["key"], "-no_ign_eof", "-min_protocol", "TLSv1.2", "-no_renegotiation", "-no_ticket", "-alpn", cfg["alpn"]]
+    let chain = cfg["chain"].get(CH_PATH)
+    if chain != "" { argv = argv + ["-cert_chain", chain] }
+    return argv
+}
+
+// The certificate file may hold a chain (the server's certificate first, then the intermediates: the fullchain.pem of Let's Encrypt).  s_server's -cert reads
+// only the first certificate and -build_chain refuses a chain whose root is not in the file, so the intermediates go to a private copy that -cert_chain reads.
+// The copy lives in a directory of mode 700 made by this process (public certificates only) and is made again whenever the certificate file changes (a renewal).
+
+fn chain_new() {
+    let st = collections.list_builder()
+    st.push("")
+    st.push("")
+    st.push("")
+    return st
+}
+
+// the certificates of the file after the first one, as PEM text ("" when the file holds only one)
+fn intermediates(text) {
+    let parts = string.split(text, END_MARK)
+    var out = ""
+    var i = 1
+    while i < len(parts) - 1 {
+        let pieces = string.split(parts[i], BEGIN_MARK)
+        if len(pieces) == 2 { out = out + BEGIN_MARK + pieces[1] + END_MARK + "\n" }
+        i = i + 1
+    }
+    return out
+}
+
+fn chain_dir(chain) {
+    if chain.get(CH_DIR) != "" { return chain.get(CH_DIR) }
+    let root = host.temp_dir()
+    // a name nobody else has (the time in milliseconds, then a counter): mkdir_p reports false for a directory that already exists, and such a directory is never used
+    var n = 0
+    while n < 20 {
+        let dir = root + "/yhp-tlsd-" + str(now_ms()) + "-" + str(n)
+        var made = false
+        try { made = files.mkdir_p(dir) } catch e { return "" }
+        if made {
+            try { files.chmod(dir, 448) } catch e { return "" }
+            chain.set(CH_DIR, dir)
+            return dir
+        }
+        n = n + 1
+    }
+    return ""
+}
+
+// called before every launch: cheap (one stat) unless the certificate file changed
+fn chain_refresh(cfg) {
+    let chain = cfg["chain"]
+    var info = null
+    try { info = files.stat(cfg["cert"]) } catch e { return null }
+    let sig = str(info["mtime_ns"]) + ":" + str(info["size"])
+    if sig == chain.get(CH_SIG) { return null }
+    var text = ""
+    try { text = files.read_text(cfg["cert"]) } catch e { return null }
+    chain.set(CH_SIG, sig)
+    let rest = intermediates(text)
+    if rest == "" {
+        chain.set(CH_PATH, "")
+        return null
+    }
+    let dir = chain_dir(chain)
+    if dir == "" {
+        warn("cannot make a private directory for the certificate chain: only the server certificate is sent")
+        chain.set(CH_PATH, "")
+        return null
+    }
+    let path = dir + "/chain-" + str(now_ms()) + ".pem"
+    try {
+        files.write_text(path, rest)
+        files.chmod(path, 384)
+    } catch e {
+        warn("cannot write the certificate chain copy: only the server certificate is sent")
+        chain.set(CH_PATH, "")
+        return null
+    }
+    let old = chain.get(CH_PATH)
+    chain.set(CH_PATH, path)
+    // an s_server that is just starting may still read the previous copy: it is removed with the next change or at the end
+    return old
+}
+
+fn chain_cleanup(cfg) {
+    let chain = cfg["chain"]
+    let dir = chain.get(CH_DIR)
+    if dir == "" { return null }
+    try {
+        for name in files.list(dir) { files.remove(dir + "/" + name) }
+        files.remove_dir(dir)
+    } catch e { }
+    return null
+}
+
+fn server_env() {
+    var env = {"PATH": "/usr/bin:/bin:/usr/local/bin"} + openssl.settings(program())
+    // on Windows these are folders of the current drive, where everybody can put a DLL for openssl
+    if system.platform() == "Windows" { env = {"PATH": string.join(":", host.search_path())} }
+    for name in ["OPENSSL_CONF", "OPENSSL_MODULES"] {
+        let v = system.getenv(name)
+        if v != null and v != "" { env[name] = v }
+    }
+    return env
+}
+
+// the plain connection to the application with the PROXY line, a free port for s_server and s_server itself; false when it did not work
+fn launch(cfg, c) {
+    let st = c["st"]
+    chain_refresh(cfg)
+    var ca = null
+    try { ca = net.connect(cfg["up_host"], cfg["up_port"], 2000) } catch e { return false }
+    let header = "PROXY TCP4 " + c["ip"] + " 127.0.0.1 " + str(c["port"]) + " " + str(cfg["up_port"]) + "\r\n"
+    try { net.send(ca, encoding.utf8(header)) } catch e {
+        net.close(ca)
+        return false
+    }
+    var port = 0
+    try {
+        let tl = net.listen("127.0.0.1", 0, 1)
+        port = net.local_port(tl)
+        net.close(tl)
+    } catch e {
+        net.close(ca)
+        return false
+    }
+    var errmode = "null"
+    if cfg["debug"] { errmode = "inherit" }
+    var h = null
+    try {
+        h = process.spawn(server_argv(cfg, port), {"stdio_socket": ca, "stderr": errmode, "env": server_env(), "die_with_parent": true})
+    } catch e {
+        net.close(ca)
+        warn("openssl s_server could not be started: " + plain(e))
+        return false
+    }
+    net.close(ca)   // the child holds the connection now
+    let now = now_ms()
+    st.set(ST_PROC, h)
+    st.set(ST_PORT, port)
+    st.set(ST_TRIES, st.get(ST_TRIES) + 1)
+    st.set(ST_NEXT, now + 3)
+    st.set(ST_DEADLINE, now + 5000)
+    return true
+}
+
+fn drop_front(buf, k) {
+    if k >= buf.len() {
+        buf.clear()
+    } else {
+        let rest = buf.slice(k, buf.len())
+        buf.clear()
+        buf.extend(rest)
+    }
+    return null
+}
+
+// writes what the socket takes; false when the connection is broken
+fn flush(buf, h) {
+    while buf.len() > 0 {
+        var n = buf.len()
+        if n > 65536 { n = 65536 }
+        var k = 0
+        try { k = net.send_some(h, buf.slice(0, n)) } catch e { return false }
+        if k <= 0 { return true }
+        drop_front(buf, k)
+        if k < n { return true }
+    }
+    return true
+}
+
+fn close_quiet(h) {
+    if h == null or h < 0 { return null }
+    try { net.close(h) } catch e { }
+    return null
+}
+
+fn count_from(conns, ip) {
+    var n = 0
+    for c in conns.to_list() {
+        if c["ip"] == ip { n = n + 1 }
+    }
+    return n
+}
+
+fn accept_new(cfg, conns, listener) {
+    var n = 0
+    while n < 32 {
+        n = n + 1
+        var cc = null
+        try { cc = net.accept_some(listener) } catch e { return null }
+        if cc == null { return null }
+        if conns.len() >= cfg["max_conns"] {
+            close_quiet(cc)
+            continue
+        }
+        var peer = ""
+        try { peer = net.peer(cc) } catch e { peer = "" }
+        let parts = string.split(peer, ":")
+        if len(parts) != 2 {
+            close_quiet(cc)
+            continue
+        }
+        if count_from(conns, parts[0]) >= cfg["max_per_ip"] {
+            close_quiet(cc)
+            continue
+        }
+        let st = collections.list_builder()
+        var i = 0
+        while i < ST_N {
+            st.push(0)
+            i = i + 1
+        }
+        st.set(ST_CS, -1)
+        let now = now_ms()
+        st.set(ST_LAST, now)
+        let c = {"cc": cc, "ip": parts[0], "port": int(parts[1]), "st": st, "c2s": collections.byte_buffer(), "s2c": collections.byte_buffer()}
+        if launch(cfg, c) {
+            conns.push(c)
+        } else {
+            close_quiet(cc)
+        }
+    }
+    return null
+}
+
+// closes a connection; the process of s_server is handed to the list that reaps it
+fn finish(c, reap) {
+    let st = c["st"]
+    close_quiet(c["cc"])
+    close_quiet(st.get(ST_CS))
+    st.set(ST_CS, -1)
+    if st.get(ST_PROC) != 0 { reap.push([st.get(ST_PROC), now_ms()]) }
+    st.set(ST_PROC, 0)
+    st.set(ST_STATE, 9)
+    return null
+}
+
+fn read_into(h, buf) {
+    // 1 = data, 0 = nothing now, -1 = end of the stream or a broken connection
+    var data = null
+    try { data = net.read_some(h, CHUNK) } catch e { return -1 }
+    if data == null { return -1 }
+    if len(data) == 0 { return 0 }
+    buf.extend(data)
+    return 1
+}
+
+fn step_conn(cfg, c, ready_c, ready_s, reap) {
+    let st = c["st"]
+    let now = now_ms()
+    let state = st.get(ST_STATE)
+    if state == 0 {
+        // wait for s_server to listen
+        if now < st.get(ST_NEXT) { return null }
+        let p = st.get(ST_PROC)
+        if p != 0 {
+            var code = null
+            try { code = process.poll(p) } catch e { code = -1 }
+            if code != null {
+                // s_server ended before it could be reached (the port was taken, a certificate problem): start again a few times
+                st.set(ST_PROC, 0)
+                if st.get(ST_TRIES) < 3 and launch(cfg, c) { return null }
+                finish(c, reap)
+                return null
+            }
+        }
+        var cs = null
+        try { cs = net.connect("127.0.0.1", st.get(ST_PORT), 200) } catch e { cs = null }
+        if cs != null {
+            st.set(ST_CS, cs)
+            st.set(ST_STATE, 1)
+            st.set(ST_DEADLINE, now + cfg["handshake_ms"])
+            st.set(ST_LAST, now)
+            return null
+        }
+        st.set(ST_NEXT, now + 3)
+        if now > st.get(ST_DEADLINE) { finish(c, reap) }
+        return null
+    }
+    if state != 1 { return null }
+    let cs = st.get(ST_CS)
+    var broken = false
+    if ready_c {
+        let r = read_into(c["cc"], c["c2s"])
+        if r == 1 { st.set(ST_LAST, now) }
+        if r == -1 { st.set(ST_EOFC, 1) }
+    }
+    if ready_s {
+        let r = read_into(cs, c["s2c"])
+        if r == 1 {
+            st.set(ST_LAST, now)
+            if st.get(ST_SEEN) == 0 { st.set(ST_SEEN, 1) }
+        }
+        if r == -1 { st.set(ST_EOFS, 1) }
+    }
+    if c["c2s"].len() > 0 and st.get(ST_EOFS) == 0 {
+        if not flush(c["c2s"], cs) { broken = true }
+    }
+    if c["s2c"].len() > 0 {
+        if not flush(c["s2c"], c["cc"]) { broken = true }
+    }
+    if broken { finish(c, reap); return null }
+    // the client is done sending: after what it sent has gone to s_server, tell s_server (a client that closes without close_notify ends the session)
+    if st.get(ST_EOFC) == 1 and c["c2s"].len() == 0 and st.get(ST_SHUT) == 0 {
+        try { net.shutdown_write(cs) } catch e { }
+        st.set(ST_SHUT, 1)
+    }
+    // s_server is finished: what it sent goes to the client, then the connection ends
+    if st.get(ST_EOFS) == 1 and c["s2c"].len() == 0 { finish(c, reap); return null }
+    // both sides are quiet for too long
+    var limit = cfg["idle_ms"]
+    if st.get(ST_SEEN) == 0 { limit = cfg["handshake_ms"] }
+    if now - st.get(ST_LAST) > limit { finish(c, reap); return null }
+    return null
+}
+
+fn reap_children(reap) {
+    let keep = collections.list_builder()
+    let now = now_ms()
+    for item in reap.to_list() {
+        var code = null
+        try { code = process.poll(item[0]) } catch e { code = -1 }
+        if code != null { continue }
+        if now - item[1] > 2000 {
+            try { process.kill(item[0], 9) } catch e { }
+            try { process.wait(item[0]) } catch e { }
+            continue
+        }
+        keep.push(item)
+    }
+    reap.clear()
+    reap.extend(keep.to_list())
+    return null
+}
+
+fn main() {
+    let args = cli.args()
+    var listen = ""
+    var upstream = ""
+    var cert = ""
+    var key = ""
+    var alpn = "http/1.1"      // what the handshake agrees to; std.grpc passes h2
+    var max_conns = 256
+    var max_per_ip = 64
+    var handshake_s = 15
+    var idle_s = 120
+    var loose = false
+    var i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "--allow-loose-key" {
+            loose = true
+        } else if a == "--listen" or a == "--upstream" or a == "--cert" or a == "--key" or a == "--alpn" {
+            if i + 1 >= len(args) { die(a + " needs a value") }
+            i = i + 1
+            if a == "--listen" { listen = args[i] }
+            if a == "--upstream" { upstream = args[i] }
+            if a == "--cert" { cert = args[i] }
+            if a == "--key" { key = args[i] }
+            if a == "--alpn" { alpn = args[i] }
+        } else if a == "--max-conns" {
+            i = i + 1
+            max_conns = arg_int(args, i, a, 1, 4096)
+        } else if a == "--max-per-ip" {
+            i = i + 1
+            max_per_ip = arg_int(args, i, a, 1, 4096)
+        } else if a == "--handshake-timeout" {
+            i = i + 1
+            handshake_s = arg_int(args, i, a, 1, 600)
+        } else if a == "--idle-timeout" {
+            i = i + 1
+            idle_s = arg_int(args, i, a, 1, 86400)
+        } else {
+            die("unknown option " + a + "; usage: yhp-tlsd --listen HOST:PORT --upstream HOST:PORT --cert FILE --key FILE [--alpn NAME] [--max-conns N] [--max-per-ip N] [--handshake-timeout S] [--idle-timeout S] [--allow-loose-key]")
+        }
+        i = i + 1
+    }
+    if listen == "" or upstream == "" or cert == "" or key == "" { die("usage: yhp-tlsd --listen HOST:PORT --upstream HOST:PORT --cert FILE --key FILE [options]") }
+    let lh = split_hostport(listen, "--listen")
+    let uh = split_hostport(upstream, "--upstream")
+    check_openssl()
+    check_credentials(cert, key, loose)
+    let cfg = {"cert": cert, "key": key, "alpn": alpn, "up_host": uh[0], "up_port": uh[1], "max_conns": max_conns, "max_per_ip": max_per_ip, "handshake_ms": handshake_s * 1000, "idle_ms": idle_s * 1000, "debug": system.getenv("YUMI_TLSD_DEBUG") == "1", "chain": chain_new()}
+    var listener = null
+    try { listener = net.listen(lh[0], lh[1], 1024) } catch e { die("cannot listen on " + listen + ": " + plain(e)) }
+    io.write("READY " + str(net.local_port(listener)) + "\n")
+    let watcher = signal.watch(["INT", "TERM"])
+    let conns = collections.list_builder()
+    let reap = collections.list_builder()
+    var running = true
+    while running {
+        let rl = collections.list_builder()
+        rl.push(listener)
+        var quick = false
+        for c in conns.to_list() {
+            let st = c["st"]
+            if st.get(ST_STATE) == 0 {
+                quick = true
+                continue
+            }
+            if st.get(ST_EOFC) == 0 and c["c2s"].len() < HIGH { rl.push(c["cc"]) }
+            if st.get(ST_EOFS) == 0 and c["s2c"].len() < HIGH { rl.push(st.get(ST_CS)) }
+            if c["c2s"].len() > 0 or c["s2c"].len() > 0 { quick = true }
+        }
+        if reap.len() > 0 { quick = true }
+        var t = 200
+        if quick { t = 4 }
+        var ready = []
+        try { ready = net.poll(rl.to_list(), t) } catch e { ready = [] }
+        var listener_ready = false
+        let rc = collections.list_builder()   // handles ready on the client side
+        let rs = collections.list_builder()   // handles ready on the s_server side
+        for h in ready {
+            if h == listener { listener_ready = true } else {
+                rc.push(h)
+                rs.push(h)
+            }
+        }
+        let rcl = rc.to_list()
+        let rsl = rs.to_list()
+        if listener_ready { accept_new(cfg, conns, listener) }
+        for c in conns.to_list() {
+            let st = c["st"]
+            if st.get(ST_STATE) == 9 { continue }
+            var fc = false
+            var fs = false
+            if len(rcl) > 0 {
+                for h in rcl {
+                    if h == c["cc"] { fc = true }
+                    if h == st.get(ST_CS) { fs = true }
+                }
+            }
+            step_conn(cfg, c, fc, fs, reap)
+        }
+        // the finished connections leave the list
+        var finished = 0
+        for c in conns.to_list() {
+            if c["st"].get(ST_STATE) == 9 { finished = finished + 1 }
+        }
+        if finished > 0 {
+            let keep = collections.list_builder()
+            for c in conns.to_list() {
+                if c["st"].get(ST_STATE) != 9 { keep.push(c) }
+            }
+            conns.clear()
+            conns.extend(keep.to_list())
+        }
+        reap_children(reap)
+        if signal.read(watcher) != null { running = false }
+    }
+    for c in conns.to_list() { finish(c, reap) }
+    close_quiet(listener)
+    for item in reap.to_list() {
+        try { process.kill(item[0], 9) } catch e { }
+        try { process.wait(item[0]) } catch e { }
+    }
+    chain_cleanup(cfg)
+    system.exit(0)
+}
+
+main()

@@ -1,0 +1,136 @@
+// Orders of customers: draft -> confirmed (the goods are reserved) -> shipped (they leave the shelf, the invoice is written), or cancelled.
+// The price of a line is fixed when the line is written: a later price list does not change an old order.
+import "../data/db.yus" as db
+import "../core/problems.yus" as problems
+import "../core/days.yus" as days
+import "../core/money.yus" as money
+import "../core/paging.yus" as paging
+import "../people/audit.yus" as audit
+import "../customers/customers.yus" as customers
+import "../products/products.yus" as products
+import "../products/prices.yus" as prices
+import "../stock/stock.yus" as stock
+import "invoices.yus" as invoices
+
+let STATUSES = {"draft": "Draft", "confirmed": "Confirmed", "shipped": "Shipped", "cancelled": "Cancelled"}
+
+fn by_id(id: int) { return problems.need(db.get("orders", {"id": id}), "order") }
+
+fn create(actor, customer_id: int, note: str = "") -> int {
+    let customer = customers.by_id(customer_id)
+    if customer["archived"] == 1 { problems.refused("this customer is archived") }
+    let id = db.insert("orders", {"customer_id": customer_id, "status": "draft", "day": days.today(), "note": note, "who": audit.name_of(actor)})
+    audit.note(actor, "created", "order", id, customer["name"])
+    return id
+}
+
+fn _draft(id: int) {
+    let order = by_id(id)
+    if order["status"] != "draft" { problems.refused("only a draft can be changed, this order is " + order["status"]) }
+    return order
+}
+
+// sets the line of a product; 0 pieces takes it out.  The discount follows from the customer's price list.
+fn set_line(id: int, product_id: int, count: int) {
+    let order = _draft(id)
+    if count < 0 { problems.refused("a count cannot be below zero") }
+    let product = products.by_id(product_id)
+    if product["archived"] == 1 { problems.refused(product["sku"] + " is not sold any more") }
+    let customer = customers.by_id(order["customer_id"])
+    let rate = prices.rate_for(prices.all(), customer["price_list"], product["category"], count)
+    db.together(fn() {
+        db.delete("order_lines", {"order_id": id, "product_id": product_id})
+        if count > 0 {
+            db.insert("order_lines", {"order_id": id, "product_id": product_id, "count": count, "price": prices.after(product["price"], rate), "discount": rate, "vat": product["vat"], "cost": product["cost"]})
+        }
+    })
+}
+
+fn lines(id: int) -> list[any] {
+    return db.query("SELECT l.*, p.sku, p.name, l.count * l.price AS net FROM order_lines l JOIN products p ON p.id = l.product_id WHERE l.order_id = ? ORDER BY l.id", [id])
+}
+
+// VAT is counted once for every rate, not for every line: that is what the invoice says
+fn totals(rows) -> map[str, any] {
+    var by_rate = {}
+    for row in rows { by_rate.add(row["vat"], row["net"]) }
+    var vat = 0
+    var parts = []
+    for rate, net in by_rate {
+        let tax = money.share(net, rate)
+        vat += tax
+        parts.add({"rate": rate, "net": net, "tax": tax})
+    }
+    let net = sum(by_rate.values())
+    return {"net": net, "vat": vat, "total": net + vat, "rates": parts, "cost": sum(rows.map(fn(r) => r["count"] * r["cost"]))}
+}
+
+fn confirm(actor, id: int) {
+    let order = _draft(id)
+    let rows = lines(id)
+    if len(rows) == 0 { problems.refused("the order is empty") }
+    let short = rows.keep(fn(row) => stock.free(row["product_id"]) < row["count"])
+    if len(short) > 0 { problems.refused("not enough in stock: " + short.map(fn(row) => f"${row["sku"]} (${max(0, stock.free(row["product_id"]))} left)").join(", ")) }
+    let customer = customers.by_id(order["customer_id"])
+    let would_owe = customers.owes(customer["id"]) + _open_total(customer["id"]) + totals(rows)["total"]
+    if customer["credit_limit"] > 0 and would_owe > customer["credit_limit"] {
+        problems.refused(f"${customer["name"]} would owe ${money.show(would_owe)}, the limit is ${money.show(customer["credit_limit"])}")
+    }
+    db.together(fn() {
+        db.update("orders", {"status": "confirmed"}, {"id": id})
+        audit.note(actor, "confirmed", "order", id, money.show(totals(rows)["total"]))
+    })
+}
+
+// confirmed orders of the customer that have no invoice yet
+fn _open_total(customer_id: int) -> int {
+    let open = db.find("orders", {"customer_id": customer_id, "status": "confirmed"})
+    return sum(open.map(fn(order) => totals(lines(order["id"]))["total"]))
+}
+
+// the goods leave, the invoice is written; its id is returned
+fn ship(actor, id: int) -> int {
+    let order = by_id(id)
+    if order["status"] != "confirmed" { problems.refused("only a confirmed order can be shipped, this one is " + order["status"]) }
+    return db.together(fn() {
+        let rows = lines(id)
+        for row in rows {
+            stock.move(actor, row["product_id"], -row["count"], "sale", f"order $id")
+            db.update("order_lines", {"cost": stock.average_cost(row["product_id"], row["cost"])}, {"id": row["id"]})
+        }
+        db.update("orders", {"status": "shipped"}, {"id": id})
+        audit.note(actor, "shipped", "order", id)
+        return invoices.write(actor, order, totals(rows), customers.by_id(order["customer_id"])["pay_days"])
+    })
+}
+
+fn cancel(actor, id: int, why: str = "") {
+    let order = by_id(id)
+    if order["status"] not in ["draft", "confirmed"] { problems.refused("a " + order["status"] + " order cannot be cancelled") }
+    db.update("orders", {"status": "cancelled"}, {"id": id})
+    audit.note(actor, "cancelled", "order", id, why)
+}
+
+// a new draft with the same products at today's prices; what is not sold any more is left out
+fn repeat(actor, id: int) -> int {
+    let old = by_id(id)
+    return db.together(fn() {
+        let fresh = create(actor, old["customer_id"], f"again: order $id")
+        for row in lines(id) {
+            if products.by_id(row["product_id"])["archived"] == 0 { set_line(fresh, row["product_id"], row["count"]) }
+        }
+        return fresh
+    })
+}
+
+fn search(status: str = "", words: str = "", customer_id: int = 0, number: int = 1, size: int = 25) {
+    var where = "c.name LIKE ? ESCAPE '\\'"
+    var params = [db.like(words)]
+    if status != "" { where += " AND o.status = ?" ; params.add(status) }
+    if customer_id != 0 { where += " AND o.customer_id = ?" ; params.add(customer_id) }
+    let rule = " FROM orders o JOIN customers c ON c.id = o.customer_id WHERE " + where
+    let given = params
+    return paging.page(number, size,
+        fn() => db.value("SELECT COUNT(*)" + rule, given),
+        fn(limit, offset) => db.query("SELECT o.*, c.name AS customer, (SELECT COALESCE(SUM(l.count * l.price), 0) FROM order_lines l WHERE l.order_id = o.id) AS net" + rule + " ORDER BY o.id DESC LIMIT ? OFFSET ?", given + [limit, offset]))
+}

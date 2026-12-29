@@ -1,0 +1,133 @@
+// Profile v3 runtime: THE DEBUGGER OF A BUILT PROGRAM (docs/PLAN_NATIVE_DEBUGGER.md).  Only `yumic build --debug` calls any of this; no other program has a byte of it.
+//
+// In such a build every variable of a function lives in a cell, and every function of the program keeps a note of its cells:
+//   [frame pointer of the function][the note below][number of the function][n][cell 0 .. n-1]      (a cell is 0 until its declaration has run)
+// The notes of a green thread are a stack of their own.  Nothing is done when a function ends: a note is dead when its frame lies below the one that asks, and the next one
+// that is made takes it away.  The compiler gives every program eight words (`k`, a place of rt_cell):
+//   0 is there anything to stop at (0: no, 1: step, 2: breakpoints)   1 the newest notes, one for each green thread   2 how many of them   3 a byte for every statement: a breakpoint?   4 its size
+
+fn rt_dbg_tops(c) {
+    if co_cur < ld(c, 16) { return ld(c, 8) + co_cur * 8 }
+    let count = co_cur * 2 + 16
+    let more = rt_blk_alloc(count * 8, 1)
+    if ld(c, 16) != 0 {
+        memcpy(more, ld(c, 8), ld(c, 16) * 8)
+        rt_blk_free(ld(c, 8), ld(c, 16) * 8)
+    }
+    st(c, 8, more)
+    st(c, 16, count)
+    return more + co_cur * 8
+}
+
+fn rt_dbg_enter(k, id, n) {
+    let c = rt_cell(k)
+    let frame = ld(fp(), 0)
+    let place = rt_dbg_tops(c)
+    var top = ld(place, 0)
+    while top != 0 and ld(top, 0) <= frame {
+        let below = ld(top, 8)
+        rt_blk_free(top, 32 + ld(top, 24) * 8)
+        top = below
+    }
+    let note = rt_blk_alloc(32 + n * 8, 1)
+    st(note, 0, frame)
+    st(note, 8, top)
+    st(note, 16, id)
+    st(note, 24, n)
+    st(place, 0, note)
+    return note
+}
+
+// is this statement one to stop at?  (steps are decided in _debug.yus)
+fn rt_dbg_due(k, id) {
+    let c = rt_cell(k)
+    if ld(c, 0) == 1 { return 1 }
+    if id >= ld(c, 32) { return 0 }
+    return ldb(ld(c, 24), id)
+}
+
+// ---- for selfhost/std/_debug.yus (std._dbg); numbers come and go as values
+
+fn rt_dbg_mode(k, mode) {
+    st(rt_cell(sar(k, 1)), 0, sar(mode, 1))
+    return 0
+}
+
+fn rt_dbg_mark(k, id, on, count) {
+    let c = rt_cell(sar(k, 1))
+    if ld(c, 24) == 0 {
+        st(c, 24, rt_blk_alloc_raw(sar(count, 1) + 1, 1))
+        st(c, 32, sar(count, 1))
+    }
+    stb(ld(c, 24), sar(id, 1), on == TRUE)
+    return 0
+}
+
+// [[note, number of the function, module, line, column], ...]: the functions of the program that run now, the innermost first
+fn rt_dbg_frames(k) {
+    var note = ld(rt_dbg_tops(rt_cell(sar(k, 1))), 0)
+    let out = rt_list_new(0)
+    var f = fp()
+    var prev = 0
+    while f != 0 and f > prev and band(f, 7) == 0 {
+        let frame = ld(f, 0)
+        while note != 0 and ld(note, 0) < frame { note = ld(note, 8) }
+        if note != 0 and ld(note, 0) == frame {
+            let at = rt_pos_find(ld(f, 8) - pos_base)
+            if at != 0 {
+                let row = rt_list_new(5)
+                let p = ld(row, 24)
+                st(p, 0, note * 2 + 1)
+                st(p, 8, ld(note, 16) * 2 + 1)
+                st(p, 16, (shr(at, 40) - 1) * 2 + 1)
+                st(p, 24, band(shr(at, 20), 1048575) * 2 + 1)
+                st(p, 32, band(at, 1048575) * 2 + 1)
+                rt_list_add(out, row)
+            }
+        }
+        prev = f
+        f = frame
+    }
+    return out
+}
+
+fn rt_dbg_boxed(v) {
+    if v == MISSING { return 0 }
+    let l = rt_list_new(1)
+    st(ld(l, 24), 0, rt_share(v))
+    return l
+}
+
+// [the value of variable i of a function], or null: its declaration has not run
+fn rt_dbg_value(note, i) {
+    let cell = ld(sar(note, 1) + 32 + sar(i, 1) * 8, 0)
+    if cell == 0 { return 0 }
+    return rt_dbg_boxed(ld(cell, 8))
+}
+
+fn rt_dbg_global(number) { return rt_dbg_boxed(ld(rt_cell(sar(number, 1)), 0)) }
+
+// [name of the class, [[field, value], ...]] of an object, or null.  A class of the library shows its name alone: a Secret stays one
+fn rt_dbg_object(o) {
+    if rt_inst(o) == 0 { return 0 }
+    let class = ld(ld(o, 8), 24)
+    if sar(ld(class, 8), 1) == 2 { return 0 }         // a member of an enum
+    let out = rt_list_new(2)
+    let rows = rt_list_new(0)
+    st(ld(out, 24), 0, ld(class, 0))
+    st(ld(out, 24), 8, rows)
+    if ld(ld(o, 8), 8) > 5 { if sar(ld(class, 40), 1) == -1 { return out } }
+    let members = ld(class, 16)
+    var i = 0
+    while i < ld(members, 8) {
+        let ent = ld(members, 24) + i * 24
+        if ld(ld(ent, 8), 8) >= 6 {
+            let row = rt_list_new(2)
+            st(ld(row, 24), 0, ld(ent, 0))
+            st(ld(row, 24), 8, rt_share(rt_slot_get(o, sar(ld(ld(ld(ent, 8), 24), 0), 1))))
+            rt_list_add(rows, row)
+        }
+        i = i + 1
+    }
+    return out
+}

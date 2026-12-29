@@ -1,0 +1,648 @@
+// Profile v3 runtime, part 11: std.json.parse(text), the behaviour of the reference (CPython's json scanner with NaN / Infinity
+// refused, nesting limited to 128 containers and finite numbers; selfhost/std/json.yus is the YumiScript port this one follows
+// branch for branch).  Messages are "std.json.parse: MSG: line L column C (char N)" with the position counted in characters
+// like CPython does; the compiler adds the "FILE:L:C: " prefix.  The text is scanned as UTF-8 bytes (every structural
+// character is ASCII); a position is converted to characters only when an error is reported.
+//
+// The scan is recursive (a native program has the machine stack; 9998 nested containers is the limit of the reference's
+// recursion and raises "JSON nesting exceeds supported depth" here).  After a successful scan the value is validated in
+// depth-first order when something suspicious was seen (nesting beyond 128 or an infinite float), as the reference does.
+// A lone surrogate escape (\ud800 not followed by a low surrogate) becomes the generalised UTF-8 (WTF-8) bytes of that code point, so the
+// string holds it like the reference's str does; std.encoding.utf8 refuses such a string with the reference's message.
+//
+// Not covered (same as the YumiScript port): bytes input (the language has none).  std.json.encode is not part of this file.
+
+var js_p = 0
+var js_n = 0
+var js_pos = 0
+var js_susp = 0
+var js_sur = 0
+
+fn rt_json_error(msg, at) {
+    // character index, line and column of the byte offset `at`
+    var ci = 0
+    var line = 1
+    var last = -1
+    var i = 0
+    while i < at {
+        let c = ldb(js_p, i)
+        if c == 10 {
+            line = line + 1
+            last = ci
+        }
+        if band(c, 192) != 128 { ci = ci + 1 }
+        i = i + 1
+    }
+    var m = rt_concat("std.json.parse: ", msg)
+    m = rt_concat(m, ": line ")
+    m = rt_concat(m, rt_itos(line))
+    m = rt_concat(m, " column ")
+    m = rt_concat(m, rt_itos(ci - last))
+    m = rt_concat(m, " (char ")
+    m = rt_concat(m, rt_itos(ci))
+    js_p = 0
+    return rt_fail(rt_concat(m, ")"))
+}
+
+fn rt_json_ws(at) {
+    var i = at
+    while i < js_n {
+        let c = ldb(js_p, i)
+        if c == 32 or c == 10 or c == 9 or c == 13 { i = i + 1 } else { return i }
+    }
+    return i
+}
+
+fn rt_json_hexval(c) {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    return -1
+}
+
+// the four hex digits after the 'u' at byte u: their value, or -1 (also when the text is too short)
+fn rt_json_hex4(u) {
+    if u + 5 > js_n { return -1 }
+    var code = 0
+    var k = 1
+    while k <= 4 {
+        let h = rt_json_hexval(ldb(js_p, u + k))
+        if h < 0 { return -1 }
+        code = code * 16 + h
+        k = k + 1
+    }
+    return code
+}
+
+fn rt_json_put_cp(b, code) {
+    let s = rt_chr(shl(code, 1) + 1)
+    return rt_bytes_put(b, s + 8, shr(ld(s, 0), 16))
+}
+
+// the string literal whose opening quote is at byte `begin`; js_pos ends just after the closing quote
+fn rt_json_string(begin) {
+    let p = js_p
+    let n = js_n
+    var i = begin + 1
+    var run = i
+    var out = 0
+    while true {
+        if i >= n { return rt_json_error("Unterminated string starting at", begin) }
+        let c = ldb(p, i)
+        if c == 34 {
+            js_pos = i + 1
+            if out == 0 { return rt_str_from(p + run, i - run) }
+            rt_bytes_put(out, p + run, i - run)
+            return rt_sbuf_finish(out)
+        }
+        if c == 92 {
+            if out == 0 { out = rt_bb_new() }
+            rt_bytes_put(out, p + run, i - run)
+            i = i + 1
+            if i >= n { return rt_json_error("Unterminated string starting at", begin) }
+            let e = ldb(p, i)
+            if e == 110 {
+                rt_bytes_byte(out, 10)
+            } else if e == 34 {
+                rt_bytes_byte(out, 34)
+            } else if e == 92 {
+                rt_bytes_byte(out, 92)
+            } else if e == 116 {
+                rt_bytes_byte(out, 9)
+            } else if e == 114 {
+                rt_bytes_byte(out, 13)
+            } else if e == 47 {
+                rt_bytes_byte(out, 47)
+            } else if e == 98 {
+                rt_bytes_byte(out, 8)
+            } else if e == 102 {
+                rt_bytes_byte(out, 12)
+            } else if e == 117 {
+                var code = rt_json_hex4(i)
+                if code < 0 { return rt_json_error("Invalid \\uXXXX escape", i) }
+                i = i + 4
+                if code >= 55296 and code <= 56319 and i + 2 < n and ldb(p, i + 1) == 92 and ldb(p, i + 2) == 117 {
+                    let low = rt_json_hex4(i + 2)
+                    if low < 0 { return rt_json_error("Invalid \\uXXXX escape", i + 2) }
+                    if low >= 56320 and low <= 57343 {
+                        code = 65536 + (code - 55296) * 1024 + (low - 56320)
+                        i = i + 6
+                    }
+                }
+                if code >= 55296 and code <= 57343 {
+                    // a lone surrogate: the reference gives a str that holds it; here it is kept as its three generalised UTF-8 bytes
+                    // (WTF-8), which len / indexing / == / < / + / slicing treat as one character, like the reference
+                    rt_bytes_byte(out, 224 + shr(code, 12))
+                    rt_bytes_byte(out, 128 + band(shr(code, 6), 63))
+                    rt_bytes_byte(out, 128 + band(code, 63))
+                } else {
+                    rt_json_put_cp(out, code)
+                }
+            } else {
+                return rt_json_error("Invalid \\escape", i - 1)
+            }
+            i = i + 1
+            run = i
+        } else if c < 32 {
+            return rt_json_error("Invalid control character at", i)
+        } else {
+            i = i + 1
+        }
+    }
+    return 0
+}
+
+fn rt_json_digit(c) {
+    if c >= 48 and c <= 57 { return 1 }
+    return 0
+}
+
+// does the literal text (a string constant) start at byte `at`?
+fn rt_json_word(at, w) {
+    let m = shr(ld(w, 0), 16)
+    if at + m > js_n { return 0 }
+    var k = 0
+    while k < m {
+        if ldb(js_p, at + k) != ldb(w + 8, k) { return 0 }
+        k = k + 1
+    }
+    return 1
+}
+
+fn rt_json_constant(name) {
+    return rt_fail(rt_concat("std.json.parse: invalid JSON number: ", name))
+}
+
+// a number token starting at byte `start` (a '-' or a digit); js_pos ends after it
+fn rt_json_number(start) {
+    let p = js_p
+    let n = js_n
+    var i = start
+    if ldb(p, i) == 45 {
+        i = i + 1
+        if i >= n { return rt_json_error("Expecting value", start) }
+    }
+    let c = ldb(p, i)
+    if c >= 49 and c <= 57 {
+        i = i + 1
+        while i < n and rt_json_digit(ldb(p, i)) == 1 { i = i + 1 }
+    } else if c == 48 {
+        i = i + 1
+    } else {
+        return rt_json_error("Expecting value", start)
+    }
+    var is_float = 0
+    if i + 1 < n and ldb(p, i) == 46 and rt_json_digit(ldb(p, i + 1)) == 1 {
+        i = i + 2
+        while i < n and rt_json_digit(ldb(p, i)) == 1 { i = i + 1 }
+        is_float = 1
+    }
+    if i < n and (ldb(p, i) == 101 or ldb(p, i) == 69) {
+        var j = i + 1
+        if j < n and (ldb(p, j) == 45 or ldb(p, j) == 43) { j = j + 1 }
+        if j < n and rt_json_digit(ldb(p, j)) == 1 {
+            while j < n and rt_json_digit(ldb(p, j)) == 1 { j = j + 1 }
+            i = j
+            is_float = 1
+        }
+    }
+    js_pos = i
+    if is_float == 0 and i - start <= 18 {
+        // the usual whole number
+        var k = start
+        if ldb(p, start) == 45 { k = k + 1 }
+        var v = 0
+        while k < i {
+            v = v * 10 + ldb(p, k) - 48
+            k = k + 1
+        }
+        if ldb(p, start) == 45 { v = 0 - v }
+        return rt_tagint(v)
+    }
+    let token = rt_str_from(p + start, i - start)
+    if is_float == 1 {
+        let v = rt_float(token)
+        if band(ld(v, 8), F_ABS) >= F_INF { js_susp = 1 }
+        return v
+    }
+    var digits = i - start
+    if ldb(p, start) == 45 { digits = digits - 1 }
+    if digits > 4300 {
+        var m = rt_concat("std.json.parse: Exceeds the limit (4300 digits) for integer string conversion: value has ", rt_itos(digits))
+        return rt_fail(rt_concat(m, " digits; split the number into parts first"))
+    }
+    return rt_int(token)
+}
+
+// the value that starts at byte `pos` (whitespace already skipped); js_pos ends after it.  depth = containers around it
+fn rt_json_value(pos, depth) {
+    let p = js_p
+    let n = js_n
+    if pos >= n { return rt_json_error("Expecting value", pos) }
+    let c = ldb(p, pos)
+    if c == 34 { return rt_json_string(pos) }
+    if c == 123 { return rt_json_object(pos, depth + 1) }
+    if c == 91 { return rt_json_array(pos, depth + 1) }
+    if c == 45 or (c >= 48 and c <= 57) {
+        if c == 45 and rt_json_word(pos, "-Infinity") == 1 { return rt_json_constant("-Infinity") }
+        return rt_json_number(pos)
+    }
+    if c == 116 and rt_json_word(pos, "true") == 1 {
+        js_pos = pos + 4
+        return TRUE
+    }
+    if c == 102 and rt_json_word(pos, "false") == 1 {
+        js_pos = pos + 5
+        return FALSE
+    }
+    if c == 110 and rt_json_word(pos, "null") == 1 {
+        js_pos = pos + 4
+        return NULL
+    }
+    if c == 78 and rt_json_word(pos, "NaN") == 1 { return rt_json_constant("NaN") }
+    if c == 73 and rt_json_word(pos, "Infinity") == 1 { return rt_json_constant("Infinity") }
+    return rt_json_error("Expecting value", pos)
+}
+
+let JS_ROOM = 16384              // more than any function that the parser calls needs (texts, maps, the collector, the place of an error)
+
+fn rt_json_depth(depth) {
+    // (a small value stops here when the memory runs out, while the error can still be caught)
+    if mem_pressure != 0 { rt_mem_poll() }
+    if depth > 128 { js_susp = 1 }
+    // The text decides how deep this goes, so the stack is asked before every level: below the last JS_ROOM bytes above the limit where every function ends the program the answer is this
+    // error, which `catch` takes.  A green thread has 2 MiB, less inside a deep call, and a level needs a different number of bytes on every processor: no fixed number fits all (SEC-22).
+    if depth > 9998 or sys(-2) - sys(-7) < JS_ROOM { return rt_fail("std.json.parse: JSON nesting exceeds supported depth") }
+    return 0
+}
+
+// the object whose '{' is at byte `at`; depth counts it
+fn rt_json_object(at, depth) {
+    let p = js_p
+    let n = js_n
+    var pos = rt_json_ws(at + 1)
+    if pos < n and ldb(p, pos) == 125 {
+        js_pos = pos + 1
+        return rt_map_new()
+    }
+    if pos >= n or ldb(p, pos) != 34 { return rt_json_error("Expecting property name enclosed in double quotes", pos) }
+    let m = rt_map_new()
+    var key = rt_json_string(pos)
+    pos = rt_json_ws(js_pos)
+    if pos >= n or ldb(p, pos) != 58 { return rt_json_error("Expecting ':' delimiter", pos) }
+    pos = rt_json_ws(pos + 1)
+    rt_json_depth(depth)
+    while true {
+        let v = rt_json_value(pos, depth)
+        rt_map_put(m, key, v)
+        pos = rt_json_ws(js_pos)
+        if pos >= n { return rt_json_error("Expecting ',' delimiter", pos) }
+        let c = ldb(p, pos)
+        if c == 125 {
+            js_pos = pos + 1
+            return m
+        }
+        if c != 44 { return rt_json_error("Expecting ',' delimiter", pos) }
+        let comma = pos
+        pos = rt_json_ws(pos + 1)
+        if pos < n and ldb(p, pos) == 125 { return rt_json_error("Illegal trailing comma before end of object", comma) }
+        if pos >= n or ldb(p, pos) != 34 { return rt_json_error("Expecting property name enclosed in double quotes", pos) }
+        key = rt_json_string(pos)
+        pos = rt_json_ws(js_pos)
+        if pos >= n or ldb(p, pos) != 58 { return rt_json_error("Expecting ':' delimiter", pos) }
+        pos = rt_json_ws(pos + 1)
+    }
+    return 0
+}
+
+fn rt_json_array(at, depth) {
+    let p = js_p
+    let n = js_n
+    var pos = rt_json_ws(at + 1)
+    if pos < n and ldb(p, pos) == 93 {
+        js_pos = pos + 1
+        return rt_list_new(0)
+    }
+    rt_json_depth(depth)
+    let b = rt_lb_new()
+    while true {
+        let v = rt_json_value(pos, depth)
+        rt_lb_push(b, v)
+        pos = rt_json_ws(js_pos)
+        if pos >= n { return rt_json_error("Expecting ',' delimiter", pos) }
+        let c = ldb(p, pos)
+        if c == 93 {
+            js_pos = pos + 1
+            return rt_lb_take(b)
+        }
+        if c != 44 { return rt_json_error("Expecting ',' delimiter", pos) }
+        let comma = pos
+        pos = rt_json_ws(pos + 1)
+        if pos < n and ldb(p, pos) == 93 { return rt_json_error("Illegal trailing comma before end of array", comma) }
+    }
+    return 0
+}
+
+// the first validation error of the value in depth-first order (nesting beyond 128 containers, a non-finite number), or 0
+fn rt_json_problem(v, depth) {
+    if depth > 128 { return "JSON nesting exceeds 128" }
+    let t = rt_tag(v)
+    if t == T_FLOAT {
+        if band(ld(v, 8), F_ABS) >= F_INF { return "JSON number must be finite" }
+        return 0
+    }
+    if t == T_LIST {
+        let d = ld(v, 24)
+        let k = ld(v, 8)
+        var i = 0
+        while i < k {
+            let r = rt_json_problem(ld(d, i * 8), depth + 1)
+            if r != 0 { return r }
+            i = i + 1
+        }
+        return 0
+    }
+    if t == T_MAP {
+        let e = ld(v, 24)
+        let k = ld(v, 8)
+        var i = 0
+        while i < k {
+            let r = rt_json_problem(ld(e + i * 24, 8), depth + 1)
+            if r != 0 { return r }
+            i = i + 1
+        }
+        return 0
+    }
+    return 0
+}
+
+fn rt_json_parse(text) {
+    if rt_tag(text) != T_STR {
+        return rt_fail(rt_concat("std.json.parse: the JSON object must be str, bytes or bytearray, not ", rt_type_name(text)))
+    }
+    js_p = text + 8
+    js_n = shr(ld(text, 0), 16)
+    js_susp = 0
+    js_sur = 0
+    if js_n >= 3 and ldb(js_p, 0) == 239 and ldb(js_p, 1) == 187 and ldb(js_p, 2) == 191 {
+        return rt_json_error("Unexpected UTF-8 BOM (decode using utf-8-sig)", 0)
+    }
+    let result = rt_json_value(rt_json_ws(0), 0)
+    let pos = rt_json_ws(js_pos)
+    if pos < js_n { return rt_json_error("Extra data", pos) }
+    js_p = 0             // the text would live on until the next parse
+    if js_susp == 1 {
+        let problem = rt_json_problem(result, 0)
+        if problem != 0 { return rt_fail(rt_concat("std.json.parse: ", problem)) }
+    }
+    return result
+}
+
+// ---------------------------------------------------------------------------------------------- std.json.encode(value)
+// The reference is json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"), default=str) after validate_json
+// (yumiscript_core/stdlib_data.py).  Validation and emission are one depth-first walk here (the order of the first problem is the same
+// as validation followed by dumping): a nesting depth beyond 128, a key that is not text, a value that is not null / bool / int /
+// float / text / list / map (tuples and builders), a float that is not finite raise "std.json.encode: MSG".  An integer with more
+// than 4300 digits is only an error CPython finds while dumping, after validation succeeded: it is remembered (je_pending) and
+// raised at the end.  Floats are printed by the shortest round-trip repr (float.__repr__) and integers in decimal.
+// Escapes follow CPython's non-ASCII encoder: " \ \n \r \t \b \f as two characters, every other code below 32 as \u00XX; the
+// bytes of non-ASCII characters (and 0x7f) pass through.
+
+var je_pending = 0
+
+var je_root = 0                 // the value of the json.encode that runs
+
+// what is wrong with an object is told before anything else, and with its place
+fn rt_jenc_fail(msg) {
+    var said = msg
+    if je_root != 0 {
+        let more = rt_jfind(je_root, "$", 0, 0)
+        if more != 0 { said = more }
+    }
+    return rt_fail(rt_concat("std.json.encode: ", said))
+}
+
+fn rt_of_library(desc) {
+    if ld(desc, 8) < 6 { return 0 }
+    return ld(ld(desc, 24), 40) == -1
+}
+
+// is the entry of a class (rt/core.yus, the members map) a field that JSON shows?
+fn rt_jopen(ent) {
+    if band(ld(ld(ld(ent, 8), 24), 0), 1) == 0 { return 0 }       // a method
+    if ldb(ld(ent, 0) + 8, 0) == 95 { return 0 }
+    return 1
+}
+
+// the first object below `v` that cannot go into JSON, as the text of the mistake, or 0; `around`: the objects around it, [object, the ones around that one]
+fn rt_jfind(v, path, around, depth) {
+    if depth > 128 { return "JSON nesting exceeds 128" }
+    if band(v, 1) == 1 or v < 4096 { return 0 }
+    let t = band(ld(v, 0), 255)
+    if t == T_LIST and band(ld(v, 0), 1024) == 0 {
+        var i = 0
+        while i < ld(v, 8) {
+            let x = ld(ld(v, 24), i * 8)
+            if band(x, 1) == 0 and x > 4096 {
+                let said = rt_jfind(x, rt_concat(rt_concat(rt_concat(path, "["), rt_itos(i)), "]"), around, depth + 1)
+                if said != 0 { return said }
+            }
+            i = i + 1
+        }
+        return 0
+    }
+    if t == T_MAP and band(ld(v, 0), 2048) == 0 {
+        var i = 0
+        while i < ld(v, 8) {
+            let ent = ld(v, 24) + i * 24
+            let x = ld(ent, 8)
+            if band(x, 1) == 0 and x > 4096 {
+                let said = rt_jfind(x, rt_concat(rt_concat(path, "."), rt_str(ld(ent, 0))), around, depth + 1)
+                if said != 0 { return said }
+            }
+            i = i + 1
+        }
+        return 0
+    }
+    if t != T_OBJ { return 0 }
+    let desc = ld(v, 8)
+    if rt_of_library(desc) == 1 or sar(ld(ld(desc, 24), 8), 1) == 2 { return 0 }
+    let name = ld(ld(desc, 24), 0)
+    var a = around
+    while a != 0 {
+        if ld(ld(a, 24), 0) == v { return rt_concat(rt_concat(rt_concat(path, ": this "), name), " is already around it") }
+        a = ld(ld(a, 24), 8)
+    }
+    let here = rt_list_new(2)
+    st(ld(here, 24), 0, v)
+    st(ld(here, 24), 8, around)
+    let members = ld(ld(desc, 24), 16)
+    var fields = 0
+    var shown = 0
+    var i = 0
+    while i < ld(members, 8) {
+        let ent = ld(members, 24) + i * 24
+        let word = ld(ld(ld(ent, 8), 24), 0)
+        if band(word, 1) == 1 { fields = fields + 1 }
+        if rt_jopen(ent) == 1 {
+            shown = shown + 1
+            let said = rt_jfind(rt_slot_get(v, sar(word, 1)), rt_concat(rt_concat(path, "."), ld(ent, 0)), here, depth + 1)
+            if said != 0 { return said }
+        }
+        i = i + 1
+    }
+    if fields > 0 and shown == 0 { return rt_concat(rt_concat(rt_concat(path, ": "), name), " has only private fields, nothing of it can go into JSON") }
+    return 0
+}
+
+// an object as a map of its open fields (docs/yep/YEP-0026-classes.md), a member of an enum as its name
+fn rt_jenc_object(b, v, depth) {
+    let desc = ld(v, 8)
+    if rt_of_library(desc) == 1 { return rt_jenc_fail("unsupported JSON value") }
+    if sar(ld(ld(desc, 24), 8), 1) == 2 { return rt_jenc_quote(b, ld(v, 16)) }
+    let members = ld(ld(desc, 24), 16)
+    var fields = 0
+    var shown = 0
+    var i = 0
+    rt_bytes_byte(b, 123)
+    while i < ld(members, 8) {
+        let ent = ld(members, 24) + i * 24
+        let word = ld(ld(ld(ent, 8), 24), 0)
+        if band(word, 1) == 1 { fields = fields + 1 }
+        if rt_jopen(ent) == 1 {
+            if shown > 0 { rt_bytes_byte(b, 44) }
+            shown = shown + 1
+            rt_jenc_quote(b, ld(ent, 0))
+            rt_bytes_byte(b, 58)
+            rt_jenc(b, rt_slot_get(v, sar(word, 1)), depth + 1)
+        }
+        i = i + 1
+    }
+    if fields > 0 and shown == 0 { return rt_jenc_fail("unsupported JSON value") }
+    return rt_bytes_byte(b, 125)
+}
+
+fn rt_jenc_lit(b, s) { return rt_bytes_put(b, s + 8, shr(ld(s, 0), 16)) }
+
+fn rt_jenc_hex(d) {
+    if d < 10 { return 48 + d }
+    return 87 + d
+}
+
+fn rt_jenc_quote(b, s) {
+    let p = s + 8
+    let n = shr(ld(s, 0), 16)
+    rt_bytes_byte(b, 34)
+    var run = 0
+    var i = 0
+    while i < n {
+        let c = ldb(p, i)
+        if c >= 32 and c != 34 and c != 92 {
+            i = i + 1
+        } else {
+            rt_bytes_put(b, p + run, i - run)
+            if c == 34 {
+                rt_jenc_lit(b, "\\\"")
+            } else if c == 92 {
+                rt_jenc_lit(b, "\\\\")
+            } else if c == 10 {
+                rt_jenc_lit(b, "\\n")
+            } else if c == 13 {
+                rt_jenc_lit(b, "\\r")
+            } else if c == 9 {
+                rt_jenc_lit(b, "\\t")
+            } else if c == 8 {
+                rt_jenc_lit(b, "\\b")
+            } else if c == 12 {
+                rt_jenc_lit(b, "\\f")
+            } else {
+                rt_jenc_lit(b, "\\u00")
+                rt_bytes_byte(b, rt_jenc_hex(shr(c, 4)))
+                rt_bytes_byte(b, rt_jenc_hex(band(c, 15)))
+            }
+            i = i + 1
+            run = i
+        }
+    }
+    rt_bytes_put(b, p + run, n - run)
+    return rt_bytes_byte(b, 34)
+}
+
+fn rt_jenc(b, v, depth) {
+    if depth > 128 { return rt_jenc_fail("JSON nesting exceeds 128") }
+    if v == 0 { return rt_jenc_lit(b, "null") }
+    if v == TRUE { return rt_jenc_lit(b, "true") }
+    if v == FALSE { return rt_jenc_lit(b, "false") }
+    if band(v, 1) == 1 { return rt_jenc_lit(b, rt_itos(sar(v, 1))) }
+    let t = band(ld(v, 0), 255)
+    if t == T_FLOATS { return rt_jenc(b, rt_floats_plain(v), depth) }
+    if t == T_STR { return rt_jenc_quote(b, v) }
+    if t == T_FLOAT {
+        let bits = ld(v, 8)
+        if band(bits, F_ABS) >= F_INF { return rt_jenc_fail("JSON number must be finite") }
+        return rt_jenc_lit(b, rt_float_repr(bits))
+    }
+    if t == T_BIGINT {
+        // not rt_big_str: it refuses more than 4300 digits itself, with a text that has no "std.json.encode: " in front and before the rest of the value
+        // has been validated (the reference finds the limit only while dumping, see je_pending)
+        let words = shr(ld(v, 0), 16)
+        if bg_bits(v + 8, words) > 14400 {
+            je_pending = 1
+            return rt_bytes_byte(b, 48)
+        }
+        let magnitude = bg_dec_str(v + 8, words)
+        if shr(ld(magnitude, 0), 16) > 4300 {
+            je_pending = 1
+            return rt_bytes_byte(b, 48)
+        }
+        if band(ld(v, 0), H_NEG) != 0 { rt_bytes_byte(b, 45) }
+        return rt_jenc_lit(b, magnitude)
+    }
+    if t == T_LIST and band(ld(v, 0), 1024) == 0 {
+        let k = ld(v, 8)
+        if k == 0 { return rt_jenc_lit(b, "[]") }
+        rt_bytes_byte(b, 91)
+        var i = 0
+        while i < k {
+            if i > 0 { rt_bytes_byte(b, 44) }
+            rt_jenc(b, ld(ld(v, 24), i * 8), depth + 1)
+            i = i + 1
+        }
+        return rt_bytes_byte(b, 93)
+    }
+    if t == T_MAP {
+        // a set is not a JSON value (the reference's std.json.encode refuses it, nested or not)
+        if band(ld(v, 0), 2048) != 0 { return rt_jenc_fail("unsupported JSON value") }
+        let k = ld(v, 8)
+        if k == 0 { return rt_jenc_lit(b, "{}") }
+        rt_bytes_byte(b, 123)
+        var i = 0
+        while i < k {
+            let ent = ld(v, 24) + i * 24
+            if i > 0 { rt_bytes_byte(b, 44) }
+            let key = ld(ent, 0)
+            if rt_tag(key) != T_STR { return rt_jenc_fail("JSON object keys must be strings") }
+            rt_jenc_quote(b, key)
+            rt_bytes_byte(b, 58)
+            rt_jenc(b, ld(ent, 8), depth + 1)
+            i = i + 1
+        }
+        return rt_bytes_byte(b, 125)
+    }
+    if t == T_OBJ { return rt_jenc_object(b, v, depth) }
+    return rt_jenc_fail("unsupported JSON value")
+}
+
+fn rt_json_encode(value) {
+    let b = rt_bb_new()
+    je_pending = 0
+    je_root = value
+    rt_jenc(b, value, 0)
+    if je_pending == 1 {
+        return rt_jenc_fail("Exceeds the limit (4300 digits) for integer string conversion; split the number into parts first")
+    }
+    je_root = 0
+    let s = rt_str_from(ld(b, 24), ld(b, 8))
+    rt_blk_free(ld(b, 24), ld(b, 16))
+    return s
+}

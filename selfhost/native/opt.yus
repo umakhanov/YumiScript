@@ -1,0 +1,572 @@
+// IR optimizer for the native backend, written in YumiScript.
+//
+// Passes (each keeps the program's observable behaviour: output, exit status, and every runtime trap):
+//   1. block-local forwarding and constant folding: constants and copies are propagated, the value last stored to a
+//      slot (or loaded from it) replaces later loads, identities (x+0, x*1, x*0 ...) are removed. A checked operation
+//      that would overflow or divide by zero is NOT folded: it stays so the program traps at run time as before.
+//   2. control-flow clean-up: constant branches become jumps, jumps to empty blocks are threaded, unreachable
+//      blocks are removed, a block that is the only successor of another is merged into it.
+//   3. dead code: pure instructions whose result is never used, and stores to locals that are never read.
+// The passes repeat until the function stops changing.
+import "ir.yus" as ir
+import "places.yus" as places
+import std.collections as collections
+
+let MAX = 9223372036854775807
+let MIN = -9223372036854775808
+
+var alias = {}      // vreg -> operand that replaces it
+var known = {}      // "l3" -> operand that holds the slot's current value
+var known_globals = {}         // the same for "g0": a call forgets all of these
+var shared = {}     // vreg -> the value is marked as shared already (the mark is never taken away)
+let SUMS = {"rt_add": true, "rt_sub": true, "rt_mul": true}
+var sums = {}       // "rt_add" and its operands, small ints for sure -> the result
+var classes = {}    // "vreg:class" -> an object of this class for sure
+
+// a test of the compiler (yumic build --check-elided): what is known is looked at all the same (rt/core.yus "CHECKS THAT WERE LEFT OUT")
+var check_elided = false
+fn set_check_elided(on) { check_elided = on }
+
+fn fits(n) { return n >= MIN and n <= MAX }
+
+fn replacement(o) {
+    if o != null and o[0] == "v" and collections.contains(alias, o[1]) { return alias[o[1]] }
+    return o
+}
+
+fn compare(cc, a, b) {
+    if cc == "==" { return a == b }
+    if cc == "!=" { return a != b }
+    if cc == "<" { return a < b }
+    if cc == "<=" { return a <= b }
+    if cc == ">" { return a > b }
+    return a >= b
+}
+
+fn truth(flag) {
+    if flag { return ["i", 1] }
+    return ["i", 0]
+}
+
+fn is_imm(o, n) { return o[0] == "i" and o[1] == n }
+
+fn forget_globals() { if len(known_globals) > 0 { known_globals = {} } }
+
+fn string_starts(text, prefix) { return text[0] == prefix }
+
+fn slot_key(slot) { return slot[0] + str(slot[1]) }
+
+// The simplified instruction, or null when it was folded into an alias or is a redundant load.
+fn simplify_instruction(x) {
+    let op = x[0]
+    let dst = x[1]
+    if op == "mov" {
+        alias[dst] = replacement(x[2])
+        return null
+    }
+    if op == "add" or op == "sub" or op == "mul" {
+        let a = replacement(x[2])
+        let b = replacement(x[3])
+        if a[0] == "i" and b[0] == "i" {
+            var r = a[1] + b[1]
+            if op == "sub" { r = a[1] - b[1] }
+            if op == "mul" { r = a[1] * b[1] }
+            if fits(r) {
+                alias[dst] = ["i", r]
+                return null
+            }
+        }
+        if op == "add" and is_imm(b, 0) { alias[dst] = a; return null }
+        if op == "add" and is_imm(a, 0) { alias[dst] = b; return null }
+        if op == "sub" and is_imm(b, 0) { alias[dst] = a; return null }
+        if op == "mul" and is_imm(b, 1) { alias[dst] = a; return null }
+        if op == "mul" and is_imm(a, 1) { alias[dst] = b; return null }
+        if op == "mul" and (is_imm(a, 0) or is_imm(b, 0)) { alias[dst] = ["i", 0]; return null }
+        return [op, dst, a, b, x[4], x[5], x[6]]
+    }
+    if op == "mod" {
+        let a = replacement(x[2])
+        let b = replacement(x[3])
+        if a[0] == "i" and b[0] == "i" and b[1] != 0 {
+            alias[dst] = ["i", a[1] % b[1]]
+            return null
+        }
+        return [op, dst, a, b, x[4], x[5], x[6]]
+    }
+    if op == "neg" {
+        let a = replacement(x[2])
+        if a[0] == "i" and a[1] != MIN {
+            alias[dst] = ["i", 0 - a[1]]
+            return null
+        }
+        return [op, dst, a, x[3], x[4], x[5], x[6]]
+    }
+    if op == "not" {
+        let a = replacement(x[2])
+        if a[0] == "i" {
+            alias[dst] = ["i", 1 - a[1]]
+            return null
+        }
+        return [op, dst, a, x[3], x[4], x[5], x[6]]
+    }
+    if op == "cmp" {
+        let a = replacement(x[2])
+        let b = replacement(x[3])
+        if a[0] == "i" and b[0] == "i" {
+            alias[dst] = truth(compare(x[4], a[1], b[1]))
+            return null
+        }
+        return [op, dst, a, b, x[4], x[5], x[6]]
+    }
+    if op == "load" {
+        let key = slot_key(x[2])
+        if x[2][0] == "g" {
+            if collections.contains(known_globals, key) {
+                alias[dst] = known_globals[key]
+                return null
+            }
+            known_globals[key] = ["v", dst]
+            return x
+        }
+        if collections.contains(known, key) {
+            alias[dst] = known[key]
+            return null
+        }
+        known[key] = ["v", dst]
+        return x
+    }
+    if op == "store" {
+        let a = replacement(x[3])
+        if x[2][0] == "g" { known_globals[slot_key(x[2])] = a } else { known[slot_key(x[2])] = a }
+        return [op, x[1], x[2], a, x[4], x[5], x[6]]
+    }
+    if op == "call" {
+        var args = []
+        for a in x[3] { args = args + [replacement(a)] }
+        if dst != null and x[2] == "rt_share" {
+            if args[0][0] == "v" and collections.contains(shared, args[0][1]) {
+                alias[dst] = args[0]
+                if check_elided { return ["call", null, "rt_must_shared", [args[0]], null, x[5], x[6]] }
+                return null
+            }
+            if args[0][0] == "v" { shared[args[0][1]] = true }
+            shared[dst] = true
+            return [op, dst, x[2], args, x[4], x[5], x[6]]
+        }
+        if dst != null and x[2] == "rt_object_of" {
+            if args[0][0] == "v" {
+                let key = str(args[0][1]) + ":" + str(args[4][1])
+                if collections.contains(classes, key) {
+                    alias[dst] = args[0]
+                    if check_elided { return ["call", null, "rt_must_class", [args[0], ["i", args[4][1]]], null, x[5], x[6]] }
+                    return null
+                }
+                classes[key] = true
+                classes[str(dst) + ":" + str(args[4][1])] = true
+            }
+            return [op, dst, x[2], args, x[4], x[5], x[6]]
+        }
+        if x[4] == 3 and dst != null and collections.contains(SUMS, x[2]) {
+            // no error can come of it, so nobody looks at a global
+            let key = x[2] + str(args[0]) + str(args[1])
+            if collections.contains(sums, key) {
+                alias[dst] = sums[key]
+                return null
+            }
+            sums[key] = ["v", dst]
+            return [op, dst, x[2], args, x[4], x[5], x[6]]
+        }
+        forget_globals()
+        return [op, dst, x[2], args, x[4], x[5], x[6]]
+    }
+    if op == "icall" {
+        var args = []
+        for a in x[3] { args = args + [replacement(a)] }
+        forget_globals()
+        return [op, dst, replacement(x[2]), args, x[4], x[5], x[6]]
+    }
+    if op == "pint" or op == "pbool" { return [op, dst, replacement(x[2]), x[3], x[4], x[5], x[6]] }
+    if is_v2_op(op) { return [op, dst, replacement(x[2]), replacement(x[3]), replacement(x[4]), x[5], x[6]] }
+    // profile v3 operations: operands are forwarded; only a few raw operations are folded
+    if op == "bin" {
+        let a = replacement(x[2])
+        let b = replacement(x[3])
+        let kind = x[4]
+        if a[0] == "i" and b[0] == "i" and (kind == "wadd" or kind == "wsub" or kind == "wmul") {
+            var r = a[1] + b[1]
+            if kind == "wsub" { r = a[1] - b[1] }
+            if kind == "wmul" { r = a[1] * b[1] }
+            if fits(r) {
+                alias[dst] = ["i", r]
+                return null
+            }
+        }
+        if (kind == "wadd" or kind == "wsub") and is_imm(b, 0) { alias[dst] = a; return null }
+        if kind == "wadd" and is_imm(a, 0) { alias[dst] = b; return null }
+        return [op, dst, a, b, kind, x[5], x[6]]
+    }
+    if op == "ldw" or op == "ldb" { return [op, dst, replacement(x[2]), replacement(x[3]), x[4], x[5], x[6]] }
+    if op == "stw" or op == "stb" or op == "memcpy" { return [op, dst, replacement(x[2]), replacement(x[3]), replacement(x[4]), x[5], x[6]] }
+    if op == "alloc" or op == "unwind" { return [op, dst, replacement(x[2]), x[3], x[4], x[5], x[6]] }
+    if op == "sys" {
+        var args = []
+        for a in x[3] { args = args + [replacement(a)] }
+        return [op, dst, x[2], args, x[4], x[5], x[6]]
+    }
+    return x
+}
+
+// Operations of profile v2 (strings and lists): operands are replaced like everywhere else but nothing is folded.
+fn is_v2_op(op) {
+    return op == "sadd" or op == "slen" or op == "seq" or op == "itos" or op == "pstrv" or op == "lnew" or op == "lput" or op == "lget" or op == "lraw" or op == "llen" or op == "lset" or op == "lcat"
+}
+
+fn simplify_terminator(t) {
+    if t[0] == "br" {
+        let a = replacement(t[2])
+        let b = replacement(t[3])
+        if a[0] == "i" and b[0] == "i" {
+            if compare(t[1], a[1], b[1]) { return ["jmp", t[4]] }
+            return ["jmp", t[5]]
+        }
+        return ["br", t[1], a, b, t[4], t[5]]
+    }
+    if t[0] == "ret" and t[1] != null { return ["ret", replacement(t[1])] }
+    return t
+}
+
+fn simplify_block(b) {
+    alias = {}
+    known = {}
+    known_globals = {}
+    shared = {}
+    classes = {}
+    sums = {}
+    let out = collections.list_builder()
+    var last = null                          // the instruction before is a store to this global
+    for x in b["ins"] {
+        let y = simplify_instruction(x)
+        if y != null {
+            // (the global of the call places is set again and again: only what a call could see counts)
+            if last != null and y[0] == "store" and y[2] == last { out.pop() }
+            last = if y[0] == "store" and y[2][0] == "g" { y[2] } else { null }
+            out.push(y)
+        }
+    }
+    return {"id": b["id"], "ins": out.to_list(), "term": simplify_terminator(b["term"])}
+}
+
+fn with_blocks(f, blocks) {
+    var g = f
+    g["blocks"] = blocks
+    return g
+}
+
+// ------------------------------------------------------------------------------------------ control flow
+
+fn successors(t) {
+    if t[0] == "try" { return [t[1], t[2]] }
+    if t[0] == "jmp" { return [t[1]] }
+    if t[0] == "br" { return [t[4], t[5]] }
+    return []
+}
+
+fn retarget(t, resolve) {
+    if t[0] == "try" {
+        // t[4] (profile v3): word 9 of the record, 1 when the handler never reads the error (rt/core.yus rt_quiet_handler)
+        if len(t) > 4 { return ["try", resolve[t[1]], resolve[t[2]], t[3], t[4]] }
+        return ["try", resolve[t[1]], resolve[t[2]], t[3]]
+    }
+    if t[0] == "jmp" { return ["jmp", resolve[t[1]]] }
+    if t[0] == "br" {
+        let yes = resolve[t[4]]
+        let no = resolve[t[5]]
+        if yes == no { return ["jmp", yes] }
+        return ["br", t[1], t[2], t[3], yes, no]
+    }
+    return t
+}
+
+fn cleanup_cfg(f) {
+    let blocks = f["blocks"]
+    let count = len(blocks)
+    // 1. jump threading: a block with no instructions that only jumps elsewhere is skipped
+    var forward = {}
+    for b in blocks {
+        if len(b["ins"]) == 0 and b["term"][0] == "jmp" and b["term"][1] != b["id"] { forward[b["id"]] = b["term"][1] }
+    }
+    // (every block on the way to the end is known when the end is: a row of a thousand blocks was gone along from each of them)
+    var resolve = {}
+    var turning = {}                         // blocks that lead into a loop of empty blocks: there the number of steps decides
+    for b in blocks {
+        var target = b["id"]
+        if collections.contains(resolve, target) { continue }
+        var steps = 0
+        let way = collections.list_builder()
+        while collections.contains(forward, target) and steps < count {
+            if collections.contains(resolve, target) and not collections.contains(turning, target) {
+                target = resolve[target]
+                break
+            }
+            way.push(target)
+            target = forward[target]
+            steps = steps + 1
+        }
+        resolve[b["id"]] = target
+        if steps == count { turning[b["id"]] = true } else { for id in way.to_list() { resolve[id] = target } }
+    }
+    let all_terms = collections.list_builder()
+    let all_bodies = collections.list_builder()
+    for b in blocks {
+        all_terms.push(retarget(b["term"], resolve))
+        all_bodies.push(b["ins"])
+    }
+    var terms = all_terms.to_list()
+    var bodies = all_bodies.to_list()
+    // 2. reachability from the entry block
+    var seen = {0: true}
+    let work = collections.list_builder()
+    work.push(0)
+    while work.len() > 0 {
+        let at = work.pop()
+        for next in successors(terms[at]) {
+            if not collections.contains(seen, next) {
+                seen[next] = true
+                work.push(next)
+            }
+        }
+    }
+    // 3. merge a block into its only predecessor when that predecessor ends with a jump to it
+    var preds = {}
+    for id in seen {
+        for next in successors(terms[id]) {
+            var n = 0
+            if collections.contains(preds, next) { n = preds[next] }
+            preds[next] = n + 1
+        }
+    }
+    var gone = {}
+    var id = 0
+    while id < count {
+        if collections.contains(seen, id) and not collections.contains(gone, id) {
+            var again = true
+            var joined = null
+            while again {
+                again = false
+                if terms[id][0] == "jmp" {
+                    let next = terms[id][1]
+                    if next != 0 and next != id and not collections.contains(gone, next) and collections.contains(preds, next) and preds[next] == 1 {
+                        if joined == null {
+                            joined = collections.list_builder()
+                            joined.extend(bodies[id])
+                        }
+                        joined.extend(bodies[next])
+                        terms[id] = terms[next]
+                        gone[next] = true
+                        again = true
+                    }
+                }
+            }
+            if joined != null { bodies[id] = joined.to_list() }
+        }
+        id = id + 1
+    }
+    // 4. renumber the surviving blocks in their original order
+    var renumber = {}
+    var next_id = 0
+    id = 0
+    while id < count {
+        if collections.contains(seen, id) and not collections.contains(gone, id) {
+            renumber[id] = next_id
+            next_id = next_id + 1
+        }
+        id = id + 1
+    }
+    let out = collections.list_builder()
+    id = 0
+    while id < count {
+        if collections.contains(renumber, id) {
+            out.push({"id": renumber[id], "ins": bodies[id], "term": retarget(terms[id], renumber)})
+        }
+        id = id + 1
+    }
+    return with_blocks(f, out.to_list())
+}
+
+// ------------------------------------------------------------------------------------------ dead code
+
+// no side effect and no trap (lget, sadd, itos, lnew, lset may trap or allocate: they stay)
+fn is_pure(op) { return op == "mov" or op == "load" or op == "cmp" or op == "not" or op == "slen" or op == "seq" or op == "llen" or op == "lraw" or op == "ldw" or op == "ldb" }
+
+// like is_pure but looks at the whole instruction: a raw division can trap, other raw operations cannot
+fn is_dead_candidate(x) {
+    if x[0] == "bin" { return x[4] != "wdiv" and x[4] != "wrem" }
+    return is_pure(x[0])
+}
+
+fn count_uses(f) {
+    var uses = {}
+    var loaded = {}
+    for b in f["blocks"] {
+        for x in b["ins"] {
+            let operands = ir.operands_of(x)
+            if x[0] == "load" { loaded[slot_key(x[2])] = true }
+            for o in operands {
+                if o != null and o[0] == "v" {
+                    var n = 0
+                    if collections.contains(uses, o[1]) { n = uses[o[1]] }
+                    uses[o[1]] = n + 1
+                }
+            }
+        }
+        let t = b["term"]
+        var ops = []
+        if t[0] == "br" { ops = [t[2], t[3]] }
+        if t[0] == "ret" and t[1] != null { ops = [t[1]] }
+        for o in ops {
+            if o[0] == "v" {
+                var n = 0
+                if collections.contains(uses, o[1]) { n = uses[o[1]] }
+                uses[o[1]] = n + 1
+            }
+        }
+    }
+    return [uses, loaded]
+}
+
+fn remove_dead(f) {
+    var current = f
+    var changed = true
+    while changed {
+        changed = false
+        let counted = count_uses(current)
+        let uses = counted[0]
+        let loaded = counted[1]
+        let blocks = collections.list_builder()
+        for b in current["blocks"] {
+            let kept = collections.list_builder()
+            for x in b["ins"] {
+                var dead = false
+                if x[1] != null and is_dead_candidate(x) and not collections.contains(uses, x[1]) { dead = true }
+                if x[0] == "store" and x[2][0] == "l" and not collections.contains(loaded, slot_key(x[2])) { dead = true }
+                if dead { changed = true } else { kept.push(x) }
+            }
+            blocks.push({"id": b["id"], "ins": kept.to_list(), "term": b["term"]})
+        }
+        current = with_blocks(current, blocks.to_list())
+    }
+    return current
+}
+
+// ------------------------------------------------------------------------------------------ small ints that are known (profile v3)
+
+// The variable of `for i in range(n)` is a small int in every round, and so is what a short function gets that is called with it (inline.yus): the lowest bit of the word is set for
+// sure.  Then `i: int` needs no check, and the float of it no look at what it is.  The rule is about bits only: an odd constant, an odd number and an even constant, a local variable
+// that is given nothing else (no parameter, and one that is written at all).
+// `i + j` of two such numbers does not look at the operands again (`known_ints`: 1 the first operand, 2 the second), and the same sum is not made twice in a row.
+let WITH_INTS = {"rt_add": true, "rt_sub": true, "rt_mul": true, "rt_index": true, "rt_index_float": true, "rt_index_set_float": true, "rt_split_div": true}
+let ASKED = {"rt_check": true, "rt_float_side": true, "rt_float_bits": true, "rt_range_int": true}
+
+fn is_small(o, odd) {
+    if o[0] == "i" { return o[1] % 2 == 1 }
+    return o[0] == "v" and collections.contains(odd, o[1])
+}
+
+fn small_ints(f) {
+    var asked = false
+    let steps = collections.list_builder()          // what the rule looks at: [the result or the slot, what it comes from, true for a store]
+    var bad = {}
+    for b in f["blocks"] {
+        for x in b["ins"] {
+            let op = x[0]
+            if op == "call" {
+                if collections.contains(ASKED, x[2]) or collections.contains(WITH_INTS, x[2]) { asked = true }
+                if x[2] == "rt_range_int" and x[1] != null { steps.push([x[1], ["i", 1], false]) } else if x[2] == "rt_share" and x[1] != null { steps.push([x[1], x[3][0], false]) }
+            } else if op == "mov" { steps.push([x[1], x[2], false]) } else if op == "bin" {
+                if (x[4] == "wadd" or x[4] == "wsub") and x[3][0] == "i" { if x[3][1] % 2 == 0 { steps.push([x[1], x[2], false]) } }
+            } else if op == "load" { if x[2][0] == "l" { steps.push([x[1], x[2], false]) } } else if op == "store" and x[2][0] == "l" { steps.push([x[2][1], x[3], true]) }
+        }
+    }
+    if not asked { return f }
+    var written = {}
+    let all = steps.to_list()
+    for s in all { if s[2] { written[s[0]] = true } }
+    for slot in range(f["nparams"]) { bad[slot] = true }
+    var odd = {}
+    var again = true
+    while again {
+        again = false
+        odd = {}
+        for s in all {
+            let o = s[1]
+            var good = false
+            if o[0] == "i" { good = o[1] % 2 == 1 } else if o[0] == "v" { good = collections.contains(odd, o[1]) } else if o[0] == "l" { good = collections.contains(written, o[1]) and not collections.contains(bad, o[1]) }
+            if not s[2] { if good { odd[s[0]] = true } } else if not good and not collections.contains(bad, s[0]) {
+                bad[s[0]] = true
+                again = true
+            }
+        }
+    }
+    if len(odd) == 0 { return f }
+    var next = f["nvregs"]
+    let blocks = collections.list_builder()
+    for b in f["blocks"] {
+        let out = collections.list_builder()
+        for x in b["ins"] {
+            var put = x
+            if x[0] == "call" and collections.contains(ASKED, x[2]) {
+                let o = x[3][0]
+                if o[0] == "v" and collections.contains(odd, o[1]) {
+                    if check_elided { out.push(["call", null, "rt_must_small", [o], null, x[5], x[6]]) }
+                    if x[2] == "rt_check" {
+                        let kind = places.contract_kind(x[3])
+                        if kind != null { if kind[1] == 1 { put = if x[1] == null { null } else { ["mov", x[1], o, null, null, x[5], x[6]] } } }
+                    } else if x[1] != null {
+                        if x[2] == "rt_range_int" { put = ["mov", x[1], o, null, null, x[5], x[6]] } else {
+                            out.push(["bin", next, o, ["i", 1], "sar", x[5], x[6]])
+                            put = ["bin", x[1], ["v", next], ["i", 0], "i2f", x[5], x[6]]
+                            next = next + 1
+                        }
+                    }
+                }
+            }
+            if x[0] == "call" and collections.contains(WITH_INTS, x[2]) {
+                var mask = 0
+                if is_small(x[3][0], odd) { mask = 1 }
+                if is_small(x[3][if x[2] == "rt_split_div" { 2 } else { 1 }], odd) { mask = mask + 2 }
+                if mask > 0 {
+                    put[4] = mask
+                    if check_elided {
+                        if mask % 2 == 1 { out.push(["call", null, "rt_must_small", [x[3][0]], null, x[5], x[6]]) }
+                        if mask > 1 { out.push(["call", null, "rt_must_small", [x[3][if x[2] == "rt_split_div" { 2 } else { 1 }]], null, x[5], x[6]]) }
+                    }
+                }
+            }
+            if put != null { out.push(put) }
+        }
+        blocks.push({"id": b["id"], "ins": out.to_list(), "term": b["term"]})
+    }
+    var g = with_blocks(f, blocks.to_list())
+    g["nvregs"] = next
+    return g
+}
+
+// ------------------------------------------------------------------------------------------ driver
+
+fn one_round(f) {
+    let blocks = collections.list_builder()
+    for b in f["blocks"] { blocks.push(simplify_block(b)) }
+    return remove_dead(cleanup_cfg(with_blocks(f, blocks.to_list())))
+}
+
+fn optimize(f) {
+    var current = small_ints(f)
+    var round = 0
+    while round < 10 {
+        let next = one_round(current)
+        if next == current { return current }
+        current = next
+        round = round + 1
+    }
+    return current
+}

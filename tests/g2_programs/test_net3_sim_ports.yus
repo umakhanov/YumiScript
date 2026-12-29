@@ -1,0 +1,290 @@
+// Methods of test_telegram_sim.SimulatorServerTests (G.3 "network" group, docs/TEST_NET_NOSESSION.md) checked against the NATIVE simulator: the tool `yumiscript-sim` of this tree
+// (selfhost/cli/sim.yus, built by the seed) is started as a server on a free loopback port, a YumiScript client (std.http) makes the requests the Python methods made and
+// compares what the Python methods asserted; no Python.  Differences of the native tool (by design, selfhost/cli/sim.yus): the served simulator is always strict (the Python
+// method's permissive `simulator()` has no native twin); a request body is limited to 64 MiB (the reference reads any size; the 10 MB media limit is check_call's).   Run: testrun --yus tests/g2_programs
+import "../../selfhost/build/mtest.yus" as mt
+import "tools_lib.yus" as tl
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.files as files
+import std.http as http
+import std.json as json
+import std.net as net
+import std.process as process
+import std.string as string
+import std.system as system
+import std.time as time
+
+fn free_port() {
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    net.close(l)
+    return port
+}
+
+// the answer of a request: [status, parsed JSON body or the text]; a connection that is dropped answers "drop"
+fn call(url, path, body, raw = false) {
+    var text = null
+    if body != null { text = json.encode(body) }
+    if raw { text = body }
+    var verb = "POST"
+    if body == null and not raw { verb = "GET" }
+    try {
+        let r = http.request(verb, url + path, text, {"Content-Type": "application/json"}, 10)
+        var parsed = r["body"]
+        try { parsed = json.parse(r["body"]) } catch e { parsed = r["body"] }
+        return [r["status"], parsed]
+    } catch e {
+        return ["drop", str(e)]
+    }
+}
+
+fn rep(text, n) {
+    let b = collections.string_builder()
+    var i = 0
+    while i < n {
+        b.push(text)
+        i = i + 1
+    }
+    return b.to_string()
+}
+
+fn bot(url, method, body) { return call(url, "/bot1:T/" + method, body) }
+
+// start `yumiscript-sim telegram-sim [SCENARIO] --port P` and wait until it answers; the handle and the URL
+fn start_sim(scenario) {
+    let sim = tl.tool("yumiscript-sim")
+    let dir = tl.fresh("sim")
+    let port = free_port()
+    var argv = [sim, "telegram-sim"]
+    if scenario != null {
+        files.write_text(dir + "/scenario.json", json.encode(scenario))
+        argv = argv + [dir + "/scenario.json"]
+    }
+    argv = argv + ["--port", str(port)]
+    let h = tl.start(argv, {"PATH": "/usr/bin:/bin"}, dir, true)
+    let url = "http://127.0.0.1:" + str(port)
+    var up = false
+    var tries = 0
+    while not up and tries < 200 {
+        let r = call(url, "/_sim/history", null)
+        if r[0] == 200 { up = true } else { time.sleep(0.05) }
+        tries = tries + 1
+    }
+    if not up {
+        process.kill(h, 9)
+        mt.fail("yumiscript-sim did not answer on " + url)
+    }
+    return {"h": h, "url": url, "dir": dir}
+}
+
+fn stop_sim(s) {
+    try { process.kill(s["h"], 15) } catch e { }
+    try { process.wait(s["h"]) } catch e { }
+}
+
+fn has_text(answer, part) {
+    return collections.contains(str(answer[1]), part)
+}
+
+// test_telegram_sim.SimulatorServerTests.test_strict_mode_reports_what_real_telegram_would_reject
+fn test_strict_mode_reports_what_real_telegram_would_reject() {
+    let s = start_sim(null)
+    let u = s["url"]
+    try {
+        let blank = bot(u, "sendMessage", {"chat_id": 1, "text": "  "})
+        mt.assert_equal(blank[0], 400)
+        mt.assert_equal(blank[1]["ok"], false)
+        mt.assert_in("message text is empty", blank[1]["description"])
+        mt.assert_in("message is too long (limit 4096 characters)", bot(u, "sendMessage", {"chat_id": 1, "text": rep("x", 4097)})[1]["description"])
+        mt.assert_in("chat_id is required", bot(u, "sendMessage", {"text": "x"})[1]["description"])
+        mt.assert_in("caption is too long (limit 1024 characters)", bot(u, "sendPhoto", {"chat_id": 1, "photo": "id", "caption": rep("c", 1025)})[1]["description"])
+        let markup = {"inline_keyboard": [[{"text": "b", "callback_data": rep("я", 40)}]]}
+        mt.assert_in("callback_data is longer than 64 bytes", bot(u, "sendMessage", {"chat_id": 1, "text": "x", "reply_markup": markup})[1]["description"])
+        let ok = bot(u, "sendMessage", {"chat_id": 1, "text": "ok"})
+        mt.assert_equal(ok[0], 200)
+        mt.assert_equal(ok[1]["ok"], true)
+        mt.assert_equal(bot(u, "sendMessage", {"chat_id": 1, "text": "fine"})[0], 200)
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+}
+
+// test_telegram_sim.SimulatorServerTests.test_failures_are_injected_in_order_then_service_recovers
+fn test_failures_are_injected_in_order_then_service_recovers() {
+    let s = start_sim({"updates": [], "failures": {"sendMessage": [429, 502, "drop"]}})
+    try {
+        var statuses = []
+        for i in [0, 1, 2, 3] { statuses = statuses + [bot(s["url"], "sendMessage", {"chat_id": 1, "text": "x"})[0]] }
+        mt.assert_equal(statuses, [429, 502, "drop", 200])
+        mt.assert_equal(bot(s["url"], "sendMessage", {"chat_id": 1, "text": "x"})[0], 200)
+        mt.assert_equal(bot(s["url"], "getMe", {})[1]["result"]["is_bot"], true)
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+    let t = start_sim({"updates": [], "failures": {"sendMessage": [429]}})
+    try {
+        mt.assert_equal(bot(t["url"], "sendMessage", {"chat_id": 1, "text": "x"})[1]["parameters"]["retry_after"], 1)
+    } catch e {
+        stop_sim(t)
+        throw e
+    }
+    stop_sim(t)
+}
+
+// test_telegram_sim.SimulatorServerTests.test_control_endpoints_queue_updates_and_show_history
+fn test_control_endpoints_queue_updates_and_show_history() {
+    let s = start_sim(null)
+    let u = s["url"]
+    try {
+        mt.assert_equal(call(u, "/_sim/updates", [{"text": "/start", "chat": 5}, {"callback": "x", "chat": 5}])[1]["queued"], 2)
+        var ids = []
+        for item in bot(u, "getUpdates", {"offset": 0})[1]["result"] { ids = ids + [item["update_id"]] }
+        mt.assert_equal(ids, [1, 2])
+        mt.assert_equal(bot(u, "getUpdates", {"offset": 3})[1]["result"], [])
+        bot(u, "sendMessage", {"chat_id": 5, "text": "hello"})
+        var methods = []
+        for c in call(u, "/_sim/history", null)[1]["calls"] { methods = methods + [c["method"]] }
+        mt.assert_equal(methods, ["sendMessage"])
+        mt.assert_equal(call(u, "/_sim/failures", {"sendMessage": [503]})[0], 200)
+        mt.assert_equal(bot(u, "sendMessage", {"chat_id": 5, "text": "x"})[0], 503)
+        mt.assert_equal(call(u, "/_sim/updates", {"chat": 5})[0], 400)
+        mt.assert_equal(call(u, "/_sim/nope", {})[0], 404)
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+}
+
+// test_telegram_sim.SimulatorServerTests.test_redelivery_returns_the_same_updates_again_even_after_they_were_acknowledged
+fn test_redelivery_returns_the_same_updates_again_even_after_they_were_acknowledged() {
+    let s = start_sim({"updates": [{"text": "a", "chat": 5}, {"text": "b", "chat": 5}]})
+    let u = s["url"]
+    try {
+        mt.assert_equal(len(bot(u, "getUpdates", {"offset": 3})[1]["result"]), 0)
+        mt.assert_equal(call(u, "/_sim/redeliver", {"update_ids": [2]})[1]["queued"], 1)
+        var again = []
+        for item in bot(u, "getUpdates", {"offset": 3})[1]["result"] { again = again + [item["update_id"]] }
+        mt.assert_equal(again, [2])
+        mt.assert_equal(bot(u, "getUpdates", {"offset": 3})[1]["result"], [])
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+}
+
+// test_telegram_sim.SimulatorServerTests.test_invalid_json_gets_400_not_a_hang
+fn test_invalid_json_gets_400_not_a_hang() {
+    let s = start_sim(null)
+    try {
+        mt.assert_equal(call(s["url"], "/bot1:T/sendMessage", "{broken", true)[0], 400)
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+}
+
+fn big(n) {
+    var piece = "x"
+    while len(piece) * 2 <= n { piece = piece + piece }
+    return piece + rep("x", n - len(piece))
+}
+
+// the multipart/form-data body of tests/test_telegram_sim.py multipart(): fields, then files [name, filename, content]
+fn multipart(fields, files_in) {
+    var out = ""
+    for pair in collections.items(fields) { out = out + "--B0UND\r\nContent-Disposition: form-data; name=\"" + pair[0] + "\"\r\n\r\n" + pair[1] + "\r\n" }
+    for f in files_in { out = out + "--B0UND\r\nContent-Disposition: form-data; name=\"" + f[0] + "\"; filename=\"" + f[1] + "\"\r\nContent-Type: application/octet-stream\r\n\r\n" + f[2] + "\r\n" }
+    return out + "--B0UND--\r\n"
+}
+
+fn upload(url, method, body) {
+    try {
+        let r = http.request("POST", url + "/bot1:T/" + method, body, {"Content-Type": "multipart/form-data; boundary=B0UND"}, 60)
+        var parsed = r["body"]
+        try { parsed = json.parse(r["body"]) } catch e { parsed = r["body"] }
+        return [r["status"], parsed]
+    } catch e {
+        return ["drop", str(e)]
+    }
+}
+
+// test_telegram_sim.SimulatorServerTests.test_media_requests_are_parsed_and_checked
+fn test_media_requests_are_parsed_and_checked() {
+    let s = start_sim(null)
+    let u = s["url"]
+    try {
+        mt.assert_equal(upload(u, "sendPhoto", multipart({"chat_id": "5", "caption": "c"}, [["photo", "cat.png", "PNGDATA"]]))[0], 200)
+        let seen = call(u, "/_sim/history", null)[1]["media"]
+        mt.assert_equal(seen[0]["files"], [{"field": "photo", "filename": "cat.png", "bytes": 7}])
+        let empty = upload(u, "sendDocument", multipart({"chat_id": "5"}, [["document", "e.txt", ""]]))
+        mt.assert_equal(empty[0], 400)
+        mt.assert_in("is empty", empty[1]["description"])
+        mt.assert_in("over the 10 MB limit", upload(u, "sendPhoto", multipart({"chat_id": "5"}, [["photo", "big.png", big(10 * 1024 * 1024 + 1)]]))[1]["description"])
+        mt.assert_in("no file", bot(u, "sendPhoto", {"chat_id": 5})[1]["description"])
+        let got = call(u, "/file/bot1:T/documents/file.bin", null)
+        mt.assert_equal(got[0], 200)
+        mt.assert_true(len(str(got[1])) > 0, "the file is empty")
+    } catch e {
+        stop_sim(s)
+        throw e
+    }
+    stop_sim(s)
+}
+
+let RECEIVER = "import std.web as web\nimport std.system as sys\nimport std.files as files\nimport std.json as json\nlet app = web.app()\nfn hook(req) {\n    files.write_text(\"received.json\", json.encode({\"secret\": req[\"headers\"][\"x-telegram-bot-api-secret-token\"], \"body\": req[\"body\"]}))\n    return web.text(\"\")\n}\nweb.route(app, \"POST\", \"/hook\", hook)\nweb.serve(app, int(sys.getenv(\"PORT\", \"0\")))\n"
+
+// test_telegram_sim.SimulatorServerTests.test_webhook_updates_are_forwarded_with_the_secret_header
+fn test_webhook_updates_are_forwarded_with_the_secret_header() {
+    let receiver = pl.build_text(tl.fresh("hook"), "net3_hook_receiver", RECEIVER)
+    let rdir = tl.fresh("hookrun")
+    let rport = free_port()
+    let rh = tl.start([receiver], {"PATH": "/usr/bin:/bin", "PORT": str(rport)}, rdir, true)
+    let s = start_sim(null)
+    let u = s["url"]
+    try {
+        var listening = false
+        var tries = 0
+        while not listening and tries < 200 {
+            try {
+                let c = net.connect("127.0.0.1", rport)
+                net.close(c)
+                listening = true
+            } catch e { time.sleep(0.05) }
+            tries = tries + 1
+        }
+        mt.assert_true(listening, "the receiver does not listen")
+        mt.assert_equal(call(u, "/_sim/webhook", {"text": "hi", "chat": 5})[1]["ok"], false)
+        bot(u, "setWebhook", {"url": "http://127.0.0.1:" + str(rport) + "/hook", "secret_token": "s3cret"})
+        let answer = call(u, "/_sim/webhook", {"text": "hi", "chat": 5})[1]
+        mt.assert_equal(answer["ok"], true)
+        mt.assert_equal(answer["status"], 200)
+        let got = json.parse(files.read_text(rdir + "/received.json"))
+        mt.assert_equal(got["secret"], "s3cret")
+        mt.assert_equal(got["body"]["message"]["text"], "hi")
+        bot(u, "deleteWebhook", {})
+        mt.assert_equal(call(u, "/_sim/webhook", {"text": "hi", "chat": 5})[1]["ok"], false)
+    } catch e {
+        stop_sim(s)
+        try { process.kill(rh, 9) } catch e2 { }
+        throw e
+    }
+    stop_sim(s)
+    try { process.kill(rh, 9) } catch e2 { }
+}
+
+mt.test("test_strict_mode_reports_what_real_telegram_would_reject", test_strict_mode_reports_what_real_telegram_would_reject)
+mt.test("test_failures_are_injected_in_order_then_service_recovers", test_failures_are_injected_in_order_then_service_recovers)
+mt.test("test_control_endpoints_queue_updates_and_show_history", test_control_endpoints_queue_updates_and_show_history)
+mt.test("test_redelivery_returns_the_same_updates_again_even_after_they_were_acknowledged", test_redelivery_returns_the_same_updates_again_even_after_they_were_acknowledged)
+mt.test("test_invalid_json_gets_400_not_a_hang", test_invalid_json_gets_400_not_a_hang)
+mt.test("test_media_requests_are_parsed_and_checked", test_media_requests_are_parsed_and_checked)
+mt.test("test_webhook_updates_are_forwarded_with_the_secret_header", test_webhook_updates_are_forwarded_with_the_secret_header)
+system.exit(mt.run())

@@ -1,0 +1,227 @@
+// Who is it?  The answers of Google, Apple, Telegram or another service with OpenID Connect, checked: for web.login_with of std.web, which has the addresses, the cookie and the pages.
+//
+// "Authorization code" with PKCE (RFC 6749, RFC 7636, OpenID Connect Core and Discovery 1.0): the service is asked for its addresses and keys, the code is changed for an ID token,
+// and of the token everything is checked: RS256, or ES256 when the service declares it, and nothing else, the signature with the key that the service names, issuer, audience, end, age and nonce.
+// Written after the standards and, for Telegram, its page core.telegram.org/bots/telegram-login of 27 December 2026.  Run against imitators (tests/apps/test_login.py), never against
+// Google or Telegram themselves.
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.json as json
+import std.string as string
+import std.time as time
+import "_p256.yus" as p256
+import "_py.yus" as py
+import "../../ecosystem/codec.yus" as codec
+import "../../ecosystem/http/http.yus" as http
+
+let SERVICES = {
+    "google": {"issuer": "https://accounts.google.com", "scope": "openid email profile"},
+    "telegram": {"issuer": "https://oauth.telegram.org", "scope": "openid profile"},
+    "apple": {"issuer": "https://appleid.apple.com", "scope": "openid name email"}
+}
+let _SLACK = 60              // seconds by which two clocks may differ
+var _known = {}              // issuer -> {"facts", "keys", "at", "asked"}
+
+fn _no(why) { throw "login: " + why }
+
+fn _is_map_of(v, names) {
+    if not py.is_map(v) { return false }
+    for name in names { if not py.is_str(v.get(name)) or v[name] == "" { return false } }
+    return true
+}
+
+/// https, or this computer: an imitator of a test
+fn safe(address) {
+    if not py.is_str(address) or len(address) > 500 { return false }
+    for c in address { if ord(c) < 33 or ord(c) > 126 or c == "\"" or c == "\\" { return false } }
+    if string.starts_with(address, "https://") { return true }
+    for own in ["http://127.0.0.1:", "http://localhost:"] { if string.starts_with(address, own) { return true } }
+    return false
+}
+
+fn _asked(method, url, headers, body) {
+    var answer = null
+    try { answer = http.request(method, url, headers, body, {"timeout_ms": 10000, "max_body": 1048576}) } catch problem { _no("the service does not answer: " + str(problem)) }
+    var data = null
+    try { data = json.parse(answer["body"]) } catch problem { data = null }
+    if answer["status"] != 200 or not py.is_map(data) {
+        let told = if py.is_map(data) and py.is_str(data.get("error")) { ": " + data["error"][:100] } else { "" }
+        _no("the service answered " + str(answer["status"]) + told)
+    }
+    return data
+}
+
+/// the addresses of a service, asked once an hour
+fn facts(issuer) {
+    let old = _known.get(issuer)
+    if old != null and time.unix() - old["at"] < 3600 { return old["facts"] }
+    let found = _asked("GET", (if string.ends_with(issuer, "/") { issuer[:len(issuer) - 1] } else { issuer }) + "/.well-known/openid-configuration", {}, "")
+    if found.get("issuer") != issuer { _no("the service says that it is somebody else") }
+    for name in ["authorization_endpoint", "token_endpoint", "jwks_uri"] { if not safe(found.get(name)) { _no("the service gives no safe address for " + name) } }
+    _known[issuer] = {"facts": found, "keys": [], "at": time.unix(), "asked": 0}
+    return found
+}
+
+fn _key(issuer, id, kind) {
+    fn look() {
+        for key in _known[issuer]["keys"] { if key["kid"] == id and key["kty"] == kind { return key } }
+        return null
+    }
+    let there = look()
+    // a new key is looked for at most once in ten seconds: a stranger's token does not make us ask again and again
+    if there != null or time.unix() - _known[issuer]["asked"] < 10 { return there }
+    var entry = _known[issuer]
+    entry["asked"] = time.unix()
+    _known[issuer] = entry
+    let data = _asked("GET", entry["facts"]["jwks_uri"], {}, "")
+    var keys = []
+    for key in (if py.is_list(data.get("keys")) { data["keys"] } else { [] })[:50] {
+        if not py.is_map(key) or key.get("use", "sig") != "sig" { continue }
+        if _is_map_of(key, ["kid", "kty", "n", "e"]) and key["kty"] == "RSA" and key.get("alg", "RS256") == "RS256" { keys.add(key) }
+        if _is_map_of(key, ["kid", "kty", "crv", "x", "y"]) and key["kty"] == "EC" and key["crv"] == "P-256" and key.get("alg", "ES256") == "ES256" { keys.add(key) }
+    }
+    entry["keys"] = keys
+    _known[issuer] = entry
+    return look()
+}
+
+/// where the browser is sent
+fn address(service, issuer, id, back, scope, state, nonce, verifier) {
+    let start = facts(issuer)["authorization_endpoint"]
+    var out = start + (if "?" in start { "&" } else { "?" })
+    let challenge = encoding.base64url(codec.from_hex(crypto.sha256(verifier)))
+    for i, pair in [["response_type", "code"], ["client_id", id], ["redirect_uri", back], ["scope", scope], ["state", state], ["nonce", nonce], ["code_challenge", _bare(challenge)], ["code_challenge_method", "S256"]] + (if service == "apple" { [["response_mode", "form_post"]] } else { [] }) {
+        out = out + (if i > 0 { "&" } else { "" }) + pair[0] + "=" + quoted(pair[1])
+    }
+    return out
+}
+
+fn _bare(text) { return string.split(text, "=")[0] }
+
+/// a value for an address or a form
+fn quoted(text) {
+    let out = collections.string_builder()
+    let hex = "0123456789ABCDEF"
+    for b in encoding.utf8(text) {
+        let c = if b < 128 { chr(b) } else { "" }
+        if c != "" and (c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" or c in "-._~") { out.push(c) } else { out.push("%" + hex[b div 16] + hex[b % 16]) }
+    }
+    return out.to_string()
+}
+
+/// the person behind a code that came back
+fn person(service, issuer, id, given, back, code, nonce, verifier, told_by_browser = "") {
+    let secret = if service == "apple" { _apple_word(given, id) } else { given }
+    // the secret goes where the service wants it: into the form when it says so, else into the header, which every service has to take (RFC 6749, 2.3.1)
+    let ways = facts(issuer).get("token_endpoint_auth_methods_supported")
+    let inside = py.is_list(ways) and "client_secret_post" in ways
+    var headers = {"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}
+    if not inside { headers["Authorization"] = "Basic " + encoding.base64(encoding.utf8(quoted(id) + ":" + quoted(secret))) }
+    var form = ""
+    for pair in [["grant_type", "authorization_code"], ["code", code], ["redirect_uri", back], ["client_id", id], ["code_verifier", verifier]] + (if inside { [["client_secret", secret]] } else { [] }) {
+        form = form + (if form == "" { "" } else { "&" }) + pair[0] + "=" + quoted(pair[1])
+    }
+    let answer = _asked("POST", facts(issuer)["token_endpoint"], headers, form)
+    let claims = checked(service, issuer, id, answer.get("id_token"), nonce)
+    fn told(name) { return if py.is_str(claims.get(name)) { claims[name][:1000] } else { "" } }
+    // an address that the service has not proved is not given at all: with it somebody could take the account of another person
+    let proved = claims.get("email_verified") == true or claims.get("email_verified") == "true"
+    var found = {"id": claims["sub"], "name": told("name"), "email": if proved { told("email") } else { "" }, "picture": if string.starts_with(told("picture"), "https://") { told("picture") } else { "" }}
+    if service == "telegram" {
+        // the number that a bot sees too: with it the bot can write to the person
+        let number = claims.get("id")
+        if not py.is_int(number) and not (py.is_str(number) and number != "" and len(number) < 30) { _no("Telegram does not say the number of the person: the scope needs \"profile\"") }
+        found["id"] = str(number)
+        found["username"] = told("preferred_username")
+        found["phone"] = told("phone_number")
+    }
+    if service == "apple" and found["name"] == "" {
+        // Apple says the name once, at the very first login, and beside the token: the person could have written it, so it is a name to show and nothing more
+        try {
+            let name = json.parse(told_by_browser)["name"]
+            found["name"] = string.trim(str(name.get("firstName") ?? "") + " " + str(name.get("lastName") ?? ""))[:200]
+        } catch problem { }
+    }
+    return found
+}
+
+fn _part(text) {
+    try { return encoding.unbase64url(text) } catch problem { _no("the ID token cannot be read") }
+}
+
+/// everything that has to be right about an ID token; the claims of it
+fn checked(service, issuer, id, token, nonce) {
+    if not py.is_str(token) or len(token) > 20000 { _no("the service gave no ID token") }
+    let parts = string.split(token, ".")
+    if len(parts) != 3 { _no("the ID token cannot be read") }
+    var head = null
+    var claims = null
+    try {
+        head = json.parse(encoding.text(_part(parts[0])))
+        claims = json.parse(encoding.text(_part(parts[1])))
+    } catch problem { _no("the ID token cannot be read") }
+    // the kind of the signature is what the service says about itself, never only what the token says
+    let kinds = facts(issuer).get("id_token_signing_alg_values_supported")
+    let elliptic = py.is_list(kinds) and "ES256" in kinds and _is_map_of(head, ["alg"]) and head["alg"] == "ES256"
+    if not _is_map_of(head, ["alg", "kid"]) or not elliptic and head["alg"] != "RS256" or collections.contains(head, "crit") or not py.is_map(claims) { _no("the ID token is not signed with RS256" + (if py.is_list(kinds) and "ES256" in kinds { " or ES256" } else { "" })) }
+    let key = _key(issuer, head["kid"], if elliptic { "EC" } else { "RSA" })
+    if key == null { _no("the ID token is signed with a key that the service does not have") }
+    let text = parts[0] + "." + parts[1]
+    let right = if elliptic { p256.verify([4] + _filled(_part(key["x"])) + _filled(_part(key["y"])), text, _part(parts[2])) } else { signed(text, _part(parts[2]), _part(key["n"]), _part(key["e"])) }
+    if not right { _no("the signature of the ID token is wrong") }
+    let now = time.unix()
+    fn number(name) { return if py.is_int(claims.get(name)) or py.is_float(claims.get(name)) { claims[name] } else { 0 } }
+    let from = claims.get("iss")
+    if from != issuer and not (issuer == "https://accounts.google.com" and from == "accounts.google.com") { _no("the ID token is from somebody else") }
+    let whom = if py.is_list(claims.get("aud")) { claims["aud"] } else { [claims.get("aud")] }
+    if not (id in whom) or (len(whom) > 1 or claims.get("azp") != null) and claims.get("azp") != id { _no("the ID token is for another program") }
+    if number("exp") < now - _SLACK { _no("the ID token is too old") }
+    if number("iat") > now + _SLACK or number("iat") < now - 3600 { _no("the time of the ID token is wrong") }
+    // the page of Telegram does not speak of a nonce: a token of Telegram without one is taken, PKCE has tied the code to this login (RFC 9700, 2.1.1); a wrong one is refused everywhere
+    let silent = service == "telegram" and claims.get("nonce") == null
+    if not silent and (not py.is_str(claims.get("nonce")) or not crypto.equal(claims["nonce"], nonce)) { _no("the ID token was not made for this login") }
+    if not py.is_str(claims.get("sub")) or claims["sub"] == "" or len(claims["sub"]) > 255 { _no("the ID token names nobody") }
+    return claims
+}
+
+// 32 bytes of a point, zeros in front
+fn _filled(bytes) { return if len(bytes) < 32 { [0] * (32 - len(bytes)) + bytes } else { bytes } }
+
+// What Apple takes for a secret: a note that is signed with the key of the developer and good for five minutes.  kept: what web.apple_secret made
+fn apple_kept(team, key_id, text) {
+    p256.from_pem(text)
+    return "apple\n" + team + "\n" + key_id + "\n" + text
+}
+
+fn _apple_word(kept, id) {
+    let parts = string.split(kept, "\n", 3)
+    let now = int(time.unix())
+    return p256.token(p256.from_pem(parts[3]), {"kid": parts[2]}, {"iss": parts[1], "iat": now, "exp": now + 300, "aud": "https://appleid.apple.com", "sub": id})
+}
+
+fn _number(bytes) {
+    var out = 0
+    for b in bytes { out = out * 256 + b }
+    return out
+}
+
+/// RSASSA-PKCS1-v1_5 with SHA-256 (RFC 8017): the whole block is made and compared, nothing of the signature is read
+fn signed(text, signature, n_bytes, e_bytes) {
+    let n = _number(n_bytes)
+    let e = _number(e_bytes)
+    var size = len(n_bytes)
+    while size > 0 and n_bytes[len(n_bytes) - size] == 0 { size = size - 1 }
+    if size < 256 or size > 1024 or n % 2 == 0 or e < 3 or e > 4294967295 or e % 2 == 0 or len(signature) != size { return false }
+    var base = _number(signature)
+    if base >= n { return false }
+    var power = 1
+    var rest = e
+    while rest > 0 {
+        if rest % 2 == 1 { power = power * base % n }
+        base = base * base % n
+        rest = rest div 2
+    }
+    let tail = [0, 48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32] + codec.from_hex(crypto.sha256(text))
+    return power == _number([0, 1] + [255] * (size - 2 - len(tail)) + tail)
+}

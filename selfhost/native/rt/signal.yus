@@ -1,0 +1,132 @@
+// Profile v3 runtime, part 25: std.signal (G2 round 7).  A handle that becomes readable when a signal arrives, for std.net.poll.
+//
+//   signal.watch(names) -> handle   names: a non-empty list of "HUP", "INT", "QUIT", "USR1", "USR2", "ALRM", "TERM" (a leading "SIG" is accepted)
+//   signal.read(handle) -> name     the name of one pending signal, or null when none is pending (never blocks)
+//   signal.close(handle)            (net.close works too) takes off the signals of its mask still pending, closes the descriptor and unblocks the signals no other open watcher wants
+//
+// Linux: rt_sigprocmask(SIG_BLOCK) (system call 14) so the default action (killing the process) no longer happens, then signalfd4 (289) with
+// SFD_NONBLOCK | SFD_CLOEXEC; the descriptor is in slot 24 of the handle record, so poll treats it like any other readable handle.
+// The signal mask is inherited by a forked child and kept by execve, so rt_proc_child resets it to empty before exec (when a watcher was ever
+// created): helpers started by process.spawn / process.run are not affected.  The signal handle table kind is HK_SIGNAL.
+
+let HK_SIGNAL = 4
+// the signal number of a name (text), or 0
+fn rt_sig_number(s) {
+    var text = s
+    let n = shr(ld(s, 0), 16)
+    let p = s + 8
+    if n > 3 and ldb(p, 0) == 83 and ldb(p, 1) == 73 and ldb(p, 2) == 71 { text = rt_str_from(p + 3, n - 3) }
+    if rt_equal(text, "HUP") == 1 { return 1 }
+    if rt_equal(text, "INT") == 1 { return 2 }
+    if rt_equal(text, "QUIT") == 1 { return 3 }
+    if rt_equal(text, "USR1") == 1 { return 10 }
+    if rt_equal(text, "USR2") == 1 { return 12 }
+    if rt_equal(text, "ALRM") == 1 { return 14 }
+    if rt_equal(text, "TERM") == 1 { return 15 }
+    return 0
+}
+
+fn rt_sig_name(number) {
+    if number == 1 { return "HUP" }
+    if number == 2 { return "INT" }
+    if number == 3 { return "QUIT" }
+    if number == 10 { return "USR1" }
+    if number == 12 { return "USR2" }
+    if number == 14 { return "ALRM" }
+    if number == 15 { return "TERM" }
+    return rt_concat("SIG", rt_itos(number))
+}
+
+fn rt_sig_watch(names) {
+    let name = "std.signal.watch"
+    if rt_tag(names) != T_LIST or ld(names, 8) == 0 { return rt_fail(rt_concat(name, ": names must be a non-empty list of signal names")) }
+    let n = ld(names, 8)
+    var mask = 0
+    var i = 0
+    while i < n {
+        let item = ld(ld(names, 24), i * 8)
+        if rt_tag(item) != T_STR { return rt_fail(rt_concat(name, ": names must be a non-empty list of signal names")) }
+        let number = rt_sig_number(item)
+        if number == 0 { return rt_fail(rt_concat(name, ": unknown signal (use HUP, INT, QUIT, USR1, USR2, ALRM or TERM)")) }
+        mask = bor(mask, shl(1, number - 1))
+        i = i + 1
+    }
+    let rec = rt_hs_new(HK_SIGNAL, name)
+    let set = rt_blk_alloc_raw(8, 1)
+    st(set, 0, mask)
+    let r = sys(14, 0, set, 0, 8)
+    if r < 0 {
+        rt_blk_free(set, 8)
+        rt_hs_free(rec)
+        return rt_os_fail_plain(name, 0 - r)
+    }
+    let fd = sys(289, -1, set, 8, 526336)
+    rt_blk_free(set, 8)
+    if fd < 0 {
+        rt_sig_unblock(mask, rec)
+        rt_hs_free(rec)
+        return rt_os_fail_plain(name, 0 - fd)
+    }
+    st(rec, 24, fd)
+    st(rec, 40, mask)
+    sg_active = 1
+    if band(mask, 2) != 0 { rt_tell_own() }
+    return rt_tagint(ld(rec, 0))
+}
+
+// unblock the signals of `mask` that no other open watcher (not `except`) wants
+fn rt_sig_unblock(mask, except) {
+    var left = mask
+    var k = 0
+    while k < HS_MAX {
+        let other = hs_tab + k * HS_REC
+        if other != except and ld(other, 8) == HK_SIGNAL { left = band(left, bxor(ld(other, 40), -1)) }
+        k = k + 1
+    }
+    if left != 0 {
+        let set = rt_blk_alloc_raw(8, 1)
+        st(set, 0, left)
+        sys(14, 1, set, 0, 8)
+        rt_blk_free(set, 8)
+    }
+    return 0
+}
+
+fn rt_sig_read(h) {
+    let name = "std.signal.read"
+    let rec = rt_hs_get(h, HK_SIGNAL, name)
+    let info = rt_blk_alloc_raw(128, 1)
+    var r = sys(0, ld(rec, 24), info, 128)
+    while r == -4 { r = sys(0, ld(rec, 24), info, 128) }
+    if r == -11 {
+        rt_blk_free(info, 128)
+        return NULL
+    }
+    if r < 0 {
+        rt_blk_free(info, 128)
+        return rt_os_fail_plain(name, 0 - r)
+    }
+    let number = band(ld(info, 0), 4294967295)
+    rt_blk_free(info, 128)
+    return rt_sig_name(number)
+}
+
+fn rt_sig_close(h) {
+    let name = "std.signal.close"
+    let rec = rt_hs_get(h, HK_SIGNAL, name)
+    return rt_sig_close_rec(rec)
+}
+
+fn rt_sig_close_rec(rec) {
+    let mask = ld(rec, 40)
+    // the signals of the mask that arrived and were not read are taken off before the mask is unblocked: a copy of a signal already handled (a process
+    // group signal that the parent command also passes on, as `yumiscript run` does) must not reach the default action once the watcher is gone (exit 143 seen)
+    let info = rt_blk_alloc_raw(128, 1)
+    var r = sys(0, ld(rec, 24), info, 128)
+    while r > 0 or r == -4 { r = sys(0, ld(rec, 24), info, 128) }
+    rt_blk_free(info, 128)
+    rt_hs_close_fds(rec)
+    rt_hs_free(rec)
+    rt_sig_unblock(mask, rec)
+    return NULL
+}

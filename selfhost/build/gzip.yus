@@ -1,0 +1,110 @@
+// gzip: the gzip file format (RFC 1952) over deflate.yus, in the v3 subset (no Python, no zlib, no gzip program).
+//
+//   gzip(data)              a byte list -> a gzip member (deterministic: no name, no time stamp (MTIME 0), XFL 0, OS 3 = Unix), the same bytes as `gzip -n` writes for the
+//                           header and the trailer; the deflate body is NOT byte-equal to gzip's (see deflate.yus) but `gzip -d`, zlib and Python gzip read it
+//   gzip_level(data, chain) the same with an explicit hash-chain limit (0 = STORED blocks only)
+//   gzip_file(from, to)     the same for files, of any size
+//   gunzip(data)            the bytes of a gzip file: every member (as `gzip -d` does for concatenated members), CRC-32 and length checked; FEXTRA, FNAME, FCOMMENT and
+//                           FHCRC fields are skipped (FHCRC is checked); throws "gunzip: ..." on a bad magic, method, reserved flags, CRC, length or truncation
+//   gunzip_limit(data, limit)  as gunzip with a limit on the total output (-1: none)
+import std.files as files
+import "deflate.yus" as df
+import "zipwriter.yus" as zipw
+
+fn le32(n) { return zipw.le(n, 4) }
+
+fn gzip_level(data, chain) {
+    var out = [31, 139, 8, 0, 0, 0, 0, 0, 0, 3]
+    out = out + df.deflate_level(data, chain)
+    out = out + le32(zipw.crc32(data))
+    out = out + le32(len(data) % 4294967296)
+    return out
+}
+
+fn gzip(data) {
+    return gzip_level(data, 48)
+}
+
+// the file `from` packed into the file `to`; a file over 8 MiB goes through in pieces
+fn gzip_file(from, to) {
+    if files.size(from) <= zipw.LARGE {
+        files.write_bytes(to, gzip(files.read_bytes(from)))
+        return null
+    }
+    var crc = zipw.crc_begin()
+    zipw.make(to, fn(add) {
+        add([31, 139, 8, 0, 0, 0, 0, 0, 0, 3])
+        let size = zipw.pieces(from, fn(piece, last) {
+            crc = zipw.crc_add(crc, piece)
+            add(df.deflate_part(piece, last))
+        })
+        add(le32(zipw.crc_end(crc)) + le32(size % 4294967296))
+    })
+}
+
+fn byte_at(data, at) {
+    if at >= len(data) { throw "gunzip: unexpected end of data" }
+    return data[at]
+}
+
+fn gunzip_limit(data, limit) {
+    let n = len(data)
+    if n == 0 { throw "gunzip: empty input" }
+    var all = []
+    var total = 0
+    var at = 0
+    var members = 0
+    while at < n {
+        if members > 0 and at + 2 <= n and data[at] == 0 {
+            // zero padding after the last member is ignored by gzip
+            var rest = true
+            for k in range(n - at) { if data[at + k] != 0 { rest = false } }
+            if rest { break }
+        }
+        if byte_at(data, at) != 31 or byte_at(data, at + 1) != 139 { throw "gunzip: not in gzip format" }
+        if byte_at(data, at + 2) != 8 { throw "gunzip: unknown compression method" }
+        let flags = byte_at(data, at + 3)
+        if flags >= 32 { throw "gunzip: reserved flag bits are set" }
+        var p = at + 10
+        if p > n { throw "gunzip: unexpected end of data" }
+        if flags % 8 >= 4 {
+            let xlen = byte_at(data, p) + byte_at(data, p + 1) * 256
+            p = p + 2 + xlen
+        }
+        if int(flags / 8) % 2 == 1 {
+            while byte_at(data, p) != 0 { p = p + 1 }
+            p = p + 1
+        }
+        if int(flags / 16) % 2 == 1 {
+            while byte_at(data, p) != 0 { p = p + 1 }
+            p = p + 1
+        }
+        if int(flags / 2) % 2 == 1 {
+            // header CRC: the low 16 bits of the CRC-32 of the header so far
+            var head = []
+            for k in range(p - at) { head = head + [data[at + k]] }
+            let want = byte_at(data, p) + byte_at(data, p + 1) * 256
+            if zipw.crc32(head) % 65536 != want { throw "gunzip: header CRC mismatch" }
+            p = p + 2
+        }
+        var room = -1
+        if limit >= 0 { room = limit - total }
+        let r = df.inflate_at(data, p, room)
+        let body = r[0]
+        let e = r[1]
+        if e + 8 > n { throw "gunzip: unexpected end of data" }
+        let crc = data[e] + data[e + 1] * 256 + data[e + 2] * 65536 + data[e + 3] * 16777216
+        let size = data[e + 4] + data[e + 5] * 256 + data[e + 6] * 65536 + data[e + 7] * 16777216
+        if zipw.crc32(body) != crc { throw "gunzip: CRC-32 mismatch" }
+        if len(body) % 4294967296 != size { throw "gunzip: length mismatch" }
+        if members == 0 { all = body } else { all = all + body }
+        total = total + len(body)
+        members = members + 1
+        at = e + 8
+    }
+    return all
+}
+
+fn gunzip(data) {
+    return gunzip_limit(data, -1)
+}

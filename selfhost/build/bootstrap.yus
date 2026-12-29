@@ -1,0 +1,613 @@
+// bootstrap: the native bootstrap harness of scripts/native_bootstrap.py (stages 0-5, fixed point, independence, cost), written in YumiScript.
+// It runs as a static ELF and starts the compilers as separate processes (std.process), with an empty environment. No Python, Rust, gcc, ldd or shell.
+//
+//   bootstrap [--out REPORT.md] [--quick] [--keep DIR] [--seed FILE] [--root DIR]
+//
+// Differences from the Python harness (each is reported in the output, none is silent):
+//   * stage 0 is the seed compiler (bootstrap/yumic-seed, or --seed FILE) building selfhost/yumic.yus: the Rust VM is not needed. The Python harness builds the
+//     "reference" compiler on the Rust VM; here the reference of stages 3 and 5 is the seed itself, so those stages compare the new compiler with the seed and need a seed
+//     that is a fixed point of the tree (s0 == s1 is a check, as in Python).
+//   * the program corpus of stage 2 is run by the YumiScript VM (yumiscript-vm built from this tree by s1) instead of `python3 yumiscript.py run`; programs whose names say
+//     they are native-only (native_only*, bench_*) are counted as skipped, not as passed.
+//   * independence: the ELF header and program headers are parsed here (no PT_INTERP, no PT_DYNAMIC) in place of `ldd`; strace is used when it is installed and the
+//     result says so when it is not; the chroot check needs root and says "not measured" otherwise.
+//   * cost: wall time (median of 3 or 5) of one self-compilation, for s3 and for the seed; CPU time (user + system) and peak RSS (VmHWM) come from /proc (procstat.yus), sampled every 10 ms, no compiler change.
+// Exit codes: 0 all checks passed, 1 a check failed, 2 usage, 3 a file could not be read or written.
+// Build: ./bootstrap/yumic-seed build selfhost/build/bootstrap.yus -o bootstrap-tool --profile=v3
+import "zipwriter.yus" as zipw
+import "procs.yus" as procs
+import "rtbundle_lib.yus" as lib
+import std.files as files
+import std.cli as cli
+import std.system as system
+import std.string as string
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.time as time
+import std.io as io
+import "../errtext.yus" as et
+
+let LINES = collections.list_builder()
+let FAILS = collections.list_builder()
+let SKIPS = collections.list_builder()
+
+fn say(text) {
+    LINES.push(text)
+    io.write(text + "\n")
+}
+
+fn check(name, ok, detail = "") {
+    var mark = "FAIL"
+    if ok { mark = "PASS" }
+    var line = "- " + mark + "  " + name
+    if detail != "" { line = line + "  (" + detail + ")" }
+    say(line)
+    if not ok { FAILS.push(name) }
+    return ok
+}
+
+fn not_measured(name, why) {
+    say("- NOT MEASURED  " + name + "  (" + why + ")")
+    SKIPS.push(name)
+}
+
+fn fail_exit(code, text) {
+    io.write_err("bootstrap: " + text + "\n")
+    system.exit(code)
+}
+
+fn usage() {
+    io.write_err("usage: bootstrap [--out REPORT.md] [--quick] [--keep DIR] [--seed FILE] [--root DIR]\n")
+    system.exit(2)
+}
+
+// ---- small helpers ------------------------------------------------------------------------------------------------------------
+
+fn same(a, b) {
+    if not files.exists(a) or not files.exists(b) { return false }
+    return crypto.sha256_file(a) == crypto.sha256_file(b)
+}
+
+fn sha(path) { return string.slice(crypto.sha256_file(path), 0, 16) }
+
+fn size_of(path) { return files.size(path) }
+
+fn size_text(path) {
+    if files.exists(path) { return str(size_of(path)) + " bytes" }
+    return "no file"
+}
+
+fn seconds(ms) { return str(int(ms / 100) / 10) + " s" }
+
+fn is_digits(text) {
+    if len(text) == 0 { return false }
+    for c in text {
+        if c < "0" or c > "9" { return false }
+    }
+    return true
+}
+
+// the reference interpreter prefixes caught runtime errors with `file:line:col: `; native code has no source positions at run time
+fn strip_positions(text) {
+    let out = collections.list_builder()
+    for line in string.split(text, "\n") {
+        let parts = string.split(line, ": ", 1)
+        var keep = line
+        if len(parts) == 2 {
+            let head = parts[0]
+            let segs = string.split(head, ":")
+            if len(segs) >= 3 and string.replace(head, " ", "") == head and is_digits(segs[len(segs) - 1]) and is_digits(segs[len(segs) - 2]) and string.ends_with(segs[len(segs) - 3], ".yus") {
+                keep = parts[1]
+            }
+        }
+        out.push(keep)
+    }
+    return string.join("\n", out.to_list())
+}
+
+fn names_in(dir, root, suffix) {
+    var out = []
+    if not files.exists(root + dir) { return out }
+    for name in collections.sorted(files.list_dir(root + dir)) {
+        if string.ends_with(name, suffix) { out = out + [dir + "/" + name] }
+    }
+    return out
+}
+
+fn corpus(root, quick) {
+    var names = names_in("examples", root, ".yus") + names_in("examples/native", root, ".yus") + names_in("examples/native/v3", root, ".yus")
+    if quick and len(names) > 12 {
+        var cut = []
+        var i = 0
+        while i < 12 {
+            cut = cut + [names[i]]
+            i = i + 1
+        }
+        return cut
+    }
+    return names
+}
+
+fn failure_text(prefix, items) {
+    if len(items) == 0 { return "" }
+    return prefix + string.join(", ", items)
+}
+
+// the first position of word (text) in data (a list of bytes), or -1
+fn find_word(data, word) {
+    let w = encoding.utf8(word)
+    let n = len(data) - len(w)
+    var i = 0
+    while i <= n {
+        if data[i] == w[0] {
+            var j = 1
+            while j < len(w) and data[i + j] == w[j] { j = j + 1 }
+            if j == len(w) { return i }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn first(items, n) {
+    var out = []
+    var i = 0
+    while i < n and i < len(items) {
+        out = out + [items[i]]
+        i = i + 1
+    }
+    return out
+}
+
+fn copy_file(source, target) { zipw.copy_file(source, target) }
+
+fn tool(compiler, args, cwd, merge = false, measure = false) {
+    return procs.run([compiler] + args, {"cwd": cwd, "merge": merge, "measure": measure})
+}
+
+fn median(values) {
+    let sorted = collections.sorted(values)
+    return sorted[int(len(sorted) / 2)]
+}
+
+// ---- the ELF header (what `ldd` and the "no Rust / Python / libc" strings check say, without ldd) ---------------------------------
+
+fn le(bytes, from, count) {
+    var value = 0
+    var i = count - 1
+    while i >= 0 {
+        value = value * 256 + bytes[from + i]
+        i = i - 1
+    }
+    return value
+}
+
+// {"ok": bool, "text": ...}: 64-bit little-endian x86-64 executable with no PT_INTERP and no PT_DYNAMIC
+fn elf_static(path) {
+    let head = files.read_chunk(path, 0, 64)
+    if len(head) < 64 or head[0] != 127 or head[1] != 69 or head[2] != 76 or head[3] != 70 { return {"ok": false, "text": "not an ELF file"} }
+    if head[4] != 2 or head[5] != 1 { return {"ok": false, "text": "not a 64-bit little-endian ELF"} }
+    let kind = le(head, 16, 2)
+    let machine = le(head, 18, 2)
+    let phoff = le(head, 32, 8)
+    let phentsize = le(head, 54, 2)
+    let phnum = le(head, 56, 2)
+    let table = files.read_chunk(path, phoff, phentsize * phnum)
+    var interp = 0
+    var dynamic = 0
+    var loads = 0
+    var i = 0
+    while i < phnum {
+        let type = le(table, i * phentsize, 4)
+        if type == 3 { interp = interp + 1 }
+        if type == 2 { dynamic = dynamic + 1 }
+        if type == 1 { loads = loads + 1 }
+        i = i + 1
+    }
+    let ok = (kind == 2 or kind == 3) and machine == 62 and interp == 0 and dynamic == 0 and loads > 0
+    return {"ok": ok, "text": "e_type " + str(kind) + ", machine " + str(machine) + ", " + str(loads) + " PT_LOAD, " + str(interp) + " PT_INTERP, " + str(dynamic) + " PT_DYNAMIC"}
+}
+
+// ---- main -------------------------------------------------------------------------------------------------------------------------
+
+// the seed as the report names it: relative to the tree, or only its file name when it is outside (a report never carries the directories of the machine)
+fn seed_shown(seed, root) {
+    if string.starts_with(seed, root) { return string.slice(seed, len(root), len(seed)) }
+    let parts = string.split(seed, "/")
+    return "<outside the tree>/" + parts[len(parts) - 1]
+}
+
+fn option_value(args, i, name) {
+    if i + 1 >= len(args) {
+        io.write_err("bootstrap: " + name + " needs a value\n")
+        usage()
+    }
+    return args[i + 1]
+}
+
+fn main() {
+    let args = cli.args()
+    var out_path = ""
+    var quick = false
+    var keep = ""
+    var seed = ""
+    var root = "."
+    var i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "--quick" {
+            quick = true
+            i = i + 1
+        } else if a == "--out" {
+            out_path = option_value(args, i, a)
+            i = i + 2
+        } else if a == "--keep" {
+            keep = option_value(args, i, a)
+            i = i + 2
+        } else if a == "--seed" {
+            seed = option_value(args, i, a)
+            i = i + 2
+        } else if a == "--root" {
+            root = option_value(args, i, a)
+            i = i + 2
+        } else {
+            usage()
+        }
+    }
+    root = files.realpath(root) + "/"
+    if seed == "" { seed = root + "bootstrap/yumic-seed" }
+    if not files.exists(seed) { fail_exit(3, "seed compiler not found: " + seed) }
+    if out_path == "" { out_path = root + "reports/NATIVE_BOOTSTRAP_YUMISCRIPT.md" }
+    var work = keep
+    if work == "" { work = "/tmp/yumiscript-bootstrap-" + crypto.token_hex(6) }
+    files.mkdir_p(work)
+    work = files.realpath(work)
+    let yumic = root + "selfhost/yumic.yus"
+
+    say("# Native bootstrap of the YumiScript compiler (stages 0-5)")
+    say("")
+    say("Generated by `selfhost/build/bootstrap.yus` (a YumiScript program); every line below is a measurement of this run. Seed: `" + seed_shown(seed, root) + "`.")
+    say("")
+    var fresh = false
+    try {
+        fresh = lib.read_universal(root + lib.OUT) == lib.render(root)
+    } catch problem {
+        fresh = false
+    }
+    check("embedded runtime bundle (rtbundle.yus) matches rt/*.yus", fresh)
+
+    say("")
+    say("## Stage 0 - the seed builds the first native compiler")
+    let s0 = work + "/s0"
+    var r = tool(seed, ["build", yumic, "-o", s0, "--profile=v3", "--reproducible"], root, true)
+    check("s0 = yumic built by the seed compiler (no Rust VM)", r["code"] == 0 and files.exists(s0), seconds(r["ms"]) + ", " + size_text(s0))
+    if FAILS.len() > 0 { return finish(out_path, work, keep) }
+
+    say("")
+    say("## Stage 1 - s0 (no VM, no Python) compiles the compiler")
+    let s1 = work + "/s1"
+    r = tool(s0, ["build", yumic, "-o", s1, "--profile=v3", "--reproducible"], root, true)
+    check("s1 = yumic built by s0", r["code"] == 0 and files.exists(s1), seconds(r["ms"]))
+    check("s1 is byte-identical to s0 (the seed build)", same(s0, s1), "sha256 " + sha(s0))
+    if not files.exists(s1) { return finish(out_path, work, keep) }
+
+    say("")
+    say("## Stage 2 - s1 compiles user programs; the ELF files behave like the reference")
+    let vm = work + "/yumiscript-vm"
+    r = tool(s1, ["build", root + "selfhost/vm/yumiscript_vm.yus", "-o", vm, "--profile=v3", "--reproducible"], root, true)
+    check("the reference runner (yumiscript-vm, built from this tree by s1)", r["code"] == 0 and files.exists(vm), seconds(r["ms"]))
+    let programs = corpus(root, quick)
+    var built = 0
+    var passed = 0
+    var unsupported = 0
+    var skipped = 0
+    var bad = []
+    let elf = work + "/p.elf"
+    for name in programs {
+        if files.exists(elf) { files.remove(elf) }
+        let c = tool(s1, ["build", root + name, "-o", elf, "--profile=v3"], root)
+        if c["code"] == 1 {
+            let ref = tool(seed, ["build", root + name, "-o", work + "/ref.elf", "--profile=v3"], root)
+            unsupported = unsupported + 1
+            if ref["code"] != 1 or ref["out"] != c["out"] { bad = bad + [name + ": diagnostics differ"] }
+        } else if c["code"] != 0 {
+            bad = bad + [name + ": build exit " + str(c["code"])]
+        } else {
+            built = built + 1
+            let base = path_name(name)
+            if string.starts_with(base, "bench_") or string.starts_with(base, "native_only") {
+                skipped = skipped + 1
+                SKIPS.push(name + " (native-only: the VM cannot run it)")
+            } else {
+                let ybc = work + "/p.ybc"
+                let k = tool(s1, ["compile", root + name, "-o", ybc, "--name=" + name], root)
+                if k["code"] != 0 {
+                    bad = bad + [name + ": bytecode build exit " + str(k["code"])]
+                } else {
+                    let want = procs.run([vm, "--max-steps", "400000000", "--program=" + name, ybc, "--"], {"cwd": root, "timeout_ms": 600000})
+                    let have = procs.run([elf], {"cwd": root, "timeout_ms": 300000})
+                    if want["code"] == have["code"] and strip_positions(want["out"]) == strip_positions(have["out"]) {
+                        passed = passed + 1
+                    } else if want["code"] == 3 and have["code"] == 0 {
+                        // the YumiScript VM refuses a feature the native runtime has (exit 3, "not supported yet"): there is no reference output to compare, so it is not counted as passed
+                        skipped = skipped + 1
+                        SKIPS.push(name + " (native-only: the YumiScript VM refuses it with exit 3)")
+                    } else {
+                        bad = bad + [name + ": output/exit differs (" + str(have["code"]) + "/" + str(want["code"]) + ")"]
+                    }
+                }
+            }
+        }
+    }
+    check(str(len(programs)) + " programs: " + str(passed) + " compile and print what the YumiScript VM prints, " + str(skipped) + " are native-only (skipped, not passed), " + str(unsupported) + " are outside profile v3 (same diagnostics as the seed)",
+          len(bad) == 0 and passed + skipped == built, string.join("; ", first(bad, 5)))
+
+    say("")
+    say("## Stage 3 - s1 compiles its own sources")
+    var own = []
+    for p in names_in("selfhost", root, ".yus") + names_in("selfhost/native", root, ".yus") {
+        if path_name(p) != "rtbundle.yus" { own = own + [p] }
+    }
+    var failed = []
+    for p in own {
+        if files.exists(work + "/own.elf") { files.remove(work + "/own.elf") }
+        let c = tool(s1, ["build", root + p, "-o", work + "/own.elf", "--profile=v3"], root)
+        if c["code"] != 0 or not files.exists(work + "/own.elf") { failed = failed + [path_name(p)] }
+    }
+    check("native build of all " + str(len(own)) + " sources (the compiler, the analyzer, yumic, the native backend and its drivers)", len(failed) == 0, failure_text("not built: ", failed))
+    var quick_own = own
+    if quick { quick_own = first(own, 4) }
+    var mismatched = []
+    for p in quick_own {
+        tool(s1, ["compile", root + p, "-o", work + "/n.ybc", "--name=" + p], root)
+        tool(seed, ["compile", root + p, "-o", work + "/r.ybc", "--name=" + p], root)
+        if not same(work + "/n.ybc", work + "/r.ybc") { mismatched = mismatched + [path_name(p)] }
+        if files.exists(work + "/n.ybc") { files.remove(work + "/n.ybc") }
+        if files.exists(work + "/r.ybc") { files.remove(work + "/r.ybc") }
+    }
+    check("bytecode (`compile`) of " + str(len(quick_own)) + " sources identical to the seed's", len(mismatched) == 0, string.join(", ", mismatched))
+
+    say("")
+    say("## Stage 4 - the rebuilt compiler rebuilds itself (fixed point)")
+    let s2 = work + "/s2"
+    let s3 = work + "/s3"
+    tool(s1, ["build", yumic, "-o", s2, "--profile=v3", "--reproducible"], root)
+    tool(s2, ["build", yumic, "-o", s3, "--profile=v3", "--reproducible"], root)
+    check("s2 = s1 compiled by s1, s3 = s2 compiled by s2; s0 == s1 == s2 == s3", files.exists(s2) and files.exists(s3) and same(s0, s2) and same(s2, s3), "sha256 " + sha(s3))
+    let native_main = root + "selfhost/native/native_main.yus"
+    let nm0 = work + "/nm0"
+    let nm1 = work + "/nm1"
+    let nm2 = work + "/nm2"
+    tool(s0, ["build", native_main, "-o", nm0, "--profile=v3", "--reproducible"], root)
+    tool(s1, ["build", native_main, "-o", nm1, "--profile=v3", "--reproducible"], root)
+    // native_main takes SOURCE OUTPUT: use it as the compiler once more
+    if files.exists(nm1) { tool(nm1, [native_main, nm2, "--profile=v3", "--reproducible"], root) }
+    check("native_main.yus: built by s0, by s1, and by itself - all identical", files.exists(nm0) and files.exists(nm1) and files.exists(nm2) and same(nm0, nm1) and same(nm1, nm2))
+
+    say("")
+    say("## Stage 5 - behaviour of the self-built compiler against the seed")
+    var sources = own + corpus(root, quick)
+    if quick { sources = own + first(corpus(root, quick), 20) }
+    var diffs = []
+    for name in sources {
+        let a = procs.run([s3, "check", "--lint", name], {"cwd": root, "merge": false})
+        let b = procs.run([seed, "check", "--lint", name], {"cwd": root, "merge": false})
+        if a["code"] != b["code"] or a["out"] != b["out"] { diffs = diffs + [name] }
+    }
+    check("`check --lint` on " + str(len(sources)) + " files: identical diagnostics and exit codes", len(diffs) == 0, string.join(", ", first(diffs, 5)))
+    let options = [["--profile=v3"], ["--profile=v3", "--no-opt"], ["--profile=v2"], ["--profile=v1"]]
+    var pairs = 0
+    diffs = []
+    var cut = 40
+    if quick { cut = 12 }
+    for name in first(corpus(root, quick), cut) {
+        for opts in options {
+            pairs = pairs + 1
+            if files.exists(work + "/a.elf") { files.remove(work + "/a.elf") }
+            if files.exists(work + "/b.elf") { files.remove(work + "/b.elf") }
+            let a = tool(s3, ["build", root + name, "-o", work + "/a.elf", "--reproducible"] + opts, root)
+            let b = tool(seed, ["build", root + name, "-o", work + "/b.elf", "--reproducible"] + opts, root)
+            if a["code"] != b["code"] or (a["code"] == 0 and not same(work + "/a.elf", work + "/b.elf")) {
+                diffs = diffs + [name + " " + string.join(" ", opts) + " exit " + str(a["code"]) + "/" + str(b["code"])]
+            }
+        }
+    }
+    check("`build` of " + str(pairs) + " program/profile pairs: same exit status, ELF bytes identical", len(diffs) == 0, string.join("; ", first(diffs, 3)))
+    // the runtime that a compiler carries as code against the runtime compiled again, for every target (docs/FAST_BUILD_RU.md; all programs of the tree: scripts/dev/same_bytes.py)
+    diffs = []
+    pairs = 0
+    for target in ["x86_64-linux", "aarch64-linux", "x86_64-windows", "aarch64-macos"] {
+        var carrier = s3
+        if target != "x86_64-linux" {
+            carrier = work + "/carrier_" + target
+            tool(s3, ["build", yumic, "-o", carrier, "--profile=v3", "--store-for=" + target], root)
+        }
+        for name in ["selfhost/yumic.yus", "selfhost/cli/yumiscript.yus"] + corpus(root, quick) {
+            pairs = pairs + 1
+            for out in ["/a.elf", "/b.elf"] { if files.exists(work + out) { files.remove(work + out) } }
+            let command = ["build", root + name, "--profile=v3", "--target=" + target]
+            let a = tool(carrier, command + ["-o", work + "/a.elf"], root)
+            let b = tool(carrier, command + ["-o", work + "/b.elf", "--no-store"], root)
+            if a["code"] != b["code"] or a["out"] != b["out"] or (a["code"] == 0 and not same(work + "/a.elf", work + "/b.elf")) { diffs = diffs + [name + " for " + target] }
+        }
+    }
+    check(str(pairs) + " builds for four targets with the runtime as code and with the runtime compiled again: identical", len(diffs) == 0, string.join("; ", first(diffs, 3)))
+    diffs = []
+    let cases = [[["build", "/nonexistent.yus"], 3], [["build", root + "examples/hello.yus", "--profile=v9"], 2], [["frobnicate"], 2], [[], 2]]
+    for c in cases {
+        let a = tool(s3, c[0], root)["code"]
+        let b = tool(seed, c[0], root)["code"]
+        if not (a == b and a == c[1]) { diffs = diffs + [str(c[0]) + ": " + str(a) + "/" + str(b) + ", expected " + str(c[1])] }
+    }
+    check("usage and file errors: exit codes 3, 2, 2, 2 as in the seed", len(diffs) == 0, string.join("; ", diffs))
+
+    say("")
+    say("### What the compiler needs at run time")
+    let iso = work + "/chroot"
+    files.mkdir_p(iso + "/src/native")
+    files.mkdir_p(iso + "/tmp")
+    for p in names_in("selfhost", root, ".yus") { copy_file(root + p, iso + "/src/" + path_name(p)) }
+    for p in names_in("selfhost/native", root, ".yus") { copy_file(root + p, iso + "/src/native/" + path_name(p)) }
+    // ir3.yus imports selfhost/std/_num.yus (the exact text of numbers)
+    files.mkdir_p(iso + "/src/std")
+    for p in names_in("selfhost/std", root, ".yus") { copy_file(root + p, iso + "/src/std/" + path_name(p)) }
+    // driver.yus imports the target code generators (selfhost/native/targets/NAME/*.yus)
+    if files.exists(root + "selfhost/native/targets") {
+        for target in collections.sorted(files.list_dir(root + "selfhost/native/targets")) {
+            files.mkdir_p(iso + "/src/native/targets/" + target)
+            for p in names_in("selfhost/native/targets/" + target, root, ".yus") { copy_file(root + p, iso + "/src/native/targets/" + target + "/" + path_name(p)) }
+        }
+    }
+    copy_file(s3, iso + "/yumic")
+    files.make_executable(iso + "/yumic")
+    let chroot = procs.exists_program("chroot")
+    if chroot == null {
+        not_measured("rebuild inside a chroot", "no chroot program")
+    } else {
+        let c = procs.run([chroot, iso, "/yumic", "build", "/src/yumic.yus", "-o", "/tmp/again", "--profile=v3", "--reproducible"], {})
+        if c["code"] != 0 and (string.starts_with(c["err"], "chroot:") or c["code"] == 127) {
+            not_measured("rebuild inside a chroot", "chroot refused: " + string.trim(c["err"], "\n"))
+        } else {
+            check("in a chroot holding only the compiler binary and the .yus sources (no rt/ directory, no libc, no shell, empty environment) it rebuilds itself identically",
+                  c["code"] == 0 and same(iso + "/tmp/again", s3), string.slice(c["err"], 0, min_of(len(c["err"]), 200)))
+        }
+    }
+    say("- files in the chroot besides sources: yumic, tmp/again")
+    let e = elf_static(s3)
+    check("ELF header: the compiler is a static executable (no dynamic loader, no dynamic section)", e["ok"], e["text"])
+    let blob = zipw.read_whole(s3)
+    var hits = []
+    for word in ["rustc", "cargo", "python3", "libpython", "PYTHONPATH", "site-packages", "libc.so", "GLIBC"] {
+        if find_word(blob, word) >= 0 { hits = hits + [word] }
+    }
+    check("the ELF contains no trace of Rust/Cargo/Python/libc", len(hits) == 0, string.join(", ", hits))
+    let strace = procs.exists_program("strace")
+    if strace == null or chroot == null {
+        say("- strace is not installed: system calls NOT checked")
+        SKIPS.push("strace of the self-build")
+    } else {
+        let t = procs.run([strace, "-f", "-o", work + "/strace.txt", chroot, iso, "/yumic", "build", "/src/yumic.yus", "-o", "/tmp/traced", "--profile=v3", "--reproducible"], {})
+        if not files.exists(work + "/strace.txt") {
+            not_measured("strace of the self-build", "strace produced no trace: " + string.trim(t["err"], "\n"))
+        } else {
+            var kinds = {}
+            var execs = 0
+            var own_exec = 0
+            for line in string.split(files.read_text(work + "/strace.txt"), "\n") {
+                let open = string.split(line, "(", 1)
+                if len(open) == 2 {
+                    let words = string.split(string.trim(open[0], " "), " ")
+                    let name = words[len(words) - 1]
+                    if len(words) >= 2 and is_digits(words[0]) {
+                        var seen = 0
+                        if collections.contains(kinds, name) { seen = kinds[name] }
+                        kinds[name] = seen + 1
+                    }
+                }
+                if collections.contains(line, " execve(") {
+                    let after = string.split(line, "execve(", 1)[1]
+                    if not collections.contains(string.slice(after, 0, min_of(len(after), 20)), "chroot") { execs = execs + 1 }
+                    if string.starts_with(after, "\"/yumic\"") { own_exec = own_exec + 1 }
+                }
+            }
+            var forbidden = []
+            for k in ["fork", "vfork", "clone", "clone3", "socket", "connect", "ptrace", "execveat"] {
+                if collections.contains(kinds, k) { forbidden = forbidden + [k] }
+            }
+            check("strace of the whole self-build: the only program started is the compiler itself; no fork, clone, socket", own_exec == 1 and len(forbidden) == 0 and execs <= 1,
+                  str(len(kinds)) + " kinds of system call" + failure_text("; forbidden: ", forbidden))
+        }
+    }
+
+    say("")
+    say("### Cost of one self-compilation (s3 compiling yumic.yus), wall time")
+    var runs = 5
+    if quick { runs = 3 }
+    var seed_walls = []
+    var seed_cpus = []
+    var seed_rss = []
+    var k = 0
+    var own_walls = []
+    var own_cpus = []
+    var own_rss = []
+    while k < runs {
+        let a = tool(s3, ["build", yumic, "-o", work + "/m.elf", "--profile=v3", "--reproducible"], root, false, true)
+        let b = tool(seed, ["build", yumic, "-o", work + "/m2.elf", "--profile=v3", "--reproducible"], root, false, true)
+        own_walls = own_walls + [a["ms"]]
+        seed_walls = seed_walls + [b["ms"]]
+        own_cpus = own_cpus + [a["cpu_ms"]]
+        seed_cpus = seed_cpus + [b["cpu_ms"]]
+        own_rss = own_rss + [a["hwm_kb"]]
+        seed_rss = seed_rss + [b["hwm_kb"]]
+        k = k + 1
+    }
+    say("| compiler | wall median [min-max] | CPU (user+sys) median [min-max] | peak RSS median [max] | size |")
+    say("|---|---|---|---|---|")
+    say("| native s3 (YumiScript code only) | " + seconds(median(own_walls)) + " [" + seconds(collections.sorted(own_walls)[0]) + "-" + seconds(collections.sorted(own_walls)[runs - 1]) + "] | " + cpu_cell(own_cpus) + " | " + rss_cell(own_rss) + " | " + str(int(size_of(s3) / 1024)) + " KiB |")
+    say("| the seed | " + seconds(median(seed_walls)) + " [" + seconds(collections.sorted(seed_walls)[0]) + "-" + seconds(collections.sorted(seed_walls)[runs - 1]) + "] | " + cpu_cell(seed_cpus) + " | " + rss_cell(seed_rss) + " | " + str(int(size_of(seed) / 1024)) + " KiB |")
+    let own_ok = known_all(own_cpus) and known_all(own_rss)
+    let seed_ok = known_all(seed_cpus) and known_all(seed_rss)
+    if own_ok and seed_ok {
+        check("CPU time and peak RSS of the self-compilation were measured (from /proc: child and processes below it)", true,
+              str(runs) + " runs each; RSS = VmHWM sampled every 10 ms, a lower bound for a very short run")
+    } else {
+        not_measured("CPU time and peak RSS of the self-compilation", "/proc could not be read")
+    }
+    return finish(out_path, work, keep)
+}
+
+// every value was read (the meter gives -1 / 0 when /proc could not be read)
+fn known_all(values) {
+    for v in values {
+        if v <= 0 { return false }
+    }
+    return len(values) > 0
+}
+
+fn cpu_cell(values) {
+    if not known_all(values) { return "NOT MEASURED (/proc unreadable)" }
+    let sorted = collections.sorted(values)
+    return seconds(median(values)) + " [" + seconds(sorted[0]) + "-" + seconds(sorted[len(sorted) - 1]) + "]"
+}
+
+fn rss_cell(values) {
+    if not known_all(values) { return "NOT MEASURED (/proc unreadable)" }
+    let sorted = collections.sorted(values)
+    return str(median(values)) + " KiB [max " + str(sorted[len(sorted) - 1]) + " KiB]"
+}
+
+fn min_of(a, b) {
+    if a < b { return a }
+    return b
+}
+
+fn path_name(p) {
+    let parts = string.split(p, "/")
+    return parts[len(parts) - 1]
+}
+
+fn finish(out_path, work, keep) {
+    say("")
+    var verdict = "ALL CHECKS PASSED"
+    if FAILS.len() > 0 { verdict = "FAILED: " + string.join(", ", FAILS.to_list()) }
+    say("Result: " + verdict + ".")
+    if SKIPS.len() > 0 { say("Skipped or not measured (not counted as passed): " + string.join("; ", SKIPS.to_list())) }
+    if keep == "" { procs.rmtree(work) }
+    try {
+        files.mkdir_p(parent_of(out_path))
+        files.write_text(out_path, string.join("\n", LINES.to_list()) + "\n")
+    } catch problem {
+        fail_exit(3, out_path + ": cannot write: " + et.plain(problem))
+    }
+    if FAILS.len() > 0 { return 1 }
+    return 0
+}
+
+fn parent_of(p) {
+    let parts = string.split(p, "/")
+    if len(parts) <= 1 { return "." }
+    return string.join("/", first(parts, len(parts) - 1))
+}
+
+system.exit(main())

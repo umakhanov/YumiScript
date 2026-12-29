@@ -1,0 +1,1377 @@
+// IR (profile v3) -> WebAssembly module, written in YumiScript.  Stage I round 4, status PARTIAL (docs/PLATFORMS.md section 6.3 says exactly what is
+// supported and what is not).
+//
+// A third code generator beside codegen.yus (x86-64) and codegen_a64.yus (AArch64).  It takes the SAME program record (functions in the IR of ir.yus / ir3.yus,
+// string table, globals) and produces ONE self-contained wasm32 module: the program AND the YumiScript runtime (rt/*.yus, compiled like any other code), the tagged
+// 63-bit values, the mark-sweep collector with its conservative scan of the stack.  Nothing outside the module is needed but one imported function (`yumiscript.sys`,
+// the system-call boundary: write, read, exit, clock, random numbers, mmap/munmap) and `yumiscript.trap`.
+//
+// Model:
+//   * Linear memory: [0,64) unused, the global slots at 64 (slot 0 is the runtime's handler chain head, slot 1 the entry stack pointer), the data segment (string
+//     objects) at DATA_AT >= 4096 (the runtime treats an address below 4096 as "not an object"), the SHADOW STACK below ENTRY_SP, an argument area above it, then
+//     whatever `mmap` (a host function over memory.grow, with a free list) gives the allocator.  Every IR function has a frame on the shadow stack: the local
+//     slots and every virtual register that is not a pure block-local temporary.  The collector scans [sp, ENTRY_SP) as it scans the native stack elsewhere, so
+//     a pointer that only a register would hold on a real machine is always visible to it.  A virtual register is a wasm local only when it is defined and
+//     used in one block with no call between the definition and the last use.
+//   * Values are i64 everywhere (addresses wrap to i32 at each memory access).  Control flow is a loop around a `br_table` on a `pc` local (one wasm block per IR
+//     block), which is correct for any CFG and needs no restructuring.
+//   * Exceptions (`try` / `unwind`): a try record is the nine local slots of the IR (word 0 = previous record, word 8 = the catch block number).  `unwind` pops the
+//     chain and throws a wasm exception carrying the record address; a function that contains a `try` catches it, takes it when the record lies in its own
+//     frame (address test) and re-throws it otherwise.
+//   * Indirect calls: a table with one thunk per function whose address is taken, all of the type (i64 x K) -> i64 with K the widest `icall`; a function pointer is
+//     the table index.
+//   * Pseudo system calls of the memory manager (sys(-1..-4)) are inline.  Every other `sys` is an import call with the Linux x86-64 number; the host decides.
+// Not supported: the IR operations of the profiles v1 / v2 (refused with "native: unsupported: ..."), threads, signals, files / sockets / processes (the host
+// answers -ENOSYS; docs/PLATFORMS.md section 6.3 has the list), tail calls and deep recursion beyond what the engine's own stack allows.
+import "../../ir.yus" as ir
+import std.collections as collections
+import std.string as string
+import std.encoding as encoding
+
+let GLOBALS_AT = 64
+let PAGE = 65536
+let ARGS_AREA = 16384
+let DEFAULT_HEAP_LIMIT = 1073741824
+let DEFAULT_STACK = 4194304            // 4 MiB: every frame carries a 16-byte position record (100,000 nested calls of a one-parameter function fit)
+let SUPPORTED_OPS = {"mov": true, "cmp": true, "load": true, "store": true, "call": true, "icall": true, "faddr": true, "bin": true, "ldw": true, "ldb": true, "stw": true, "stb": true, "sys": true, "memcpy": true, "unwind": true, "tryend": true}
+let DEF_OPS = {"mov": true, "cmp": true, "load": true, "call": true, "icall": true, "faddr": true, "bin": true, "ldw": true, "ldb": true, "sys": true}
+
+// value types and opcodes
+let T_I32 = 0x7f
+let T_I64 = 0x7e
+let T_F64 = 0x7c
+let OP_UNREACHABLE = 0x00
+let OP_BLOCK = 0x02
+let OP_LOOP = 0x03
+let OP_IF = 0x04
+let OP_ELSE = 0x05
+let OP_TRY = 0x06
+let OP_CATCH = 0x07
+let OP_THROW = 0x08
+let OP_END = 0x0b
+let OP_BR = 0x0c
+let OP_BR_IF = 0x0d
+let OP_BR_TABLE = 0x0e
+let OP_RETURN = 0x0f
+let OP_CALL = 0x10
+let OP_CALL_INDIRECT = 0x11
+let OP_DROP = 0x1a
+let OP_SELECT = 0x1b
+let OP_LOCAL_GET = 0x20
+let OP_LOCAL_SET = 0x21
+let OP_LOCAL_TEE = 0x22
+let OP_GLOBAL_GET = 0x23
+let OP_GLOBAL_SET = 0x24
+let OP_I32_LOAD8_U = 0x2d
+let OP_I64_LOAD = 0x29
+let OP_I64_LOAD8_U = 0x31
+let OP_I64_STORE = 0x37
+let OP_I32_STORE8 = 0x3a
+let OP_I64_STORE8 = 0x3c
+let OP_I32_CONST = 0x41
+let OP_I64_CONST = 0x42
+let OP_F64_CONST = 0x44
+let OP_I32_EQZ = 0x45
+let OP_I32_LT_U = 0x49
+let OP_I32_GE_U = 0x4f
+let OP_I64_EQ = 0x51
+let OP_F64_EQ = 0x61
+let OP_F64_LT = 0x63
+let OP_F64_GE = 0x66
+let OP_I32_ADD = 0x6a
+let OP_I32_SUB = 0x6b
+let OP_I32_AND = 0x71
+let OP_I64_ADD = 0x7c
+let OP_I64_SHL = 0x86
+let OP_F64_SQRT = 0x9f
+let OP_F64_ADD = 0xa0
+let OP_I32_WRAP_I64 = 0xa7
+let OP_I64_EXTEND_I32_U = 0xad
+let OP_F64_CONVERT_I64_S = 0xb9
+let OP_I64_REINTERPRET_F64 = 0xbd
+let OP_F64_REINTERPRET_I64 = 0xbf
+let OP_PREFIX_FC = 0xfc
+
+// the code of the function being generated, and of the module sections
+var code = collections.byte_buffer()
+var data_bytes = collections.byte_buffer()
+var string_at = []
+var data_at = 4096
+var stack_lo = 0
+var stack_hi = 0
+var entry_sp = 0
+var heap_limit = DEFAULT_HEAP_LIMIT
+var global_count = 0
+var fn_index = {}            // IR function name -> wasm function index
+var fn_params = {}           // IR function name -> parameter count
+var thunk_slot = {}          // IR function name -> table slot (1..)
+var icall_width = 0
+var type_keys = {}
+var type_list = []
+var T_SYS = 0
+var T_TRAP = 0
+var T_TAG = 0
+var T_START = 0
+var T_THUNK = 0
+
+// per function
+var vloc = {}                // vreg -> ["w", wasm local] | ["m", byte offset in the frame]
+var cur_np = 0
+var cur_frame = 0
+var cur_nb = 0
+var cur_blocks = []
+var L_FP = 0
+var L_PC = 0
+var L_T = 0
+var L_U = 0
+var L_W = 0
+var L_TF = 0
+var L_T64 = 0
+var cur_depth = 0            // label depth of the dispatch loop from the code of the current block
+// RUNTIME-ERROR POSITIONS (ir3.yus; x86-64: codegen.yus, AArch64: codegen_a64.yus).  WebAssembly has no walkable native stack, so every function's shadow
+// frame starts with a 16-byte record [the caller's record][call-site id], the shape of [saved rbp][return address] that rt/core.yus rt_pos_text walks: before
+// each call the caller writes the id of the call site (1, 2, ... in code order, 0 for a call that is not an instruction of a user module) at PENDING_SITE, the
+// callee's prologue copies it into its record.  The table rows are [id, packed (module, line, column)] with pos_base 0.  L_FP points just above the record.
+let PENDING_SITE = 8
+var pos_on = false
+var site_next = 0
+
+// the packed (module + 1) << 40 | line << 20 | column of a user instruction (its column carries the module), else 0 (as codegen.yus pos_note)
+let POS_TAG = 1048576
+fn pos_note(x) {
+    if not pos_on or len(x) < 7 { return 0 }
+    let col = x[6]
+    let line = x[5]
+    if col == null or line == null or col < POS_TAG or line < 0 or line >= POS_TAG { return 0 }
+    let m = int(col / POS_TAG)
+    return m * 1099511627776 + line * POS_TAG + col % POS_TAG
+}
+
+fn fail(text) { throw "native: unsupported: " + text }
+
+// ---------------------------------------------------------------------------------------------- numbers
+fn put_uleb(buf, v) {
+    var rest = v
+    while true {
+        let low = rest % 128
+        rest = int((rest - low) / 128)
+        if rest == 0 {
+            buf.push(low)
+            return 0
+        }
+        buf.push(low + 128)
+    }
+}
+
+fn put_sleb_small(buf, v) {
+    var rest = v
+    while true {
+        let low = rest % 128
+        rest = int((rest - low) / 128)
+        if (rest == 0 and low < 64) or (rest == -1 and low >= 64) {
+            buf.push(low)
+            return 0
+        }
+        buf.push(low + 128)
+    }
+}
+
+// a 64-bit signed LEB128; the division of YumiScript is a float division, so a value beyond 2^52 is split into two exact halves first
+fn put_sleb(buf, v0) {
+    var v = v0
+    if v >= 9223372036854775808 { v = v - 18446744073709551616 }
+    if v >= -4503599627370496 and v < 4503599627370496 {
+        put_sleb_small(buf, v)
+        return 0
+    }
+    let lo = v % 4294967296
+    let hi = int((v - lo) / 4294967296)
+    var r = lo
+    var k = 0
+    while k < 4 {
+        let g = r % 128
+        r = int((r - g) / 128)
+        buf.push(g + 128)
+        k = k + 1
+    }
+    put_sleb_small(buf, hi * 16 + r)
+    return 0
+}
+
+fn uleb(v) { put_uleb(code, v) }
+fn sleb(v) { put_sleb(code, v) }
+fn op(x) { code.push(x) }
+
+fn local_get(i) {
+    code.push(OP_LOCAL_GET)
+    uleb(i)
+}
+
+fn local_set(i) {
+    code.push(OP_LOCAL_SET)
+    uleb(i)
+}
+
+fn local_tee(i) {
+    code.push(OP_LOCAL_TEE)
+    uleb(i)
+}
+
+fn i32_const(v) {
+    code.push(OP_I32_CONST)
+    sleb(v)
+}
+
+fn i64_const(v) {
+    code.push(OP_I64_CONST)
+    sleb(v)
+}
+
+fn f64_const_bits(bytes) {
+    code.push(OP_F64_CONST)
+    code.extend(bytes)
+}
+
+fn memarg(opcode, align, offset) {
+    code.push(opcode)
+    uleb(align)
+    uleb(offset)
+}
+
+fn i64_load(offset) { memarg(OP_I64_LOAD, 3, offset) }
+fn i64_store(offset) { memarg(OP_I64_STORE, 3, offset) }
+
+fn fc(n) {
+    code.push(OP_PREFIX_FC)
+    uleb(n)
+}
+
+// ---------------------------------------------------------------------------------------------- module pieces
+fn utf8_len(text) { return len(encoding.utf8(text)) }
+
+fn type_index(params, results) {
+    // params: a list of value types; results: a list
+    var key = ""
+    for p in params { key = key + str(p) + "," }
+    key = key + ">"
+    for r in results { key = key + str(r) + "," }
+    if collections.contains(type_keys, key) { return type_keys[key] }
+    type_list = type_list + [[params, results]]
+    type_keys[key] = len(type_list) - 1
+    return len(type_list) - 1
+}
+
+fn i64_params(n) {
+    var out = []
+    var i = 0
+    while i < n {
+        out = out + [T_I64]
+        i = i + 1
+    }
+    return out
+}
+
+fn fn_type(n) { return type_index(i64_params(n), [T_I64]) }
+
+fn align_up(v, to) {
+    let r = v % to
+    if r == 0 { return v }
+    return v + to - r
+}
+
+// ---------------------------------------------------------------------------------------------- virtual registers
+fn push_vreg(v) {
+    let loc = vloc[v]
+    if loc[0] == "w" {
+        local_get(loc[1])
+    } else {
+        local_get(L_FP)
+        i64_load(loc[1])
+    }
+}
+
+fn push_op(o) {
+    if o[0] == "i" {
+        i64_const(o[1])
+    } else if o[0] == "s" {
+        i64_const(data_at + string_at[o[1]])
+    } else if o[0] == "g" {
+        // a runtime global read in place (the loop check's rt_attn, ir3 emit_mem_poll)
+        i32_const(0)
+        i64_load(GLOBALS_AT + 8 * o[1])
+    } else {
+        push_vreg(o[1])
+    }
+}
+
+// the address of a memory operand as an i32 on the stack (base + displacement), with the constant part returned for the instruction's offset field
+fn push_address(base, disp) {
+    push_op(base)
+    if disp[0] == "i" and disp[1] >= 0 and disp[1] < 2147483648 {
+        op(OP_I32_WRAP_I64)
+        return disp[1]
+    }
+    push_op(disp)
+    op(OP_I64_ADD)
+    op(OP_I32_WRAP_I64)
+    return 0
+}
+
+// result handling: begin(dst) before the instruction's operands, finish(dst) when the i64 result is on the stack
+fn begin(dst) {
+    if dst != null {
+        let loc = vloc[dst]
+        if loc[0] == "m" { local_get(L_FP) }
+    }
+}
+
+fn finish(dst) {
+    if dst == null {
+        op(OP_DROP)
+        return 0
+    }
+    let loc = vloc[dst]
+    if loc[0] == "w" {
+        local_set(loc[1])
+    } else {
+        i64_store(loc[1])
+    }
+}
+
+var use_block = {}
+var first_use = {}
+var last_use = {}
+
+// ---------------------------------------------------------------------------------------------- analysis: which virtual registers can be wasm locals
+fn analyze(f) {
+    vloc = {}
+    var def_count = {}
+    var def_block = {}
+    var def_pos = {}
+    use_block = {}               // -1: used in several blocks
+    first_use = {}
+    last_use = {}
+    var calls_before = []        // per block: number of calls among the instructions before position k (k = 0..len)
+    var bi = 0
+    for b in f["blocks"] {
+        var counts = [0]
+        var n = 0
+        var k = 0
+        for ins in b["ins"] {
+            if ins[1] != null and collections.contains(DEF_OPS, ins[0]) {
+                let v = ins[1]
+                def_count[v] = collections.get(def_count, v, 0) + 1
+                def_block[v] = bi
+                def_pos[v] = k
+            }
+            for o in ir.operands_of(ins) {
+                if o != null and o[0] == "v" {
+                    note_use(o[1], bi, k)
+                }
+            }
+            if ins[0] == "call" or ins[0] == "icall" { n = n + 1 }
+            counts = counts + [n]
+            k = k + 1
+        }
+        let t = b["term"]
+        let end = len(b["ins"])
+        if t[0] == "br" {
+            for o in [t[2], t[3]] {
+                if o[0] == "v" { note_use(o[1], bi, end) }
+            }
+        }
+        if t[0] == "ret" and t[1] != null and t[1][0] == "v" { note_use(t[1][1], bi, end) }
+        calls_before = calls_before + [counts]
+        bi = bi + 1
+    }
+    var next_local = L_T64 + 1
+    var next_slot = f["nlocals"]
+    var v = 0
+    while v < f["nvregs"] {
+        var local = false
+        if collections.contains(def_count, v) {
+            if def_count[v] == 1 {
+                if not collections.contains(use_block, v) {
+                    local = true
+                } else if use_block[v] == def_block[v] and first_use[v] > def_pos[v] {
+                    let counts = calls_before[def_block[v]]
+                    if counts[last_use[v]] - counts[def_pos[v] + 1] == 0 { local = true }
+                }
+            }
+        }
+        if local {
+            vloc[v] = ["w", next_local]
+            next_local = next_local + 1
+        } else {
+            vloc[v] = ["m", 8 * next_slot]
+            next_slot = next_slot + 1
+        }
+        v = v + 1
+    }
+    cur_frame = align_up(8 * next_slot, 16)
+    return next_local - (L_T64 + 1)
+}
+
+fn note_use(v, bi, k) {
+    if not collections.contains(use_block, v) {
+        use_block[v] = bi
+        first_use[v] = k
+        last_use[v] = k
+        return 0
+    }
+    if use_block[v] != bi {
+        use_block[v] = -1
+        return 0
+    }
+    if k < first_use[v] { first_use[v] = k }
+    if k > last_use[v] { last_use[v] = k }
+    return 0
+}
+
+// ---------------------------------------------------------------------------------------------- instructions
+let I64_COMPARE = {"==": 0x51, "!=": 0x52, "<": 0x53, ">": 0x55, "<=": 0x57, ">=": 0x59}
+let BIN_PLAIN = {"wadd": 0x7c, "wsub": 0x7d, "wmul": 0x7e, "wdiv": 0x7f, "wrem": 0x81, "and": 0x83, "or": 0x84, "xor": 0x85, "shl": 0x86, "sar": 0x87, "shr": 0x88}
+let BIN_FLOAT = {"fadd": 0xa0, "fsub": 0xa1, "fmul": 0xa2, "fdiv": 0xa3}
+
+fn gen_bin(ins) {
+    let kind = ins[4]
+    let dst = ins[1]
+    begin(dst)
+    if collections.contains(BIN_PLAIN, kind) {
+        push_op(ins[2])
+        push_op(ins[3])
+        op(BIN_PLAIN[kind])
+    } else if collections.contains(BIN_FLOAT, kind) {
+        push_op(ins[2])
+        op(OP_F64_REINTERPRET_I64)
+        push_op(ins[3])
+        op(OP_F64_REINTERPRET_I64)
+        op(BIN_FLOAT[kind])
+        op(OP_I64_REINTERPRET_F64)
+    } else if kind == "feq" or kind == "flt" {
+        // a comparison with NaN is false for both (the same result as the other targets)
+        push_op(ins[2])
+        op(OP_F64_REINTERPRET_I64)
+        push_op(ins[3])
+        op(OP_F64_REINTERPRET_I64)
+        if kind == "feq" { op(OP_F64_EQ) } else { op(OP_F64_LT) }
+        op(OP_I64_EXTEND_I32_U)
+    } else if kind == "i2f" {
+        push_op(ins[2])
+        op(OP_F64_CONVERT_I64_S)
+        op(OP_I64_REINTERPRET_F64)
+    } else if kind == "ror32" {
+        push_op(ins[2])
+        op(OP_I32_WRAP_I64)
+        i32_const(ins[3][1])
+        op(0x78)                                  // i32.rotr
+        op(OP_I64_EXTEND_I32_U)
+    } else if kind == "fsqrt" {
+        push_op(ins[2])
+        op(OP_F64_REINTERPRET_I64)
+        op(OP_F64_SQRT)
+        op(OP_I64_REINTERPRET_F64)
+    } else if kind == "f2i" {
+        // x86-64 cvttsd2si answers INT64_MIN for NaN and for every value out of range (the runtime tests for exactly that); i64.trunc_sat saturates and answers 0 for
+        // NaN, so the result is INT64_MIN unless the operand is a number in [-2^63, 2^63)
+        push_op(ins[2])
+        op(OP_F64_REINTERPRET_I64)
+        local_set(L_TF)
+        local_get(L_TF)
+        fc(6)
+        i64_const(-9223372036854775807 - 1)
+        local_get(L_TF)
+        local_get(L_TF)
+        op(OP_F64_EQ)
+        local_get(L_TF)
+        f64_const_bits([0, 0, 0, 0, 0, 0, 224, 195])
+        op(OP_F64_GE)
+        op(OP_I32_AND)
+        local_get(L_TF)
+        f64_const_bits([0, 0, 0, 0, 0, 0, 224, 67])
+        op(OP_F64_LT)
+        op(OP_I32_AND)
+        op(OP_SELECT)
+    } else if kind == "fp" {
+        // the frame record of this function on the shadow stack (see "RUNTIME-ERROR POSITIONS" above): rt/core.yus walks [previous record][call-site id]
+        local_get(L_FP)
+        i32_const(16)
+        op(OP_I32_SUB)
+        op(OP_I64_EXTEND_I32_U)
+    } else {
+        throw "native: internal error: unknown raw operation " + kind
+    }
+    finish(dst)
+}
+
+var green_threads = false
+
+fn gen_pseudo_sys(ins) {
+    let args = ins[3]
+    let number = args[0][1]
+    let dst = ins[1]
+    if number == -4 {
+        // store n zero words at p
+        push_op(args[1])
+        op(OP_I32_WRAP_I64)
+        i32_const(0)
+        push_op(args[2])
+        i64_const(3)
+        op(OP_I64_SHL)
+        op(OP_I32_WRAP_I64)
+        fc(11)
+        op(0)
+        if dst != null {
+            begin(dst)
+            i64_const(0)
+            finish(dst)
+        }
+        return 0
+    }
+    begin(dst)
+    if number == -1 {
+        let which = args[1][1]
+        if which == 0 {
+            i64_const(heap_limit)
+        } else if which == 1 {
+            i64_const(GLOBALS_AT)
+        } else if which == 2 {
+            i64_const(global_count)
+        } else {
+            i32_const(0)
+            i64_load(GLOBALS_AT + 8)
+        }
+    } else if number == -2 {
+        code.push(OP_GLOBAL_GET)
+        uleb(0)
+        op(OP_I64_EXTEND_I32_U)
+    } else if number == -3 {
+        // the callee-saved registers of a real machine: nothing to store, every live value is in a frame
+        i64_const(0)
+    } else if number == -8 or number == -9 {
+        // the tick handler / its restorer: a WebAssembly module has no signals, so there is none (rt/coro.yus then refuses a CPU budget)
+        i64_const(0)
+    } else if number == -10 {
+        // the advice about large pages: nothing to do
+        i64_const(0)
+    } else if number == -12 {
+        // a system call of Linux: not implemented
+        i64_const(-38)
+    } else if number == -7 {
+        // the lowest address that the shadow stack may reach (rt/json.yus asks how much is left)
+        i64_const(stack_lo)
+    } else if number == -13 or (number <= -5 and number >= -7) and not green_threads {
+        // no processes; and in a program that starts no green thread nothing ever switches stacks (rt/coro.yus is there because something waits with co_poll)
+        if number == -5 { op(OP_UNREACHABLE) }
+        i64_const(0)
+    } else if number == -14 or number == -15 {
+        // the instructions for SHA-256 of the processor: not here
+        i64_const(0)
+    } else if number <= -16 and number >= -21 {
+        // C libraries: not here (sys(-18) says no)
+        i64_const(0)
+    } else if number == -11 {
+        // lists of floats without boxes: not here
+        i64_const(0)
+    } else if number == -6 {
+        throw "native: unsupported: green threads (std.tasks) for wasm32: a page has one stack"
+    } else {
+        throw "native: internal error: unknown pseudo system call " + str(number)
+    }
+    finish(dst)
+}
+
+fn gen_sys(ins) {
+    let args = ins[3]
+    let dst = ins[1]
+    begin(dst)
+    var k = 0
+    while k < 7 {
+        if k < len(args) { push_op(args[k]) } else { i64_const(0) }
+        k = k + 1
+    }
+    code.push(OP_CALL)
+    uleb(0)
+    finish(dst)
+}
+
+fn gen_memcpy(ins) {
+    // memcpy(dst, src, n) is a forward byte copy; it equals memory.copy unless src < dst < src + n (the overlapping case repeats the pattern)
+    push_op(ins[2])
+    op(OP_I32_WRAP_I64)
+    local_set(L_T)
+    push_op(ins[3])
+    op(OP_I32_WRAP_I64)
+    local_set(L_U)
+    push_op(ins[4])
+    op(OP_I32_WRAP_I64)
+    local_set(L_W)
+    local_get(L_T)
+    local_get(L_U)
+    op(OP_I32_SUB)
+    local_get(L_W)
+    op(OP_I32_GE_U)
+    op(OP_IF)
+    op(0x40)
+    local_get(L_T)
+    local_get(L_U)
+    local_get(L_W)
+    fc(10)
+    op(0)
+    op(0)
+    op(OP_ELSE)
+    op(OP_BLOCK)
+    op(0x40)
+    op(OP_LOOP)
+    op(0x40)
+    local_get(L_W)
+    op(OP_I32_EQZ)
+    op(OP_BR_IF)
+    uleb(1)
+    local_get(L_T)
+    local_get(L_U)
+    memarg(OP_I32_LOAD8_U, 0, 0)
+    memarg(OP_I32_STORE8, 0, 0)
+    local_get(L_T)
+    i32_const(1)
+    op(OP_I32_ADD)
+    local_set(L_T)
+    local_get(L_U)
+    i32_const(1)
+    op(OP_I32_ADD)
+    local_set(L_U)
+    local_get(L_W)
+    i32_const(1)
+    op(OP_I32_SUB)
+    local_set(L_W)
+    op(OP_BR)
+    uleb(0)
+    op(OP_END)
+    op(OP_END)
+    op(OP_END)
+}
+
+fn gen_instruction(ins) {
+    let o = ins[0]
+    let dst = ins[1]
+    if o == "mov" {
+        begin(dst)
+        push_op(ins[2])
+        finish(dst)
+    } else if o == "cmp" {
+        begin(dst)
+        push_op(ins[2])
+        push_op(ins[3])
+        op(I64_COMPARE[ins[4]])
+        op(OP_I64_EXTEND_I32_U)
+        finish(dst)
+    } else if o == "load" {
+        begin(dst)
+        let slot = ins[2]
+        if slot[0] == "l" {
+            local_get(L_FP)
+            i64_load(8 * slot[1])
+        } else {
+            i32_const(0)
+            i64_load(GLOBALS_AT + 8 * slot[1])
+        }
+        finish(dst)
+    } else if o == "store" {
+        let slot = ins[2]
+        if slot[0] == "l" {
+            local_get(L_FP)
+            push_op(ins[3])
+            i64_store(8 * slot[1])
+        } else {
+            i32_const(0)
+            push_op(ins[3])
+            i64_store(GLOBALS_AT + 8 * slot[1])
+        }
+    } else if o == "call" or o == "icall" {
+        var site = 0
+        if pos_note(ins) != 0 {
+            site_next = site_next + 1
+            site = site_next
+        }
+        if pos_on {
+            i32_const(0)
+            i64_const(site)
+            i64_store(PENDING_SITE)
+        }
+        begin(dst)
+        let args = ins[3]
+        if o == "call" {
+            for x in args { push_op(x) }
+            if not collections.contains(fn_index, "f_" + ins[2]) { throw "native: internal error: call of the unknown function " + ins[2] }
+            code.push(OP_CALL)
+            uleb(fn_index["f_" + ins[2]])
+        } else {
+            for x in args { push_op(x) }
+            var pad = len(args)
+            while pad < icall_width {
+                i64_const(0)
+                pad = pad + 1
+            }
+            push_op(ins[2])
+            op(OP_I32_WRAP_I64)
+            code.push(OP_CALL_INDIRECT)
+            uleb(T_THUNK)
+            op(0)
+        }
+        finish(dst)
+    } else if o == "faddr" {
+        begin(dst)
+        i64_const(thunk_slot["f_" + ins[2]])
+        finish(dst)
+    } else if o == "bin" {
+        gen_bin(ins)
+    } else if o == "ldw" or o == "ldb" {
+        begin(dst)
+        let off = push_address(ins[2], ins[3])
+        if o == "ldw" { i64_load(off) } else { memarg(OP_I64_LOAD8_U, 0, off) }
+        finish(dst)
+    } else if o == "stw" or o == "stb" {
+        let off = push_address(ins[2], ins[3])
+        push_op(ins[4])
+        if o == "stw" { i64_store(off) } else { memarg(OP_I64_STORE8, 0, off) }
+    } else if o == "sys" and ins[3][0][0] == "i" and ins[3][0][1] < 0 {
+        gen_pseudo_sys(ins)
+    } else if o == "sys" {
+        gen_sys(ins)
+    } else if o == "memcpy" {
+        gen_memcpy(ins)
+    } else if o == "unwind" {
+        // the handler chain head becomes the record's previous word, then the record travels as the payload of the exception
+        i32_const(0)
+        push_op(ins[2])
+        op(OP_I32_WRAP_I64)
+        local_tee(L_T)
+        i64_load(0)
+        i64_store(GLOBALS_AT)
+        local_get(L_T)
+        op(OP_THROW)
+        uleb(0)
+    } else if o == "tryend" {
+        i32_const(0)
+        local_get(L_FP)
+        i64_load(8 * (ins[2][1] + 9))
+        i64_store(GLOBALS_AT)
+    } else {
+        fail("wasm target has no code for the IR operation " + o + " (only profile v3 is implemented)")
+    }
+}
+
+// set the dispatch variable and go round the loop
+fn goto_block(target, extra_depth) {
+    i32_const(target)
+    local_set(L_PC)
+    op(OP_BR)
+    uleb(cur_depth + extra_depth)
+}
+
+fn gen_condition(t) {
+    push_op(t[2])
+    push_op(t[3])
+    op(I64_COMPARE[t[1]])
+}
+
+fn gen_terminator(t, index) {
+    let next = index + 1
+    if t[0] == "jmp" {
+        if t[1] != next { goto_block(t[1], 0) }
+    } else if t[0] == "br" {
+        let yes = t[4]
+        let no = t[5]
+        if yes == next {
+            gen_condition(t)
+            op(OP_I32_EQZ)
+            op(OP_IF)
+            op(0x40)
+            goto_block(no, 1)
+            op(OP_END)
+        } else if no == next {
+            gen_condition(t)
+            op(OP_IF)
+            op(0x40)
+            goto_block(yes, 1)
+            op(OP_END)
+        } else {
+            i32_const(yes)
+            i32_const(no)
+            gen_condition(t)
+            op(OP_SELECT)
+            local_set(L_PC)
+            op(OP_BR)
+            uleb(cur_depth)
+        }
+    } else if t[0] == "try" {
+        // record = the ten local slots at t[3], laid out as on x86-64: the record address is word 0 (slot t[3] + 9), word k is 8k bytes below it: word 0 the
+        // previous handler, word 8 the catch block, word 9 1 when the handler never reads the error (rt/core.yus reads it at the record - 72)
+        let base = 8 * (t[3] + 9)
+        local_get(L_FP)
+        i32_const(0)
+        i64_load(GLOBALS_AT)
+        i64_store(base)
+        local_get(L_FP)
+        i64_const(t[2])
+        i64_store(base - 64)
+        if len(t) > 4 {
+            local_get(L_FP)
+            i64_const(t[4])
+            i64_store(base - 72)
+        }
+        i32_const(0)
+        local_get(L_FP)
+        i32_const(base)
+        op(OP_I32_ADD)
+        op(OP_I64_EXTEND_I32_U)
+        i64_store(GLOBALS_AT)
+        if t[1] != next { goto_block(t[1], 0) }
+    } else {
+        // ret: leave the frame (the 16-byte record lies below L_FP), then the value
+        local_get(L_FP)
+        i32_const(cur_frame)
+        op(OP_I32_ADD)
+        code.push(OP_GLOBAL_SET)
+        uleb(0)
+        if t[1] != null { push_op(t[1]) } else { i64_const(0) }
+        op(OP_RETURN)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- functions
+// the body of one IR function: the locals declaration and the code (without the final END)
+fn gen_function(f) {
+    cur_np = f["nparams"]
+    cur_blocks = f["blocks"]
+    cur_nb = len(f["blocks"])
+    L_FP = cur_np
+    L_PC = cur_np + 1
+    L_T = cur_np + 2
+    L_U = cur_np + 3
+    L_W = cur_np + 4
+    L_TF = cur_np + 5
+    L_T64 = cur_np + 6
+    let ntemps = analyze(f)
+    var has_try = false
+    for b in f["blocks"] {
+        if b["term"][0] == "try" { has_try = true }
+    }
+    code = collections.byte_buffer()
+    // prologue: carve the frame and its 16-byte record [caller's record][call-site id], check the shadow stack, spill the parameters
+    code.push(OP_GLOBAL_GET)
+    uleb(0)
+    local_tee(L_W)
+    i32_const(cur_frame + 16)
+    op(OP_I32_SUB)
+    local_tee(L_FP)
+    i32_const(stack_lo)
+    op(OP_I32_LT_U)
+    op(OP_IF)
+    op(0x40)
+    i32_const(1)
+    code.push(OP_CALL)
+    uleb(1)
+    op(OP_END)
+    local_get(L_FP)
+    code.push(OP_GLOBAL_SET)
+    uleb(0)
+    local_get(L_FP)
+    local_get(L_W)
+    op(OP_I64_EXTEND_I32_U)
+    i64_store(0)
+    local_get(L_FP)
+    i32_const(0)
+    i64_load(PENDING_SITE)
+    i64_store(8)
+    local_get(L_FP)
+    i32_const(16)
+    op(OP_I32_ADD)
+    local_set(L_FP)
+    var i = 0
+    while i < cur_np {
+        local_get(L_FP)
+        local_get(i)
+        i64_store(8 * i)
+        i = i + 1
+    }
+    let straight = cur_nb == 1 and cur_blocks[0]["term"][0] == "ret"
+    if straight {
+        for ins in cur_blocks[0]["ins"] { gen_instruction(ins) }
+        cur_depth = 0
+        gen_terminator(cur_blocks[0]["term"], 0)
+    } else {
+        // loop { try? { loop { block^n ... br_table } } catch }
+        if has_try {
+            op(OP_LOOP)
+            op(0x40)
+            op(OP_TRY)
+            op(0x40)
+        }
+        op(OP_LOOP)
+        op(0x40)
+        i = cur_nb - 1
+        while i >= 0 {
+            op(OP_BLOCK)
+            op(0x40)
+            i = i - 1
+        }
+        local_get(L_PC)
+        op(OP_BR_TABLE)
+        uleb(cur_nb)
+        i = 0
+        while i < cur_nb {
+            uleb(i)
+            i = i + 1
+        }
+        uleb(cur_nb - 1)
+        i = 0
+        while i < cur_nb {
+            op(OP_END)
+            cur_depth = cur_nb - 1 - i
+            let b = cur_blocks[i]
+            for ins in b["ins"] { gen_instruction(ins) }
+            gen_terminator(b["term"], i)
+            i = i + 1
+        }
+        op(OP_END)
+        if has_try {
+            // the handler: the payload is the record address; a record inside this frame is ours, anything else goes on up
+            op(OP_CATCH)
+            uleb(0)
+            local_set(L_T)
+            local_get(L_T)
+            local_get(L_FP)
+            op(OP_I32_GE_U)
+            local_get(L_T)
+            local_get(L_FP)
+            i32_const(cur_frame)
+            op(OP_I32_ADD)
+            op(OP_I32_LT_U)
+            op(OP_I32_AND)
+            op(OP_IF)
+            op(0x40)
+            local_get(L_T)
+            i32_const(64)
+            op(OP_I32_SUB)
+            i64_load(0)
+            op(OP_I32_WRAP_I64)
+            local_set(L_PC)
+            local_get(L_FP)
+            i32_const(16)
+            op(OP_I32_SUB)
+            code.push(OP_GLOBAL_SET)
+            uleb(0)
+            op(OP_BR)
+            uleb(2)
+            op(OP_END)
+            local_get(L_T)
+            op(OP_THROW)
+            uleb(0)
+            op(OP_END)
+            op(OP_END)
+        }
+        op(OP_UNREACHABLE)
+    }
+    // locals: fp, pc, t, u, w (i32), tf (f64), t64 (i64), the temporaries (i64)
+    let body = code
+    var head = collections.byte_buffer()
+    var groups = 3
+    if ntemps > 0 { groups = 4 }
+    put_uleb(head, groups)
+    put_uleb(head, 5)
+    head.push(T_I32)
+    put_uleb(head, 1)
+    head.push(T_F64)
+    put_uleb(head, 1)
+    head.push(T_I64)
+    if ntemps > 0 {
+        put_uleb(head, ntemps)
+        head.push(T_I64)
+    }
+    var out = collections.byte_buffer()
+    put_uleb(out, head.len() + body.len() + 1)
+    out.extend(head.to_list())
+    out.extend(body.to_list())
+    out.push(OP_END)
+    return out
+}
+
+// a thunk: the table entry of a function whose address is taken, with the uniform signature (i64 x icall_width) -> i64
+fn gen_thunk(name) {
+    code = collections.byte_buffer()
+    let n = fn_params[name]
+    var i = 0
+    while i < n {
+        if i < icall_width { local_get(i) } else { i64_const(0) }
+        i = i + 1
+    }
+    code.push(OP_CALL)
+    uleb(fn_index[name])
+    var out = collections.byte_buffer()
+    put_uleb(out, code.len() + 2)
+    out.push(0)
+    out.extend(code.to_list())
+    out.push(OP_END)
+    return out
+}
+
+var pos_init = []            // [global slot, value] stored by _start before main: the position table (pos_rows, pos_count, pos_mods, pos_base)
+
+fn gen_start(main_index) {
+    code = collections.byte_buffer()
+    i32_const(entry_sp)
+    code.push(OP_GLOBAL_SET)
+    uleb(0)
+    for p in pos_init {
+        i32_const(0)
+        i64_const(p[1])
+        i64_store(GLOBALS_AT + 8 * p[0])
+    }
+    i32_const(0)
+    i64_const(entry_sp)
+    i64_store(GLOBALS_AT + 8)
+    code.push(OP_CALL)
+    uleb(main_index)
+    op(OP_DROP)
+    var out = collections.byte_buffer()
+    put_uleb(out, code.len() + 2)
+    out.push(0)
+    out.extend(code.to_list())
+    out.push(OP_END)
+    return out
+}
+
+// the exported event entry (--event=NAME): main has returned (or ended by `exit`), the shadow stack is empty and no handler is active; the globals and the heap live on
+fn gen_event(index) {
+    code = collections.byte_buffer()
+    i32_const(entry_sp)
+    code.push(OP_GLOBAL_SET)
+    uleb(0)
+    i32_const(0)
+    i64_const(0)
+    i64_store(GLOBALS_AT)
+    code.push(OP_CALL)
+    uleb(index)
+    op(OP_DROP)
+    var out = collections.byte_buffer()
+    put_uleb(out, code.len() + 2)
+    out.push(0)
+    out.extend(code.to_list())
+    out.push(OP_END)
+    return out
+}
+
+// the index of the main program's function NAME ("f_u<module>_NAME", the main program is the last module), or null
+fn event_index(functions, name) {
+    var found = null
+    var best = -1
+    for f in functions {
+        let parts = string.split(f["name"], "_", 2)
+        if len(parts) == 3 and parts[0] == "f" and parts[2] == name and string.starts_with(parts[1], "u") {
+            let m = int(string.slice(parts[1], 1, len(parts[1])))
+            if m > best {
+                best = m
+                found = fn_index[f["name"]]
+                if f["nparams"] != 0 { fail("the event function " + name + " must have no parameters") }
+            }
+        }
+    }
+    return found
+}
+
+// ---------------------------------------------------------------------------------------------- the module
+fn section(module, id, payload) {
+    module.push(id)
+    put_uleb(module, payload.len())
+    module.extend(payload.to_list())
+}
+
+fn name_into(buf, text) {
+    let bytes = encoding.utf8(text)
+    put_uleb(buf, len(bytes))
+    buf.extend(bytes)
+}
+
+fn generate_once(program) {
+    data_bytes = collections.byte_buffer()
+    string_at = []
+    type_keys = {}
+    type_list = []
+    fn_index = {}
+    fn_params = {}
+    thunk_slot = {}
+    heap_limit = DEFAULT_HEAP_LIMIT
+    if collections.contains(program, "heap_limit") and program["heap_limit"] != null { heap_limit = program["heap_limit"] }
+    var stack_size = DEFAULT_STACK
+    if collections.contains(program, "stack_size") and program["stack_size"] != null { stack_size = program["stack_size"] }
+    global_count = program["nglobals"]
+    for f in program["functions"] {
+        for b in f["blocks"] {
+            for x in b["ins"] {
+                if not collections.contains(SUPPORTED_OPS, x[0]) {
+                    fail("wasm target has no code for the IR operation " + x[0] + " (only profile v3 is implemented)")
+                }
+            }
+        }
+    }
+    // data: string objects (profile v3): header word = tag 1 | ascii flag (bit 9) | byte length << 16, then the bytes
+    for text in program["strings"] {
+        while data_bytes.len() % 8 != 0 { data_bytes.push(0) }
+        string_at = string_at + [data_bytes.len()]
+        let n = utf8_len(text)
+        var header = 1 + 65536 * n
+        if n == len(text) { header = header + 512 }
+        data_bytes.put_u64_le(header)
+        data_bytes.extend(encoding.utf8(text))
+    }
+    // the position table (rows [call-site id, note] in code order; module paths [offset of the bytes from the table, length]): its size must be known now
+    pos_on = collections.contains(program, "pos_globals") and program["pos_globals"] != null and len(program["pos_globals"]) == 6
+    site_next = 0
+    pos_init = []
+    var rows_at = 0
+    var mods_at = 0
+    var fns_at = 0
+    var named = []                   // who was called (rt/core.yus WHO CALLED): [the number before its first call site, name or null] of every function of the program and of what follows one
+    var notes = []
+    if pos_on {
+        var open = false
+        for f in program["functions"] {
+            let known = collections.contains(f, "shown")
+            if known { named = named + [[len(notes), f["shown"]]] } else if open { named = named + [[len(notes), null]] }
+            open = known
+            for b in f["blocks"] {
+                for x in b["ins"] {
+                    if x[0] == "call" or x[0] == "icall" {
+                        let n = pos_note(x)
+                        if n != 0 { notes = notes + [n] }
+                    }
+                }
+            }
+        }
+        var texts = []
+        for m in program["pos_mods"] {
+            if m == null {
+                texts = texts + [[-1, 0]]
+            } else {
+                texts = texts + [[data_bytes.len(), utf8_len(m)]]
+                data_bytes.extend(encoding.utf8(m))
+            }
+        }
+        while data_bytes.len() % 8 != 0 { data_bytes.push(0) }
+        rows_at = data_bytes.len()
+        var k = 0
+        while k < len(notes) {
+            data_bytes.put_u64_le(k + 1)
+            data_bytes.put_u64_le(notes[k])
+            k = k + 1
+        }
+        for w in program["dots"] { data_bytes.put_u64_le(w) }
+        mods_at = data_bytes.len()
+        for t in texts {
+            if t[0] < 0 { data_bytes.put_u64_le(0) } else { data_bytes.put_i64_le(t[0] - mods_at) }
+            data_bytes.put_u64_le(t[1])
+        }
+        var names_at = []
+        for one in named {
+            names_at = names_at + [data_bytes.len()]
+            if one[1] != null { data_bytes.extend(encoding.utf8(one[1])) }
+        }
+        // (an empty name must not begin where the table does: a distance of 0 says that there is none)
+        data_bytes.push(0)
+        while data_bytes.len() % 8 != 0 { data_bytes.push(0) }
+        fns_at = data_bytes.len()
+        for i, one in named {
+            data_bytes.put_u64_le(one[0])
+            if one[1] == null {
+                data_bytes.put_u64_le(0)
+                data_bytes.put_u64_le(0)
+            } else {
+                data_bytes.put_i64_le(names_at[i] - fns_at)
+                data_bytes.put_u64_le(utf8_len(one[1]))
+            }
+        }
+    }
+    data_at = align_up(GLOBALS_AT + 8 * global_count + 16, 4096)
+    if data_at < 4096 { data_at = 4096 }
+    if pos_on {
+        let g = program["pos_globals"]
+        pos_init = [[g["pos_rows"], data_at + rows_at], [g["pos_count"], len(notes) + len(program["dots"]) div 2], [g["pos_mods"], data_at + mods_at], [g["pos_base"], 0], [g["pos_fns"], data_at + fns_at], [g["pos_fn_count"], len(named)]]
+    }
+    stack_lo = align_up(data_at + data_bytes.len() + 8, 4096)
+    stack_hi = align_up(stack_lo + stack_size + ARGS_AREA, PAGE)
+    entry_sp = stack_hi - ARGS_AREA
+    let initial_pages = int(stack_hi / PAGE)
+    // types, function numbering: imports 0 (sys) and 1 (trap), the IR functions, the thunks, _start
+    T_SYS = type_index([T_I64, T_I64, T_I64, T_I64, T_I64, T_I64, T_I64], [T_I64])
+    T_TRAP = type_index([T_I32], [])
+    T_TAG = T_TRAP
+    T_START = type_index([], [])
+    icall_width = 0
+    var next = 2
+    for f in program["functions"] {
+        fn_index[f["name"]] = next
+        fn_params[f["name"]] = f["nparams"]
+        next = next + 1
+        for b in f["blocks"] {
+            for x in b["ins"] {
+                if x[0] == "icall" and len(x[3]) > icall_width { icall_width = len(x[3]) }
+                if x[0] == "faddr" and not collections.contains(thunk_slot, "f_" + x[2]) {
+                    if not collections.contains(fn_index, "f_" + x[2]) and false { fail("internal") }
+                    thunk_slot["f_" + x[2]] = len(thunk_slot) + 1
+                }
+            }
+        }
+    }
+    var thunk_names = []
+    for pair in collections.items(thunk_slot) { thunk_names = thunk_names + [pair[0]] }
+    var by_slot = []
+    var s = 1
+    while s <= len(thunk_names) {
+        for name in thunk_names {
+            if thunk_slot[name] == s { by_slot = by_slot + [name] }
+        }
+        s = s + 1
+    }
+    T_THUNK = type_index(i64_params(icall_width), [T_I64])
+    var bodies = []
+    var func_types = []
+    for f in program["functions"] {
+        func_types = func_types + [fn_type(f["nparams"])]
+        bodies = bodies + [gen_function(f)]
+    }
+    for name in by_slot {
+        if not collections.contains(fn_index, name) { throw "native: internal error: address of the unknown function " + name }
+        func_types = func_types + [T_THUNK]
+        bodies = bodies + [gen_thunk(name)]
+    }
+    let main_name = "main"
+    if not collections.contains(fn_index, main_name) { throw "native: internal error: no main function" }
+    func_types = func_types + [T_START]
+    bodies = bodies + [gen_start(fn_index[main_name])]
+    var event_at = null
+    if collections.contains(program, "event") and program["event"] != null {
+        event_at = event_index(program["functions"], program["event"])
+        if event_at == null { fail("no function " + program["event"] + " in the main program is used by it (--event)") }
+    } else if collections.contains(program, "event_if_used") { event_at = event_index(program["functions"], program["event_if_used"]) }
+    if event_at != null {
+        func_types = func_types + [T_START]
+        bodies = bodies + [gen_event(event_at)]
+    }
+    let first_thunk = 2 + len(program["functions"])
+    let start_index = first_thunk + len(by_slot)
+
+    var module = collections.byte_buffer()
+    module.extend([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0])
+    var sec = collections.byte_buffer()
+    put_uleb(sec, len(type_list))
+    for t in type_list {
+        sec.push(0x60)
+        put_uleb(sec, len(t[0]))
+        for p in t[0] { sec.push(p) }
+        put_uleb(sec, len(t[1]))
+        for r in t[1] { sec.push(r) }
+    }
+    section(module, 1, sec)
+    sec = collections.byte_buffer()
+    put_uleb(sec, 2)
+    name_into(sec, "yumiscript")
+    name_into(sec, "sys")
+    sec.push(0)
+    put_uleb(sec, T_SYS)
+    name_into(sec, "yumiscript")
+    name_into(sec, "trap")
+    sec.push(0)
+    put_uleb(sec, T_TRAP)
+    section(module, 2, sec)
+    sec = collections.byte_buffer()
+    put_uleb(sec, len(func_types))
+    for t in func_types { put_uleb(sec, t) }
+    section(module, 3, sec)
+    sec = collections.byte_buffer()
+    put_uleb(sec, 1)
+    sec.push(0x70)
+    sec.push(0)
+    put_uleb(sec, len(by_slot) + 1)
+    section(module, 4, sec)
+    sec = collections.byte_buffer()
+    put_uleb(sec, 1)
+    sec.push(0)
+    put_uleb(sec, initial_pages)
+    section(module, 5, sec)
+    sec = collections.byte_buffer()
+    put_uleb(sec, 1)
+    sec.push(0)
+    put_uleb(sec, T_TAG)
+    section(module, 13, sec)
+    // globals: 0 = the shadow stack pointer (mutable i32), 1 = the entry stack pointer (constant, exported for the host)
+    sec = collections.byte_buffer()
+    put_uleb(sec, 2)
+    sec.push(T_I32)
+    sec.push(1)
+    sec.push(OP_I32_CONST)
+    put_sleb(sec, entry_sp)
+    sec.push(OP_END)
+    sec.push(T_I32)
+    sec.push(0)
+    sec.push(OP_I32_CONST)
+    put_sleb(sec, entry_sp)
+    sec.push(OP_END)
+    section(module, 6, sec)
+    sec = collections.byte_buffer()
+    if event_at == null { put_uleb(sec, 3) } else {
+        put_uleb(sec, 4)
+        name_into(sec, "yumiscript_event")
+        sec.push(0)
+        put_uleb(sec, start_index + 1)
+    }
+    name_into(sec, "memory")
+    sec.push(2)
+    put_uleb(sec, 0)
+    name_into(sec, "_start")
+    sec.push(0)
+    put_uleb(sec, start_index)
+    name_into(sec, "entry_sp")
+    sec.push(3)
+    put_uleb(sec, 1)
+    section(module, 7, sec)
+    if len(by_slot) > 0 {
+        sec = collections.byte_buffer()
+        put_uleb(sec, 1)
+        sec.push(0)
+        sec.push(OP_I32_CONST)
+        put_sleb(sec, 1)
+        sec.push(OP_END)
+        put_uleb(sec, len(by_slot))
+        var k = 0
+        while k < len(by_slot) {
+            put_uleb(sec, first_thunk + k)
+            k = k + 1
+        }
+        section(module, 9, sec)
+    }
+    sec = collections.byte_buffer()
+    put_uleb(sec, len(bodies))
+    for body in bodies { sec.extend(body.to_list()) }
+    section(module, 10, sec)
+    sec = collections.byte_buffer()
+    put_uleb(sec, 1)
+    sec.push(0)
+    sec.push(OP_I32_CONST)
+    put_sleb(sec, data_at)
+    sec.push(OP_END)
+    put_uleb(sec, data_bytes.len())
+    sec.extend(data_bytes.to_list())
+    section(module, 11, sec)
+    return module.to_list()
+}
+
+// The whole module (a list of bytes) for an IR program of profile v3.
+fn generate(program) {
+    if not (collections.contains(program, "v3") and program["v3"]) {
+        throw "native: unsupported: the wasm target implements profile v3 only (--profile=v3)"
+    }
+    green_threads = false
+    for f in program["functions"] { if f["name"] == "f_rt_coro_start" { green_threads = true } }
+    return generate_once(program)
+}

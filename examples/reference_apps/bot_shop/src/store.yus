@@ -1,0 +1,88 @@
+// Everything that is remembered, in one SQLite file.  Money is kept in whole cents.
+//   an order is `new` until it is paid, then `paid`, then `sent`; one that nobody pays becomes `gone` and its goods are free again
+var db = null
+
+fn open(file) {
+    db = database.open(file)
+    database.model(db, "products", {"name": "text unique", "cents": "int", "stock": "int"})
+    database.model(db, "carts", {"chat": "int", "product": "int", "amount": "int"}, key = ["chat", "product"])
+    database.model(db, "orders", {"code": "text unique", "chat": "int", "cents": "int", "made": "float", "state": "text = new", "told": "text = new"})
+    database.model(db, "lines", {"order_id": "int", "product": "int", "name": "text", "cents": "int", "amount": "int"}, key = ["order_id", "product"])
+    database.model(db, "owner", {"password": "text"})
+    database.step(db, 1, "the first goods", fn(tx) {
+        database.insert(tx, "products", [{"name": "Green tea", "cents": 450, "stock": 20}, {"name": "Honey", "cents": 900, "stock": 5}, {"name": "Cup", "cents": 1200, "stock": 2}])
+    })
+}
+
+fn close() { database.close(db) }
+
+fn money(cents) { return decimal.format(decimal.from_minor(cents, 2), 2) + " €" }
+
+fn products() { return database.query(db, "SELECT * FROM products ORDER BY name") }
+fn save_product(name, cents, stock) {
+    database.execute(db, "INSERT INTO products (name, cents, stock) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET cents = excluded.cents, stock = excluded.stock", [name, cents, stock])
+}
+
+// ---- the cart
+
+// one more or one less of a product, never more than there are; the new amount
+fn put(chat, product, change) {
+    return database.atomic(db, fn(tx) {
+        let there = database.get(tx, "products", {"id": product})
+        if there == null { return 0 }
+        let amount = (database.get(tx, "carts", {"chat": chat, "product": product})?.get("amount") ?? 0) + change
+        let right = max(0, min(amount, there["stock"]))
+        database.delete(tx, "carts", {"chat": chat, "product": product})
+        if right > 0 { database.insert(tx, "carts", {"chat": chat, "product": product, "amount": right}) }
+        return right
+    })
+}
+
+let IN_CART = "SELECT products.id, name, cents, stock, amount FROM carts JOIN products ON products.id = carts.product WHERE chat = ? ORDER BY name"
+fn cart(chat) { return database.query(db, IN_CART, [chat]) }
+fn total(lines) { return sum(lines.map(fn(line) => line["cents"] * line["amount"])) }
+
+// ---- orders
+
+// the cart becomes an order and its goods are kept for it: {"order": ...} or {"problem": "..."}
+fn order(chat, now) {
+    return database.atomic(db, fn(tx) {
+        let lines = database.query(tx, IN_CART, [chat])
+        if lines == [] { return {"problem": "The cart is empty"} }
+        for line in lines { if line["amount"] > line["stock"] { return {"problem": f"${line["name"]}: only ${line["stock"]} left"} } }
+        let code = crypto.token_hex(8)
+        let id = database.insert(tx, "orders", {"code": code, "chat": chat, "cents": total(lines), "made": now})
+        for line in lines {
+            database.insert(tx, "lines", {"order_id": id, "product": line["id"], "name": line["name"], "cents": line["cents"], "amount": line["amount"]})
+            database.execute(tx, "UPDATE products SET stock = stock - ? WHERE id = ?", [line["amount"], line["id"]])
+        }
+        database.delete(tx, "carts", {"chat": chat})
+        return {"order": database.get(tx, "orders", {"id": id})}
+    })
+}
+
+fn orders() {
+    return database.query(db, "SELECT * FROM orders WHERE state <> 'gone' ORDER BY id DESC LIMIT 100").map(fn(one) => one + {"lines": database.find(db, "lines", {"order_id": one["id"]})})
+}
+
+// true once; the same notice again, a wrong sum or an order that is gone change nothing
+fn paid(code, cents) { return database.update(db, "orders", {"state": "paid"}, {"code": code, "cents": cents, "state": "new"}) == 1 }
+fn is_paid(code) { return database.get(db, "orders", {"code": code})?.get("state") in ["paid", "sent"] }
+fn sent(id) { return database.update(db, "orders", {"state": "sent"}, {"id": id, "state": "paid"}) == 1 }
+
+fn forget(before) {
+    for one in database.query(db, "SELECT id FROM orders WHERE state = 'new' AND made < ?", [before]) {
+        database.atomic(db, fn(tx) {
+            // paid a moment ago: then it stays
+            if database.update(tx, "orders", {"state": "gone"}, {"id": one["id"], "state": "new"}) == 0 { return }
+            for line in database.find(tx, "lines", {"order_id": one["id"]}) { database.execute(tx, "UPDATE products SET stock = stock + ? WHERE id = ?", [line["amount"], line["product"]]) }
+        })
+    }
+}
+
+// what the bot has not told the buyer yet
+fn news() { return database.query(db, "SELECT * FROM orders WHERE state <> told ORDER BY id") }
+fn told(one) { database.update(db, "orders", {"told": one["state"]}, {"id": one["id"]}) }
+
+fn password() { return database.get(db, "owner", {"id": 1})?.get("password") }
+fn set_password(kept) { database.execute(db, "INSERT INTO owner VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET password = excluded.password", [kept]) }

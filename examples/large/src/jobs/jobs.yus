@@ -1,0 +1,70 @@
+// Work for later: a row in the table `jobs`, taken by a worker inside the server.  Work that fails is tried again after 1 and after 10 minutes, then it is left for a person.
+import std.time as time
+import std.json as json
+import std.logging as logging
+import "../data/db.yus" as db
+import "../core/days.yus" as days
+import "../core/problems.yus" as problems
+
+let _WAITS = [60, 600]
+
+var _known = {}           // name -> fn(data) -> what was done, as text
+
+fn handler(name: str, work) { _known[name] = work }
+
+fn names() -> list[str] { return _known.keys().sort() }
+
+fn add(name: str, data = {}, after: int = 0) -> int {
+    if name not in _known { problems.refused("unknown job: " + name) }
+    return db.insert("jobs", {"name": name, "data": json.encode(data), "run_after": int(time.unix()) + after, "created": days.moment()})
+}
+
+// adds the job unless one of this name is already waiting
+fn add_once(name: str, data = {}, after: int = 0) {
+    if db.count("jobs", {"name": name, "status": "waiting"}) == 0 { add(name, data, after) }
+}
+
+// takes one job so that no other worker gets it; null when nothing is due
+fn _take(now: int) {
+    return db.together(fn() {
+        let rows = db.query("SELECT * FROM jobs WHERE status = 'waiting' AND run_after <= ? ORDER BY run_after, id LIMIT 1", [now])
+        if len(rows) == 0 { return null }
+        db.update("jobs", {"status": "running", "tries": rows[0]["tries"] + 1}, {"id": rows[0]["id"]})
+        return db.get("jobs", {"id": rows[0]["id"]})
+    })
+}
+
+fn _run(job, now: int) {
+    try {
+        if job["name"] not in _known { throw "unknown job: " + job["name"] }
+        let work = _known[job["name"]]
+        let said = work(json.parse(job["data"]))
+        db.update("jobs", {"status": "done", "result": str(said)[:500], "finished": days.moment()}, {"id": job["id"]})
+    } catch problem {
+        let text = if problems.kind_of(problem) == "" { str(problem) } else { problem.text }
+        logging.write("error", f"job ${job["name"]} ${job["id"]}: $text")
+        let left = job["tries"] <= len(_WAITS)
+        let next = if left { {"status": "waiting", "run_after": now + _WAITS[job["tries"] - 1]} } else { {"status": "failed", "finished": days.moment()} }
+        db.update("jobs", next, {"id": job["id"]})
+        db.update("jobs", {"result": text[:500]}, {"id": job["id"]})
+    }
+}
+
+// everything that is due at `now`; how many jobs were run
+fn run_due(now: int, most: int = 100) -> int {
+    for count in range(most) {
+        let job = _take(now)
+        if job == null { return count }
+        _run(job, now)
+    }
+    return most
+}
+
+// jobs that were running when the server stopped go back into the line: call it once at the start
+fn recover() -> int { return db.update("jobs", {"status": "waiting"}, {"status": "running"}) }
+
+fn retry(id: int) {
+    if db.update("jobs", {"status": "waiting", "tries": 0, "run_after": 0}, {"id": id, "status": "failed"}) == 0 { problems.refused("only failed work can be tried again") }
+}
+
+fn recent(limit: int = 100) -> list[any] { return db.find("jobs", null, "-id", limit) }

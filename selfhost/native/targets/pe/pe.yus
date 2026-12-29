@@ -1,0 +1,176 @@
+// PROTOTYPE (stage I round 3, NOT a supported target, never executed on Windows): PE32+ (Windows x86-64) executable writer, written in YumiScript.
+//
+// What it writes: a console executable with a DOS stub, PE signature, COFF header (AMD64), optional header (PE32+, fixed image base 0x140000000, no relocations:
+// IMAGE_FILE_RELOCS_STRIPPED, no ASLR flag; code must be position independent, which RIP-relative x86-64 code is), three sections (.text r-x, .rdata r--
+// with the import directory and the constants, .data rw- zero-initialised) and an import directory with any number of DLLs and functions (imports by name).  Windows has
+// no stable system-call interface, so every OS access of a YumiScript program on this target would go through imported functions (docs/PLATFORMS.md, section 6.2).
+// Usage: p = layout(code_len, imports, const_len, data_len)  (sizes only), generate the code with p["iat"][name] / p["const_rva"] / p["data_rva"], then
+// build(p, code, imports, constants, entry_offset).  imports = [["KERNEL32.dll", ["ExitProcess", "WriteFile"]], ...]
+// Verified at the level of structure (tests/platform/test_pe.py: an independent Python reader, llvm-readobj/llvm-objdump, comparison with lld-link) and by RUNNING
+// under Wine in the sandbox when Wine is available (the same test); never on Windows (platform/verify_pe_on_windows.ps1 is the one command for an owner).
+let IMAGE_BASE = 5368709120      // 0x140000000
+let SECTION_ALIGN = 4096
+let FILE_ALIGN = 512
+let HEADERS_SIZE = 512
+let E_LFANEW = 128
+let OPTIONAL_SIZE = 240
+let NSECTIONS = 3
+
+fn align_up(n, alignment) { return n + (alignment - n % alignment) % alignment }
+
+fn le16(v) { return [v % 256, int(v / 256) % 256] }
+fn le32(v) { return [v % 256, int(v / 256) % 256, int(v / 65536) % 256, int(v / 16777216) % 256] }
+fn le64(v) { return le32(v % 4294967296) + le32(int(v / 4294967296)) }
+
+fn zeros(n) {
+    var out = []
+    for i in range(n) { out = out + [0] }
+    return out
+}
+
+fn pad_to(bytes, n) { return bytes + zeros(n - len(bytes)) }
+
+fn ascii(text) {
+    var out = []
+    for ch in text { out = out + [ord(ch)] }
+    return out
+}
+
+fn name8(text) { return pad_to(ascii(text), 8) }
+
+// ---- the .rdata layout: import directory, lookup tables, address tables, hint/name entries, DLL names, then the caller's constants (16-aligned)
+fn layout(code_len, imports, const_len, data_len) {
+    let text_rva = SECTION_ALIGN
+    let text_raw_size = align_up(code_len, FILE_ALIGN)
+    let rdata_rva = text_rva + align_up(code_len, SECTION_ALIGN)
+    var offset = 20 * (len(imports) + 1)            // import directory table with its null terminator
+    let ilt_offset = offset
+    var count = 0
+    for dll in imports { count = count + len(dll[1]) + 1 }
+    offset = offset + 8 * count                     // lookup tables, one null-terminated table per DLL
+    let iat_offset = offset
+    offset = offset + 8 * count                     // address tables (the loader overwrites them)
+    let iat_size = 8 * count
+    var iat = {}
+    var iat_of_dll = []
+    var ilt_of_dll = []
+    var slot = 0
+    for dll in imports {
+        iat_of_dll = iat_of_dll + [rdata_rva + iat_offset + 8 * slot]
+        ilt_of_dll = ilt_of_dll + [rdata_rva + ilt_offset + 8 * slot]
+        var k = 0
+        for fname in dll[1] {
+            iat[fname] = rdata_rva + iat_offset + 8 * (slot + k)
+            k = k + 1
+        }
+        slot = slot + len(dll[1]) + 1
+    }
+    var hint_rvas = {}
+    for dll in imports {
+        for fname in dll[1] {
+            hint_rvas[fname] = rdata_rva + offset
+            offset = offset + align_up(2 + len(fname) + 1, 2)
+        }
+    }
+    var dll_name_rvas = []
+    for dll in imports {
+        dll_name_rvas = dll_name_rvas + [rdata_rva + offset]
+        offset = offset + len(dll[0]) + 1
+    }
+    let const_offset = align_up(offset, 16)
+    let rdata_len = const_offset + const_len
+    let rdata_raw_size = align_up(rdata_len, FILE_ALIGN)
+    let data_rva = rdata_rva + align_up(rdata_len, SECTION_ALIGN)
+    let data_raw_size = align_up(data_len, FILE_ALIGN)
+    var p = {}
+    p["text_rva"] = text_rva
+    p["text_raw"] = HEADERS_SIZE
+    p["text_raw_size"] = text_raw_size
+    p["code_len"] = code_len
+    p["rdata_rva"] = rdata_rva
+    p["rdata_raw"] = HEADERS_SIZE + text_raw_size
+    p["rdata_raw_size"] = rdata_raw_size
+    p["rdata_len"] = rdata_len
+    p["data_rva"] = data_rva
+    p["data_raw"] = HEADERS_SIZE + text_raw_size + rdata_raw_size
+    p["data_raw_size"] = data_raw_size
+    p["data_len"] = data_len
+    p["image_size"] = data_rva + align_up(data_len, SECTION_ALIGN)
+    p["file_size"] = HEADERS_SIZE + text_raw_size + rdata_raw_size + data_raw_size
+    p["iat"] = iat
+    p["iat_dir_rva"] = rdata_rva + iat_offset
+    p["iat_size"] = iat_size
+    p["import_dir_rva"] = rdata_rva
+    p["import_dir_size"] = 20 * (len(imports) + 1)
+    p["hint_rvas"] = hint_rvas
+    p["dll_name_rvas"] = dll_name_rvas
+    p["iat_of_dll"] = iat_of_dll
+    p["ilt_of_dll"] = ilt_of_dll
+    p["const_rva"] = rdata_rva + const_offset
+    p["const_offset"] = const_offset
+    p["ilt_offset"] = ilt_offset
+    p["iat_offset"] = iat_offset
+    return p
+}
+
+fn section_header(name, virtual_size, rva, raw_size, raw_offset, flags) {
+    return name8(name) + le32(virtual_size) + le32(rva) + le32(raw_size) + le32(raw_offset) + zeros(12) + le32(flags)
+}
+
+fn rdata_bytes(p, imports, constants) {
+    var out = []
+    var dll_index = 0
+    for dll in imports {                                   // import directory entries
+        out = out + le32(p["ilt_of_dll"][dll_index]) + le32(0) + le32(0) + le32(p["dll_name_rvas"][dll_index]) + le32(p["iat_of_dll"][dll_index])
+        dll_index = dll_index + 1
+    }
+    out = out + zeros(20)
+    for table in range(2) {                                // lookup table, then address table: identical (RVAs of hint/name entries)
+        for dll in imports {
+            for fname in dll[1] { out = out + le64(p["hint_rvas"][fname]) }
+            out = out + zeros(8)
+        }
+    }
+    for dll in imports {
+        for fname in dll[1] { out = out + pad_to(le16(0) + ascii(fname) + [0], align_up(2 + len(fname) + 1, 2)) }
+    }
+    for dll in imports { out = out + ascii(dll[0]) + [0] }
+    out = pad_to(out, p["const_offset"])
+    return out + constants
+}
+
+fn build(p, code, imports, constants, entry_offset) {
+    if len(code) != p["code_len"] or len(constants) + p["const_offset"] != p["rdata_len"] { throw "pe: layout does not match the code or the constants" }
+    // DOS header (64 bytes) + the classic stub; e_lfanew at offset 60
+    var dos = ascii("MZ") + zeros(58) + le32(E_LFANEW)
+    dos = dos + [0x0e, 0x1f, 0xba, 0x0e, 0x00, 0xb4, 0x09, 0xcd, 0x21, 0xb8, 0x01, 0x4c, 0xcd, 0x21] + ascii("This program cannot be run in DOS mode.") + [13, 13, 10, 36]
+    var out = pad_to(dos, E_LFANEW)
+    out = out + [0x50, 0x45, 0, 0]                                           // "PE\0\0"
+    // COFF header: AMD64, 3 sections, no symbols, EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | RELOCS_STRIPPED
+    out = out + le16(0x8664) + le16(NSECTIONS) + le32(0) + le32(0) + le32(0) + le16(OPTIONAL_SIZE) + le16(0x0023)
+    // optional header, PE32+
+    var opt = le16(0x20b) + [14, 0] + le32(p["text_raw_size"]) + le32(p["rdata_raw_size"] + p["data_raw_size"]) + le32(0)
+    opt = opt + le32(p["text_rva"] + entry_offset) + le32(p["text_rva"])                  // entry point, base of code
+    opt = opt + le64(IMAGE_BASE) + le32(SECTION_ALIGN) + le32(FILE_ALIGN)
+    opt = opt + le16(6) + le16(0) + le16(0) + le16(0) + le16(6) + le16(0)               // OS, image, subsystem versions
+    opt = opt + le32(0) + le32(p["image_size"]) + le32(HEADERS_SIZE) + le32(0)          // Win32VersionValue, SizeOfImage, SizeOfHeaders, CheckSum
+    opt = opt + le16(3) + le16(0x8100)                                                   // subsystem console; NX_COMPAT | TERMINAL_SERVER_AWARE
+    opt = opt + le64(1048576) + le64(4096) + le64(1048576) + le64(4096) + le32(0) + le32(16)
+    var dirs = []
+    for i in range(16) {
+        if i == 1 { dirs = dirs + le32(p["import_dir_rva"]) + le32(p["import_dir_size"]) }
+        else if i == 12 { dirs = dirs + le32(p["iat_dir_rva"]) + le32(p["iat_size"]) }
+        else { dirs = dirs + le32(0) + le32(0) }
+    }
+    opt = opt + dirs
+    if len(opt) != OPTIONAL_SIZE { throw "pe: optional header size " + str(len(opt)) }
+    out = out + opt
+    out = out + section_header(".text", p["code_len"], p["text_rva"], p["text_raw_size"], p["text_raw"], 0x60000020)       // code | execute | read
+    out = out + section_header(".rdata", p["rdata_len"], p["rdata_rva"], p["rdata_raw_size"], p["rdata_raw"], 0x40000040)   // initialised data | read
+    out = out + section_header(".data", p["data_len"], p["data_rva"], p["data_raw_size"], p["data_raw"], 0xc0000040)        // initialised data | read | write
+    out = pad_to(out, HEADERS_SIZE)
+    out = out + pad_to(code, p["text_raw_size"])
+    out = out + pad_to(rdata_bytes(p, imports, constants), p["rdata_raw_size"])
+    out = out + zeros(p["data_raw_size"])
+    return out
+}

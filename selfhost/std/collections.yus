@@ -1,0 +1,367 @@
+// std.collections in YumiScript.  Same names and behaviour as the reference module (yumiscript_core/stdlib.py: collections.*;
+// the reference binds Python's sorted/reversed/in, so Python's messages are reproduced).
+//
+// PORTED (pure YumiScript): sorted, unique, items, get, reversed, contains, set_intersection.
+//   sorted follows CPython's list.sort (run detection, binary insertion sort, stable merging of runs, no galloping):
+//   the result equals the reference for every total order; the sequence of comparisons (so the text of a "'<' not
+//   supported" error and the order a NaN ends up in) equals CPython's only for lists shorter than 64 items.
+// NOT PORTED (need a platform primitive):
+//   set_union       a YumiScript set can only be written as a literal @{...}; there is no way to build or extend one from
+//                   data (`a - b` exists, `a + b` does not), so a union cannot be expressed without a set constructor.
+//   list_builder, string_builder, byte_buffer
+//                   mutable objects with identity: runtime primitives (the other std modules import them from the
+//                   native std.collections).
+// set_intersection takes at most 3 further iterables (YumiScript functions have a fixed number of parameters).
+//
+// sorted(iterable, key=null, reverse=false): the reference takes key/reverse as keywords only; here they can also be
+// given by position.
+import std.collections as native
+import std.string as string
+import "_py.yus" as py
+
+let _ABSENT = ["std.collections: argument not given"]
+
+fn _is_iterable(v) { return py.is_list(v) or py.is_tuple(v) or py.is_set(v) or py.is_map(v) or py.is_str(v) }
+
+// Python's rule: lists, dicts and sets-that-are-mutable are unhashable; a tuple is hashable when its items are
+fn _hashable_error(v) {
+    if py.is_list(v) { return "unhashable type: 'list'" }
+    if py.is_map(v) { return "unhashable type: 'dict'" }
+    if py.is_tuple(v) {
+        for x in v {
+            let problem = _hashable_error(x)
+            if problem != null { return problem }
+        }
+    }
+    return null
+}
+
+fn _need_hashable(name, v) {
+    let problem = _hashable_error(v)
+    if problem != null { py.fail("collections." + name, problem) }
+}
+
+// the elements an iterable yields (a dict yields its keys, a str its characters)
+fn _elements(v) {
+    if py.is_str(v) { return string.chars(v) }
+    let out = native.list_builder()
+    for x in v { out.push(x) }
+    return out.to_list()
+}
+
+// ---------------------------------------------------------------- sorted (CPython's list.sort, simplified merging)
+
+fn _minrun(n) {
+    var r = 0
+    var m = n
+    while m >= 64 {
+        if m % 2 == 1 { r = 1 }
+        m = int(m / 2)
+    }
+    return m + r
+}
+
+// a: list_builder of keys; v: list_builder of the values that travel with them, or null
+fn _reverse_range(a, v, lo, hi) {
+    var i = lo
+    var j = hi - 1
+    while i < j {
+        let t = a.get(i)
+        a.set(i, a.get(j))
+        a.set(j, t)
+        if v != null {
+            let u = v.get(i)
+            v.set(i, v.get(j))
+            v.set(j, u)
+        }
+        i = i + 1
+        j = j - 1
+    }
+}
+
+fn _count_run(a, v, lo, hi) {
+    if lo + 1 == hi { return 1 }
+    var n = 2
+    var i = lo + 2
+    if a.get(lo + 1) < a.get(lo) {
+        while i < hi and a.get(i) < a.get(i - 1) {
+            n = n + 1
+            i = i + 1
+        }
+        _reverse_range(a, v, lo, lo + n)
+    } else {
+        while i < hi and not (a.get(i) < a.get(i - 1)) {
+            n = n + 1
+            i = i + 1
+        }
+    }
+    return n
+}
+
+// binary insertion sort of a[lo:hi) whose first `start - lo` items are already sorted
+fn _binary_sort(a, v, lo, hi, start) {
+    var s = start
+    if s == lo { s = s + 1 }
+    while s < hi {
+        let pivot = a.get(s)
+        var pivot_value = null
+        if v != null { pivot_value = v.get(s) }
+        var l = lo
+        var r = s
+        while l < r {
+            let p = l + int((r - l) / 2)
+            if pivot < a.get(p) { r = p } else { l = p + 1 }
+        }
+        var k = s
+        while k > l {
+            a.set(k, a.get(k - 1))
+            if v != null { v.set(k, v.get(k - 1)) }
+            k = k - 1
+        }
+        a.set(l, pivot)
+        if v != null { v.set(l, pivot_value) }
+        s = s + 1
+    }
+}
+
+// stable merge of the adjacent runs a[i : i+li) and a[i+li : i+li+lj)
+fn _merge(a, v, i, li, lj) {
+    let left = native.list_builder()
+    let left_values = native.list_builder()
+    var k = 0
+    while k < li {
+        left.push(a.get(i + k))
+        if v != null { left_values.push(v.get(i + k)) }
+        k = k + 1
+    }
+    var x = 0
+    var y = i + li
+    let end = i + li + lj
+    var out = i
+    while x < li and y < end {
+        if a.get(y) < left.get(x) {
+            a.set(out, a.get(y))
+            if v != null { v.set(out, v.get(y)) }
+            y = y + 1
+        } else {
+            a.set(out, left.get(x))
+            if v != null { v.set(out, left_values.get(x)) }
+            x = x + 1
+        }
+        out = out + 1
+    }
+    while x < li {
+        a.set(out, left.get(x))
+        if v != null { v.set(out, left_values.get(x)) }
+        x = x + 1
+        out = out + 1
+    }
+}
+
+fn _sort_in_place(a, v) {
+    let n = a.len()
+    if n < 2 { return null }
+    let minrun = _minrun(n)
+    let starts = native.list_builder()
+    let lengths = native.list_builder()
+    var lo = 0
+    while lo < n {
+        var run = _count_run(a, v, lo, n)
+        if run < minrun {
+            var force = minrun
+            if n - lo < force { force = n - lo }
+            _binary_sort(a, v, lo, lo + force, lo + run)
+            run = force
+        }
+        starts.push(lo)
+        lengths.push(run)
+        lo = lo + run
+        // merge_collapse: keep the stack lengths growing so merges stay balanced
+        while lengths.len() > 1 {
+            let top = lengths.len() - 1
+            var at = -1
+            if top >= 2 and lengths.get(top - 2) <= lengths.get(top - 1) + lengths.get(top) {
+                at = top - 2
+                if lengths.get(top - 2) > lengths.get(top) { at = top - 1 }
+            } else if lengths.get(top - 1) <= lengths.get(top) {
+                at = top - 1
+            }
+            if at < 0 { break }
+            _merge_at(a, v, starts, lengths, at)
+        }
+    }
+    while lengths.len() > 1 {
+        let top = lengths.len() - 1
+        var at = top - 1
+        if top >= 2 and lengths.get(top - 2) < lengths.get(top) { at = top - 2 }
+        _merge_at(a, v, starts, lengths, at)
+    }
+    return null
+}
+
+// merge stack entries at and at+1 into one
+fn _merge_at(a, v, starts, lengths, at) {
+    _merge(a, v, starts.get(at), lengths.get(at), lengths.get(at + 1))
+    lengths.set(at, lengths.get(at) + lengths.get(at + 1))
+    // remove entry at+1 (shift the rest down)
+    let count = lengths.len()
+    var k = at + 1
+    while k < count - 1 {
+        starts.set(k, starts.get(k + 1))
+        lengths.set(k, lengths.get(k + 1))
+        k = k + 1
+    }
+    starts.pop()
+    lengths.pop()
+}
+
+fn sorted(iterable, key = null, reverse = false) {
+    if not _is_iterable(iterable) { py.fail("collections.sorted", "'" + py.type_name(iterable) + "' object is not iterable") }
+    let items = _elements(iterable)
+    let n = len(items)
+    let values = native.list_builder()
+    values.extend(items)
+    var keys = values
+    var carried = null
+    if key != null {
+        if n > 0 and (py.is_int(key) or py.is_float(key) or py.is_bool(key) or py.is_str(key) or py.is_list(key) or py.is_map(key) or py.is_tuple(key) or py.is_set(key)) {
+            py.fail("collections.sorted", "'" + py.type_name(key) + "' object is not callable")
+        }
+        keys = native.list_builder()
+        for x in items { keys.push(key(x)) }
+        carried = values
+    }
+    if reverse {
+        _reverse_range(keys, carried, 0, n)
+    }
+    try {
+        _sort_in_place(keys, carried)
+    } catch problem {
+        py.fail("collections.sorted", py.strip_position(problem))
+    }
+    if reverse {
+        _reverse_range(keys, carried, 0, n)
+    }
+    if carried != null { return carried.to_list() }
+    return keys.to_list()
+}
+
+// ---------------------------------------------------------------- the rest
+
+fn unique(values) {
+    if not _is_iterable(values) { py.fail("collections.unique", "'" + py.type_name(values) + "' object is not iterable") }
+    let out = native.list_builder()
+    var seen = {}
+    for x in _elements(values) {
+        _need_hashable("unique", x)
+        // the lookup is written here and not through py.has: a map handed to a function is shared from then on, and every later `seen[x] = true` of a
+        // native program would copy the whole map (quadratic time on 100k values)
+        var hit = true
+        try {
+            let known = seen[x]
+        } catch problem {
+            hit = false
+        }
+        if not hit {
+            seen[x] = true
+            out.push(x)
+        }
+    }
+    return out.to_list()
+}
+
+fn items(mapping) {
+    if not py.is_map(mapping) { py.fail("collections.items", "expected map") }
+    let out = native.list_builder()
+    for k in mapping { out.push([k, mapping[k]]) }
+    return out.to_list()
+}
+
+fn get(mapping, key, default = null) {
+    if not py.is_map(mapping) { py.fail("collections.get", "expected map") }
+    _need_hashable("get", key)
+    return py.lookup(mapping, key, default)
+}
+
+fn reversed(xs) {
+    if py.is_set(xs) { py.fail("collections.reversed", "'frozenset' object is not reversible") }
+    if not _is_iterable(xs) { py.fail("collections.reversed", "'" + py.type_name(xs) + "' object is not reversible") }
+    let items = _elements(xs)
+    let out = native.list_builder()
+    var i = len(items) - 1
+    while i >= 0 {
+        out.push(items[i])
+        i = i - 1
+    }
+    return out.to_list()
+}
+
+// is the text needle inside the text hay (the empty text is inside every text)
+fn _text_contains(hay, needle) {
+    if needle == "" { return true }
+    let h = string.chars(hay)
+    let nd = string.chars(needle)
+    let n = len(h)
+    let m = len(nd)
+    var i = 0
+    while i + m <= n {
+        if h[i] == nd[0] {
+            var j = 1
+            while j < m and h[i + j] == nd[j] { j = j + 1 }
+            if j == m { return true }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn contains(xs, x) {
+    if py.is_str(xs) {
+        if not py.is_str(x) { py.fail("collections.contains", "'in <string>' requires string as left operand, not " + py.type_name(x)) }
+        return _text_contains(xs, x)
+    }
+    if py.is_list(xs) or py.is_tuple(xs) {
+        for e in xs {
+            if e == x { return true }
+        }
+        return false
+    }
+    if py.is_map(xs) {
+        _need_hashable("contains", x)
+        return py.has(xs, x)
+    }
+    if py.is_set(xs) {
+        _need_hashable("contains", x)
+        for e in xs {
+            if e == x { return true }
+        }
+        return false
+    }
+    py.fail("collections.contains", "argument of type '" + py.type_name(xs) + "' is not iterable")
+}
+
+fn _intersect_one(result, other) {
+    // keep only the elements of `result` that occur in the iterable `other`
+    if not _is_iterable(other) { py.fail("collections.set_intersection", "'" + py.type_name(other) + "' object is not iterable") }
+    var present = {}
+    for y in _elements(other) {
+        _need_hashable("set_intersection", y)
+        present[y] = true
+    }
+    var r = result
+    for x in result {
+        if not py.has(present, x) { r = r - @{x} }
+    }
+    return r
+}
+
+fn set_intersection(a, b = _ABSENT, c = _ABSENT, d = _ABSENT) {
+    if not py.is_set(a) {
+        py.fail("collections.set_intersection", "descriptor 'intersection' for 'frozenset' objects doesn't apply to a '" + py.type_name(a) + "' object")
+    }
+    var result = a
+    for other in [b, c, d] {
+        if other != _ABSENT { result = _intersect_one(result, other) }
+    }
+    return result
+}

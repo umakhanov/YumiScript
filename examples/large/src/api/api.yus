@@ -1,0 +1,162 @@
+// The JSON interface for other programs: /api/v1.  Every request carries a key ("Authorization: Bearer bo_...") and may do what its owner may do.
+//
+//   GET  /api/v1/customers?q=&page=     POST /api/v1/customers            GET /api/v1/customers/:id
+//   GET  /api/v1/products?q=&page=      GET  /api/v1/products/:sku        POST /api/v1/products/:sku/count  {"count": 5}
+//   GET  /api/v1/orders?status=&page=   POST /api/v1/orders               {"customer": 1, "lines": [{"sku": "MUG", "count": 2}], "confirm": true}
+//   GET  /api/v1/orders/:id             POST /api/v1/orders/:id/confirm   POST /api/v1/orders/:id/ship
+//   GET  /api/v1/invoices?only=&page=   GET  /api/v1/invoices/:id         POST /api/v1/invoices/:id/payments  {"amount": "12.50", "method": "bank"}
+//
+// Amounts are texts such as "12.50"; an error is {"error": "...", "kind": "refused"}, for a wrong field also {"fields": {name: text}}.
+import std.web as web
+import std.logging as logging
+import "../data/db.yus" as db
+import "../core/money.yus" as money
+import "../core/days.yus" as days
+import "../core/form.yus" as form
+import "../core/problems.yus" as problems
+import "../people/tokens.yus" as tokens
+import "../people/roles.yus" as roles
+import "../customers/customers.yus" as customers
+import "../products/products.yus" as products
+import "../stock/stock.yus" as stock
+import "../sales/orders.yus" as orders
+import "../sales/invoices.yus" as invoices
+
+class Call(req, user) {
+    fn query(name: str) -> str {
+        let values = self.req["query"].get(name, [])
+        return if len(values) == 0 { "" } else { values[0] }
+    }
+    fn page() -> int { return form.Form({"page": self.query("page")}).whole("page", 1, 1000000, 1) }
+    fn id() -> int {
+        try { return int(self.req["params"]["id"]) } catch problem { problems.missing("thing") }
+    }
+    // the JSON object that was sent
+    fn body() -> map[str, any] {
+        let body = self.req["body"]
+        try { return _object(body) } catch problem { problems.refused("expected a JSON object") }
+    }
+}
+
+fn _object(value: map[str, any]) -> map[str, any] { return value }
+
+// the answer when fields are wrong
+fn _wrong(f) { return web.json({"error": f.told(), "kind": "refused", "fields": f.errors}, 422) }
+
+fn _open(right: str, work) {
+    return fn(req) {
+        try {
+            let given = req["headers"].get("authorization", "")
+            let user = if given.starts("Bearer ") { tokens.user_of(given[7:]) } else { null }
+            if user == null { return web.json({"error": "a valid key is needed", "kind": "forbidden"}, 401) }
+            roles.need(user, right)
+            return work(Call(req, user))
+        } catch problem {
+            if problems.kind_of(problem) == "" { logging.write("error", f"api ${req["path"]}: ${str(problem)}") }
+            return web.json({"error": problems.text_of(problem), "kind": problems.kind_of(problem)}, problems.status_of(problem))
+        }
+    }
+}
+
+fn _listed(found, shape) { return web.json({"items": found.rows.map(shape), "page": found.number, "pages": found.last(), "total": found.total}) }
+
+// ---------------------------------------------------------------- shapes: what other programs see
+fn _customer(c) -> map[str, any] {
+    return {"id": c["id"], "name": c["name"], "email": c["email"], "phone": c["phone"], "address": c["address"], "tax_number": c["tax_number"], "price_list": c["price_list"],
+        "credit_limit": money.plain(c["credit_limit"]), "pay_days": c["pay_days"], "owes": money.plain(customers.owes(c["id"]))}
+}
+
+fn _product(p) -> map[str, any] {
+    let on_hand = stock.on_hand(p["id"])
+    return {"sku": p["sku"], "name": p["name"], "category": p["category"], "price": money.plain(p["price"]), "vat": money.plain(p["vat"]), "on_hand": on_hand, "free": on_hand - stock.reserved(p["id"])}
+}
+
+fn _order(o) -> map[str, any] {
+    let lines = orders.lines(o["id"])
+    let totals = orders.totals(lines)
+    return {"id": o["id"], "customer": o["customer_id"], "status": o["status"], "day": o["day"], "note": o["note"],
+        "lines": lines.map(fn(l) => {"sku": l["sku"], "count": l["count"], "price": money.plain(l["price"]), "net": money.plain(l["net"])}),
+        "net": money.plain(totals["net"]), "vat": money.plain(totals["vat"]), "total": money.plain(totals["total"])}
+}
+
+fn _invoice(i) -> map[str, any] {
+    let paid = invoices.paid(i["id"])
+    return {"id": i["id"], "number": i["number"], "kind": i["kind"], "order": i["order_id"], "customer": i["customer_id"], "day": i["day"], "due": i["due"],
+        "total": money.plain(i["total"]), "open": money.plain(i["total"] - paid), "status": invoices.status(i, paid, days.today())}
+}
+
+// ---------------------------------------------------------------- the calls
+fn _new_customer(c) {
+    let f = form.Form(c.body())
+    let values = customers.read(f)
+    if not f.good() { return _wrong(f) }
+    return web.json(_customer(customers.by_id(customers.create(c.user, values))), 201)
+}
+
+fn _by_sku(c) { return problems.need(products.by_sku(c.req["params"]["sku"]), "product") }
+
+fn _count(c) {
+    let product = _by_sku(c)
+    let f = form.Form(c.body())
+    let found = f.whole("count")
+    if not f.good() { return _wrong(f) }
+    return web.json({"sku": product["sku"], "difference": stock.counted(c.user, product["id"], found)})
+}
+
+fn _new_order(c) {
+    let body = c.body()
+    let f = form.Form(body)
+    let customer = f.whole("customer", 1, 1000000000)
+    let note = f.text("note", 0, 500)
+    var wanted = []
+    for i, line in body.get("lines", []) {
+        let row = form.Form(line)
+        let product = products.by_sku(row.raw("sku"))
+        if product == null { row.wrong("sku", "is unknown") }
+        let count = row.whole("count", 1)
+        if row.good() { wanted.add([product["id"], count]) } else { f.wrong(f"lines[$i]", row.told()) }
+    }
+    if not f.good() { return _wrong(f) }
+    let id = db.together(fn() {
+        let order = orders.create(c.user, customer, note)
+        for pair in wanted { orders.set_line(order, pair[0], pair[1]) }
+        if body.get("confirm", false) { orders.confirm(c.user, order) }
+        return order
+    })
+    return web.json(_order(orders.by_id(id)), 201)
+}
+
+fn _confirm(c) {
+    orders.confirm(c.user, c.id())
+    return web.json(_order(orders.by_id(c.id())))
+}
+
+fn _pay(c) {
+    let f = form.Form(c.body())
+    let amount = f.money("amount", 1)
+    let method = f.one_of("method", ["bank", "card", "cash"], "bank")
+    let day = if f.raw("day") == "" { days.today() } else { f.day("day") }
+    let reference = f.text("reference", 0, 100)
+    if not f.good() { return _wrong(f) }
+    invoices.pay(c.user, c.id(), amount, method, day, reference)
+    return web.json(_invoice(invoices.by_id(c.id())), 201)
+}
+
+fn routes(app) {
+    let v1 = web.group(app, "/api/v1")
+    web.rate_limit(v1, 600, 60)
+    web.get(v1, "/customers", _open("customers", fn(c) => _listed(customers.search(c.query("q"), false, c.page(), 50), _customer)))
+    web.post(v1, "/customers", _open("customers.change", _new_customer))
+    web.get(v1, "/customers/:id", _open("customers", fn(c) => web.json(_customer(customers.by_id(c.id())))))
+    web.get(v1, "/products", _open("products", fn(c) => _listed(products.search(c.query("q"), "", "", c.page(), 50), _product)))
+    web.get(v1, "/products/:sku", _open("products", fn(c) => web.json(_product(_by_sku(c)))))
+    web.post(v1, "/products/:sku/count", _open("stock.change", _count))
+    web.get(v1, "/orders", _open("orders", fn(c) => _listed(orders.search(c.query("status"), "", 0, c.page(), 50), _order)))
+    web.post(v1, "/orders", _open("orders.change", _new_order))
+    web.get(v1, "/orders/:id", _open("orders", fn(c) => web.json(_order(orders.by_id(c.id())))))
+    web.post(v1, "/orders/:id/confirm", _open("orders.change", _confirm))
+    web.post(v1, "/orders/:id/ship", _open("orders.ship", fn(c) => web.json(_invoice(invoices.by_id(orders.ship(c.user, c.id()))), 201)))
+    web.get(v1, "/invoices", _open("invoices", fn(c) => _listed(invoices.search(c.query("only"), "", 0, "", c.page(), 50), _invoice)))
+    web.get(v1, "/invoices/:id", _open("invoices", fn(c) => web.json(_invoice(invoices.by_id(c.id())))))
+    web.post(v1, "/invoices/:id/payments", _open("invoices.change", _pay))
+}

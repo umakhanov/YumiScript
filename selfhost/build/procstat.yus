@@ -1,0 +1,203 @@
+// procstat: CPU time and peak memory of a child process and its descendants, read from /proc (native profile v3).  Shared by measure.yus and testrun.yus.
+// YumiScript' std.process has no resource accounting (no wait4 / rusage), so the numbers come from the kernel's /proc files, the way scripts/bench_run.py does it in Python:
+//   peak RSS   VmHWM of /proc/PID/status (the kernel's own high-water mark of one process) is read for the child and every process below it; the result is the largest VmHWM seen
+//              ("hwm_kb": comparable to ru_maxrss of ONE process) and the largest SUM of VmRSS over the live tree ("tree_kb").  RSS is counted, not PSS: shared pages are counted in
+//              every process that maps them.  The marks are SAMPLED: a process that ends between two samples may have grown after its last one, and a process that lives shorter than the
+//              interval can be missed; the number of samples is reported ("samples") so a value from one or two samples is recognisable.
+//   CPU time   utime + stime + cutime + cstime (clock ticks, 1/100 s: USER_HZ) of the child, read from /proc/PID/stat WHILE IT IS A ZOMBIE (ended, not yet waited for): cutime / cstime are
+//              the CPU time of the descendants the child has waited for.  A descendant that outlives the child (orphan) is not counted.
+//   Wall time  is the caller's: time.monotonic().
+// API (all values are maps / numbers; a meter is a map):
+//   new_meter(pid)         a meter for the process pid (a handle's std.process.pid)
+//   sample(meter)          read the tree now: returns the meter with the marks updated
+//   settle(meter, ms)      returns the meter with the final CPU time; call after the child has ended and BEFORE std.process.wait: waits (at most ms) until /proc/PID/stat says "Z", then reads the final CPU time
+//   cpu_ms(meter)          CPU time in milliseconds (user + system, descendants included), or -1 when it could not be read
+//   describe(meter)        "cpu 0.31 s, peak RSS 51236 KiB" (and the tree sum when it differs)
+//   read_stat(pid)         {"state", "ppid", "utime", "stime", "cutime", "cstime"} or null when the process is gone
+//   tree(pid)              the pids of pid and every process below it
+import std.files as files
+import std.string as string
+import std.collections as collections
+import std.time as time
+
+// /proc counts CPU time in USER_HZ = 100 ticks per second on every Linux architecture that YumiScript targets
+let TICK_MS = 10
+
+fn read_text_or_empty(file) {
+    try {
+        return files.read_text(file)
+    } catch problem {
+        return ""
+    }
+}
+
+// the fields after the process name: the name is in brackets and may itself contain spaces and ")", so the fields start after the LAST ")"
+fn read_stat(pid) {
+    let text = read_text_or_empty("/proc/" + str(pid) + "/stat")
+    let parts = string.split(text, ")")
+    if len(parts) < 2 { return null }
+    let rest = string.split(string.trim(parts[len(parts) - 1]), " ")
+    if len(rest) < 15 { return null }
+    return {"state": rest[0], "ppid": int(rest[1]), "utime": int(rest[11]), "stime": int(rest[12]), "cutime": int(rest[13]), "cstime": int(rest[14])}
+}
+
+// {"rss": VmRSS kB, "hwm": VmHWM kB} of a process, or null (the process is gone, or it is a zombie: its memory is already released)
+fn read_memory(pid) {
+    let text = read_text_or_empty("/proc/" + str(pid) + "/status")
+    if text == "" { return null }
+    var rss = -1
+    var hwm = -1
+    for line in string.split(text, "\n") {
+        if string.starts_with(line, "VmRSS:") {
+            rss = int(string.split(string.trim(string.slice(line, 6, len(line))), " ")[0])
+        } else if string.starts_with(line, "VmHWM:") {
+            hwm = int(string.split(string.trim(string.slice(line, 6, len(line))), " ")[0])
+        }
+    }
+    if rss < 0 and hwm < 0 { return null }
+    return {"rss": rss, "hwm": hwm}
+}
+
+fn all_digits(text) {
+    if len(text) == 0 { return false }
+    for c in text {
+        if c < "0" or c > "9" { return false }
+    }
+    return true
+}
+
+// the children of pid from /proc/PID/task/TID/children (needs a kernel with CONFIG_PROC_CHILDREN); null when that file is not there
+fn children_of(pid) {
+    var tids = []
+    try {
+        tids = files.list_dir("/proc/" + str(pid) + "/task")
+    } catch problem {
+        return []
+    }
+    var out = []
+    var seen_file = false
+    for tid in tids {
+        var text = null
+        try {
+            text = files.read_text("/proc/" + str(pid) + "/task/" + tid + "/children")
+        } catch problem {
+            text = null
+        }
+        if text != null {
+            seen_file = true
+            for word in string.split(string.trim(text), " ") {
+                if all_digits(word) { out = out + [int(word)] }
+            }
+        }
+    }
+    if not seen_file { return null }
+    return out
+}
+
+// the fallback: every process's parent from /proc/*/stat
+fn scan_children(pid) {
+    var out = []
+    for name in files.list_dir("/proc") {
+        if all_digits(name) {
+            let st = read_stat(int(name))
+            if st != null and st["ppid"] == pid { out = out + [int(name)] }
+        }
+    }
+    return out
+}
+
+fn tree(pid) {
+    var found = [pid]
+    var queue = [pid]
+    var at = 0
+    while at < len(queue) {
+        let now = queue[at]
+        at = at + 1
+        var kids = children_of(now)
+        if kids == null { kids = scan_children(now) }
+        for kid in kids {
+            if not collections.contains(found, kid) {
+                found = found + [kid]
+                queue = queue + [kid]
+            }
+        }
+    }
+    return found
+}
+
+fn new_meter(pid) {
+    return {"pid": pid, "samples": 0, "hwm_kb": 0, "tree_kb": 0, "procs": 1, "ticks": -1, "final": false, "last_ticks": -1}
+}
+
+// the updated meter (maps are values here: a function cannot change its argument, so every call returns the new meter and the caller keeps it)
+fn sample(meter) {
+    let pids = tree(meter["pid"])
+    var sum = 0
+    var hwm = meter["hwm_kb"]
+    for pid in pids {
+        let mem = read_memory(pid)
+        if mem != null {
+            if mem["hwm"] > hwm { hwm = mem["hwm"] }
+            if mem["rss"] > hwm { hwm = mem["rss"] }
+            if mem["rss"] > 0 { sum = sum + mem["rss"] }
+        }
+    }
+    var tree_kb = meter["tree_kb"]
+    if sum > tree_kb { tree_kb = sum }
+    var procs = meter["procs"]
+    if len(pids) > procs { procs = len(pids) }
+    var last = meter["last_ticks"]
+    let st = read_stat(meter["pid"])
+    if st != null { last = st["utime"] + st["stime"] + st["cutime"] + st["cstime"] }
+    return {"pid": meter["pid"], "samples": meter["samples"] + 1, "hwm_kb": hwm, "tree_kb": tree_kb, "procs": procs, "ticks": meter["ticks"], "final": meter["final"], "last_ticks": last}
+}
+
+// the child has ended (its stdout is closed, or it was killed): wait until the kernel reports it as a zombie, then read its final CPU time.  Without this the child may still be exiting.
+// Returns the updated meter.
+fn settle(meter, ms) {
+    let pid = meter["pid"]
+    let deadline = time.monotonic() + ms / 1000
+    while true {
+        let st = read_stat(pid)
+        if st == null { return meter }
+        if st["state"] == "Z" {
+            return {"pid": pid, "samples": meter["samples"], "hwm_kb": meter["hwm_kb"], "tree_kb": meter["tree_kb"], "procs": meter["procs"], "ticks": st["utime"] + st["stime"] + st["cutime"] + st["cstime"], "final": true, "last_ticks": meter["last_ticks"]}
+        }
+        if time.monotonic() > deadline { return meter }
+        time.sleep(0.001)
+    }
+    return meter
+}
+
+// -1: nothing could be read.  A value taken from the last live sample (the zombie was not seen) is a lower bound and is reported as such by describe().
+fn cpu_ms(meter) {
+    if meter["ticks"] >= 0 { return meter["ticks"] * TICK_MS }
+    if meter["last_ticks"] >= 0 { return meter["last_ticks"] * TICK_MS }
+    return -1
+}
+
+fn seconds(ms) {
+    let hundredths = int((ms + 5) / 10)
+    var frac = str(hundredths % 100)
+    if len(frac) < 2 { frac = "0" + frac }
+    return str(int(hundredths / 100)) + "." + frac
+}
+
+fn describe(meter) {
+    var text = ""
+    let ms = cpu_ms(meter)
+    if ms < 0 {
+        text = "cpu unknown"
+    } else if meter["final"] {
+        text = "cpu " + seconds(ms) + " s"
+    } else {
+        text = "cpu at least " + seconds(ms) + " s"
+    }
+    if meter["samples"] == 0 or meter["hwm_kb"] == 0 {
+        text = text + ", peak RSS unknown"
+    } else {
+        text = text + ", peak RSS " + str(meter["hwm_kb"]) + " KiB"
+        if meter["tree_kb"] > meter["hwm_kb"] { text = text + " (tree " + str(meter["tree_kb"]) + " KiB)" }
+    }
+    return text
+}

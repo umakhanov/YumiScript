@@ -1,0 +1,1017 @@
+// Profile v3 runtime, part 7: the system interface (std.files, std.cli, std.system, std.logging) on raw Linux x86-64 system calls.
+//
+// Raw subset (see ir3.yus).  Behaviour and error texts follow the Python reference (yumiscript_core/stdlib.py, stdlib_io.py), including
+// pathlib path normalisation, the atomic write (temporary file `tmpXXXXXXXX` beside the target, mode 0600, rename) and CPython's
+// UnicodeDecodeError wording.  Decisions (not in the brief):
+//  * the entry stack pointer is kept in the SECOND runtime global `entry_sp` (core.yus); codegen's _start stores it there.  argc is at
+//    entry_sp, argv at entry_sp + 8, envp after argv's NULL.
+//  * system calls used: read 0, write 1, open 2, close 3, stat 4, getcwd 79, chmod 90, rename 82, unlink 87, getrandom 318, exit 60
+//    (and mmap 9 by the allocator).  EINTR is retried for every call except close (Linux closes the descriptor anyway).
+//  * arguments and environment values that are not valid UTF-8 are passed through with each invalid sequence replaced by U+FFFD
+//    (the reference would carry lone surrogates that cannot be printed); this keeps every string valid UTF-8 for the rest of the runtime.
+//  * std.logging.write is the stderr primitive: a JSON line {"level":..,"message":..} exactly like the reference (text, int, bool and null messages).
+
+let SYS_LIMIT = 8388608
+let O_READ = 524288
+let O_TEMP = 655553
+let O_NODE = 524545    // O_WRONLY | O_NOCTTY | O_CLOEXEC: an existing device or pipe
+let O_ADD = 525633     // O_WRONLY | O_CREAT | O_APPEND | O_NOCTTY | O_CLOEXEC: std.files.append_text / append_bytes
+let HIGH_BITS = -9187201950435737472
+
+var u8_end = 0
+var u8_reason = 0
+// (an address that stays in a global keeps alive whatever large object is put there later: every reader takes these over and clears them)
+var sys_buf = 0
+var sys_cap = 0
+var sys_len = 0
+var tmp_seq = 0
+
+// ---------------------------------------------------------------------------------------------- system call wrappers
+
+fn rt_sys_open(cpath, flags, mode) {
+    var r = sys(2, cpath, flags, mode)
+    while r == -4 { r = sys(2, cpath, flags, mode) }
+    return r
+}
+
+// close; EINTR counts as success (the descriptor is closed on Linux)
+fn rt_sys_close(fd) {
+    let r = sys(3, fd)
+    if r == -4 { return 0 }
+    return r
+}
+
+// 0 or -errno
+fn rt_sys_write_all(fd, p, n) {
+    var left = n
+    var q = p
+    while left > 0 {
+        var w = sys(1, fd, q, left)
+        if w < 0 and w != -4 { return w }
+        if w == 0 { return -5 }
+        if w > 0 {
+            q = q + w
+            left = left - w
+        }
+    }
+    return 0
+}
+
+fn rt_sys_unlink(cpath) {
+    var r = sys(87, cpath)
+    while r == -4 { r = sys(87, cpath) }
+    return r
+}
+
+fn rt_sys_rename(from, to) {
+    var r = sys(82, from, to)
+    while r == -4 { r = sys(82, from, to) }
+    return r
+}
+
+// st_mode of the file (following symbolic links) or -errno
+fn rt_stat_mode(cpath) {
+    let buf = rt_blk_alloc(144, 0)
+    var r = sys(4, cpath, buf)
+    while r == -4 { r = sys(4, cpath, buf) }
+    var mode = r
+    if r == 0 { mode = band(ld(buf, 24), 4294967295) }
+    rt_blk_free(buf, 144)
+    return mode
+}
+
+// Read the rest of the file behind fd, at most limit + 1 bytes with the `had` bytes at `first`, into a reusable block: sys_buf / sys_cap / sys_len.  0 or -errno (block freed).
+fn rt_sys_slurp(fd, first, had, limit) {
+    var cap = 65536
+    while cap < had * 2 { cap = cap * 2 }
+    var buf = rt_blk_alloc_raw(cap, 0)
+    if had > 0 { memcpy(buf, first, had) }
+    var n = had
+    while n <= limit {
+        if n == cap {
+            // a refusal here can be caught (SEC-02)
+            if rt_mem_can(cap * 2) == 0 {
+                rt_blk_free(buf, cap)
+                rt_sys_close(fd)
+                return rt_fail("out of memory")
+            }
+            let bigger = rt_blk_alloc_raw(cap * 2, 0)
+            memcpy(bigger, buf, n)
+            rt_blk_free(buf, cap)
+            buf = bigger
+            cap = cap * 2
+        }
+        var want = cap - n
+        if n + want > limit + 1 { want = limit + 1 - n }
+        let r = sys(0, fd, buf + n, want)
+        if r < 0 and r != -4 {
+            rt_blk_free(buf, cap)
+            return r
+        }
+        if r == 0 { break }
+        if r > 0 { n = n + r }
+    }
+    sys_buf = buf
+    sys_cap = cap
+    sys_len = n
+    return 0
+}
+
+// ---------------------------------------------------------------------------------------------- text helpers
+
+fn rt_sbuf_finish(b) {
+    let s = rt_str_from(ld(b, 24), ld(b, 8))
+    rt_blk_free(ld(b, 24), ld(b, 16))
+    return s
+}
+
+fn rt_hex_digit(v) {
+    if v < 10 { return 48 + v }
+    return 87 + v
+}
+
+fn rt_put_hex2(b, v) {
+    rt_bytes_byte(b, rt_hex_digit(shr(v, 4)))
+    return rt_bytes_byte(b, rt_hex_digit(band(v, 15)))
+}
+
+fn rt_put_lit(b, s) { return rt_bytes_put(b, s + 8, shr(ld(s, 0), 16)) }
+
+// the text of errno e as strerror gives it (glibc), "Unknown error N" outside 1..133
+fn rt_errno_text(e) {
+    if e < 1 or e > 133 { return rt_concat("Unknown error ", rt_itos(e)) }
+    let table = "Operation not permitted\nNo such file or directory\nNo such process\nInterrupted system call\nInput/output error\nNo such device or address\nArgument list too long\nExec format error\nBad file descriptor\nNo child processes\nResource temporarily unavailable\nCannot allocate memory\nPermission denied\nBad address\nBlock device required\nDevice or resource busy\nFile exists\nInvalid cross-device link\nNo such device\nNot a directory\nIs a directory\nInvalid argument\nToo many open files in system\nToo many open files\nInappropriate ioctl for device\nText file busy\nFile too large\nNo space left on device\nIllegal seek\nRead-only file system\nToo many links\nBroken pipe\nNumerical argument out of domain\nNumerical result out of range\nResource deadlock avoided\nFile name too long\nNo locks available\nFunction not implemented\nDirectory not empty\nToo many levels of symbolic links\nUnknown error 41\nNo message of desired type\nIdentifier removed\nChannel number out of range\nLevel 2 not synchronized\nLevel 3 halted\nLevel 3 reset\nLink number out of range\nProtocol driver not attached\nNo CSI structure available\nLevel 2 halted\nInvalid exchange\nInvalid request descriptor\nExchange full\nNo anode\nInvalid request code\nInvalid slot\nUnknown error 58\nBad font file format\nDevice not a stream\nNo data available\nTimer expired\nOut of streams resources\nMachine is not on the network\nPackage not installed\nObject is remote\nLink has been severed\nAdvertise error\nSrmount error\nCommunication error on send\nProtocol error\nMultihop attempted\nRFS specific error\nBad message\nValue too large for defined data type\nName not unique on network\nFile descriptor in bad state\nRemote address changed\nCan not access a needed shared library\nAccessing a corrupted shared library\n.lib section in a.out corrupted\nAttempting to link in too many shared libraries\nCannot exec a shared library directly\nInvalid or incomplete multibyte or wide character\nInterrupted system call should be restarted\nStreams pipe error\nToo many users\nSocket operation on non-socket\nDestination address required\nMessage too long\nProtocol wrong type for socket\nProtocol not available\nProtocol not supported\nSocket type not supported\nOperation not supported\nProtocol family not supported\nAddress family not supported by protocol\nAddress already in use\nCannot assign requested address\nNetwork is down\nNetwork is unreachable\nNetwork dropped connection on reset\nSoftware caused connection abort\nConnection reset by peer\nNo buffer space available\nTransport endpoint is already connected\nTransport endpoint is not connected\nCannot send after transport endpoint shutdown\nToo many references: cannot splice\nConnection timed out\nConnection refused\nHost is down\nNo route to host\nOperation already in progress\nOperation now in progress\nStale file handle\nStructure needs cleaning\nNot a XENIX named type file\nNo XENIX semaphores available\nIs a named type file\nRemote I/O error\nDisk quota exceeded\nNo medium found\nWrong medium type\nOperation canceled\nRequired key not available\nKey has expired\nKey has been revoked\nKey was rejected by service\nOwner died\nState not recoverable\nOperation not possible due to RF-kill\nMemory page has hardware error"
+    let n = shr(ld(table, 0), 16)
+    var line = 1
+    var i = 0
+    while line < e {
+        if ldb(table + 8, i) == 10 { line = line + 1 }
+        i = i + 1
+    }
+    var j = i
+    while j < n and ldb(table + 8, j) != 10 { j = j + 1 }
+    return rt_str_from(table + 8 + i, j - i)
+}
+
+// Python's repr() of a str, for error messages (non-ASCII characters are shown as they are, except U+0080..U+00A0 and U+00AD,
+// which Python escapes; other unprintable Unicode characters are not escaped here)
+fn rt_pyrepr(s) {
+    let n = shr(ld(s, 0), 16)
+    let p = s + 8
+    var has_single = 0
+    var has_double = 0
+    var i = 0
+    while i < n {
+        let c = ldb(p, i)
+        if c == 39 { has_single = 1 }
+        if c == 34 { has_double = 1 }
+        i = i + 1
+    }
+    var quote = 39
+    if has_single == 1 and has_double == 0 { quote = 34 }
+    let b = rt_bb_new()
+    rt_bytes_byte(b, quote)
+    i = 0
+    while i < n {
+        let c = ldb(p, i)
+        if c == quote or c == 92 {
+            rt_bytes_byte(b, 92)
+            rt_bytes_byte(b, c)
+        } else if c == 10 {
+            rt_put_lit(b, "\\n")
+        } else if c == 13 {
+            rt_put_lit(b, "\\r")
+        } else if c == 9 {
+            rt_put_lit(b, "\\t")
+        } else if c < 32 or c == 127 {
+            rt_put_lit(b, "\\x")
+            rt_put_hex2(b, c)
+        } else if c == 194 and i + 1 < n and ((ldb(p, i + 1) >= 128 and ldb(p, i + 1) <= 160) or ldb(p, i + 1) == 173) {
+            rt_put_lit(b, "\\x")
+            rt_put_hex2(b, ldb(p, i + 1))
+            i = i + 1
+        } else {
+            rt_bytes_byte(b, c)
+        }
+        i = i + 1
+    }
+    rt_bytes_byte(b, quote)
+    return rt_sbuf_finish(b)
+}
+
+// "[Errno N] text"
+fn rt_os_text(e) {
+    var m = rt_concat("[Errno ", rt_itos(e))
+    m = rt_concat(m, "] ")
+    return rt_concat(m, rt_errno_text(e))
+}
+
+// the error of an operation on a path: "std.files.X: [Errno N] text: 'path'" (path shown like str(Path(p)))
+fn rt_os_fail(name, e, shown) {
+    var m = rt_concat(name, ": ")
+    m = rt_concat(m, rt_os_text(e))
+    m = rt_concat(m, ": ")
+    return rt_fail(rt_concat(m, rt_pyrepr(shown)))
+}
+
+fn rt_os_fail_plain(name, e) { return rt_fail(rt_concat(rt_concat(name, ": "), rt_os_text(e))) }
+
+// ---------------------------------------------------------------------------------------------- UTF-8
+
+// Decode one character at byte i of p[0..n): its length (1..4), or 0 for an invalid sequence, then u8_end (end of the bad range)
+// and u8_reason (1 invalid start byte, 2 unexpected end of data, 3 invalid continuation byte) follow CPython's utf-8 decoder.
+fn rt_u8_at(p, i, n) {
+    let b = ldb(p, i)
+    if b < 128 { return 1 }
+    if b < 194 {
+        u8_end = i + 1
+        u8_reason = 1
+        return 0
+    }
+    let left = n - i
+    if b < 224 {
+        if left < 2 {
+            u8_end = n
+            u8_reason = 2
+            return 0
+        }
+        if band(ldb(p, i + 1), 192) != 128 {
+            u8_end = i + 1
+            u8_reason = 3
+            return 0
+        }
+        return 2
+    }
+    if b < 240 {
+        if left < 2 {
+            u8_end = n
+            u8_reason = 2
+            return 0
+        }
+        let b1 = ldb(p, i + 1)
+        var lo = 128
+        var hi = 191
+        if b == 224 { lo = 160 }
+        if b == 237 { hi = 159 }
+        if b1 < lo or b1 > hi {
+            u8_end = i + 1
+            u8_reason = 3
+            return 0
+        }
+        if left < 3 {
+            u8_end = n
+            u8_reason = 2
+            return 0
+        }
+        if band(ldb(p, i + 2), 192) != 128 {
+            u8_end = i + 2
+            u8_reason = 3
+            return 0
+        }
+        return 3
+    }
+    if b < 245 {
+        if left < 2 {
+            u8_end = n
+            u8_reason = 2
+            return 0
+        }
+        let b1 = ldb(p, i + 1)
+        var lo = 128
+        var hi = 191
+        if b == 240 { lo = 144 }
+        if b == 244 { hi = 143 }
+        if b1 < lo or b1 > hi {
+            u8_end = i + 1
+            u8_reason = 3
+            return 0
+        }
+        if left < 3 {
+            u8_end = n
+            u8_reason = 2
+            return 0
+        }
+        if band(ldb(p, i + 2), 192) != 128 {
+            u8_end = i + 2
+            u8_reason = 3
+            return 0
+        }
+        if left < 4 {
+            u8_end = n
+            u8_reason = 2
+            return 0
+        }
+        if band(ldb(p, i + 3), 192) != 128 {
+            u8_end = i + 3
+            u8_reason = 3
+            return 0
+        }
+        return 4
+    }
+    u8_end = i + 1
+    u8_reason = 1
+    return 0
+}
+
+// the offset of the first invalid sequence of p[0..n), or -1 when the bytes are valid UTF-8
+fn rt_u8_scan(p, n) {
+    var i = 0
+    while i < n {
+        if i + 8 <= n and band(ld(p, i), HIGH_BITS) == 0 {
+            i = i + 8
+        } else if ldb(p, i) < 128 {
+            i = i + 1
+        } else {
+            let w = rt_u8_at(p, i, n)
+            if w == 0 { return i }
+            i = i + w
+        }
+    }
+    return -1
+}
+
+// CPython's UnicodeDecodeError text for the invalid sequence at `start` (after rt_u8_scan)
+fn rt_u8_message(p, start) {
+    let b = rt_bb_new()
+    if u8_end - start == 1 {
+        rt_put_lit(b, "'utf-8' codec can't decode byte 0x")
+        rt_put_hex2(b, ldb(p, start))
+        rt_put_lit(b, " in position ")
+        rt_put_lit(b, rt_itos(start))
+    } else {
+        rt_put_lit(b, "'utf-8' codec can't decode bytes in position ")
+        rt_put_lit(b, rt_itos(start))
+        rt_put_lit(b, "-")
+        rt_put_lit(b, rt_itos(u8_end - 1))
+    }
+    rt_put_lit(b, ": ")
+    if u8_reason == 1 { rt_put_lit(b, "invalid start byte") }
+    if u8_reason == 2 { rt_put_lit(b, "unexpected end of data") }
+    if u8_reason == 3 { rt_put_lit(b, "invalid continuation byte") }
+    return rt_sbuf_finish(b)
+}
+
+// text from bytes of the process (arguments, environment): invalid sequences become U+FFFD
+fn rt_text_lossy(p, n) {
+    if rt_u8_scan(p, n) < 0 { return rt_str_from(p, n) }
+    let b = rt_bb_new()
+    var i = 0
+    while i < n {
+        if ldb(p, i) < 128 {
+            rt_bytes_byte(b, ldb(p, i))
+            i = i + 1
+        } else {
+            let w = rt_u8_at(p, i, n)
+            if w > 0 {
+                rt_bytes_put(b, p + i, w)
+                i = i + w
+            } else {
+                rt_bytes_byte(b, 239)
+                rt_bytes_byte(b, 191)
+                rt_bytes_byte(b, 189)
+                i = u8_end
+            }
+        }
+    }
+    return rt_sbuf_finish(b)
+}
+
+fn rt_cstr_len(p) {
+    var n = 0
+    while ldb(p, n) != 0 { n = n + 1 }
+    return n
+}
+
+// ---------------------------------------------------------------------------------------------- paths
+
+// the checked path argument (a string); anything else is the reference's TypeError text
+fn rt_path_arg(p, name) {
+    if rt_tag(p) != T_STR {
+        var m = rt_concat(name, ": argument should be a str or an os.PathLike object where __fspath__ returns a str, not '")
+        m = rt_concat(m, rt_type_name(p))
+        return rt_fail(rt_concat(m, "'"))
+    }
+    return p
+}
+
+fn rt_has_nul(s) {
+    let n = shr(ld(s, 0), 16)
+    var i = 0
+    while i < n {
+        if ldb(s + 8, i) == 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// str(Path(p)): empty and "." components and repeated or trailing slashes are dropped, "" is ".", exactly two leading slashes stay
+fn rt_path_norm(s) {
+    let n = shr(ld(s, 0), 16)
+    let p = s + 8
+    var i = 0
+    while i < n and ldb(p, i) == 47 { i = i + 1 }
+    let b = rt_bb_new()
+    if i == 2 {
+        rt_bytes_byte(b, 47)
+        rt_bytes_byte(b, 47)
+    } else if i != 0 {
+        rt_bytes_byte(b, 47)
+    }
+    var first = 1
+    while i < n {
+        var j = i
+        while j < n and ldb(p, j) != 47 { j = j + 1 }
+        let width = j - i
+        var skip = 0
+        if width == 0 { skip = 1 }
+        if width == 1 and ldb(p, i) == 46 { skip = 1 }
+        if skip == 0 {
+            if first == 0 { rt_bytes_byte(b, 47) }
+            rt_bytes_put(b, p + i, width)
+            first = 0
+        }
+        i = j + 1
+    }
+    if ld(b, 8) == 0 { rt_bytes_byte(b, 46) }
+    return rt_sbuf_finish(b)
+}
+
+// Path(p).parent for a normalised path
+fn rt_path_parent(s) {
+    let n = shr(ld(s, 0), 16)
+    let p = s + 8
+    var k = n - 1
+    while k >= 0 and ldb(p, k) != 47 { k = k - 1 }
+    if k < 0 { return "." }
+    if k == 0 { return "/" }
+    if k == 1 and ldb(p, 0) == 47 { return "//" }
+    return rt_str_from(p, k)
+}
+
+// os.path.join(a, b)
+fn rt_path_join(a, b) {
+    let n = shr(ld(a, 0), 16)
+    if n > 0 and ldb(a + 8, n - 1) == 47 { return rt_concat(a, b) }
+    return rt_concat(rt_concat(a, "/"), b)
+}
+
+// os.path.normpath of an absolute path (lexical: "." and ".." resolved, two leading slashes kept)
+fn rt_normpath_abs(s) {
+    let n = shr(ld(s, 0), 16)
+    let p = s + 8
+    var i = 0
+    while i < n and ldb(p, i) == 47 { i = i + 1 }
+    var rootlen = 1
+    if i == 2 { rootlen = 2 }
+    let b = rt_bb_new()
+    rt_bytes_byte(b, 47)
+    if rootlen == 2 { rt_bytes_byte(b, 47) }
+    while i < n {
+        var j = i
+        while j < n and ldb(p, j) != 47 { j = j + 1 }
+        let width = j - i
+        if width == 0 or (width == 1 and ldb(p, i) == 46) {
+            i = j + 1
+        } else if width == 2 and ldb(p, i) == 46 and ldb(p, i + 1) == 46 {
+            var k = ld(b, 8) - 1
+            while k >= 0 and ldb(ld(b, 24), k) != 47 { k = k - 1 }
+            if k < rootlen { k = rootlen }
+            st(b, 8, k)
+            i = j + 1
+        } else {
+            if ld(b, 8) > rootlen { rt_bytes_byte(b, 47) }
+            rt_bytes_put(b, p + i, width)
+            i = j + 1
+        }
+    }
+    return rt_sbuf_finish(b)
+}
+
+// the working directory as a string, or 0 when it cannot be found
+fn rt_getcwd() {
+    let buf = rt_blk_alloc(4096, 0)
+    var r = sys(79, buf, 4096)
+    while r == -4 { r = sys(79, buf, 4096) }
+    var s = 0
+    if r > 1 { s = rt_str_from(buf, r - 1) }
+    rt_blk_free(buf, 4096)
+    return s
+}
+
+// a NUL-terminated copy of a string for system calls; release with rt_cpath_free
+fn rt_cpath(s) {
+    let n = shr(ld(s, 0), 16)
+    let c = rt_blk_alloc(n + 1, 1)
+    memcpy(c, s + 8, n)
+    return c
+}
+
+fn rt_cpath_free(c, s) { return rt_blk_free(c, shr(ld(s, 0), 16) + 1) }
+
+// "tmp" and eight random characters of [a-z0-9_] (tempfile's names); getrandom, with a counter mix when it is unavailable
+fn rt_tmp_name() {
+    let buf = rt_blk_alloc(64, 0)
+    let r = sys(318, buf, 8, 0)
+    tmp_seq = tmp_seq + 1
+    let alphabet = "abcdefghijklmnopqrstuvwxyz0123456789_"
+    let s = rt_str_new(11)
+    stb(s + 8, 0, 116)
+    stb(s + 8, 1, 109)
+    stb(s + 8, 2, 112)
+    var i = 0
+    while i < 8 {
+        var v = 0
+        if r == 8 { v = ldb(buf, i) } else { v = band(shr(tmp_seq * 2654435761 + buf, i * 5), 255) }
+        stb(s + 8, 3 + i, ldb(alphabet + 8, wrem(v, 37)))
+        i = i + 1
+    }
+    rt_blk_free(buf, 64)
+    return rt_seal(s)
+}
+
+// ---------------------------------------------------------------------------------------------- std.files
+
+// how much a call may read.  The author names the path, so an ordinary file may have 256 MiB; what has no size of its own (a device, a pipe, /proc) stays at 8 MiB, because it may
+// have no end.  limit = BYTES is the author's own number for both.
+let TEXT_LIMIT = 268435456
+
+fn rt_too_big(name, limit) {
+    let m = rt_concat(name, ": file exceeds ")
+    let size = if band(limit, 1048575) == 0 and limit > 0 { rt_concat(rt_itos(shr(limit, 20)), " MiB") } else { rt_concat(rt_itos(limit), " bytes") }
+    return rt_fail(rt_concat(rt_concat(m, size), "; more with limit = BYTES"))
+}
+
+fn rt_files_read_text(p, given) {
+    let name = "std.files.read_text"
+    if given != 0 and (band(given, 1) == 0 or given < 1 or given > 2199023255553) { return rt_fail(rt_concat(name, ": limit must be a whole number of bytes, up to 1099511627776")) }
+    let path = rt_path_arg(p, name)
+    if rt_has_nul(path) == 1 { return rt_fail(rt_concat(name, ": embedded null byte")) }
+    let norm = rt_path_norm(path)
+    let cp = rt_cpath(norm)
+    // the size is asked before anything is read
+    let about = rt_blk_alloc(144, 0)
+    var size = 0
+    if sys(4, cp, about) == 0 and band(ld(about, 24), 61440) == 32768 { size = ld(about, 48) }
+    rt_blk_free(about, 144)
+    var limit = SYS_LIMIT
+    if size > 0 { limit = TEXT_LIMIT }
+    if given != 0 { limit = sar(given, 1) }
+    let fd = rt_sys_open(cp, O_READ, 0)
+    rt_cpath_free(cp, norm)
+    if fd < 0 { return rt_os_fail(name, 0 - fd, norm) }
+    if size > limit {
+        rt_sys_close(fd)
+        return rt_too_big(name, limit)
+    }
+    // straight into the text; one byte more is asked for, to see whether the file has grown meanwhile
+    var s = 0
+    var got = 0
+    if size > 0 {
+        if rt_mem_can(size + 16) == 0 {
+            rt_sys_close(fd)
+            return rt_fail("out of memory")
+        }
+        s = rt_str_new(size + 8)
+        while got <= size {
+            let r = sys(0, fd, s + 8 + got, size + 1 - got)
+            if r < 0 and r != -4 {
+                rt_sys_close(fd)
+                return rt_os_fail(name, 0 - r, norm)
+            }
+            if r == 0 { break }
+            if r > 0 { got = got + r }
+        }
+    }
+    if size == 0 or got > size {
+        let r = rt_sys_slurp(fd, s + 8, got, limit)
+        rt_sys_close(fd)
+        if r < 0 { return rt_os_fail(name, 0 - r, norm) }
+        let buf = sys_buf
+        sys_buf = 0
+        let cap = sys_cap
+        got = sys_len
+        if got > limit {
+            rt_blk_free(buf, cap)
+            return rt_too_big(name, limit)
+        }
+        if rt_mem_can(got + 8) == 0 {
+            rt_blk_free(buf, cap)
+            return rt_fail("out of memory")
+        }
+        s = rt_str_new(got)
+        memcpy(s + 8, buf, got)
+        rt_blk_free(buf, cap)
+    } else {
+        rt_sys_close(fd)
+        // the header says how long the text is; the bytes behind it belong to no text
+        if got + 4096 < size { s = rt_str_from(s + 8, got) } else { st(s, 0, 1 + shl(got, 16)) }
+    }
+    let bad = rt_u8_scan(s + 8, got)
+    if bad >= 0 { return rt_fail(rt_concat(rt_concat(name, ": "), rt_u8_message(s + 8, bad))) }
+    return rt_seal(s)
+}
+
+fn rt_files_read_bytes(p) {
+    let name = "std.files.read_bytes"
+    let path = rt_path_arg(p, name)
+    if rt_has_nul(path) == 1 { return rt_fail(rt_concat(name, ": embedded null byte")) }
+    let norm = rt_path_norm(path)
+    let cp = rt_cpath(norm)
+    let fd = rt_sys_open(cp, O_READ, 0)
+    rt_cpath_free(cp, norm)
+    if fd < 0 { return rt_os_fail(name, 0 - fd, norm) }
+    let r = rt_sys_slurp(fd, 0, 0, SYS_LIMIT)
+    rt_sys_close(fd)
+    if r < 0 { return rt_os_fail(name, 0 - r, norm) }
+    let buf = sys_buf
+    sys_buf = 0
+    let cap = sys_cap
+    let n = sys_len
+    if n > SYS_LIMIT {
+        rt_blk_free(buf, cap)
+        return rt_fail(rt_concat(name, ": file exceeds 8 MiB"))
+    }
+    let l = rt_list_new(n)
+    let d = ld(l, 24)
+    var i = 0
+    while i < n {
+        st(d, i * 8, shl(ldb(buf, i), 1) + 1)
+        i = i + 1
+    }
+    rt_blk_free(buf, cap)
+    return l
+}
+
+// Write n bytes at `data` to `path` the way the reference does: a new file `tmpXXXXXXXX` (mode 0600) in the same directory, then
+// rename over the target; the temporary file is removed when anything fails.
+fn rt_write_atomic(name, path, data, n) {
+    let norm = rt_path_norm(path)
+    let parent = rt_path_parent(norm)
+    if rt_has_nul(parent) == 1 { return rt_fail(rt_concat(name, ": embedded null byte")) }
+    if rt_has_nul(path) == 1 { return rt_fail(rt_concat(name, ": replace: embedded null character in dst")) }
+    // a device, a pipe or a socket (also behind a link) is written to, never replaced: a rename over /dev/null, run as root, would put
+    // an ordinary file in its place for every program of the machine
+    let cnode = rt_cpath(norm)
+    let kind = rt_stat_mode(cnode)
+    // (so is a file that a program holds open, by its name in /proc: it has no folder where another could take its place)
+    var held = 0
+    if kind >= 0 and band(kind, 61440) == 32768 and shr(ld(norm, 0), 16) > 6 { if band(ld(norm, 8), 281474976710655) == 52104118038575 { held = 1 } }
+    if kind >= 0 and (held == 1 or (band(kind, 61440) != 32768 and band(kind, 61440) != 16384)) {
+        let node = rt_sys_open(cnode, O_NODE, 0)
+        rt_cpath_free(cnode, norm)
+        if node < 0 { return rt_os_fail(name, 0 - node, norm) }
+        var ne = rt_sys_write_all(node, data, n)
+        let nc = rt_sys_close(node)
+        if ne == 0 { ne = nc }
+        if ne < 0 { return rt_os_fail_plain(name, 0 - ne) }
+        return NULL
+    }
+    rt_cpath_free(cnode, norm)
+    var tries = 0
+    var fd = -17
+    var tmp = 0
+    var ctmp = 0
+    while fd == -17 and tries < 1000 {
+        tmp = rt_path_join(parent, rt_tmp_name())
+        ctmp = rt_cpath(tmp)
+        fd = rt_sys_open(ctmp, O_TEMP, 384)
+        if fd < 0 { rt_cpath_free(ctmp, tmp) }
+        tries = tries + 1
+    }
+    if fd < 0 {
+        var shown = tmp
+        if ldb(tmp + 8, 0) != 47 {
+            let cwd = rt_getcwd()
+            if cwd != 0 { shown = rt_normpath_abs(rt_path_join(cwd, tmp)) }
+        } else {
+            shown = rt_normpath_abs(tmp)
+        }
+        return rt_os_fail(name, 0 - fd, shown)
+    }
+    var e = rt_sys_write_all(fd, data, n)
+    let closed = rt_sys_close(fd)
+    if e == 0 { e = closed }
+    if e < 0 {
+        rt_sys_unlink(ctmp)
+        rt_cpath_free(ctmp, tmp)
+        return rt_os_fail_plain(name, 0 - e)
+    }
+    let cdst = rt_cpath(norm)
+    let rr = rt_sys_rename(ctmp, cdst)
+    rt_cpath_free(cdst, norm)
+    if rr < 0 {
+        rt_sys_unlink(ctmp)
+        rt_cpath_free(ctmp, tmp)
+        var shown = tmp
+        if ldb(tmp + 8, 0) != 47 {
+            let cwd = rt_getcwd()
+            if cwd != 0 { shown = rt_normpath_abs(rt_path_join(cwd, tmp)) }
+        } else {
+            shown = rt_normpath_abs(tmp)
+        }
+        var m = rt_concat(name, ": ")
+        m = rt_concat(m, rt_os_text(0 - rr))
+        m = rt_concat(m, ": ")
+        m = rt_concat(m, rt_pyrepr(shown))
+        m = rt_concat(m, " -> ")
+        return rt_fail(rt_concat(m, rt_pyrepr(norm)))
+    }
+    rt_cpath_free(ctmp, tmp)
+    return NULL
+}
+
+// Add n bytes at `data` to the end of `path`; a missing file is created with the rights of write_text (0600).  The system puts every write of an O_APPEND descriptor at the
+// end of the file as it is at that moment, so programs that append to one file do not overwrite each other.  Nothing is renamed: a device or a pipe is written to (SEC-20),
+// a link is followed.
+fn rt_append_file(name, path, data, n) {
+    if rt_has_nul(path) == 1 { return rt_fail(rt_concat(name, ": embedded null byte")) }
+    let norm = rt_path_norm(path)
+    let cp = rt_cpath(norm)
+    let fd = rt_sys_open(cp, O_ADD, 384)
+    rt_cpath_free(cp, norm)
+    if fd < 0 { return rt_os_fail(name, 0 - fd, norm) }
+    var e = rt_sys_write_all(fd, data, n)
+    let closed = rt_sys_close(fd)
+    if e == 0 { e = closed }
+    if e < 0 { return rt_os_fail_plain(name, 0 - e) }
+    return NULL
+}
+
+fn rt_files_append_text(p, text) {
+    let name = "std.files.append_text"
+    if rt_tag(text) != T_STR { return rt_fail(rt_concat(name, ": expected text")) }
+    let path = rt_path_arg(p, name)
+    return rt_append_file(name, path, text + 8, shr(ld(text, 0), 16))
+}
+
+fn rt_files_write_text(p, text) {
+    let name = "std.files.write_text"
+    if rt_tag(text) != T_STR { return rt_fail(rt_concat(name, ": expected text")) }
+    let path = rt_path_arg(p, name)
+    return rt_write_atomic(name, path, text + 8, shr(ld(text, 0), 16))
+}
+
+fn rt_files_write_bytes(p, values) { return rt_bytes_out(p, values, "std.files.write_bytes", 0) }
+
+fn rt_files_append_bytes(p, values) { return rt_bytes_out(p, values, "std.files.append_bytes", 1) }
+
+fn rt_bytes_out(p, values, name, at_end) {
+    if rt_tag(values) != T_LIST { return rt_fail(rt_concat(name, ": expected list of bytes (integers in 0..255)")) }
+    let n = ld(values, 8)
+    let d = ld(values, 24)
+    var ok = 1
+    var i = 0
+    while i < n and ok == 1 {
+        let v = ld(d, i * 8)
+        if band(v, 1) == 0 or v < 1 or v > 511 { ok = 0 }
+        i = i + 1
+    }
+    if ok == 0 { return rt_fail(rt_concat(name, ": expected list of bytes (integers in 0..255)")) }
+    let path = rt_path_arg(p, name)
+    let buf = rt_blk_alloc(n, 0)
+    i = 0
+    while i < n {
+        stb(buf, i, sar(ld(d, i * 8), 1))
+        i = i + 1
+    }
+    // (a failure is thrown from inside; the scratch block is then simply not returned to the free list)
+    if at_end == 1 { rt_append_file(name, path, buf, n) } else { rt_write_atomic(name, path, buf, n) }
+    rt_blk_free(buf, n)
+    return NULL
+}
+
+fn rt_files_exists(p) {
+    let name = "std.files.exists"
+    let path = rt_path_arg(p, name)
+    if rt_has_nul(path) == 1 { return FALSE }
+    let norm = rt_path_norm(path)
+    let cp = rt_cpath(norm)
+    let r = rt_stat_mode(cp)
+    rt_cpath_free(cp, norm)
+    if r >= 0 { return TRUE }
+    if r == -2 or r == -20 or r == -9 or r == -40 { return FALSE }
+    return rt_os_fail(name, 0 - r, norm)
+}
+
+// mode 0755 on a regular file
+fn rt_files_make_executable(p) {
+    let name = "std.files.make_executable"
+    let path = rt_path_arg(p, name)
+    if rt_has_nul(path) == 1 { return rt_fail(rt_concat(name, ": not a regular file")) }
+    let norm = rt_path_norm(path)
+    let cp = rt_cpath(norm)
+    let r = rt_stat_mode(cp)
+    if r < 0 {
+        rt_cpath_free(cp, norm)
+        if r == -2 or r == -20 or r == -9 or r == -40 { return rt_fail(rt_concat(name, ": not a regular file")) }
+        return rt_os_fail(name, 0 - r, norm)
+    }
+    if band(r, 61440) != 32768 {
+        rt_cpath_free(cp, norm)
+        return rt_fail(rt_concat(name, ": not a regular file"))
+    }
+    var rc = sys(90, cp, 493)
+    while rc == -4 { rc = sys(90, cp, 493) }
+    rt_cpath_free(cp, norm)
+    if rc < 0 { return rt_os_fail(name, 0 - rc, norm) }
+    return NULL
+}
+
+// ---------------------------------------------------------------------------------------------- std.cli, std.system
+
+fn rt_cli_args() {
+    let argc = ld(entry_sp, 0)
+    var count = argc - 1
+    if count < 0 { count = 0 }
+    let l = rt_list_new(count)
+    var i = 0
+    while i < count {
+        let p = ld(entry_sp, 8 * (i + 2))
+        st(ld(l, 24), i * 8, rt_text_lossy(p, rt_cstr_len(p)))
+        i = i + 1
+    }
+    return l
+}
+
+fn rt_cli_program() {
+    if ld(entry_sp, 0) < 1 { return "" }
+    if told_name != 0 { return rt_text_lossy(told_name, rt_cstr_len(told_name)) }
+    return rt_argv_name()
+}
+
+fn rt_argv_name() {
+    if ld(entry_sp, 0) < 1 { return "" }
+    let p = ld(entry_sp, 8)
+    return rt_text_lossy(p, rt_cstr_len(p))
+}
+
+// std.cli.parse: --name=value, --flag, -- and positional arguments
+fn rt_cli_parse(arguments) {
+    let t = rt_tag(arguments)
+    if t != T_LIST and t != T_MAP and t != T_STR {
+        return rt_fail(rt_concat(rt_concat("std.cli.parse: ", rt_quote(rt_type_name(arguments))), " object is not iterable"))
+    }
+    let it = rt_iter(arguments)
+    let n = ld(it, 8)
+    let d = ld(it, 24)
+    let flags = rt_map_new()
+    let positions = rt_lb_new()
+    var only_positions = 0
+    var i = 0
+    while i < n {
+        let a = ld(d, i * 8)
+        if rt_tag(a) != T_STR { return rt_fail("std.cli.parse: command-line arguments must be text") }
+        let len_a = shr(ld(a, 0), 16)
+        let p = a + 8
+        if only_positions == 1 {
+            rt_lb_push(positions, a)
+        } else if len_a == 2 and ldb(p, 0) == 45 and ldb(p, 1) == 45 {
+            only_positions = 1
+        } else if len_a >= 2 and ldb(p, 0) == 45 and ldb(p, 1) == 45 {
+            var eq = -1
+            var k = 2
+            while k < len_a and eq < 0 {
+                if ldb(p, k) == 61 { eq = k }
+                k = k + 1
+            }
+            var stop = len_a
+            if eq >= 0 { stop = eq }
+            let key = rt_str_from(p + 2, stop - 2)
+            if stop == 2 or rt_map_find(flags, key, rt_hash(key)) >= 0 { return rt_fail("std.cli.parse: empty or duplicate option name") }
+            if eq < 0 {
+                rt_map_put(flags, key, TRUE)
+            } else {
+                rt_map_put(flags, key, rt_str_from(p + eq + 1, len_a - eq - 1))
+            }
+        } else {
+            rt_lb_push(positions, a)
+        }
+        i = i + 1
+    }
+    let result = rt_map_new()
+    rt_map_put(result, "options", flags)
+    rt_map_put(result, "arguments", rt_lb_to_list(positions))
+    return result
+}
+
+// std.system.getenv(key, default): the LAST entry of the environment with that name (like os.environ), else the default
+fn rt_sys_getenv(key, dflt) {
+    if rt_tag(key) != T_STR {
+        return rt_fail(rt_concat("std.system.getenv: str expected, not ", rt_type_name(key)))
+    }
+    let kn = shr(ld(key, 0), 16)
+    let kp = key + 8
+    let argc = ld(entry_sp, 0)
+    var e = entry_sp + 8 * (argc + 2)
+    var found = 0
+    while ld(e, 0) != 0 {
+        let p = ld(e, 0)
+        var m = 1
+        var i = 0
+        while i < kn and m == 1 {
+            if ldb(p, i) != ldb(kp, i) or ldb(p, i) == 0 or ldb(p, i) == 61 { m = 0 }
+            i = i + 1
+        }
+        if m == 1 and ldb(p, kn) == 61 { found = p + kn + 1 }
+        e = e + 8
+    }
+    if found == 0 { return rt_share(dflt) }
+    return rt_text_lossy(found, rt_cstr_len(found))
+}
+
+// std.system.exit(code): an int in 0..255
+fn rt_sys_exit_c(code) {
+    if rt_tag(code) == T_STR {       // system.exit("no such file"): the reason on standard error, code 1
+        rt_write(2, rt_concat(code, "\n"))
+        rt_exit(1)
+    }
+    if band(code, 1) == 0 or code < 1 or code > 511 { return rt_fail("std.system.exit: exit code must be an integer in 0..255") }
+    rt_exit(sar(code, 1))
+    return 0
+}
+
+fn rt_sys_platform() { return "Linux" }
+
+fn rt_sys_architecture() { return "x86_64" }
+
+// ---------------------------------------------------------------------------------------------- std.logging
+
+// one JSON line {"level":L,"message":M} on standard error, like the reference's logging.write (errors on stderr are ignored)
+// the `fields` map of std.logging.write: its entries follow "message" in the line (the text of std.json.encode without its braces).
+// Keys must be text and must not be "level" or "message" (checked before anything is written).
+fn rt_log_fields(b, fields, name) {
+    if rt_tag(fields) != T_MAP { return rt_fail(rt_concat(name, ": fields must be a map")) }
+    let n = ld(fields, 8)
+    var i = 0
+    while i < n {
+        let key = ld(ld(fields, 24) + i * 24, 0)
+        if rt_tag(key) != T_STR { return rt_fail(rt_concat(name, ": field names must be text")) }
+        if rt_equal(key, "level") == 1 or rt_equal(key, "message") == 1 {
+            return rt_fail(rt_concat(rt_concat(rt_concat(name, ": field name '"), key), "' is reserved"))
+        }
+        i = i + 1
+    }
+    if n == 0 { return 0 }
+    let text = rt_json_encode(fields)
+    let len = shr(ld(text, 0), 16)
+    rt_bytes_byte(b, 44)
+    rt_bytes_put(b, text + 9, len - 2)
+    return 0
+}
+
+fn rt_log_write(level, text, fields) {
+    let name = "std.logging.write"
+    var ok = 0
+    if rt_tag(level) == T_STR {
+        let ln = shr(ld(level, 0), 16)
+        let lp = level + 8
+        if ln == 5 and ldb(lp, 0) == 100 and ldb(lp, 1) == 101 and ldb(lp, 2) == 98 and ldb(lp, 3) == 117 and ldb(lp, 4) == 103 { ok = 1 }
+        if ln == 4 and ldb(lp, 0) == 105 and ldb(lp, 1) == 110 and ldb(lp, 2) == 102 and ldb(lp, 3) == 111 { ok = 1 }
+        if ln == 7 and ldb(lp, 0) == 119 and ldb(lp, 1) == 97 and ldb(lp, 2) == 114 and ldb(lp, 3) == 110 and ldb(lp, 4) == 105 and ldb(lp, 5) == 110 and ldb(lp, 6) == 103 { ok = 1 }
+        if ln == 5 and ldb(lp, 0) == 101 and ldb(lp, 1) == 114 and ldb(lp, 2) == 114 and ldb(lp, 3) == 111 and ldb(lp, 4) == 114 { ok = 1 }
+    }
+    if ok == 0 { return rt_fail(rt_concat(name, ": unknown log level")) }
+    var message = text
+    if text == 0 { message = "None" }
+    if text == TRUE { message = "True" }
+    if text == FALSE { message = "False" }
+    if band(text, 1) == 1 { message = rt_itos(sar(text, 1)) }
+    if rt_tag(message) != T_STR { return rt_fail(rt_concat(name, ": only text, int, bool and null messages are supported by the native backend")) }
+    let b = rt_bb_new()
+    rt_put_lit(b, "{\"level\":\"")
+    rt_bytes_put(b, level + 8, shr(ld(level, 0), 16))
+    rt_put_lit(b, "\",\"message\":\"")
+    let n = shr(ld(message, 0), 16)
+    let p = message + 8
+    var i = 0
+    while i < n {
+        let c = ldb(p, i)
+        if c == 34 {
+            rt_put_lit(b, "\\\"")
+        } else if c == 92 {
+            rt_put_lit(b, "\\\\")
+        } else if c == 10 {
+            rt_put_lit(b, "\\n")
+        } else if c == 13 {
+            rt_put_lit(b, "\\r")
+        } else if c == 9 {
+            rt_put_lit(b, "\\t")
+        } else if c == 8 {
+            rt_put_lit(b, "\\b")
+        } else if c == 12 {
+            rt_put_lit(b, "\\f")
+        } else if c < 32 {
+            rt_put_lit(b, "\\u00")
+            rt_put_hex2(b, c)
+        } else {
+            rt_bytes_byte(b, c)
+        }
+        i = i + 1
+    }
+    rt_put_lit(b, "\"")
+    if fields != 0 { rt_log_fields(b, fields, name) }
+    rt_put_lit(b, "}\n")
+    rt_sys_write_all(2, ld(b, 24), ld(b, 8))
+    rt_blk_free(ld(b, 24), ld(b, 16))
+    return NULL
+}

@@ -1,0 +1,102 @@
+// std.threading in YumiScript for native programs: map(fn, items, workers = 4), the whole module of the reference (yumiscript_core/stdlib_io.py: threaded_map).
+//
+// The reference runs fn over the items on a thread pool and returns the results in the order of the items; an exception of fn reaches the caller (the first one in
+// the order of the items).  A native program uses GREEN THREADS (rt/coro.yus): `workers` coroutines on one OS thread, worker w takes the items w, w + workers,
+// w + 2 * workers, ...; a switch happens whenever fn sleeps, waits for a green thread or yields (so sleeps of different workers overlap).
+// Same: the result list, the order of the results, the errors of the arguments, every item is processed, the exception of the first failing item (in the order of the
+// items) reaches the caller.
+// Different, explicitly: no speed-up for CPU work (one core); an item is bound to its worker in advance (the reference hands the next item to whichever worker is free);
+// a green thread has a 2 MiB stack; the texts of Python's own TypeErrors (an item list that is not iterable, a function that is not callable) are reproduced for the
+// common types only.
+import std.collections as collections
+import std.coro as coro
+import "_py.yus" as py
+
+fn _callable(v) {
+    if v == null { return false }
+    return not (py.is_str(v) or py.is_int(v) or py.is_float(v) or py.is_bool(v) or py.is_list(v) or py.is_map(v) or py.is_tuple(v) or py.is_set(v))
+}
+
+// one worker: the items at the positions first, first + step, ... ; the value is the list of [ok, value] pairs in that order
+fn _work(f, items, first, step) {
+    let out = collections.list_builder()
+    var i = first
+    while i < len(items) {
+        var ok = true
+        var value = null
+        try {
+            value = f(items[i])
+        } catch problem {
+            ok = false
+            value = problem
+        }
+        out.push([ok, value])
+        i = i + step
+    }
+    return out.to_list()
+}
+
+fn _worker(f, items, first, step) {
+    var ok = true
+    var value = null
+    try {
+        value = _work(f, items, first, step)
+    } catch problem {
+        ok = false
+        value = problem
+    }
+    coro.finish(ok, value)
+}
+
+fn map(f, items, workers = 4) {
+    if not py.is_int(workers) or workers < 1 or workers > 32 { py.fail("threading.map", "workers must be an integer in 1..32") }
+    if not (py.is_list(items) or py.is_str(items) or py.is_map(items) or py.is_tuple(items) or py.is_set(items)) {
+        py.fail("threading.map", "'" + py.type_name(items) + "' object is not iterable")
+    }
+    let seq = collections.list_builder()
+    for item in items { seq.push(item) }
+    let all = seq.to_list()
+    if len(all) > 0 and not _callable(f) { py.fail("threading.map", "'" + py.type_name(f) + "' object is not callable") }
+    var count = workers
+    if count > len(all) { count = len(all) }
+    let ids = collections.list_builder()
+    var w = 0
+    while w < count {
+        let first = w
+        ids.push(coro.start(fn() => _worker(f, all, first, workers)))
+        w = w + 1
+    }
+    let handles = ids.to_list()
+    for h in handles { coro.wait(h) }
+    let parts = collections.list_builder()
+    var failure = null
+    var failed = false
+    for h in handles {
+        let bad = coro.failed(h)
+        let part = coro.result(h)
+        if bad and not failed {
+            failed = true
+            failure = part
+        }
+        parts.push(part)
+    }
+    if failed { throw failure }
+    let pieces = parts.to_list()
+    let out = collections.list_builder()
+    var cursor = []
+    var c = 0
+    while c < len(pieces) {
+        cursor = cursor + [0]
+        c = c + 1
+    }
+    var k = 0
+    while k < len(all) {
+        let w = k % workers
+        let pair = pieces[w][cursor[w]]
+        cursor[w] = cursor[w] + 1
+        if not pair[0] { throw pair[1] }
+        out.push(pair[1])
+        k = k + 1
+    }
+    return out.to_list()
+}

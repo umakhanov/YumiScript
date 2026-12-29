@@ -1,0 +1,7 @@
+CREATE TABLE visits (
+    code TEXT PRIMARY KEY, service TEXT NOT NULL, day TEXT NOT NULL, start INTEGER NOT NULL, minutes INTEGER NOT NULL,
+    guest TEXT NOT NULL, phone TEXT NOT NULL, chat INTEGER, reminded INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX visits_by_day ON visits (day, start);
+CREATE TABLE closed (day TEXT PRIMARY KEY);
+CREATE TABLE owner (id INTEGER PRIMARY KEY, password TEXT NOT NULL);

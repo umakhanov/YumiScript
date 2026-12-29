@@ -1,0 +1,294 @@
+// Dynamic tests of std.net written in YumiScript (no recording, no Python): one process plays BOTH ends over real sockets on 127.0.0.1 - an echo server in an event loop
+// (std.net.poll, accept_some, read_some, send) with many clients at once, a payload of several megabytes in both directions with a checksum, half-close
+// (shutdown_write: the peer reads the end of the stream while it can still answer), a refused connection, a peer that closes in the middle of a line, the line limit, and net.reset (abortive close: the peer sees a reset).
+// Nothing here compares a speed: every wait is by events with a large ceiling.   Run: testrun --yus tests/g2_programs
+import "../../selfhost/build/mtest.yus" as mt
+import std.collections as collections
+import std.crypto as crypto
+import std.net as net
+import std.string as string
+import std.system as system
+import std.time as time
+
+let CEILING_MS = 120000
+
+var SERVER_SIDE = []
+
+fn accepted(l) {
+    let c = net.accept_some(l)
+    if c == null { return false }
+    SERVER_SIDE = [c]
+    return true
+}
+
+var GOT = []
+
+fn read_until_end(s) {
+    let chunk = net.read_some(s, 4096)
+    if chunk == null { return true }
+    if len(chunk) > 0 { GOT = GOT + chunk }
+    return false
+}
+
+fn now_ms() { return int(time.monotonic() * 1000) }
+
+fn pattern(n, seed) {
+    let out = collections.list_builder()
+    var i = 0
+    var v = seed
+    while i < n {
+        v = (v * 31 + 7) % 251
+        out.push(v)
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+// the server: echoes every byte it reads; when a client's stream ends it shuts its side down and closes
+fn serve_step(listener, conns, closing) {
+    var moved = false
+    var more = true
+    while more {
+        let c = net.accept_some(listener)
+        if c == null { more = false } else {
+            conns.push(c)
+            moved = true
+        }
+    }
+    var keep = []
+    for c in conns.to_list() {
+        var alive = true
+        let chunk = net.read_some(c, 65536)
+        if chunk == null {
+            net.shutdown_write(c)
+            net.close(c)
+            alive = false
+            moved = true
+        } else if len(chunk) > 0 {
+            net.send(c, chunk)
+            moved = true
+        }
+        if alive { keep = keep + [c] }
+    }
+    return keep
+}
+
+fn wait_for(f, what) {
+    let start = now_ms()
+    while not f() {
+        if now_ms() - start > CEILING_MS { mt.fail("no event for " + str(CEILING_MS) + " ms: " + what) }
+        time.sleep(0.005)
+    }
+    return null
+}
+
+fn test_a_listener_with_nobody_waiting_has_nothing_to_accept() {
+    let l = net.listen("127.0.0.1", 0)
+    mt.assert_null(net.accept_some(l))
+    net.close(l)
+}
+
+fn test_connecting_to_a_closed_port_is_an_error() {
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    net.close(l)
+    mt.assert_true(len(mt.assert_raises(fn() => net.connect("127.0.0.1", port, 5))) > 0)
+}
+
+fn test_half_close_ends_the_stream_but_the_answer_still_arrives() {
+    let l = net.listen("127.0.0.1", 0)
+    let c = net.connect("127.0.0.1", net.local_port(l), 5)
+    var s = null
+    wait_for(fn() => accepted(l), "accept")
+    s = SERVER_SIDE[0]
+    net.send(c, [104, 105])
+    net.shutdown_write(c)
+    // the server reads "hi", then the end of the stream; it answers after that
+    GOT = []
+    wait_for(fn() => read_until_end(s), "the end of the stream")
+    mt.assert_equal(GOT, [104, 105])
+    net.send(s, [111, 107])
+    net.close(s)
+    let answer = net.read_bytes(c, 16)
+    mt.assert_equal(answer, [111, 107])
+    net.close(c)
+    net.close(l)
+}
+
+fn test_many_clients_at_once_each_get_their_own_bytes_back() {
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    let conns = collections.list_builder()
+    var clients = []
+    var i = 0
+    while i < 64 {
+        clients = clients + [net.connect("127.0.0.1", port, 5)]
+        i = i + 1
+    }
+    var sent = []
+    i = 0
+    while i < len(clients) {
+        let data = pattern(1000 + i * 17, i)
+        net.send(clients[i], data)
+        sent = sent + [data]
+        i = i + 1
+    }
+    // the clients read what they sent while the server loop runs
+    var received = []
+    i = 0
+    while i < len(clients) {
+        received = received + [[]]
+        i = i + 1
+    }
+    var done = 0
+    let start = now_ms()
+    var keep = []
+    while done < len(clients) {
+        let live = serve_step(l, conns, false)
+        conns.clear()
+        for c in live { conns.push(c) }
+        i = 0
+        while i < len(clients) {
+            if len(received[i]) < len(sent[i]) {
+                let chunk = net.read_some(clients[i], 65536)
+                if chunk != null and len(chunk) > 0 {
+                    received[i] = received[i] + chunk
+                    if len(received[i]) == len(sent[i]) { done = done + 1 }
+                }
+            }
+            i = i + 1
+        }
+        if now_ms() - start > CEILING_MS { mt.fail("the echoes did not arrive: " + str(done) + " of " + str(len(clients))) }
+        time.sleep(0.002)
+    }
+    i = 0
+    while i < len(clients) {
+        mt.assert_equal(received[i], sent[i], "client " + str(i))
+        net.close(clients[i])
+        i = i + 1
+    }
+    net.close(l)
+}
+
+fn test_a_big_payload_goes_through_in_both_directions_with_the_same_checksum() {
+    let l = net.listen("127.0.0.1", 0)
+    let c = net.connect("127.0.0.1", net.local_port(l), 5)
+    wait_for(fn() => accepted(l), "accept")
+    let s = SERVER_SIDE[0]
+    let size = 4 * 1024 * 1024
+    let data = pattern(size, 3)
+    let want = crypto.sha256_bytes(data)
+    // the client writes while the server reads and echoes: both directions are in flight (std.net.send blocks, so the writing is done in blocks between reads)
+    var offset = 0
+    var echoed = collections.list_builder()
+    var echoed_n = 0
+    let start = now_ms()
+    while echoed_n < size {
+        if offset < size {
+            var end = offset + 65536
+            if end > size { end = size }
+            let block = collections.list_builder()
+            var k = offset
+            while k < end {
+                block.push(data[k])
+                k = k + 1
+            }
+            net.send(c, block.to_list())
+            offset = end
+        }
+        // drain both directions completely every round, so that neither side's send can block on a full buffer that only the other loop step would empty
+        var more = true
+        while more {
+            let chunk = net.read_some(s, 262144)
+            if chunk != null and len(chunk) > 0 { net.send(s, chunk) } else { more = false }
+        }
+        more = true
+        while more {
+            let back = net.read_some(c, 262144)
+            if back != null and len(back) > 0 {
+                echoed.extend(back)
+                echoed_n = echoed_n + len(back)
+            } else { more = false }
+        }
+        if now_ms() - start > CEILING_MS * 4 { mt.fail("the payload did not come back: " + str(echoed_n) + " of " + str(size)) }
+    }
+    mt.assert_equal(crypto.sha256_bytes(echoed.to_list()), want)
+    net.close(c)
+    net.close(s)
+    net.close(l)
+}
+
+fn test_a_line_cut_by_a_closing_peer_is_the_end_of_the_stream_not_a_line() {
+    let l = net.listen("127.0.0.1", 0)
+    let c = net.connect("127.0.0.1", net.local_port(l), 5)
+    wait_for(fn() => accepted(l), "accept")
+    let s = SERVER_SIDE[0]
+    net.send(c, [97, 98, 99])
+    net.close(c)
+    var tries = 0
+    var seen = []
+    let start = now_ms()
+    var finished = false
+    while not finished {
+        let chunk = net.read_some(s, 100)
+        if chunk == null { finished = true } else if len(chunk) > 0 { seen = seen + chunk }
+        if now_ms() - start > CEILING_MS { mt.fail("the end of the stream never came") }
+    }
+    mt.assert_equal(seen, [97, 98, 99])
+    net.close(s)
+    net.close(l)
+}
+
+fn test_the_line_limit_is_enforced_for_a_peer_that_never_sends_a_newline() {
+    let l = net.listen("127.0.0.1", 0)
+    let c = net.connect("127.0.0.1", net.local_port(l), 5)
+    wait_for(fn() => accepted(l), "accept")
+    let s = SERVER_SIDE[0]
+    let filler = pattern(5000, 1)
+    var cleaned = collections.list_builder()
+    for b in filler { if b != 10 { cleaned.push(b) } }
+    net.send(c, cleaned.to_list())
+    net.shutdown_write(c)
+    let message = mt.assert_raises(fn() => net.read_line(s, 100))
+    mt.assert_in("line too long", message)
+    net.close(s)
+    net.close(c)
+    net.close(l)
+}
+
+// net.reset: an abortive close (SO_LINGER 0): the peer sees "connection reset" (after the bytes that already arrived), never an orderly end of the stream;
+// the handle is invalid afterwards, and a reset of a listener is refused
+fn test_reset_is_an_abortive_close_the_peer_sees_connection_reset() {
+    let l = net.listen("127.0.0.1", 0)
+    let c = net.connect("127.0.0.1", net.local_port(l))
+    let s = net.accept(l)
+    net.reset(c)
+    var seen = ""
+    var guard = 0
+    while seen == "" and guard < 10 {
+        try {
+            let got = net.read_bytes(s, 100)
+            if len(got) == 0 { seen = "end of stream" }
+        } catch e { seen = str(e) }
+        guard = guard + 1
+    }
+    mt.assert_in("Connection reset by peer", seen)
+    var again = ""
+    try { net.reset(c) } catch e { again = str(e) }
+    mt.assert_in("invalid or closed handle", again)
+    var listener_refused = ""
+    try { net.reset(l) } catch e { listener_refused = str(e) }
+    mt.assert_in("std.net.reset", listener_refused)
+    net.close(s)
+    net.close(l)
+}
+
+mt.test("test_a_listener_with_nobody_waiting_has_nothing_to_accept", test_a_listener_with_nobody_waiting_has_nothing_to_accept)
+mt.test("test_connecting_to_a_closed_port_is_an_error", test_connecting_to_a_closed_port_is_an_error)
+mt.test("test_half_close_ends_the_stream_but_the_answer_still_arrives", test_half_close_ends_the_stream_but_the_answer_still_arrives)
+mt.test("test_many_clients_at_once_each_get_their_own_bytes_back", test_many_clients_at_once_each_get_their_own_bytes_back)
+mt.test("test_a_big_payload_goes_through_in_both_directions_with_the_same_checksum", test_a_big_payload_goes_through_in_both_directions_with_the_same_checksum)
+mt.test("test_a_line_cut_by_a_closing_peer_is_the_end_of_the_stream_not_a_line", test_a_line_cut_by_a_closing_peer_is_the_end_of_the_stream_not_a_line)
+mt.test("test_the_line_limit_is_enforced_for_a_peer_that_never_sends_a_newline", test_the_line_limit_is_enforced_for_a_peer_that_never_sends_a_newline)
+mt.test("test_reset_is_an_abortive_close_the_peer_sees_connection_reset", test_reset_is_an_abortive_close_the_peer_sees_connection_reset)
+system.exit(mt.run())

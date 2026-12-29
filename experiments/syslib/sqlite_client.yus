@@ -1,0 +1,209 @@
+// Client of the SQLite helper (yhp-sqlite, protocol YHP1-TSV) for native v3 programs.  See docs/SYSLIB_MECHANISM.md for the protocol.
+//   let db = sqlite.open("/path/to/yhp-sqlite", "app.db")    // a handle (map) or throws
+//   sqlite.exec(db, "insert into t values (?, ?)", [1, "a"])  -> {"changes": 1, "rowid": 1}
+//   sqlite.query(db, "select * from t where id > ?", [0])      -> {"columns": ["id", "name"], "rows": [[1, "a"]]}
+//   sqlite.close(db)
+// Values: int, text, null, bool (as 0 / 1), float, list of ints 0..255 (blob).  Results come back as int, float, text, null, or a list of ints (blob).
+import std.process as process
+import std.string as string
+import std.collections as collections
+
+let HEX = "0123456789abcdef"
+
+fn escape(s) {
+    var t = string.replace(s, "\\", "\\\\")
+    t = string.replace(t, "\t", "\\t")
+    t = string.replace(t, "\n", "\\n")
+    t = string.replace(t, "\r", "\\r")
+    return string.replace(t, "\u0000", "\\0")
+}
+
+// real unescape: a character loop (replace chains cannot undo the escapes in the right order)
+fn unescape_text(s) {
+    var found = false
+    for c in s {
+        if c == "\\" { found = true }
+    }
+    if not found { return s }
+    let out = collections.string_builder()
+    var i = 0
+    let n = len(s)
+    while i < n {
+        let c = s[i]
+        if c == "\\" and i + 1 < n {
+            let d = s[i + 1]
+            if d == "t" { out.push("\t") } else if d == "n" { out.push("\n") } else if d == "r" { out.push("\r") } else if d == "0" { out.push("\u0000") } else { out.push(d) }
+            i = i + 2
+        } else {
+            out.push(c)
+            i = i + 1
+        }
+    }
+    return out.to_string()
+}
+
+fn hex_of(bytes) {
+    let out = collections.string_builder()
+    out.push("x")
+    for b in bytes {
+        out.push(string.slice(HEX, int(b / 16), int(b / 16) + 1))
+        out.push(string.slice(HEX, b % 16, b % 16 + 1))
+    }
+    return out.to_string()
+}
+
+fn hexval(c) {
+    let i = string.split(HEX, c)
+    return len(i[0])
+}
+
+// The native v3 subset has no type() builtin: the kind of a parameter is found by what works on it
+// (a number accepts + 0, a text accepts + "", a list accepts neither; bool prints as true / false).
+fn kind_of(v) {
+    var number = false
+    try {
+        let n = v + 0
+        number = true
+    } catch e {
+    }
+    if number {
+        let s = str(v)
+        if s == "true" or s == "false" { return "bool" }
+        if len(string.split(s, ".")) > 1 or len(string.split(s, "e")) > 1 or len(string.split(s, "n")) > 1 { return "float" }
+        return "int"
+    }
+    var text = false
+    try {
+        let t = v + ""
+        text = true
+    } catch e {
+    }
+    if text { return "text" }
+    return "list"
+}
+
+fn encode(v) {
+    if v == null { return "n" }
+    let k = kind_of(v)
+    if k == "bool" {
+        if v { return "i1" }
+        return "i0"
+    }
+    if k == "int" { return "i" + str(v) }
+    if k == "float" { return "f" + str(v) }
+    if k == "list" { return hex_of(v) }
+    return "t" + escape(v)
+}
+
+fn decode(v) {
+    let c = string.slice(v, 0, 1)
+    let rest = string.slice(v, 1, len(v))
+    if c == "n" { return null }
+    if c == "i" { return int(rest) }
+    if c == "f" { return float(rest) }
+    if c == "x" {
+        var out = []
+        var i = 0
+        while i < len(rest) {
+            out = out + [hexval(rest[i]) * 16 + hexval(rest[i + 1])]
+            i = i + 2
+        }
+        return out
+    }
+    return unescape_text(rest)
+}
+
+var next_id = 0
+
+fn send(db, verb, args) {
+    next_id = next_id + 1
+    var line = str(next_id) + "\t" + verb
+    for a in args { line = line + "\t" + a }
+    process.write(db["proc"], line + "\n")
+    return str(next_id)
+}
+
+fn recv(db) {
+    let line = process.read_line(db["proc"])
+    if line == null { throw "sqlite helper: the helper ended" }
+    var fields = []
+    for f in string.split(line, "\t") { fields = fields + [f] }
+    return fields
+}
+
+// read the response lines of request `id` until ok / err; returns the list of "cols" and "row" field lists plus the final fields
+fn finish(db, id) {
+    var rows = []
+    var columns = []
+    while true {
+        let f = recv(db)
+        if f[0] != id { throw "sqlite helper: out of step (expected " + id + ", got " + f[0] + ")" }
+        if f[1] == "cols" {
+            columns = f
+        } else if f[1] == "row" {
+            rows = rows + [f]
+        } else if f[1] == "ok" {
+            return {"cols": columns, "rows": rows, "ok": f}
+        } else {
+            throw "sqlite error " + f[2] + ": " + unescape_text(f[3])
+        }
+    }
+    return null
+}
+
+fn open(helper, path) {
+    let p = process.spawn([helper], {"stderr": "inherit"})
+    let hello = recv({"proc": p})
+    if hello[0] != "HELLO" or hello[2] != "YHP1" {
+        process.close(p)
+        process.wait(p)
+        throw "sqlite helper: unexpected greeting"
+    }
+    let db = {"proc": p, "version": hello[3]}
+    let id = send(db, "open", [escape(path)])
+    finish(db, id)
+    return db
+}
+
+fn params(ps) {
+    var out = []
+    for p in ps { out = out + [encode(p)] }
+    return out
+}
+
+fn script(db, sql) {
+    finish(db, send(db, "script", [escape(sql)]))
+    return null
+}
+
+fn exec(db, sql, ps) {
+    let r = finish(db, send(db, "exec", [escape(sql)] + params(ps)))
+    return {"changes": int(r["ok"][2]), "rowid": int(r["ok"][3])}
+}
+
+fn query(db, sql, ps) {
+    let r = finish(db, send(db, "query", [escape(sql)] + params(ps)))
+    var names = []
+    var i = 2
+    while i < len(r["cols"]) {
+        names = names + [unescape_text(r["cols"][i])]
+        i = i + 1
+    }
+    var rows = []
+    for row in r["rows"] {
+        var vals = []
+        var j = 2
+        while j < len(row) {
+            vals = vals + [decode(row[j])]
+            j = j + 1
+        }
+        rows = rows + [vals]
+    }
+    return {"columns": names, "rows": rows}
+}
+
+fn close(db) {
+    finish(db, send(db, "close", []))
+    process.close_stdin(db["proc"])
+    return process.wait(db["proc"])
+}

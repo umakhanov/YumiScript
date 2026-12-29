@@ -1,0 +1,1001 @@
+// Profile v3 runtime, part 2: strings.  A string object is [header][bytes]; header = 1 | ascii flag (1 << 9) | byte count << 16.
+// Strings are immutable and may be shared freely.  len() and indexing count code points like the reference; a string
+// whose ascii flag is set takes the byte-index fast path.
+
+// a text holds no addresses, so it lives in a block that the collector does not scan; its bytes are what the caller writes, only the rest of the last word is zero
+fn rt_str_new(n) {
+    let s = mem_alloc_k(n + 8, MEM_K_RAW, 0)
+    st(s, band(n + 7, -8), 0)
+    st(s, 0, 1 + shl(n, 16))
+    return s
+}
+
+// n bytes from p to d, which do not overlap; for a few bytes the string instruction of memcpy takes longer to start than to copy
+fn rt_move(d, p, n) {
+    if n > 96 {
+        memcpy(d, p, n)
+        return 0
+    }
+    var i = 0
+    if n >= 8 {
+        while i + 8 <= n {
+            st(d, i, ld(p, i))
+            i = i + 8
+        }
+        st(d, n - 8, ld(p, n - 8))
+        return 0
+    }
+    while i < n {
+        stb(d, i, ldb(p, i))
+        i = i + 1
+    }
+    return 0
+}
+
+fn rt_slen_b(s) { return shr(ld(s, 0), 16) }
+
+// set the ascii flag if every byte is below 128 (words are scanned eight bytes at a time)
+fn rt_seal(s) {
+    let n = shr(ld(s, 0), 16)
+    let p = s + 8
+    var i = 0
+    while i + 8 <= n {
+        if band(ld(p, i), -9187201950435737472) != 0 { return s }
+        i = i + 8
+    }
+    while i < n {
+        if ldb(p, i) >= 128 { return s }
+        i = i + 1
+    }
+    st(s, 0, bor(ld(s, 0), 512))
+    return s
+}
+
+fn rt_str_from(p, n) {
+    let s = rt_str_new(n)
+    if n > 96 {
+        memcpy(s + 8, p, n)
+        return rt_seal(s)
+    }
+    // copied and looked through in one go
+    let d = s + 8
+    var seen = 0
+    var i = 0
+    while i + 8 <= n {
+        let w = ld(p, i)
+        seen = bor(seen, w)
+        st(d, i, w)
+        i = i + 8
+    }
+    while i < n {
+        let b = ldb(p, i)
+        seen = bor(seen, b)
+        stb(d, i, b)
+        i = i + 1
+    }
+    if band(seen, -9187201950435737472) == 0 { st(s, 0, bor(ld(s, 0), 512)) }
+    return s
+}
+
+// the same for a part of a text that nobody marks afterwards: one ASCII character is always the same object
+fn rt_str_part(p, n) {
+    if n == 1 {
+        let b = ldb(p, 0)
+        if b < 128 { return rt_ascii(b) }
+    }
+    return rt_str_from(p, n)
+}
+
+// native_failure(text): the same text marked (header flag 4096) as the failure of a library function written in YumiScript: when thrown and not caught it is reported like
+// the reference's own library failures ("YumiScript error: TEXT", without "uncaught exception: "); caught, it is an ordinary text (std.web, std.ui use it)
+fn rt_failure_text(v) {
+    if rt_tag(v) != T_STR { return v }
+    let n = shr(ld(v, 0), 16)
+    let s = rt_str_new(n)
+    memcpy(s + 8, v + 8, n)
+    st(s, 0, bor(bor(ld(s, 0), band(ld(v, 0), 512)), 4096))
+    return s
+}
+
+fn rt_concat(a, b) {
+    let na = shr(ld(a, 0), 16)
+    let nb = shr(ld(b, 0), 16)
+    if nb == 0 { return a }
+    if na == 0 { return b }
+    if na + nb > 12288 and rt_mem_can(na + nb + 8) == 0 { return rt_fail("out of memory") }
+    let s = rt_str_new(na + nb)
+    rt_move(s + 8, a + 8, na)
+    rt_move(s + 8 + na, b + 8, nb)
+    if band(band(ld(a, 0), ld(b, 0)), 512) != 0 { st(s, 0, bor(ld(s, 0), 512)) }
+    return s
+}
+
+// WHERE A SIGN OF A TEXT WITH LETTERS BEYOND ASCII STANDS.  Its letters have 1 to 4 bytes, so sign number k has to be looked for.  A program that walks through a text (`text[i]` for one i after
+// the other) would begin at its first byte every time, and the text may come from a visitor.  The runtime remembers for the last four long texts how many signs they have and where the
+// last one that was asked for stands, and goes on from there:  [text][its header][number of signs][k][byte of sign k].  A collection can give the place of a text to another one: mem_collect
+// forgets them (rt_str_forget).
+let SX_ROW = 40
+let SX_LEAST = 64
+var sx_tab = 0
+var sx_next = 0
+
+fn rt_str_forget() {
+    if sx_tab == 0 { return 0 }
+    st(sx_tab, 0, 0)
+    st(sx_tab, SX_ROW, 0)
+    st(sx_tab, SX_ROW * 2, 0)
+    st(sx_tab, SX_ROW * 3, 0)
+    return 0
+}
+
+fn rt_str_row(s) {
+    let h = ld(s, 0)
+    var i = 0
+    if sx_tab == 0 {
+        sx_tab = rt_blk_alloc(SX_ROW * 4, 1)
+    } else {
+        while i < 4 {
+            let row = sx_tab + i * SX_ROW
+            if ld(row, 0) == s and ld(row, 8) == h { return row }
+            i = i + 1
+        }
+    }
+    let row = sx_tab + sx_next * SX_ROW
+    sx_next = band(sx_next + 1, 3)
+    st(row, 0, s)
+    st(row, 8, h)
+    st(row, 16, rt_cp_count(s + 8, shr(h, 16)))
+    st(row, 24, 0)
+    st(row, 32, 0)
+    return row
+}
+
+// signs in n bytes: all bytes but those that go on with a sign (10xxxxxx), eight at a time
+fn rt_cp_count(p, n) {
+    var count = n
+    var i = 0
+    while i + 8 <= n {
+        let w = ld(p, i)
+        var x = shr(band(band(w, bxor(shl(w, 1), -1)), -9187201950435737472), 7)
+        x = x + shr(x, 8)
+        x = x + shr(x, 16)
+        count = count - band(x + shr(x, 32), 255)
+        i = i + 8
+    }
+    while i < n {
+        if band(ldb(p, i), 192) == 128 { count = count - 1 }
+        i = i + 1
+    }
+    return count
+}
+
+// number of code points
+fn rt_str_cp(s) {
+    let h = ld(s, 0)
+    let n = shr(h, 16)
+    if band(h, 512) != 0 { return n }
+    if n < SX_LEAST { return rt_cp_count(s + 8, n) }
+    return ld(rt_str_row(s), 16)
+}
+
+// byte offset of code point number k (0 <= k <= number of code points)
+fn rt_str_off(s, k) {
+    let h = ld(s, 0)
+    if band(h, 512) != 0 { return k }
+    let n = shr(h, 16)
+    let p = s + 8
+    var i = 0
+    var seen = 0
+    var row = 0
+    if n >= SX_LEAST {
+        row = rt_str_row(s)
+        let total = ld(row, 16)
+        if k >= total { return n }
+        let last = ld(row, 24)
+        if k >= last {
+            i = ld(row, 32)
+            seen = last
+            if total - k < k - last {
+                i = n
+                seen = total
+            }
+        } else if last - k < k {
+            i = ld(row, 32)
+            seen = last
+        }
+        // back to the sign, a byte that begins one ends a step
+        while seen > k {
+            i = i - 1
+            while band(ldb(p, i), 192) == 128 { i = i - 1 }
+            seen = seen - 1
+        }
+    }
+    while seen < k and i < n {
+        i = i + 1
+        while i < n and band(ldb(p, i), 192) == 128 { i = i + 1 }
+        seen = seen + 1
+    }
+    if row != 0 {
+        st(row, 24, k)
+        st(row, 32, i)
+    }
+    return i
+}
+
+fn rt_str_eq(a, b) {
+    if a == b { return 1 }
+    let n = shr(ld(a, 0), 16)
+    if n != shr(ld(b, 0), 16) { return 0 }
+    let pa = a + 8
+    let pb = b + 8
+    var i = 0
+    while i + 8 <= n {
+        if ld(pa, i) != ld(pb, i) { return 0 }
+        i = i + 8
+    }
+    while i < n {
+        if ldb(pa, i) != ldb(pb, i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// -1, 0, 1: byte order of UTF-8 equals code point order
+fn rt_str_cmp(a, b) {
+    let na = shr(ld(a, 0), 16)
+    let nb = shr(ld(b, 0), 16)
+    var n = na
+    if nb < n { n = nb }
+    var i = 0
+    while i + 8 <= n and ld(a + 8, i) == ld(b + 8, i) { i = i + 8 }
+    while i < n {
+        let x = ldb(a + 8, i)
+        let y = ldb(b + 8, i)
+        if x != y {
+            if x < y { return -1 }
+            return 1
+        }
+        i = i + 1
+    }
+    if na < nb { return -1 }
+    if na > nb { return 1 }
+    return 0
+}
+
+fn rt_len(v) {
+    if rt_form(v) == T_FLOATS or rt_form(v) == T_BOOLS { return shl(ld(v, 8), 1) + 1 }
+    let t = rt_tag_plain(v)
+    if t == T_STR { return shl(rt_str_cp(v), 1) + 1 }
+    if t == 0 { return rt_fail(rt_concat("object of type ", rt_concat(rt_quote(rt_type_name(v)), " has no len()"))) }
+    if t == T_BB or t == T_SB or t == T_LIST or t == T_LB or t == T_MAP {
+        if t == T_SB { return shl(rt_sb_len(v), 1) + 1 }
+        return shl(ld(v, 8), 1) + 1
+    }
+    if t == T_RANGE { return rt_range_len_checked(v) }
+    return rt_fail(rt_concat("object of type ", rt_concat(rt_quote(rt_type_name(v)), " has no len()")))
+}
+
+// the one-character string for the byte at offset i .. i + n
+// the text of one ASCII character, always the same object
+fn rt_ascii(c) {
+    if chr_table == 0 { chr_table = rt_alloc_words(1024) }
+    let cached = ld(chr_table, c * 8)
+    if cached != 0 { return cached }
+    let r = rt_str_new(1)
+    stb(r + 8, 0, c)
+    st(r, 0, bor(ld(r, 0), 512))
+    st(chr_table, c * 8, r)
+    return r
+}
+
+fn rt_char_at(s, off, n) {
+    if n == 1 {
+        let c = ldb(s + 8, off)
+        if c < 128 { return rt_ascii(c) }
+    }
+    return rt_str_from(s + 8 + off, n)
+}
+
+fn rt_str_index(s, k) {
+    if band(k, 1) == 0 {
+        if k == TRUE or k == FALSE { return rt_str_index(s, rt_tagint(rt_numval(k))) }          // a bool counts as 0 or 1, as in a list
+        if rt_tag(k) == T_BIGINT {
+            if rt_big_fits64(k, 1) == 1 { return rt_fail("string index out of range") }
+            return rt_fail("cannot fit 'int' into an index-sized integer")
+        }
+        if rt_tag(k) == T_FLOAT { return rt_fail("string indices must be integers, not 'float'") }
+        return rt_fail(rt_concat("string indices must be integers, not ", rt_quote(rt_type_name(k))))
+    }
+    var i = sar(k, 1)
+    let total = rt_str_cp(s)
+    if i < 0 { i = i + total }
+    if i < 0 or i >= total { return rt_fail("string index out of range") }
+    if band(ld(s, 0), 512) != 0 { return rt_char_at(s, i, 1) }
+    let a = rt_str_off(s, i)
+    let b = rt_str_off(s, i + 1)
+    return rt_char_at(s, a, b - a)
+}
+
+// std.string.slice(text, start, stop): 0 <= start <= stop <= length, in code points
+fn rt_slice(s, a, b) {
+    if rt_tag(s) != T_STR { return rt_fail("std.string.slice: expected text") }
+    if band(band(a, b), 1) == 0 { return rt_fail("std.string.slice: expected integer positions") }
+    let start = sar(a, 1)
+    let stop = sar(b, 1)
+    let total = rt_str_cp(s)
+    if start < 0 or start > stop or stop > total { return rt_fail("std.string.slice: slice out of range") }
+    let from = rt_str_off(s, start)
+    let upto = rt_str_off(s, stop)
+    if from == 0 and upto == shr(ld(s, 0), 16) { return s }
+    if upto - from == 1 { return rt_char_at(s, from, 1) }
+    let r = rt_str_new(upto - from)
+    rt_move(r + 8, s + 8 + from, upto - from)
+    if band(ld(s, 0), 512) != 0 { st(r, 0, bor(ld(r, 0), 512)) } else { rt_seal(r) }
+    return r
+}
+
+fn rt_chars(s) {
+    if rt_tag(s) != T_STR { return rt_fail("std.string.chars: expected text") }
+    let n = shr(ld(s, 0), 16)
+    let total = rt_str_cp(s)
+    let l = rt_list_new(total)
+    var i = 0
+    var k = 0
+    if total == n {
+        let d = ld(l, 24)
+        rt_ascii(97)                    // (makes the table)
+        let table = chr_table
+        while i < n {
+            var one = ld(table, ldb(s + 8, i) * 8)
+            if one == 0 { one = rt_ascii(ldb(s + 8, i)) }
+            st(d, i * 8, one)
+            i = i + 1
+        }
+        return l
+    }
+    while i < n {
+        var w = 1
+        if band(ldb(s + 8, i), 128) != 0 {
+            while i + w < n and band(ldb(s + 8, i + w), 192) == 128 { w = w + 1 }
+        }
+        st(ld(l, 24), k * 8, rt_char_at(s, i, w))
+        k = k + 1
+        i = i + w
+    }
+    return l
+}
+
+fn rt_starts_with(s, p) {
+    if rt_tag(s) != T_STR { return rt_descriptor("starts_with", "startswith", s) }
+    if rt_tag(p) != T_STR {
+        if rt_is_tuple(p) == 1 {
+            // one of several: like the reference, the first that fits ends the search
+            var k = 0
+            while k < ld(p, 8) {
+                let one = rt_index(p, shl(k, 1) + 1)
+                if rt_tag(one) != T_STR { return rt_sfail("starts_with", rt_concat("tuple for startswith must only contain str, not ", rt_type_name(one))) }
+                if rt_starts_with(s, one) == TRUE { return TRUE }
+                k = k + 1
+            }
+            return FALSE
+        }
+        return rt_sfail("starts_with", rt_concat("startswith first arg must be str or a tuple of str, not ", rt_type_name(p)))
+    }
+    let n = shr(ld(p, 0), 16)
+    if n > shr(ld(s, 0), 16) { return FALSE }
+    var i = 0
+    while i < n {
+        if ldb(s + 8, i) != ldb(p + 8, i) { return FALSE }
+        i = i + 1
+    }
+    return TRUE
+}
+
+fn rt_ends_with(s, p) {
+    if rt_tag(s) != T_STR { return rt_descriptor("ends_with", "endswith", s) }
+    if rt_tag(p) != T_STR {
+        if rt_is_tuple(p) == 1 {
+            // one of several: like the reference, the first that fits ends the search
+            var k = 0
+            while k < ld(p, 8) {
+                let one = rt_index(p, shl(k, 1) + 1)
+                if rt_tag(one) != T_STR { return rt_sfail("ends_with", rt_concat("tuple for endswith must only contain str, not ", rt_type_name(one))) }
+                if rt_ends_with(s, one) == TRUE { return TRUE }
+                k = k + 1
+            }
+            return FALSE
+        }
+        return rt_sfail("ends_with", rt_concat("endswith first arg must be str or a tuple of str, not ", rt_type_name(p)))
+    }
+    let n = shr(ld(p, 0), 16)
+    let m = shr(ld(s, 0), 16)
+    if n > m { return FALSE }
+    var i = 0
+    while i < n {
+        if ldb(s + 8, m - n + i) != ldb(p + 8, i) { return FALSE }
+        i = i + 1
+    }
+    return TRUE
+}
+
+// 1 when the string p occurs in s
+fn rt_str_find(s, p) {
+    let n = shr(ld(p, 0), 16)
+    let m = shr(ld(s, 0), 16)
+    if n == 0 { return 1 }
+    if rt_seek(s + 8, m, 0, p + 8, n) >= 0 { return 1 }
+    return 0
+}
+
+// THE FIRST PLACE OF n BYTES p IN m BYTES s, at or after byte `from`; -1: none.  Text and wanted text can both come from a visitor, and trying the whole wanted text at every place takes n * m steps
+// ("aaaa...b" in "aaaa..."): above 32 bytes this is the two-way search of Crochemore and Perrin, at most a few steps for each byte and no memory.  p is cut where its greatest suffix begins
+// (rt_seek_cut, for both orders of the letters); the right part is compared forwards, then the left one backwards; a text that repeats itself remembers what the last place has shown already.
+fn rt_seek(s, m, from, p, n) {
+    var at = from
+    if n <= 32 {
+        let first = ldb(p, 0)
+        // eight places at once: those where the first and the last wanted byte stand at the right distance (a zero byte of x; the lowest one found is always a true one)
+        let ones = 72340172838076673
+        let heads = first * ones
+        let tails = ldb(p, n - 1) * ones
+        while at + n + 7 <= m {
+            let x = bor(bxor(ld(s, at), heads), bxor(ld(s, at + n - 1), tails))
+            var hit = band(band(x - ones, bxor(x, -1)), -9187201950435737472)
+            if hit == 0 { at = at + 8 } else {
+                while band(hit, 255) == 0 {
+                    hit = shr(hit, 8)
+                    at = at + 1
+                }
+                var j = 1
+                while j < n and ldb(s, at + j) == ldb(p, j) { j = j + 1 }
+                if j >= n { return at }
+                at = at + 1
+            }
+        }
+        while at + n <= m {
+            if ldb(s, at) == first {
+                var j = 1
+                while j < n and ldb(s, at + j) == ldb(p, j) { j = j + 1 }
+                if j == n { return at }
+            }
+            at = at + 1
+        }
+        return -1
+    }
+    if at + n > m { return -1 }
+    let one = rt_seek_cut(p, n, 0)
+    let two = rt_seek_cut(p, n, 1)
+    var cut = shr(one, 31)
+    var step = band(one, 2147483647)
+    if shr(two, 31) > cut {
+        cut = shr(two, 31)
+        step = band(two, 2147483647)
+    }
+    // does the text repeat itself every `step` bytes?
+    var k = 0
+    while k < cut and k + step < n and ldb(p, k) == ldb(p, k + step) { k = k + 1 }
+    let repeats = k == cut
+    if not repeats {
+        step = n - cut
+        if cut > step { step = cut }
+        step = step + 1
+    }
+    var known = 0
+    while at + n <= m {
+        var i = cut
+        if known > i { i = known }
+        while i < n and ldb(p, i) == ldb(s, at + i) { i = i + 1 }
+        if i < n {
+            at = at + i - cut + 1
+            known = 0
+        } else {
+            i = cut
+            while i > known and ldb(p, i - 1) == ldb(s, at + i - 1) { i = i - 1 }
+            if i <= known { return at }
+            at = at + step
+            if repeats { known = n - step }
+        }
+    }
+    return -1
+}
+
+// where the greatest suffix of p begins (bits 31 and up) and its period (31 bits); turned: with the order of the letters turned round
+fn rt_seek_cut(p, n, turned) {
+    var best = 0
+    var j = 1
+    var k = 0
+    var period = 1
+    while j + k < n {
+        let a = ldb(p, j + k)
+        let b = ldb(p, best + k)
+        if a == b {
+            k = k + 1
+            if k == period {
+                j = j + period
+                k = 0
+            }
+        } else {
+            var less = a < b
+            if turned != 0 { less = a > b }
+            if less {
+                j = j + k + 1
+                k = 0
+                period = j - best
+            } else {
+                best = j
+                j = j + 1
+                k = 0
+                period = 1
+            }
+        }
+    }
+    return shl(best, 31) + period
+}
+
+fn rt_join(sep, parts) {
+    if rt_tag(sep) != T_STR { return rt_descriptor("join", "join", sep) }
+    let pt = rt_tag(parts)
+    if pt != T_LIST and pt != T_MAP and pt != T_STR and pt != T_RANGE { return rt_sfail("join", "can only join an iterable") }
+    let it = rt_iter(parts)
+    let n = ld(it, 8)
+    let d = ld(it, 24)
+    let sn = shr(ld(sep, 0), 16)
+    var total = 0
+    var ascii = band(ld(sep, 0), 512)
+    var i = 0
+    while i < n {
+        let p = ld(d, i * 8)
+        if rt_tag(p) != T_STR {
+            return rt_sfail("join", rt_concat(rt_concat(rt_concat("sequence item ", rt_str(shl(i, 1) + 1)), ": expected str instance, "), rt_concat(rt_type_name(p), " found")))
+        }
+        total = total + shr(ld(p, 0), 16)
+        ascii = band(ascii, ld(p, 0))
+        i = i + 1
+    }
+    if n > 1 { total = total + sn * (n - 1) }
+    let r = rt_str_new(total)
+    var at = 8
+    i = 0
+    while i < n {
+        if i > 0 {
+            memcpy(r + at, sep + 8, sn)
+            at = at + sn
+        }
+        let p = ld(d, i * 8)
+        let pn = shr(ld(p, 0), 16)
+        memcpy(r + at, p + 8, pn)
+        at = at + pn
+        i = i + 1
+    }
+    if ascii != 0 { st(r, 0, bor(ld(r, 0), 512)) }
+    return r
+}
+
+// std.encoding.utf8(text): the bytes as a list of ints
+// a text that holds a surrogate (only std.json.parse makes one, as WTF-8: ED A0..BF xx) cannot be encoded: the reference's message
+fn rt_utf8_check(s, n) {
+    var i = 0
+    var cp = 0
+    while i < n {
+        let c = ldb(s + 8, i)
+        if c == 237 and i + 2 < n and ldb(s + 8, i + 1) >= 160 {
+            let code = 53248 + shl(band(ldb(s + 8, i + 1), 63), 6) + band(ldb(s + 8, i + 2), 63)
+            var m = rt_concat("std.encoding.utf8: 'utf-8' codec can't encode character '\\u", rt_itox(code))
+            m = rt_concat(m, "' in position ")
+            m = rt_concat(m, rt_itos(cp))
+            return rt_fail(rt_concat(m, ": surrogates not allowed"))
+        }
+        if band(c, 192) != 128 { cp = cp + 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn rt_itox(x) {
+    let r = rt_str_new(4)
+    var k = 0
+    while k < 4 {
+        let d = band(shr(x, (3 - k) * 4), 15)
+        if d < 10 { stb(r + 8, k, 48 + d) } else { stb(r + 8, k, 87 + d) }
+        k = k + 1
+    }
+    return rt_seal(r)
+}
+
+fn rt_utf8(s) {
+    if rt_tag(s) != T_STR { return rt_fail(rt_concat(rt_concat("std.encoding.utf8: ", rt_quote(rt_type_name(s))), " object has no attribute 'encode'")) }
+    let n = shr(ld(s, 0), 16)
+    if band(ld(s, 0), 512) == 0 { rt_utf8_check(s, n) }
+    let l = rt_list_new(n)
+    var i = 0
+    while i < n {
+        st(ld(l, 24), i * 8, shl(ldb(s + 8, i), 1) + 1)
+        i = i + 1
+    }
+    return l
+}
+
+// the message of a UTF-8 decoding error like CPython's: byte at `start`, `count` bytes long (count 0: only the first byte), reason text
+fn rt_text_fail(d, start, count, reason) {
+    var m = "std.encoding.text: 'utf-8' codec can't decode "
+    if count <= 1 {
+        let hex = rt_str_new(2)
+        let v = sar(ld(d, start * 8), 1)
+        let hi = shr(v, 4)
+        let lo = band(v, 15)
+        if hi < 10 { stb(hex + 8, 0, 48 + hi) } else { stb(hex + 8, 0, 87 + hi) }
+        if lo < 10 { stb(hex + 8, 1, 48 + lo) } else { stb(hex + 8, 1, 87 + lo) }
+        m = rt_concat(m, "byte 0x")
+        m = rt_concat(m, hex)
+        m = rt_concat(m, " in position ")
+        m = rt_concat(m, rt_itos(start))
+    } else {
+        m = rt_concat(m, "bytes in position ")
+        m = rt_concat(m, rt_itos(start))
+        m = rt_concat(m, "-")
+        m = rt_concat(m, rt_itos(start + count - 1))
+    }
+    m = rt_concat(m, ": ")
+    return rt_fail(rt_concat(m, reason))
+}
+
+// std.encoding.text(bytes): a list of ints 0..255 as text; the bytes must be valid UTF-8 (the same errors as CPython's strict decoder)
+fn rt_text(bytes) {
+    if rt_tag(bytes) != T_LIST or band(ld(bytes, 0), 1024) != 0 { return rt_fail("std.encoding.text: expected list of bytes (integers in 0..255)") }
+    let it = rt_iter(bytes)
+    let n = ld(it, 8)
+    let d = ld(it, 24)
+    let s = rt_str_new(n)
+    var i = 0
+    while i < n {
+        let v = ld(d, i * 8)
+        if band(v, 1) == 0 or v < 1 or v > 511 { return rt_fail("std.encoding.text: expected list of bytes (integers in 0..255)") }
+        stb(s + 8, i, sar(v, 1))
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        let b = ldb(s + 8, i)
+        if b < 128 {
+            i = i + 1
+        } else {
+            if b < 194 or b > 244 { return rt_text_fail(d, i, 1, "invalid start byte") }
+            var need = 1
+            if b >= 224 { need = 2 }
+            if b >= 240 { need = 3 }
+            var k = 1
+            while k <= need {
+                if i + k >= n { return rt_text_fail(d, i, n - i, "unexpected end of data") }
+                let c = ldb(s + 8, i + k)
+                var lo = 128
+                var hi = 191
+                if k == 1 {
+                    if b == 224 { lo = 160 }
+                    if b == 237 { hi = 159 }
+                    if b == 240 { lo = 144 }
+                    if b == 244 { hi = 143 }
+                }
+                if c < lo or c > hi { return rt_text_fail(d, i, k, "invalid continuation byte") }
+                k = k + 1
+            }
+            i = i + need + 1
+        }
+    }
+    return rt_seal(s)
+}
+
+// ord(c): the code point of a one-character string
+fn rt_ord(c) {
+    if band(c, 1) == 0 and c >= 4096 {
+        // one character of ASCII: the length 1 and the tag of a text in one look (the bits between say what kind of text it is)
+        if band(ld(c, 0), -65281) == 65536 + T_STR {
+            let only = ldb(c + 8, 0)
+            if only < 128 { return only * 2 + 1 }
+        }
+    }
+    if rt_tag(c) == T_STR {
+        let first = ldb(c + 8, 0)
+        if shr(ld(c, 0), 16) == 1 and first < 128 { return shl(first, 1) + 1 }
+    }
+    if rt_tag(c) != T_STR or rt_str_cp(c) != 1 { return rt_fail("ord() expects a string of exactly one character") }
+    let b0 = ldb(c + 8, 0)
+    if b0 < 128 { return shl(b0, 1) + 1 }
+    if b0 < 224 { return shl(shl(band(b0, 31), 6) + band(ldb(c + 8, 1), 63), 1) + 1 }
+    if b0 < 240 {
+        let v = shl(band(b0, 15), 12) + shl(band(ldb(c + 8, 1), 63), 6) + band(ldb(c + 8, 2), 63)
+        return shl(v, 1) + 1
+    }
+    let v = shl(band(b0, 7), 18) + shl(band(ldb(c + 8, 1), 63), 12) + shl(band(ldb(c + 8, 2), 63), 6) + band(ldb(c + 8, 3), 63)
+    return shl(v, 1) + 1
+}
+
+fn rt_chr(n) {
+    if band(n, 1) == 1 and n > 0 and n < 256 { return rt_ascii(shr(n, 1)) }
+    if rt_tag(n) == T_BIGINT { return rt_fail("chr() argument is not a valid Unicode code point") }
+    if band(n, 1) == 0 { return rt_fail("chr() expects an integer") }
+    let v = sar(n, 1)
+    if v < 0 or v > 1114111 or (v >= 55296 and v <= 57343) { return rt_fail("chr() argument is not a valid Unicode code point") }
+    if v < 2048 {
+        let r = rt_str_new(2)
+        stb(r + 8, 0, 192 + shr(v, 6))
+        stb(r + 8, 1, 128 + band(v, 63))
+        return r
+    }
+    if v < 65536 {
+        let r = rt_str_new(3)
+        stb(r + 8, 0, 224 + shr(v, 12))
+        stb(r + 8, 1, 128 + band(shr(v, 6), 63))
+        stb(r + 8, 2, 128 + band(v, 63))
+        return r
+    }
+    let r = rt_str_new(4)
+    stb(r + 8, 0, 240 + shr(v, 18))
+    stb(r + 8, 1, 128 + band(shr(v, 12), 63))
+    stb(r + 8, 2, 128 + band(shr(v, 6), 63))
+    stb(r + 8, 3, 128 + band(v, 63))
+    return r
+}
+
+// Unicode White_Space at byte i of p (end exclusive): its length in bytes, 0 when there is none
+fn rt_ws_at(p, i, end) {
+    let c = ldb(p, i)
+    if c == 32 or (c >= 9 and c <= 13) { return 1 }
+    if c == 194 and i + 1 < end {
+        let d = ldb(p, i + 1)
+        if d == 133 or d == 160 { return 2 }
+        return 0
+    }
+    if c == 225 and i + 2 < end and ldb(p, i + 1) == 154 and ldb(p, i + 2) == 128 { return 3 }
+    if c == 226 and i + 2 < end {
+        let d = ldb(p, i + 1)
+        let e = ldb(p, i + 2)
+        if d == 128 and ((e >= 128 and e <= 138) or e == 168 or e == 169 or e == 175) { return 3 }
+        if d == 129 and e == 159 { return 3 }
+        return 0
+    }
+    if c == 227 and i + 2 < end and ldb(p, i + 1) == 128 and ldb(p, i + 2) == 128 { return 3 }
+    return 0
+}
+
+var ws_start = 0
+var ws_end = 0
+
+// the range of the bytes p[0 .. n) without surrounding Unicode white space: ws_start, ws_end
+fn rt_ws_trim(p, n) {
+    var i = 0
+    while i < n {
+        let w = rt_ws_at(p, i, n)
+        if w == 0 { break }
+        i = i + w
+    }
+    var end = n
+    while end > i {
+        var w = 0
+        if end - 3 >= i and rt_ws_at(p, end - 3, end) == 3 { w = 3 }
+        if w == 0 and end - 2 >= i and rt_ws_at(p, end - 2, end) == 2 { w = 2 }
+        if w == 0 and rt_ws_at(p, end - 1, end) == 1 { w = 1 }
+        if w == 0 { break }
+        end = end - w
+    }
+    ws_start = i
+    ws_end = end
+    return 0
+}
+
+fn rt_int_limit_fail(digits) {
+    var m = rt_concat("Exceeds the limit (4300 digits) for integer string conversion: value has ", rt_itos(digits))
+    return rt_fail(rt_concat(m, " digits; split the number into parts first"))
+}
+
+// int(x): ints (also big ones), bools, floats (truncated) and decimal text of any length (PEP 515 underscores, Unicode white space around it,
+// at most 4300 digits)
+fn rt_int(v) {
+    if band(v, 1) == 1 { return v }
+    if v == FALSE or v == TRUE { return shl(rt_numval(v), 1) + 1 }
+    let tag = rt_tag(v)
+    if tag == T_BIGINT { return v }
+    if tag == T_FLOAT { return rt_float_to_int(ld(v, 8)) }
+    if tag != T_STR { return rt_fail(rt_concat("int() argument must be a string, a bytes-like object or a real number, not ", rt_quote(rt_type_name(v)))) }
+    if band(ld(v, 0), 8192) != 0 { return rt_dec_refuse() }
+    let n = shr(ld(v, 0), 16)
+    rt_ws_trim(v + 8, n)
+    var i = ws_start
+    let end = ws_end
+    var neg = 0
+    if i < end and (ldb(v + 8, i) == 45 or ldb(v + 8, i) == 43) {
+        if ldb(v + 8, i) == 45 { neg = 1 }
+        i = i + 1
+    }
+    if i >= end { return rt_int_fail(v) }
+    var k = i
+    var digits = 0
+    var scores = 0
+    while k < end {
+        let c = ldb(v + 8, k)
+        if c == 95 {
+            if k == i or k + 1 >= end or ldb(v + 8, k - 1) == 95 { return rt_int_fail(v) }
+            scores = scores + 1
+        } else if c < 48 or c > 57 {
+            return rt_int_fail(v)
+        } else {
+            digits = digits + 1
+        }
+        k = k + 1
+    }
+    if ldb(v + 8, end - 1) == 95 { return rt_int_fail(v) }
+    if digits > 4300 { return rt_int_limit_fail(digits) }
+    if scores > 0 {
+        // the digits without the underscores
+        let buf = rt_blk_alloc(digits + 8, 0)
+        var j = 0
+        k = i
+        while k < end {
+            let c = ldb(v + 8, k)
+            if c != 95 {
+                stb(buf, j, c)
+                j = j + 1
+            }
+            k = k + 1
+        }
+        var r = 0
+        if digits > 18 {
+            r = rt_big_parse(buf, 0, digits, neg)
+        } else {
+            var x = 0
+            j = 0
+            while j < digits {
+                x = x * 10 + (ldb(buf, j) - 48)
+                j = j + 1
+            }
+            if neg == 1 { x = 0 - x }
+            r = rt_tagint(x)
+        }
+        rt_blk_free(buf, digits + 8)
+        return r
+    }
+    if end - i > 18 { return rt_big_parse(v + 8, i, end, neg) }
+    var x = 0
+    while i < end {
+        x = x * 10 + (ldb(v + 8, i) - 48)
+        i = i + 1
+    }
+    if neg == 1 { x = 0 - x }
+    return rt_tagint(x)
+}
+
+fn rt_byte_space(c) {
+    if c == 32 or (c >= 9 and c <= 13) { return 1 }
+    return 0
+}
+
+// the first n code points of a string (CPython cuts the repr in int()'s error text to 200 characters)
+fn rt_cp_prefix(s, n) {
+    let len = shr(ld(s, 0), 16)
+    var i = 0
+    var seen = 0
+    while i < len {
+        if band(ldb(s + 8, i), 192) != 128 {
+            if seen == n { return rt_str_from(s + 8, i) }
+            seen = seen + 1
+        }
+        i = i + 1
+    }
+    return s
+}
+
+fn rt_int_fail(v) {
+    return rt_fail(rt_concat("invalid literal for int() with base 10: ", rt_cp_prefix(rt_repr(v), 200)))
+}
+
+// Python's str.isprintable() for one code point, approximated by the general categories that matter in practice (controls, format characters, separators,
+// surrogates, private use); characters that are merely unassigned are treated as printable
+fn rt_cp_printable(v) {
+    if v < 32 { return 0 }
+    if v < 127 { return 1 }
+    if v <= 160 { return 0 }
+    if v == 173 { return 0 }
+    if v < 1536 { return 1 }
+    if v <= 1541 or v == 1564 or v == 1757 or v == 1807 or v == 2274 or v == 5760 or v == 6158 { return 0 }
+    if v >= 8192 and v <= 8207 { return 0 }
+    if v >= 8232 and v <= 8239 { return 0 }
+    if v >= 8287 and v <= 8303 { return 0 }
+    if v == 8203 or v == 12288 or v == 65279 { return 0 }
+    if v >= 55296 and v <= 63743 { return 0 }
+    if v >= 65529 and v <= 65531 { return 0 }
+    if v == 65534 or v == 65535 { return 0 }
+    if v == 917505 or (v >= 917536 and v <= 917631) { return 0 }
+    if v >= 983040 { return 0 }
+    return 1
+}
+
+fn rt_repr_hex(b, v, digits) {
+    var k = digits - 1
+    while k >= 0 {
+        let d = band(shr(v, k * 4), 15)
+        if d < 10 { rt_bytes_byte(b, 48 + d) } else { rt_bytes_byte(b, 87 + d) }
+        k = k - 1
+    }
+    return 0
+}
+
+// repr(text) like Python: quotes, escapes for \ \n \r \t, \xNN \uNNNN \UNNNNNNNN for non-printable characters
+fn rt_repr_str(s) {
+    let n = shr(ld(s, 0), 16)
+    var has_single = 0
+    var has_double = 0
+    var i = 0
+    while i < n {
+        let c = ldb(s + 8, i)
+        if c == 39 { has_single = 1 }
+        if c == 34 { has_double = 1 }
+        i = i + 1
+    }
+    var quote = 39
+    if has_single == 1 and has_double == 0 { quote = 34 }
+    let b = rt_bb_new()
+    rt_bytes_byte(b, quote)
+    i = 0
+    while i < n {
+        let c = ldb(s + 8, i)
+        if c == quote or c == 92 {
+            rt_bytes_byte(b, 92)
+            rt_bytes_byte(b, c)
+            i = i + 1
+        } else if c == 10 {
+            rt_bytes_byte(b, 92)
+            rt_bytes_byte(b, 110)
+            i = i + 1
+        } else if c == 13 {
+            rt_bytes_byte(b, 92)
+            rt_bytes_byte(b, 114)
+            i = i + 1
+        } else if c == 9 {
+            rt_bytes_byte(b, 92)
+            rt_bytes_byte(b, 116)
+            i = i + 1
+        } else if c < 128 {
+            if rt_cp_printable(c) == 1 {
+                rt_bytes_byte(b, c)
+            } else {
+                rt_bytes_byte(b, 92)
+                rt_bytes_byte(b, 120)
+                rt_repr_hex(b, c, 2)
+            }
+            i = i + 1
+        } else {
+            let w = rt_cp_w(c)
+            let cp = rt_cp_at(s, i)
+            if rt_cp_printable(cp) == 1 {
+                rt_bytes_put(b, s + 8 + i, w)
+            } else {
+                rt_bytes_byte(b, 92)
+                if cp < 256 {
+                    rt_bytes_byte(b, 120)
+                    rt_repr_hex(b, cp, 2)
+                } else if cp < 65536 {
+                    rt_bytes_byte(b, 117)
+                    rt_repr_hex(b, cp, 4)
+                } else {
+                    rt_bytes_byte(b, 85)
+                    rt_repr_hex(b, cp, 8)
+                }
+            }
+            i = i + w
+        }
+    }
+    rt_bytes_byte(b, quote)
+    let r = rt_str_from(ld(b, 24), ld(b, 8))
+    rt_blk_free(ld(b, 24), ld(b, 16))
+    return r
+}
+
+// repr of a key / value for error messages: strings like Python's repr, None / True / False, everything else as displayed
+fn rt_repr(v) {
+    if rt_tag(v) == T_STR { return rt_repr_str(v) }
+    if v == 0 { return "None" }
+    if v == TRUE { return "True" }
+    if v == FALSE { return "False" }
+    return rt_display(v)
+}
+
+// std.string character classes, upper / lower / trim / split / replace: rt/uni.yus

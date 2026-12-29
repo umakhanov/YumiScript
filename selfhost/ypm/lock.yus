@@ -1,0 +1,219 @@
+// A cross-process mutex for a deployment directory, built only from atomic file-system operations (the runtime has no flock).
+//
+//   acquire(base)        wait until this process owns BASE/write.lock.d, then return the owner id; throws when the lock is not free within the wait limit
+//   release(base, id)    give it up (only when it is still ours)
+//   holder(base)         the owner text of the current lock, or null
+//
+// How: a lock is the directory BASE/write.lock.d holding the file `owner`. It is created by building BASE/.lock-NONCE/owner first and renaming the
+// directory to its place: rename(2) of a directory onto an existing non-empty directory fails, so exactly one process wins and the owner file is
+// there from the first instant. The owner file holds "pid starttime nonce" and the unix time of the acquisition. A lock whose owner is gone is STALE:
+// the pid has no /proc/PID entry, or the start time of that pid differs (the pid was reused). Where /proc is not available (macOS, Windows, a chroot) the owner cannot
+// be asked and a lock is only broken when it is older than STALE_SECONDS. A stale lock is broken under a second mutex (write.lock.break, made the same way),
+// after the owner is read again, so two waiters never break a lock that a third one has just taken.
+// The reference (yumiscript_core.ypm.locked) holds an flock on BASE/write.lock instead; the two do not exclude each other, only native tools among themselves.
+// The wait limit is YUMI_LOCK_WAIT seconds (default 30).
+import "package.yus" as pkg
+import "fsutil.yus" as fs
+import "../host.yus" as host
+import std.crypto as crypto
+import std.files as files
+import std.path as path
+import std.string as string
+import std.system as system
+import std.time as time
+
+let STALE_SECONDS = 600
+let BREAKER_SECONDS = 30
+
+fn own_identity() {
+    // "pid starttime": from /proc/self; without /proc, "0 0"
+    var pid = "0"
+    var start = "0"
+    try {
+        if host.pid() != "" {
+            pid = host.pid()
+            start = starttime(pid)
+        }
+    } catch e {
+        pid = "0"
+        start = "0"
+    }
+    return pid + " " + start
+}
+
+// field 22 of /proc/PID/stat; "" when the process does not exist
+fn starttime(pid) {
+    var text = ""
+    try {
+        text = files.read_text("/proc/" + pid + "/stat")
+    } catch e {
+        return ""
+    }
+    let tail = string.split(text, ") ")
+    let rest = string.split(string.trim(tail[len(tail) - 1], "\n"), " ")
+    if len(rest) < 20 { return "" }
+    return rest[19]
+}
+
+fn lock_path(base) { return path.join(base, "write.lock.d") }
+
+fn read_owner(dir) {
+    var text = null
+    try {
+        text = files.read_text(path.join(dir, "owner"))
+    } catch e {
+        return null
+    }
+    let lines = string.split(string.trim(text, "\n"), "\n")
+    let words = string.split(lines[0], " ")
+    if len(words) != 3 or len(lines) < 2 { return null }
+    return {"pid": words[0], "start": words[1], "nonce": words[2], "since": lines[1], "text": lines[0]}
+}
+
+fn holder(base) {
+    let owner = read_owner(lock_path(base))
+    if owner == null { return null }
+    return owner["text"]
+}
+
+fn is_number(text) {
+    if text == "" { return false }
+    for c in text {
+        if c < "0" or c > "9" { return false }
+    }
+    return true
+}
+
+// has the owner of a lock stopped existing?
+fn is_stale(owner) {
+    let pid = owner["pid"]
+    if is_number(pid) and pid != "0" and host.pid() != "" {
+        if not files.exists("/proc/" + pid) { return true }
+        let now = starttime(pid)
+        return now != "" and owner["start"] != "0" and now != owner["start"]
+    }
+    // no /proc: only an old lock can be called stale
+    if not is_number(owner["since"]) { return false }
+    return time.unix() - int(owner["since"]) > STALE_SECONDS
+}
+
+fn remove_tree_quiet(dir) {
+    try {
+        fs.remove_tree(dir)
+    } catch e {
+    }
+}
+
+// try once to create `target` as a lock owned by `identity`; true when we own it
+fn try_create(base, target, identity) {
+    let scratch = path.join(base, ".lock-" + crypto.token_hex(6))
+    files.mkdir_p(scratch)
+    files.write_text(path.join(scratch, "owner"), identity + "\n" + str(int(time.unix())) + "\n")
+    try {
+        files.rename(scratch, target)
+        return true
+    } catch e {
+        remove_tree_quiet(scratch)
+        return false
+    }
+}
+
+fn wait_limit() {
+    let given = system.getenv("YUMI_LOCK_WAIT", "")
+    if is_number(given) { return int(given) }
+    return 30
+}
+
+// break the stale lock `seen` (an owner read from lock_path(base)) if it is still the lock in place
+fn break_stale(base, seen) {
+    let breaker = path.join(base, "write.lock.break")
+    let me = own_identity() + " " + crypto.token_hex(6)
+    if not try_create(base, breaker, me) {
+        // somebody else is breaking; if that breaker died, remove its mutex
+        let other = read_owner(breaker)
+        if other != null and is_stale(other) { remove_tree_quiet(breaker) }
+        return false
+    }
+    var done = false
+    let current = read_owner(lock_path(base))
+    if current != null and current["text"] == seen["text"] and is_stale(current) {
+        let gone = path.join(base, ".stale-" + crypto.token_hex(6))
+        try {
+            files.rename(lock_path(base), gone)
+            remove_tree_quiet(gone)
+            done = true
+        } catch e {
+            done = false
+        }
+    }
+    remove_tree_quiet(breaker)
+    return done
+}
+
+// leftovers of killed processes: scratch directories nobody renamed (older than a minute) and half-removed stale locks
+fn sweep(base) {
+    var names = []
+    try {
+        names = files.list_dir(base)
+    } catch e {
+        return null
+    }
+    for name in names {
+        let full = path.join(base, name)
+        if string.starts_with(name, ".stale-") {
+            remove_tree_quiet(full)
+        } else if string.starts_with(name, ".lock-") {
+            // a scratch directory is built and renamed within milliseconds: only an old one belongs to a process that was killed
+            var age = 0
+            try {
+                age = time.unix() - files.stat(full)["mtime_ns"] / 1000000000
+            } catch e {
+                age = 0
+            }
+            if age > 60 { remove_tree_quiet(full) }
+        }
+    }
+    return null
+}
+
+fn acquire(base) {
+    let identity = own_identity() + " " + crypto.token_hex(6)
+    let target = lock_path(base)
+    let limit = wait_limit()
+    let begin = time.monotonic()
+    var last = "unknown"
+    while true {
+        require_plain(base)
+        if try_create(base, target, identity) {
+            sweep(base)
+            return identity
+        }
+        let owner = read_owner(target)
+        if owner != null {
+            last = owner["text"]
+            if is_stale(owner) { break_stale(base, owner) }
+        }
+        if time.monotonic() - begin > limit {
+            throw "deployment directory is locked by " + last + " (waited " + str(limit) + " s; a lock of a process that no longer exists is removed by itself)"
+        }
+        time.sleep(0.05)
+    }
+    return identity
+}
+
+fn require_plain(base) {
+    pkg.require(fs.kind_of(lock_path(base), false) != "symlink", "invalid write lock")
+}
+
+fn release(base, identity) {
+    let owner = read_owner(lock_path(base))
+    if owner != null and identity == owner["text"] {
+        let gone = path.join(base, ".stale-" + crypto.token_hex(6))
+        try {
+            files.rename(lock_path(base), gone)
+            remove_tree_quiet(gone)
+        } catch e {
+        }
+    }
+    return null
+}

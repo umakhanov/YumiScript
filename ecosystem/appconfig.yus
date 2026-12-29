@@ -1,0 +1,207 @@
+// ecosystem/appconfig: configuration of a service from command-line options and environment variables, with validation, v3 subset.
+//   let spec = [{"name": "port", "kind": "int", "default": 8080, "min": 0, "max": 65535, "help": "TCP port (0 = any)"},
+//               {"name": "token", "kind": "str", "required": true, "secret": true, "minlen": 8, "help": "bot token"},
+//               {"name": "mode", "kind": "choice", "choices": ["a", "b"], "default": "a"}, {"name": "insecure", "kind": "flag"}, {"name": "admin", "kind": "list"}]
+//   let r = appconfig.load(spec, cli.args(), "MYAPP")       // r = {"ok": bool, "values": map name -> value, "errors": [text], "sources": map name -> "arg" | "env" | "default"}
+//   Order: command line, then environment variable MYAPP_<NAME> (upper case, "-" becomes "_"), then the default.  --name VALUE and --name=VALUE; a flag is --name (in the environment 1/true/yes/on or 0/false/no/off);
+//   a list option is repeated on the command line and separated by ";" in the environment.  ALL problems are collected (unknown option, missing value, bad number, outside min..max, too short, not in
+//   choices, required but absent, a value given twice) so one run reports everything.  Secrets belong in the environment (a command line is visible in `ps`); "secret": true keeps them out of redacted().
+//   appconfig.redacted(spec, values) -> map with secrets replaced by "***" (safe to print: --print-config)     appconfig.usage(spec, prefix) -> text for --help
+import std.collections as collections
+import std.string as string
+import std.system as system
+
+fn find_spec(spec, name) {
+    for s in spec {
+        if s["name"] == name { return s }
+    }
+    return null
+}
+
+fn field(s, key, fallback) {
+    if collections.contains(s, key) { return s[key] }
+    return fallback
+}
+
+fn env_name(prefix, name) {
+    return string.upper(prefix + "_" + string.replace(name, "-", "_"))
+}
+
+fn is_digits(t) {
+    if len(t) < 1 or len(t) > 15 { return false }
+    for ch in string.chars(t) {
+        if ch < "0" or ch > "9" { return false }
+    }
+    return true
+}
+
+fn parse_bool(t) {
+    let v = string.lower(t)
+    if v == "1" or v == "true" or v == "yes" or v == "on" { return 1 }
+    if v == "0" or v == "false" or v == "no" or v == "off" { return 0 }
+    return -1
+}
+
+// one raw text -> {"ok": true, "value"} or {"ok": false, "error"}
+fn convert(s, raw, where) {
+    let kind = s["kind"]
+    let label = where + " " + s["name"]
+    if kind == "int" {
+        var t = raw
+        var neg = false
+        if string.starts_with(t, "-") {
+            neg = true
+            t = string.slice(t, 1, len(t))
+        }
+        if not is_digits(t) { return {"ok": false, "error": label + ": not an integer: " + raw} }
+        var n = int(t)
+        if neg { n = 0 - n }
+        if collections.contains(s, "min") and n < s["min"] { return {"ok": false, "error": label + ": " + str(n) + " is below the minimum " + str(s["min"])} }
+        if collections.contains(s, "max") and n > s["max"] { return {"ok": false, "error": label + ": " + str(n) + " is above the maximum " + str(s["max"])} }
+        return {"ok": true, "value": n}
+    }
+    if kind == "flag" {
+        let b = parse_bool(raw)
+        if b < 0 { return {"ok": false, "error": label + ": expected 1/0, true/false, yes/no or on/off"} }
+        return {"ok": true, "value": b == 1}
+    }
+    if kind == "choice" {
+        for c in s["choices"] {
+            if c == raw { return {"ok": true, "value": raw} }
+        }
+        return {"ok": false, "error": label + ": must be one of " + string.join(", ", s["choices"])}
+    }
+    if collections.contains(s, "minlen") and len(raw) < s["minlen"] { return {"ok": false, "error": label + ": at least " + str(s["minlen"]) + " characters are required"} }
+    if collections.contains(s, "maxlen") and len(raw) > s["maxlen"] { return {"ok": false, "error": label + ": at most " + str(s["maxlen"]) + " characters"} }
+    return {"ok": true, "value": raw}
+}
+
+fn load(spec, argv, prefix) {
+    var values = {}
+    var sources = {}
+    let errors = collections.list_builder()
+    var seen = {}
+    var i = 0
+    while i < len(argv) {
+        let a = argv[i]
+        i = i + 1
+        if not string.starts_with(a, "--") or len(a) < 3 {
+            errors.push("unexpected argument " + a)
+            continue
+        }
+        var name = string.slice(a, 2, len(a))
+        var inline = null
+        let eq = string.split(name, "=", 1)
+        if len(eq) == 2 {
+            name = eq[0]
+            inline = eq[1]
+        }
+        let s = find_spec(spec, name)
+        if s == null {
+            errors.push("unknown option --" + name)
+            continue
+        }
+        var raw = ""
+        if s["kind"] == "flag" {
+            raw = "1"
+            if inline != null { raw = inline }
+        } else if inline != null {
+            raw = inline
+        } else if i < len(argv) {
+            raw = argv[i]
+            i = i + 1
+        } else {
+            errors.push("--" + name + " needs a value")
+            continue
+        }
+        if s["kind"] != "list" and collections.contains(seen, name) { errors.push("--" + name + " is given twice") }
+        seen[name] = 1
+        let r = convert(s, raw, "option")
+        if not r["ok"] {
+            errors.push(r["error"])
+            continue
+        }
+        if s["kind"] == "list" {
+            var cur = []
+            if collections.contains(values, name) { cur = values[name] }
+            values[name] = cur + [r["value"]]
+            sources[name] = "arg"
+        } else {
+            values[name] = r["value"]
+            sources[name] = "arg"
+        }
+    }
+    for s in spec {
+        let name = s["name"]
+        if collections.contains(values, name) or collections.contains(seen, name) { continue }
+        let ev = system.getenv(env_name(prefix, name), "")
+        if ev != "" {
+            if s["kind"] == "list" {
+                var items = []
+                for part in string.split(ev, ";") {
+                    let t = string.trim(part)
+                    if t == "" { continue }
+                    let r = convert(s, t, "environment " + env_name(prefix, name))
+                    if r["ok"] { items = items + [r["value"]] } else { errors.push(r["error"]) }
+                }
+                values[name] = items
+                sources[name] = "env"
+            } else {
+                let r = convert(s, ev, "environment " + env_name(prefix, name))
+                if r["ok"] {
+                    values[name] = r["value"]
+                    sources[name] = "env"
+                } else {
+                    errors.push(r["error"])
+                }
+            }
+            continue
+        }
+        if collections.contains(s, "default") {
+            values[name] = s["default"]
+            sources[name] = "default"
+        } else if s["kind"] == "flag" {
+            values[name] = false
+            sources[name] = "default"
+        } else if s["kind"] == "list" {
+            values[name] = []
+            sources[name] = "default"
+        } else if field(s, "required", false) {
+            errors.push("--" + name + " (or " + env_name(prefix, name) + ") is required")
+        }
+    }
+    return {"ok": errors.len() == 0, "values": values, "errors": errors.to_list(), "sources": sources}
+}
+
+fn redacted(spec, values) {
+    var out = {}
+    for s in spec {
+        let name = s["name"]
+        if not collections.contains(values, name) { continue }
+        if field(s, "secret", false) {
+            if s["kind"] == "list" {
+                var masked = []
+                for v in values[name] { masked = masked + ["***"] }
+                out[name] = masked
+            } else {
+                out[name] = "***"
+            }
+        } else {
+            out[name] = values[name]
+        }
+    }
+    return out
+}
+
+fn usage(spec, prefix) {
+    let lines = collections.list_builder()
+    for s in spec {
+        var line = "  --" + s["name"]
+        if s["kind"] != "flag" { line = line + " " + string.upper(s["kind"]) }
+        line = line + "   (env " + env_name(prefix, s["name"]) + ")"
+        if collections.contains(s, "default") { line = line + " default " + str(s["default"]) }
+        if field(s, "required", false) { line = line + " REQUIRED" }
+        lines.push(line + "   " + field(s, "help", ""))
+    }
+    return string.join("\n", lines.to_list())
+}

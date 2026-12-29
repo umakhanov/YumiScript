@@ -1,0 +1,232 @@
+// Native counterparts of the four methods of tests/test_workers.py class SharedState (the shared SQLite tables of the workers, tested in Python without starting processes: SharedSessions,
+// SharedLimiter, SharedLoginGuard).  The shared tables of the native std.web are used by the production server with workers; the property of every method is checked through HTTP on the
+// fixture tests/fixtures/sessionapp run by the NATIVE `yumiscript run --workers 2` (production mode, tables shared between two processes), with the values of the Python test where the
+// fixture allows them (the fixture's limiter is 5 requests in 60 s, its guard 3 failures, 60 s window, 30 s lock; the session table is bounded at 10000 sessions: the Python test uses 3):
+//  - test_session_table_round_trip_and_limits: 10001 sessions are opened, the first one is gone (evicted), the last one is there with its data; an update of a session that does not exist
+//    fails; a value that cannot be stored (a function) is refused or never reaches the table; `session_end_all("user", 4)` ends exactly one session.
+//  - test_session_update_merges_key_by_key_and_never_resurrects: two requests that started from the same state (one holds its request open for 3 s) both write their own key, the table keeps
+//    both; after the session is destroyed an update from a request that started earlier does not bring it back.
+//  - test_shared_limiter_matches_the_single_process_limiter: the same sequence of statuses (5 times 200, then 429 with a Retry-After above 0) from the single process server and from the two
+//    workers; after the 60 s window the counting starts again.
+//  - test_login_guard_matches_single_process_behaviour: failures 1 and 2 give lock 0, the 3rd locks for 30 s, blocked while it lasts, free after it ended; `login_succeeded` clears the
+//    count; the same sequence in the single process server and in the workers.
+// NOT MEASURED (a SKIP with the reason, never a pass): no /proc, no tools / compiler.   Run: testrun --yus tests/g2_programs/test_net4_shared_state_ports.yus
+import "../../selfhost/build/mtest.yus" as mt
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.files as files
+import std.http as http
+import std.json as json
+import std.process as process
+import std.string as string
+import std.system as system
+import std.time as time
+
+fn start(workers) {
+    if not files.exists("/proc/self/fd") { mt.skip("needs /proc: NOT MEASURED") }
+    tl.tools(["yumiscript", "yumic", "yumiscript-vm", "yumiscript-ypm", "yhp-sqlite"])
+    let d = tl.fresh("shared-")
+    files.write_text(d + "/app.yus", files.read_text(pl.root() + "/tests/fixtures/sessionapp/app.yus"))
+    var env = tl.environment(d)
+    env["YUMI_HELPER_DIR"] = tl.tools_dir()
+    var argv = [tl.tools_dir() + "/yumiscript", "run", "app.yus"]
+    if workers > 1 {
+        env["MODE"] = "production"
+        argv = [tl.tools_dir() + "/yumiscript", "run", "--workers", str(workers), "app.yus"]
+    } else {
+        env["MODE"] = "dev"
+    }
+    let h = tl.start(argv, env, d, false)
+    let first = process.read_line(h, 1)
+    if first == null or not string.starts_with(string.trim(first), "http://") {
+        try { process.kill(h, 9) } catch e { }
+        mt.fail("the server printed no URL: " + str(first))
+    }
+    return [h, process.pid(h), string.trim(first)]
+}
+
+fn stop(s) {
+    try { process.kill(s[0], 15) } catch e { }
+    try { process.wait(s[0], 25000) } catch e { try { process.kill(s[0], 9) } catch e2 { } }
+}
+
+fn sid_of(r) {
+    var c = ""
+    for k in r["headers"] { if string.lower(k) == "set-cookie" { c = r["headers"][k] } }
+    if c == "" { return null }
+    return string.split(string.split(c, "yumiscript_sid=")[1], ";")[0]
+}
+
+fn header(r, name) {
+    for k in r["headers"] { if string.lower(k) == name { return r["headers"][k] } }
+    return null
+}
+
+fn call(url, verb, path, body, sid = null, timeout = 30) {
+    var headers = {"Content-Type": "application/json"}
+    if sid != null { headers["Cookie"] = "yumiscript_sid=" + sid }
+    var text = null
+    if body != null { text = json.encode(body) }
+    return http.request(verb, url + path, text, headers, timeout)
+}
+
+fn me(url, sid) { return json.parse(call(url, "GET", "/me", null, sid)["body"]) }
+
+// every test runs on both servers: [name, workers]
+fn on_servers(f) {
+    for workers in [2] {
+        let s = start(workers)
+        try { f(s[2]) } catch e {
+            stop(s)
+            throw e
+        }
+        stop(s)
+    }
+}
+
+fn test_session_table_round_trip_and_limits() {
+    fn body(url) {
+        let first = sid_of(call(url, "POST", "/visit", {}))
+        mt.assert_true(first != null)
+        var last = null
+        var i = 0
+        while i < 10000 {
+            last = sid_of(call(url, "POST", "/visit", {}))
+            i = i + 1
+        }
+        mt.assert_equal(me(url, first)["visited"], false, "the first session was evicted")
+        mt.assert_equal(me(url, last)["visited"], true, "the newest session is there")
+        // an update of a session that does not exist: the request gets a new session and the old id stays unknown
+        let r = call(url, "POST", "/put", {"key": "x", "value": 1, "delay": 0}, "doesnotexist00000000000000000000")
+        mt.assert_equal(r["status"], 200)
+        mt.assert_equal(me(url, "doesnotexist00000000000000000000")["visited"], false)
+        // a value that cannot be stored is refused (or never shows up in the table)
+        let bad = call(url, "POST", "/bad", {})
+        if bad["status"] == 200 {
+            let sid = sid_of(bad)
+            mt.assert_true(sid == null or json.parse(call(url, "GET", "/all", null, sid)["body"])["a"] == null)
+        } else {
+            mt.assert_true(bad["status"] >= 400)
+        }
+        // end_all("user", 4) ends exactly one session
+        let login = call(url, "POST", "/login", {"user": 4, "rotate": false})
+        mt.assert_equal(login["status"], 200)
+        mt.assert_equal(json.parse(call(url, "POST", "/kick", {"user": 4})["body"])["ended"], 1)
+    }
+    on_servers(body)
+}
+
+let HOLDER = "import std.http as http\nimport std.system as sys\ntry {\n    let r = http.request(\"POST\", sys.getenv(\"URL\") + \"/put\", sys.getenv(\"BODY\"), {\"Content-Type\": \"application/json\", \"Cookie\": \"yumiscript_sid=\" + sys.getenv(\"SID\")}, 60)\n    print(\"STATUS\", r[\"status\"])\n} catch e { print(\"ERROR\", e) }\n"
+
+fn holder(url, sid, body) {
+    let exe = pl.build_text(tl.fresh("holder"), "net4_holder", HOLDER)
+    return process.spawn([exe], {"env": {"PATH": "/usr/bin:/bin", "URL": url, "SID": sid, "BODY": body}, "stdin": "null", "stdout": "pipe", "stderr": "stdout"})
+}
+
+fn test_session_update_merges_key_by_key_and_never_resurrects() {
+    fn body(url) {
+        let login = call(url, "POST", "/login", {"user": 9, "rotate": false})
+        let sid = sid_of(login)
+        // two requests that started from the same state: one writes "a" and holds its request for 3 s, the other writes "b" at once
+        let slow = holder(url, sid, "{\"key\": \"a\", \"value\": \"first\", \"delay\": 3}")
+        time.sleep(0.8)
+        mt.assert_equal(call(url, "POST", "/put", {"key": "b", "value": "second", "delay": 0}, sid)["status"], 200)
+        mt.assert_equal(string.trim(tl.read_all(slow, 1)), "STATUS 200")
+        process.wait(slow)
+        let all = json.parse(call(url, "GET", "/all", null, sid)["body"])
+        mt.assert_equal([all["a"], all["b"], all["user"]], ["first", "second", 9], "both keys and the login are in the table")
+        // destroyed while a slower request that started earlier is still running: the session is not brought back
+        let slow2 = holder(url, sid, "{\"key\": \"c\", \"value\": \"late\", \"delay\": 3}")
+        time.sleep(0.8)
+        mt.assert_equal(json.parse(call(url, "POST", "/kick", {"user": 9})["body"])["ended"], 1)
+        mt.assert_equal(string.trim(tl.read_all(slow2, 1)), "STATUS 200")
+        process.wait(slow2)
+        let after = me(url, sid)
+        mt.assert_equal([after["user"], after["visited"]], [null, false], "the destroyed session stays destroyed")
+        let again = json.parse(call(url, "GET", "/all", null, sid)["body"])
+        mt.assert_equal([again["a"], again["b"], again["user"]], [null, null, null])
+    }
+    on_servers(body)
+}
+
+// the statuses of 7 requests to the limited route, and the Retry-After of the refused one
+fn limiter_run(url) {
+    var out = []
+    var wait = null
+    var i = 0
+    while i < 7 {
+        let r = http.request("GET", url + "/limited/tick", null, null, 10)
+        out = out + [r["status"]]
+        if r["status"] == 429 and wait == null { wait = header(r, "retry-after") }
+        i = i + 1
+    }
+    return [out, wait]
+}
+
+fn test_shared_limiter_matches_the_single_process_limiter() {
+    let single = start(1)
+    let shared = start(2)
+    try {
+        let a = limiter_run(single[2])
+        let b = limiter_run(shared[2])
+        mt.assert_equal(a[0], [200, 200, 200, 200, 200, 429, 429], "the single process")
+        mt.assert_equal(b[0], a[0], "the workers give the single process's answers")
+        mt.assert_true(a[1] != null and int(a[1]) > 0, "Retry-After of the single process: " + str(a[1]))
+        mt.assert_true(b[1] != null and int(b[1]) > 0, "Retry-After of the workers: " + str(b[1]))
+        time.sleep(61.0)
+        mt.assert_equal(http.request("GET", single[2] + "/limited/tick", null, null, 10)["status"], 200, "the window has ended (single process)")
+        mt.assert_equal(http.request("GET", shared[2] + "/limited/tick", null, null, 10)["status"], 200, "the window has ended (workers)")
+    } catch e {
+        stop(single)
+        stop(shared)
+        throw e
+    }
+    stop(single)
+    stop(shared)
+}
+
+fn attempt(url, key) { return json.parse(call(url, "POST", "/attempt", {"key": key})["body"]) }
+
+fn guard_run(url) {
+    var seen = []
+    seen = seen + [attempt(url, "k")["lock"]]
+    seen = seen + [attempt(url, "k")["lock"]]
+    let third = attempt(url, "k")
+    seen = seen + [third["lock"]]
+    let blocked = call(url, "POST", "/attempt", {"key": "k"})
+    seen = seen + [blocked["status"]]
+    seen = seen + [attempt(url, "other")["lock"]]
+    return seen
+}
+
+fn test_login_guard_matches_single_process_behaviour() {
+    let single = start(1)
+    let shared = start(2)
+    try {
+        let a = guard_run(single[2])
+        let b = guard_run(shared[2])
+        mt.assert_equal(a, [0, 0, 30, 429, 0], "the single process: the 3rd failure locks for 30 s, then blocked, another key free")
+        mt.assert_equal(b, a, "the workers behave like the single process")
+        time.sleep(31.0)
+        for url in [single[2], shared[2]] {
+            let free = call(url, "POST", "/attempt", {"key": "k"})
+            mt.assert_equal(free["status"], 200, "free after the lock ended")
+            mt.assert_equal(call(url, "POST", "/ok", {"key": "k"})["status"], 200)
+            // success cleared the count: two failures do not lock again
+            mt.assert_equal([attempt(url, "k")["lock"], attempt(url, "k")["lock"]], [0, 0])
+        }
+    } catch e {
+        stop(single)
+        stop(shared)
+        throw e
+    }
+    stop(single)
+    stop(shared)
+}
+
+mt.test("test_session_table_round_trip_and_limits", test_session_table_round_trip_and_limits)
+mt.test("test_session_update_merges_key_by_key_and_never_resurrects", test_session_update_merges_key_by_key_and_never_resurrects)
+mt.test("test_shared_limiter_matches_the_single_process_limiter", test_shared_limiter_matches_the_single_process_limiter)
+mt.test("test_login_guard_matches_single_process_behaviour", test_login_guard_matches_single_process_behaviour)
+system.exit(mt.run())

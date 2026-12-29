@@ -1,0 +1,802 @@
+// std.grpc: gRPC (gRPC over HTTP/2, github.com/grpc/grpc doc/PROTOCOL-HTTP2.md, read 2026-12-22), client and server, with Protocol Buffers.  Native programs only.
+// The usual way: `yumiscript api generate shop.proto -o shop.yus`, then
+//
+//   import "shop.yus" as shop                                       // a client
+//   import std.grpc as grpc
+//   let c = grpc.client("http://127.0.0.1:50051")                    // https:// for TLS; auth = "Bearer ..." or a Secret, metadata, timeout, max_message are optional
+//   let order = shop.get_order(c, {"id": 7}, timeout = 2)            // one request, one answer: maps
+//   let s = shop.list_orders(c, {"limit": 100})                      // a stream of answers:   while s.next() { print(s.value) }
+//   let s = shop.add_orders(c)                                       // a stream of requests:  s.send({...})  s.send({...})  let total = s.reply()
+//   let s = shop.chat(c)                                             // both:                  s.send(...)  s.next()  s.finish()
+//
+//   let server = grpc.server()                                       // a server
+//   shop.serve_orders(server, {"get_order": fn(request, call) => {"id": request["id"]}, "list_orders": list_orders})
+//   grpc.run(server, 50051)
+//   fn list_orders(request, call) { for o in ORDERS { call.send(o) } }           // answers in a stream
+//   fn add_orders(call) { while call.next() { ... call.value ... }  return {...} }        // requests in a stream, one answer;   fn chat(call): both, nothing is returned
+//   call.metadata (a map), call.set_header(name, value), call.set_trailer(name, value), call.left() (seconds until the deadline, null = none), call.cancelled()
+//   grpc.fail("NOT_FOUND", "no order 7")                             // ends a call with a status, from a handler
+//
+// Errors are thrown as text "std.grpc: NOT_FOUND (5): no order 7"; grpc.failure(problem) gives {"code": 5, "name": "NOT_FOUND", "message": ...}, or null for another problem.
+// Every call can have a deadline (timeout in seconds; it travels to the server).  A handler that throws anything else ends its call with UNKNOWN and a text that says nothing about the
+// program; the real text goes to standard error.  Calls run on green threads: a server works on many at a time, on one processor core.
+// Metadata: names in lower case, text values; a name that ends with -bin has bytes (a list).
+// Limits (explicit): messages up to max_message bytes (4 MiB, both ways), 100 calls at a time per connection, no compression (identity is announced), no retries, no load balancing, no
+// reflection or health service; a deadline ends a handler only when it sends, receives or returns.
+import std.collections as collections
+import std.coro as coro
+import std.encoding as encoding
+import std.io as io
+import std.net as net
+import std.process as process
+import std.string as string
+import std.time as time
+import "_py.yus" as py
+import "../../ecosystem/api/wire.yus" as wire
+import "../../ecosystem/grpc/h2.yus" as h2
+import "../../ecosystem/grpc/proto.yus" as proto
+import "../../ecosystem/helpers/helpers.yus" as helpers
+import "secrets.yus" as secrets
+
+let CODES = ["OK", "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED", "NOT_FOUND", "ALREADY_EXISTS", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION", "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED"]
+let _MAX = 4194304
+let _MARK = "std.grpc: "
+
+fn _has(m, k) { return collections.contains(m, k) }
+
+fn _wrong(name, text) { throw "std.grpc." + name + ": " + text }
+
+fn _code_of(name) {
+    var i = 0
+    for n in CODES {
+        if n == name { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn _raise(code, message) {
+    var name = "CODE"
+    if code >= 0 and code < len(CODES) { name = CODES[code] }
+    throw _MARK + name + " (" + str(code) + "): " + message
+}
+
+// fail(name or number, message): the status of the call that is being handled
+fn fail(code, message = "") {
+    var n = code
+    if py.is_str(code) { n = _code_of(code) }
+    if not py.is_int(n) or n < 1 or n > 16 { _wrong("fail", "expected one of " + string.join(", ", CODES) + " except OK") }
+    _raise(n, str(message))
+}
+
+fn failure(problem) {
+    if not py.is_str(problem) { return null }
+    let text = py.strip_position(problem)
+    if not string.starts_with(text, _MARK) { return null }
+    let rest = string.slice(text, len(_MARK), len(text))
+    let halves = string.split(rest, "): ", 1)
+    let head = string.split(halves[0], " (", 1)
+    if len(halves) != 2 or len(head) != 2 { return null }
+    return {"code": int(head[1]), "name": head[0], "message": halves[1]}
+}
+
+// one method of a service; kind: "unary", "answers" (server streaming), "requests" (client streaming), "both"
+fn method(types, path, request, reply, kind) {
+    return {"types": types, "path": path, "request": request, "reply": reply, "kind": kind}
+}
+
+// ---------------------------------------------------------------- errors of the connection as statuses
+fn _status_of_reset(code) {
+    if code == h2.REFUSED_STREAM { return 14 }
+    if code == h2.CANCEL { return 1 }
+    if code == h2.ENHANCE_YOUR_CALM { return 8 }
+    if code == 12 { return 7 }
+    return 13
+}
+
+fn _translate(problem) {
+    let text = str(problem)
+    if string.starts_with(text, "h2.timeout") { _raise(4, "the deadline is over") }
+    if string.starts_with(text, "h2.reset: ") {
+        let code = int(string.slice(text, 10, len(text)))
+        _raise(_status_of_reset(code), "the peer reset the call (HTTP/2 error " + str(code) + ")")
+    }
+    if string.starts_with(text, "h2.closed: ") { _raise(14, string.slice(text, 11, len(text))) }
+    if string.starts_with(text, "std.api.") { _raise(14, string.split(text, ": ", 1)[1]) }
+    throw problem
+}
+
+// ---------------------------------------------------------------- messages: a flag, four bytes of length, the message
+fn _packed(types, name, value, most) {
+    var bytes = []
+    try { bytes = proto.encode(types, name, value) } catch problem {
+        if string.starts_with(str(problem), "proto: ") { _raise(13, "the message cannot be written: " + string.slice(str(problem), 7, len(str(problem)))) }
+        throw problem
+    }
+    if len(bytes) > most { _raise(8, "a message of " + str(len(bytes)) + " bytes is over the limit of " + str(most)) }
+    return [0] + encoding.int_to_bytes(len(bytes), 4, "big") + bytes
+}
+
+class _Inbox(_stream, _types, _name, _most: int, _buf, _pos: int = 0) {
+    // the next message, null at the end
+    fn next(until) {
+        while true {
+            let have = self._buf.len() - self._pos
+            if have >= 5 {
+                let p = self._pos
+                let size = ((self._buf.get(p + 1) * 256 + self._buf.get(p + 2)) * 256 + self._buf.get(p + 3)) * 256 + self._buf.get(p + 4)
+                if self._buf.get(p) != 0 { _raise(13, "a compressed message, but no compression was announced") }
+                if size > self._most { _raise(8, "a message of " + str(size) + " bytes is over the limit of " + str(self._most)) }
+                if have >= 5 + size {
+                    let out = collections.list_builder()
+                    out.reserve(size)
+                    var i = p + 5
+                    while i < p + 5 + size {
+                        out.push(self._buf.get(i))
+                        i = i + 1
+                    }
+                    self._pos = p + 5 + size
+                    if self._pos == self._buf.len() {
+                        self._buf.clear()
+                        self._pos = 0
+                    }
+                    try {
+                        return proto.decode(self._types, self._name, out.to_list())
+                    } catch problem {
+                        if string.starts_with(str(problem), "proto: ") { _raise(13, "the message cannot be read: " + string.slice(str(problem), 7, len(str(problem)))) }
+                        throw problem
+                    }
+                }
+            }
+            let more = self._stream.take(until)
+            if more == null {
+                if have > 0 { _raise(13, "the stream ended inside a message") }
+                return null
+            }
+            if self._pos > 1048576 {
+                let rest = collections.list_builder()
+                var i = self._pos
+                while i < self._buf.len() {
+                    rest.push(self._buf.get(i))
+                    i = i + 1
+                }
+                self._buf.clear()
+                self._buf.extend(rest.to_list())
+                self._pos = 0
+            }
+            self._buf.extend(more)
+        }
+    }
+}
+
+fn _inbox(stream, types, name, most) { return _Inbox(stream, types, name, most, collections.list_builder()) }
+
+// ---------------------------------------------------------------- metadata and small texts
+fn _check_metadata(m, who) {
+    var out = []
+    if m == null { return out }
+    if not py.is_map(m) { _wrong(who, "metadata is a map") }
+    for pair in collections.items(m) {
+        let name = string.lower(str(pair[0]))
+        var good = name != "" and not string.starts_with(name, "grpc-")
+        for ch in name { if not ((ch >= "a" and ch <= "z") or (ch >= "0" and ch <= "9") or ch == "_" or ch == "-" or ch == ".") { good = false } }
+        for own in ["te", "content-type", "user-agent", "host", "connection"] { if name == own { good = false } }
+        if not good { _wrong(who, "bad or reserved metadata name " + name) }
+        if string.ends_with(name, "-bin") {
+            if not py.is_list(pair[1]) { _wrong(who, "the value of " + name + " is a list of bytes") }
+            out = out + [[name, string.replace(encoding.base64(pair[1]), "=", "")]]
+        } else {
+            let value = _plain(pair[1], who)
+            for ch in value { if ord(ch) < 32 or ord(ch) > 126 { _wrong(who, "the value of " + name + " must be printable ASCII") } }
+            out = out + [[name, string.trim(value)]]
+        }
+    }
+    return out
+}
+
+fn _plain(v, who) {
+    if py.is_str(v) { return v }
+    if py.is_int(v) or py.is_float(v) { return str(v) }
+    try { return v.reveal() } catch problem { _wrong(who, "expected text or a Secret") }
+}
+
+fn _metadata_of(headers) {
+    var out = {}
+    for pair in headers {
+        let name = pair[0]
+        if name[0] != ":" and not string.starts_with(name, "grpc-") and name != "te" and name != "content-type" and name != "user-agent" {
+            if string.ends_with(name, "-bin") {
+                var bytes = []
+                for piece in string.split(pair[1], ",") {
+                    var padded = string.trim(piece)
+                    while len(padded) % 4 != 0 { padded = padded + "=" }
+                    try { bytes = bytes + encoding.unbase64(padded) } catch problem { }
+                }
+                out[name] = bytes
+            } else if _has(out, name) {
+                out[name] = out[name] + "," + pair[1]
+            } else {
+                out[name] = pair[1]
+            }
+        }
+    }
+    return out
+}
+
+fn _header(headers, name) {
+    for pair in headers { if pair[0] == name { return pair[1] } }
+    return null
+}
+
+fn _escaped(message) {
+    let out = collections.string_builder()
+    let digits = "0123456789ABCDEF"
+    for b in encoding.utf8(message) {
+        if b >= 32 and b <= 126 and b != 37 { out.push(chr(b)) } else { out.push("%" + digits[int(b / 16)] + digits[b % 16]) }
+    }
+    return out.to_string()
+}
+
+fn _nibble(ch) {
+    let o = ord(ch)
+    if o >= 48 and o <= 57 { return o - 48 }
+    if o >= 65 and o <= 70 { return o - 55 }
+    if o >= 97 and o <= 102 { return o - 87 }
+    return -1
+}
+
+fn _unescaped(text) {
+    let out = collections.list_builder()
+    var i = 0
+    while i < len(text) {
+        if text[i] == "%" and i + 2 < len(text) + 0 and _nibble(text[i + 1]) >= 0 and _nibble(text[i + 2]) >= 0 {
+            out.push(_nibble(text[i + 1]) * 16 + _nibble(text[i + 2]))
+            i = i + 3
+        } else {
+            out.push(ord(text[i]) % 256)
+            i = i + 1
+        }
+    }
+    // a broken text is shown as it came, never an error
+    try { return encoding.text(out.to_list()) } catch problem { return text }
+}
+
+fn _until(timeout, who) {
+    if timeout == null { return 0 }
+    if not (py.is_int(timeout) or py.is_float(timeout)) or py.is_bool(timeout) or not (timeout > 0 and timeout <= 8640000) { _wrong(who, "timeout is a number of seconds") }
+    return h2.now() + int(timeout * 1000) + 1
+}
+
+// ---------------------------------------------------------------- the client
+class Client(_url: str, _where, _fixed, _words, _timeout, _most: int, _conn = null, _dialing: bool = false) {
+    fn is_grpc_client() { return true }
+    fn timeout() { return self._timeout }
+    fn most() { return self._most }
+    fn fixed() { return self._fixed }
+    fn where() { return self._where }
+    fn words() { return self._words }
+    fn connection(until) {
+        // one connection for all calls; two calls that start together must not open two
+        while self._dialing { coro.yield() }
+        if self._conn != null and self._conn.usable() { return self._conn }
+        self._dialing = true
+        var seconds = 20
+        if until > 0 { seconds = (until - h2.now()) / 1000 }
+        if seconds > 20 { seconds = 20 }
+        if seconds <= 0.001 { seconds = 0.001 }
+        try {
+            let made = h2.connect(wire.dial(self._url, seconds, "h2"))
+            made.start()
+            self._conn = made
+        } catch problem {
+            self._dialing = false
+            throw problem
+        }
+        self._dialing = false
+        return self._conn
+    }
+    fn clean(problem) {
+        if not py.is_str(problem) { return problem }
+        var list = []
+        for w in self._words { if len(w) >= 6 { list = list + [secrets.secret(w)] } }
+        if len(list) == 0 { return problem }
+        return secrets.redact(problem, list)
+    }
+    fn close() {
+        if self._conn != null { self._conn.close() }
+        self._conn = null
+        return null
+    }
+}
+
+// client(address, auth = null, metadata = null, timeout = null, max_message = 4 MiB): auth is the value of the header authorization ("Bearer TOKEN"), text or a Secret; timeout (seconds) is the
+// deadline of every call that gives none of its own.  The connection is opened by the first call and again after it broke
+fn client(address, auth = null, metadata = null, timeout = null, max_message = 4194304) {
+    let where = wire.split(address)
+    if where["target"] != "/" { _wrong("client", "the address has no path: http://HOST:PORT") }
+    var fixed = _check_metadata(metadata, "client")
+    var words = []
+    if auth != null {
+        if where["scheme"] != "https" and not wire.is_loopback(where["host"]) { _wrong("client", "a sign-in needs https:// (http:// only on this machine)") }
+        let value = _plain(auth, "client")
+        for ch in value { if ord(ch) < 32 or ord(ch) > 126 { _wrong("client", "auth must be printable ASCII") } }
+        fixed = fixed + [["authorization", value]]
+        let parts = string.split(value, " ")
+        words = [value, parts[len(parts) - 1]]
+    }
+    _until(timeout, "client")
+    return Client(where["scheme"] + "://" + where["authority"], where, fixed, words, timeout, max_message)
+}
+
+fn close(c) { return c.close() }
+
+// a call with a stream on one side or on both.  value is the message of the last next()
+class Call(_client, _stream, _method, _inbox, _until: int, value = null, _over: bool = false, _head_read: bool = false, _sent: bool = false, headers = null, trailers = null) {
+    fn _guard(problem) {
+        // a call that failed here is ended for the server too
+        self._over = true
+        try { self._stream.reset(h2.CANCEL) } catch other { }
+        try { _translate(problem) } catch clear { throw self._client.clean(clear) }
+    }
+    fn send(message) {
+        if self._over or self._sent { _wrong("send", "this side of the call has ended") }
+        let bytes = _packed(self._method["types"], self._method["request"], message, self._client.most())
+        try { self._stream.send(bytes, false, self._until) } catch problem {
+            // the server may have ended the call with a status: that says more than the broken stream
+            if self._stream.remote_end and not self._stream.is_reset() { return self._status() }
+            self._guard(problem)
+        }
+        return null
+    }
+    // no more requests
+    fn finish() {
+        if not self._over and not self._sent {
+            self._sent = true
+            if not self._stream.local_end { try { self._stream.send([], true, self._until) } catch problem { self._guard(problem) } }
+        }
+        return null
+    }
+    fn next() {
+        self.value = null
+        if self._over { return false }
+        try {
+            self._read_head()
+            let got = self._inbox.next(self._until)
+            if got != null {
+                self.value = got
+                return true
+            }
+        } catch problem {
+            self._guard(problem)
+        }
+        self._status()
+        return false
+    }
+    // the one answer of a call whose requests are a stream
+    fn reply() {
+        self.finish()
+        if not self.next() { _raise(13, "the server ended the call without an answer") }
+        let answer = self.value
+        if self.next() { self._guard(_MARK + "INTERNAL (13): the server sent more than one answer") }
+        return answer
+    }
+    fn cancel() {
+        self._over = true
+        self._stream.reset(h2.CANCEL)
+        return null
+    }
+    fn _read_head() {
+        if self._head_read { return null }
+        let head = self._stream.head(self._until)
+        self._head_read = true
+        let status = _header(head, ":status")
+        self.headers = _metadata_of(head)
+        let type = _header(head, "content-type")
+        if _header(head, "grpc-status") != null { return null }
+        if status != "200" {
+            let known = {"400": 13, "401": 16, "403": 7, "404": 12, "429": 14, "502": 14, "503": 14, "504": 14}
+            var code = 2
+            if _has(known, status) { code = known[status] }
+            _raise(code, "the server answered HTTP " + status)
+        }
+        if type == null or not string.starts_with(type, "application/grpc") { _raise(2, "the answer is not gRPC (content type " + str(type) + ")") }
+        let coding = _header(head, "grpc-encoding")
+        if coding != null and coding != "identity" { _raise(13, "the server compresses with " + coding + ", which was not offered") }
+        return null
+    }
+    // the end of the call: its status
+    fn _status() {
+        self._over = true
+        var last = self._stream.trailers()
+        // an error without any answer comes as one block of headers
+        if last == null { last = self._stream.head(self._until) }
+        self.trailers = _metadata_of(last)
+        // the server is done: what this side has not sent is not wanted any more
+        if not self._stream.local_end { self._stream.reset(h2.CANCEL) }
+        let text = _header(last, "grpc-status")
+        if text == null { _raise(2, "the call ended without a status") }
+        var code = 2
+        try { code = int(text) } catch problem { code = 2 }
+        if code == 0 { return null }
+        var message = _header(last, "grpc-message")
+        if message == null { message = "" }
+        throw self._client.clean(_status_text(code, _unescaped(message)))
+    }
+}
+
+fn _status_text(code, message) {
+    try { _raise(code, message) } catch text { return text }
+}
+
+fn _begin(c, m, timeout, metadata) {
+    var good = false
+    try { good = c.is_grpc_client() } catch problem { good = false }
+    if not good { _wrong("call", "the first argument is a client made by grpc.client") }
+    var seconds = timeout
+    if seconds == null { seconds = c.timeout() }
+    let until = _until(seconds, "call")
+    let where = c.where()
+    var headers = [[":method", "POST"], [":scheme", where["scheme"]], [":path", m["path"]], [":authority", where["authority"]]]
+    if seconds != null { headers = headers + [["grpc-timeout", _timeout_text(seconds)]] }
+    headers = headers + [["te", "trailers"], ["content-type", "application/grpc"], ["user-agent", "grpc-yumiscript/1.0"], ["grpc-accept-encoding", "identity"]] + c.fixed() + _check_metadata(metadata, "call")
+    var stream = null
+    var again = true
+    while stream == null {
+        var conn = null
+        try {
+            conn = c.connection(until)
+            stream = conn.open(headers, false, ["authorization"], until)
+        } catch problem {
+            // the connection was gone and that was not known yet (the server or the TLS helper ended): of this call nothing has left, so it goes over a new one, once
+            if again and conn != null {
+                again = false
+                if conn.unsent() { continue }
+            }
+            try { _translate(problem) } catch clear { throw c.clean(clear) }
+        }
+    }
+    return Call(c, stream, m, _inbox(stream, m["types"], m["reply"], c.most()), until)
+}
+
+fn _timeout_text(seconds) {
+    // at most eight digits
+    let ms = int(seconds * 1000) + 1
+    if ms <= 99999999 { return str(ms) + "m" }
+    return str(int(seconds) + 1) + "S"
+}
+
+// one request, one answer
+fn call(c, m, request, timeout = null, metadata = null) {
+    let k = _begin(c, m, timeout, metadata)
+    // the message is checked before anything of it is sent
+    try { k.send(request) } catch problem {
+        k.cancel()
+        throw problem
+    }
+    return k.reply()
+}
+
+// a call with a stream; request: the one request of a method whose answers are the stream, null for the others
+fn open(c, m, request = null, timeout = null, metadata = null) {
+    let k = _begin(c, m, timeout, metadata)
+    if request != null {
+        try { k.send(request) } catch problem {
+            k.cancel()
+            throw problem
+        }
+        k.finish()
+    }
+    return k
+}
+
+// ---------------------------------------------------------------- the server
+class Server(_methods, _before, _most: int, _conns, _listener = null, _stopping: bool = false, _tls = null, running: int = 0) {
+    fn is_grpc_server() { return true }
+    fn add(path, entry) {
+        var all = self._methods
+        if _has(all, path) { _wrong("handle", "two handlers for " + path) }
+        all[path] = entry
+        self._methods = all
+        return null
+    }
+    fn find(path) {
+        if _has(self._methods, path) { return self._methods[path] }
+        return null
+    }
+    fn set_before(f) {
+        self._before = f
+        return null
+    }
+    fn before() { return self._before }
+    fn most() { return self._most }
+    fn set_tls(proc) {
+        self._tls = proc
+        return null
+    }
+    fn listen_on(l) {
+        self._listener = l
+        self._stopping = false
+        return null
+    }
+    fn listener() { return self._listener }
+    fn stopping() { return self._stopping }
+    fn joined(conn) {
+        let left = collections.list_builder()
+        for old in self._conns.to_list() { if old.closed() == null { left.push(old) } }
+        left.push(conn)
+        self._conns = left
+        return null
+    }
+    fn count() {
+        var n = 0
+        for old in self._conns.to_list() { if old.closed() == null { n = n + 1 } }
+        return n
+    }
+    fn enter() {
+        self.running = self.running + 1
+        return null
+    }
+    fn leave() {
+        self.running = self.running - 1
+        return null
+    }
+    fn stop(grace) {
+        self._stopping = true
+        for conn in self._conns.to_list() { conn.retire() }
+        let end = h2.now() + int(grace * 1000)
+        while self.running > 0 and h2.now() < end { coro.park(20) }
+        for conn in self._conns.to_list() { conn.close() }
+        if self._tls != null {
+            try { process.kill(self._tls, 15) } catch problem { }
+            try { process.wait(self._tls) } catch problem { }
+            self._tls = null
+        }
+        return null
+    }
+}
+
+fn server(max_message = 4194304) {
+    return Server({}, null, max_message, collections.list_builder())
+}
+
+fn _need_server(s, who) {
+    var good = false
+    try { good = s.is_grpc_server() } catch problem { good = false }
+    if not good { _wrong(who, "the first argument is a server made by grpc.server") }
+    return s
+}
+
+fn _callable(v) { return v != null and py.type_name(v) == "object" }
+
+// handle(server, method, function): the generated serve_... functions call this for every method of a service
+fn handle(s, m, f) {
+    _need_server(s, "handle")
+    if not _callable(f) { _wrong("handle", "the handler of " + m["path"] + " is not a function") }
+    return s.add(m["path"], {"method": m, "run": f})
+}
+
+// handlers: {snake_case name: function}; a method without one answers UNIMPLEMENTED, a name without a method is an error
+fn handle_all(s, methods, handlers) {
+    _need_server(s, "handle_all")
+    if not py.is_map(handlers) { _wrong("handle_all", "handlers is a map {name: function}") }
+    for pair in collections.items(handlers) { if not _has(methods, pair[0]) { _wrong("handle_all", "the service has no method " + str(pair[0])) } }
+    for pair in collections.items(methods) { if _has(handlers, pair[0]) { handle(s, pair[1], handlers[pair[0]]) } }
+    return null
+}
+
+// before(server, f): f(call) runs before every handler; grpc.fail in it ends the call (the place for sign-ins: call.metadata["authorization"])
+fn before(s, f) {
+    _need_server(s, "before")
+    if not _callable(f) { _wrong("before", "expected a function") }
+    return s.set_before(f)
+}
+
+class ServerCall(_stream, _inbox, _method, _until: int, path: str, metadata, _most: int, value = null, _headers = null, _trailers = null, _begun: bool = false) {
+    fn next() {
+        self.value = self._inbox.next(self._until)
+        return self.value != null
+    }
+    fn send(message) {
+        let bytes = _packed(self._method["types"], self._method["reply"], message, self._most)
+        self.begin()
+        self._stream.send(bytes, false, self._until)
+        return null
+    }
+    fn begin() {
+        if not self._begun {
+            self._begun = true
+            self._stream.headers([[":status", "200"], ["content-type", "application/grpc"], ["grpc-accept-encoding", "identity"]] + _or_none(self._headers))
+        }
+        return null
+    }
+    fn set_header(name, value) {
+        if self._begun { _wrong("set_header", "the answer has already begun") }
+        self._headers = _or_none(self._headers) + _check_metadata({name: value}, "set_header")
+        return null
+    }
+    fn set_trailer(name, value) {
+        self._trailers = _or_none(self._trailers) + _check_metadata({name: value}, "set_trailer")
+        return null
+    }
+    fn left() {
+        if self._until == 0 { return null }
+        let ms = self._until - h2.now()
+        if ms < 0 { return 0.0 }
+        return ms / 1000
+    }
+    fn cancelled() { return self._stream.is_reset() or (self._until > 0 and h2.now() >= self._until) }
+    fn end(code, message) {
+        var list = [["grpc-status", str(code)]]
+        if message != "" { list = list + [["grpc-message", _escaped(message)]] }
+        list = list + _or_none(self._trailers)
+        // an answer without messages still has its own headers; an error before any answer is one block that says everything
+        if not self._begun and (code == 0 or self._headers != null) { self.begin() }
+        if not self._begun {
+            self._begun = true
+            list = [[":status", "200"], ["content-type", "application/grpc"], ["grpc-accept-encoding", "identity"]] + list
+        }
+        self._stream.headers(list, true)
+        // the client may still be sending: its requests are not wanted any more
+        if not self._stream.remote_end { self._stream.reset(h2.NO_ERROR) }
+        return null
+    }
+}
+
+fn _or_none(list) {
+    if list == null { return [] }
+    return list
+}
+
+fn _seconds_of(text) {
+    // "100m" -> 0.1; null for anything malformed
+    if text == null { return null }
+    let units = {"H": 3600.0, "M": 60.0, "S": 1.0, "m": 0.001, "u": 0.000001, "n": 0.000000001}
+    if len(text) < 2 or len(text) > 9 { return -1.0 }
+    let unit = text[len(text) - 1]
+    let digits = string.slice(text, 0, len(text) - 1)
+    for ch in digits { if ch < "0" or ch > "9" { return -1.0 } }
+    if not _has(units, unit) { return -1.0 }
+    return int(digits) * units[unit]
+}
+
+fn _serve_call(s, stream) {
+    let head = stream.head()
+    if _header(head, ":method") != "POST" { return stream.headers([[":status", "405"], ["allow", "POST"]], true) }
+    let type = _header(head, "content-type")
+    if type == null or not string.starts_with(type, "application/grpc") { return stream.headers([[":status", "415"]], true) }
+    let path = _header(head, ":path")
+    let entry = s.find(path)
+    var types = {}
+    var request = ""
+    if entry != null {
+        types = entry["method"]["types"]
+        request = entry["method"]["request"]
+    }
+    let seconds = _seconds_of(_header(head, "grpc-timeout"))
+    var until = 0
+    if seconds != null and seconds >= 0.0 { until = h2.now() + int(seconds * 1000) + 1 }
+    var m = null
+    if entry != null { m = entry["method"] }
+    let call = ServerCall(stream, _inbox(stream, types, request, s.most()), m, until, path, _metadata_of(head), s.most())
+    var code = 0
+    var message = ""
+    try {
+        if seconds != null and seconds < 0.0 { _raise(13, "bad grpc-timeout") }
+        if entry == null { _raise(12, "there is no method " + path) }
+        let coding = _header(head, "grpc-encoding")
+        if coding != null and coding != "identity" { _raise(12, "the compression " + coding + " is not supported") }
+        if s.stopping() { _raise(14, "the server is stopping") }
+        if s.before() != null {
+            let first = s.before()
+            first(call)
+        }
+        let run = entry["run"]
+        let kind = m["kind"]
+        if kind == "unary" or kind == "answers" {
+            if not call.next() { _raise(12, "the call has no request") }
+            let given = call.value
+            if call.next() { _raise(12, "the call has more than one request") }
+            let answer = run(given, call)
+            if kind == "unary" { call.send(answer) }
+        } else {
+            let answer = run(call)
+            if kind == "requests" { call.send(answer) }
+        }
+        if until > 0 and h2.now() >= until { _raise(4, "the deadline is over") }
+    } catch problem {
+        var clear = problem
+        try { _translate(problem) } catch other { clear = other }
+        let known = failure(clear)
+        if known != null {
+            code = known["code"]
+            message = known["message"]
+        } else {
+            code = 2
+            message = "the handler failed"
+            io.write_err("std.grpc: " + path + ": " + str(clear) + "\n")
+        }
+    }
+    // a call that the client has left gets no status
+    if not stream.is_reset() { try { call.end(code, message) } catch problem { } }
+    return null
+}
+
+fn _counted(s, stream) {
+    s.enter()
+    try { _serve_call(s, stream) } catch problem { try { stream.reset(h2.INTERNAL_ERROR) } catch other { } }
+    s.leave()
+    return null
+}
+
+fn _accept_all(s, listener, proxied) {
+    while not s.stopping() {
+        // a limited wait: a listener that stop() closes must not be waited on
+        if len(net.poll([listener], 500)) > 0 {
+            var h = null
+            try { h = net.accept(listener) } catch problem { h = null }
+            if h != null {
+                let conn = h2.connect(wire.link(h, 60), fn(stream) => _counted(s, stream), proxied)
+                try {
+                    conn.start()
+                    s.joined(conn)
+                } catch problem {
+                    try { net.close(h) } catch other { }
+                }
+            }
+        }
+    }
+    try { net.close(listener) } catch problem { }
+    coro.exit()
+}
+
+// start(server, port = 0, host = "127.0.0.1", tls = null) -> the port; the server works while the program does something else that waits.
+// tls: {"cert": FILE, "key": FILE} (PEM), served by the helper yhp-tlsd like the https of std.web
+fn start(s, port = 0, host = "127.0.0.1", tls = null) {
+    _need_server(s, "start")
+    if s.listener() != null and not s.stopping() { _wrong("start", "the server is already running") }
+    if tls == null {
+        let l = net.listen(host, port)
+        s.listen_on(l)
+        coro.start(fn() => _accept_all(s, l, false))
+        return net.local_port(l)
+    }
+    let inner = net.listen("127.0.0.1", 0)
+    var proc = null
+    var public = 0
+    try {
+        proc = process.spawn([helpers.find("yhp-tlsd", "std.grpc"), "--alpn", "h2", "--listen", host + ":" + str(port), "--upstream", "127.0.0.1:" + str(net.local_port(inner)), "--cert", tls["cert"], "--key", tls["key"], "--idle-timeout", "3600"], {"stdin": "null", "stderr": "inherit", "die_with_parent": true})
+        var hello = null
+        if len(net.poll([proc], 30000)) > 0 { hello = process.read_line(proc) }
+        if hello == null { throw "the TLS helper did not report that it listens" }
+        hello = string.trim(hello, " \r\n")
+        if not string.starts_with(hello, "READY ") { throw string.replace(hello, "ERR ", "") }
+        public = int(string.slice(hello, 6, len(hello)))
+    } catch problem {
+        net.close(inner)
+        if proc != null {
+            try { process.kill(proc, 9) } catch other { }
+            try { process.wait(proc) } catch other { }
+        }
+        _wrong("start", "TLS: " + str(problem))
+    }
+    s.set_tls(proc)
+    s.listen_on(inner)
+    coro.start(fn() => _accept_all(s, inner, true))
+    return public
+}
+
+// stop(server, grace = 5): no new calls; the running ones have `grace` seconds to finish
+fn stop(s, grace = 5) {
+    _need_server(s, "stop")
+    return s.stop(grace)
+}
+
+// run(server, port = 50051, host = "127.0.0.1", tls = null): start, print the address, serve until the program is ended
+fn run(s, port = 50051, host = "127.0.0.1", tls = null) {
+    let at = start(s, port, host, tls)
+    var scheme = "http://"
+    if tls != null { scheme = "https://" }
+    print(scheme + host + ":" + str(at))
+    while not s.stopping() { coro.park(500) }
+    return null
+}

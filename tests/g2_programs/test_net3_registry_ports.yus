@@ -1,0 +1,272 @@
+// Direct YumiScript ports of the four remaining methods of tests/test_cli_yumiscript.py RegistryHttpTests on the NATIVE `yumiscript` and its yhp-tls helper:
+//  - test_publishing_to_a_url_is_refused_like_the_python_cli: `publish --registry URL` exits 1, "publishing requires a local registry directory".
+//  - test_https_registry_without_the_helper_is_refused_with_exit_3: a copy of yumiscript / yumiscript-ypm without yhp-tls: add over https exits 3 ("helper yhp-tls not found"), `clean` needs no network
+//    (status 0, "YPM cache cleared"), a URL with credentials is refused first (status 1).
+//  - test_https_registry_matches_the_python_cli / test_https_registry_errors: the registry of the Python test (util 1.0.0, greet 0.1.0 / 0.2.0 / 0.3.0 made by `yumiscript publish`) is served over TLS by
+//    `openssl s_server -HTTP` (the files of the served directory hold complete HTTP answers; a 404 answer is such a file), the commands run in fresh projects and every answer (status, output,
+//    sha-256 of every written file) is that of the Python CLI, recorded by devtools/record_registry_https.py in tests/manifests/snippets/registry_https.json (no Python at test time).
+//    The text of an HTTP error after the status is the standard phrase (std.http returns the status only), an untrusted certificate reads "<urlopen error" in both (the rest differs: OpenSSL / Go).
+// NOT MEASURED (a SKIP with the reason, never a pass): no openssl, no /proc, no tools / compiler.   Run: testrun --yus tests/g2_programs
+import "../../selfhost/build/zipwriter.yus" as large
+import "../../selfhost/build/mtest.yus" as mt
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.crypto as crypto
+import std.files as files
+import std.json as json
+import std.net as net
+import std.process as process
+import std.string as string
+import std.system as system
+import std.time as time
+
+fn env_of(d, extra = null) {
+    var env = tl.environment(d + "/tmp")
+    files.mkdir_p(d + "/tmp")
+    env["YUMI_HELPER_DIR"] = tl.tools_dir()
+    if extra != null {
+        for k in extra { env[k] = extra[k] }
+    }
+    return env
+}
+
+fn project(d, name) {
+    let p = d + "/" + name
+    files.mkdir_p(p)
+    let r = tl.run([tl.tools_dir() + "/yumiscript", "init", ".", "--name", "app"], env_of(d), p, 120000)
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+    return p
+}
+
+fn cli(d, p, args, extra = null) {
+    return tl.run([tl.tools_dir() + "/yumiscript"] + args, env_of(d, extra), p, 120000)
+}
+
+fn walk(base, rel) {
+    var out = {}
+    for n in collections.sorted(files.list_dir(base + rel)) {
+        let path = base + rel + "/" + n
+        var r = n
+        if rel != "" { r = string.slice(rel, 1, len(rel)) + "/" + n }
+        if files.stat(path)["kind"] == "dir" {
+            let inner = walk(base, rel + "/" + n)
+            for k in inner { out[k] = inner[k] }
+        } else { out[r] = crypto.sha256_file(path) }
+    }
+    return out
+}
+
+fn tree(p) { return walk(p, "") }
+
+fn free_port() {
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    net.close(l)
+    return port
+}
+
+fn openssl() {
+    for c in ["/usr/bin/openssl", "/bin/openssl", "/usr/local/bin/openssl"] { if files.exists(c) { return c } }
+    mt.skip("the system program openssl is not installed: yhp-tls needs it (NOT MEASURED)")
+}
+
+// the registry of the Python test, made by the native `yumiscript publish`
+fn make_registry(d) {
+    let reg = d + "/registry"
+    for spec in [["util", "1.0.0", ""], ["greet", "0.1.0", ""], ["greet", "0.2.0", ""], ["greet", "0.3.0", "util = \"1.0.0\"\n"]] {
+        let src = d + "/src/" + spec[0] + "-" + spec[1]
+        files.mkdir_p(src + "/src")
+        files.write_text(src + "/src/main.yus", "print(\"" + spec[0] + " " + spec[1] + "\")\n")
+        files.write_text(src + "/yumiscript.toml", "[package]\nentry = \"src/main.yus\"\nname = \"" + spec[0] + "\"\nversion = \"" + spec[1] + "\"\n\n[dependencies]\n" + spec[2])
+        let r = cli(d, src, ["publish", "--registry", reg])
+        mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+    }
+    return reg
+}
+
+fn wrap(reg, wrapped, rel) {
+    for n in files.list_dir(reg + rel) {
+        let path = reg + rel + "/" + n
+        if files.stat(path)["kind"] == "dir" {
+            files.mkdir_p(wrapped + rel + "/" + n)
+            wrap(reg, wrapped, rel + "/" + n)
+        } else if n != "write.lock" {
+            let body = files.read_text(path)
+            files.write_text(wrapped + rel + "/" + n, "HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)) + "\r\nConnection: close\r\n\r\n" + body)
+        }
+    }
+}
+
+// [server handle, port, certificate file]
+fn tls_registry(d) {
+    let ssl = openssl()
+    tl.tools(["yumiscript", "yumic", "yumiscript-vm", "yumiscript-ypm", "yhp-sqlite", "yhp-tls"])
+    let reg = make_registry(d)
+    let wrapped = d + "/wrapped"
+    files.mkdir_p(wrapped)
+    wrap(reg, wrapped, "")
+    files.mkdir_p(wrapped + "/nopkg")
+    files.write_text(wrapped + "/nopkg/index.json", "HTTP/1.1 404 File not found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    let key = d + "/key.pem"
+    let cert = d + "/cert.pem"
+    let c = procs_run([ssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1"])
+    mt.assert_equal(c["code"], 0, c["out"])
+    let port = free_port()
+    let p = process.spawn([ssl, "s_server", "-accept", str(port), "-cert", cert, "-key", key, "-HTTP", "-quiet"], {"env": {}, "cwd": wrapped, "stdin": "null", "stdout": "null", "stderr": "null"})
+    var up = false
+    var tries = 0
+    while not up and tries < 400 {
+        try {
+            let k = net.connect("127.0.0.1", port, 1000)
+            net.close(k)
+            up = true
+        } catch e { time.sleep(0.05) }
+        tries = tries + 1
+    }
+    if not up {
+        try { process.kill(p, 9) } catch e { }
+        mt.fail("s_server did not listen")
+    }
+    return [p, port, cert]
+}
+
+fn procs_run(argv) { return tl.run(argv, {"PATH": "/usr/bin:/bin"}, "", 120000) }
+
+fn stop(s) {
+    try { process.kill(s[0], 9) } catch e { }
+    try { process.wait(s[0], 20000) } catch e { }
+}
+
+fn shown(text, port, p) {
+    return string.replace(string.replace(text, str(port), "PORT"), p, "BASE")
+}
+
+fn table() { return json.parse(files.read_text(pl.root() + "/tests/manifests/snippets/registry_https.json")) }
+
+fn replay(d, s, row, label) {
+    let url = "https://localhost:" + str(s[1])
+    // the table was recorded from the Python CLI, which has no signature policy: this replay checks transport and installation, so unsigned
+    // packages are accepted explicitly here; the default (a network registry must sign, 0.6.1 / SEC-06) has its own test below
+    var env = {"SSL_CERT_FILE": s[2], "YUMI_YPM_ALLOW_UNSIGNED": "1"}
+    if row["host"] == "env" { env["YUMI_REGISTRY"] = url }
+    let p = project(d, "p" + str(len(files.list_dir(d))))
+    if row["setup"] != null {
+        var setup = []
+        for a in row["setup"] { setup = setup + [string.replace(a, "PORT", str(s[1]))] }
+        let r = cli(d, p, setup, env)
+        mt.assert_equal(r["code"], 0, label + " setup: " + r["out"] + r["err"])
+    }
+    var args = []
+    for a in row["args"] {
+        var b = string.replace(a, "PORT", str(s[1]))
+        if row["host"] == "127.0.0.1" { b = string.replace(b, "localhost", "127.0.0.1") }
+        args = args + [b]
+    }
+    let r = cli(d, p, args, env)
+    mt.assert_equal(r["code"], row["code"], label + ": " + r["out"] + r["err"])
+    mt.assert_equal(r["out"], row["out"], label)
+    mt.assert_equal(tree(p), row["tree"], label + ": the files written")
+}
+
+fn test_publishing_to_a_url_is_refused_like_the_python_cli() {
+    tl.tools(["yumiscript", "yumic", "yumiscript-vm", "yumiscript-ypm", "yhp-sqlite"])
+    let d = files.realpath(tl.fresh("reg-publish"))
+    let p = project(d, "p")
+    files.write_text(p + "/yumiscript.toml", "[package]\nentry = \"src/main.yus\"\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n")
+    let r = cli(d, p, ["publish", "--registry", "http://127.0.0.1:1"])
+    mt.assert_equal(r["code"], 1, r["out"] + r["err"])
+    mt.assert_true(collections.contains(r["err"], "publishing requires a local registry directory"), r["err"])
+}
+
+fn test_https_registry_without_the_helper_is_refused_with_exit_3() {
+    tl.tools(["yumiscript", "yumic", "yumiscript-vm", "yumiscript-ypm", "yhp-sqlite"])
+    let d = files.realpath(tl.fresh("reg-nohelper"))
+    // yumiscript and yumiscript-ypm of the tools, copied to a directory where no yhp-tls is
+    files.mkdir_p(d + "/bin")
+    for n in ["yumiscript", "yumiscript-ypm"] {
+        large.copy_file(tl.tools_dir() + "/" + n, d + "/bin/" + n)
+        files.chmod(d + "/bin/" + n, 493)
+    }
+    files.mkdir_p(d + "/tmp")
+    let env = {"PATH": "/usr/bin:/bin", "TMPDIR": d + "/tmp", "YUMI_HOME": d + "/bin", "YUMI_YPM": d + "/bin/yumiscript-ypm"}
+    let p = d + "/p"
+    files.mkdir_p(p)
+    mt.assert_equal(tl.run([d + "/bin/yumiscript", "init", ".", "--name", "app"], env, p, 120000)["code"], 0)
+    let r = tl.run([d + "/bin/yumiscript", "add", "greet", "--registry", "https://registry.example.org/ypm"], env, p, 120000)
+    mt.assert_equal(r["code"], 3, r["out"] + r["err"])
+    mt.assert_equal(r["out"], "")
+    mt.assert_true(collections.contains(r["err"], "helper yhp-tls not found"), r["err"])
+    // the checks of the URL come first, and `clean` needs no network
+    let c = tl.run([d + "/bin/yumiscript", "clean", "--registry", "https://registry.example.org/ypm"], env, p, 120000)
+    mt.assert_equal(c["code"], 0, c["out"] + c["err"])
+    mt.assert_equal(c["out"], "YPM cache cleared\n")
+    let u = tl.run([d + "/bin/yumiscript", "add", "greet", "--registry", "https://u:p@registry.example.org/ypm"], env, p, 120000)
+    mt.assert_equal(u["code"], 1, u["out"] + u["err"])
+}
+
+fn test_https_registry_matches_the_python_cli() {
+    let d = files.realpath(tl.fresh("reg-match"))
+    let s = tls_registry(d)
+    try {
+        var n = 0
+        for row in table()["match"] {
+            n = n + 1
+            replay(d, s, row, "case " + str(n) + " " + str(row["args"]) + " " + str(row["host"]))
+        }
+        mt.assert_equal(n, 16)
+    } finally { stop(s) }
+}
+
+fn test_https_registry_errors() {
+    let d = files.realpath(tl.fresh("reg-errors"))
+    let s = tls_registry(d)
+    try {
+        let url = "https://localhost:" + str(s[1])
+        let p = project(d, "e1")
+        // same exit status and the same first words; the phrase after the status is the standard one (std.http returns the status only)
+        let a = cli(d, p, ["add", "nopkg", "--registry", url], {"SSL_CERT_FILE": s[2]})
+        mt.assert_equal(a["code"], 1, a["out"] + a["err"])
+        mt.assert_true(collections.contains(a["err"], "HTTP Error 404: "), a["err"])
+        let b = cli(d, p, ["add", "greet", "9.9.9", "--registry", url], {"SSL_CERT_FILE": s[2]})
+        mt.assert_equal(b["code"], 1, b["out"] + b["err"])
+        mt.assert_true(collections.contains(b["err"], "unable to resolve dependency versions or sources"), b["err"])
+        // a certificate nobody trusts: status 1 and the urllib wrapper (the rest of the text is OpenSSL's against Go's)
+        let c = cli(d, p, ["add", "greet", "--registry", url])
+        mt.assert_equal(c["code"], 1, c["out"] + c["err"])
+        mt.assert_true(collections.contains(c["err"], "<urlopen error"), c["err"])
+        // a refused connection
+        let e = cli(d, p, ["add", "greet", "--registry", "https://localhost:1"], {"SSL_CERT_FILE": s[2]})
+        mt.assert_equal(e["code"], 1, e["out"] + e["err"])
+        // the recorded answers of the Python CLI: status, the first words, and no file written but the lock
+        for row in table()["errors"] {
+            mt.assert_equal(row["code"], 1)
+        }
+        mt.assert_equal(len(table()["errors"]), 4)
+        mt.assert_equal(tree(p), table()["errors"][0]["tree"], "the files written")
+    } finally { stop(s) }
+}
+
+// SEC-06 (0.6.1): without YUMI_YPM_TRUSTED_KEYS an unsigned package of a network (https) registry is refused; nothing is installed
+fn test_https_registry_requires_signed_packages_by_default() {
+    let d = files.realpath(tl.fresh("reg-unsigned"))
+    let s = tls_registry(d)
+    try {
+        let url = "https://localhost:" + str(s[1])
+        let p = project(d, "u1")
+        let r = cli(d, p, ["add", "greet", "--registry", url], {"SSL_CERT_FILE": s[2]})
+        mt.assert_equal(r["code"], 1, r["out"] + r["err"])
+        mt.assert_true(collections.contains(r["err"], "comes from a network registry: set YUMI_YPM_TRUSTED_KEYS"), r["err"])
+        mt.assert_false(files.exists(p + "/.yumiscript/packages"), "no package may be installed")
+        // the explicit opt-out installs it
+        let ok = cli(d, p, ["add", "greet", "--registry", url], {"SSL_CERT_FILE": s[2], "YUMI_YPM_ALLOW_UNSIGNED": "1"})
+        mt.assert_equal(ok["code"], 0, ok["out"] + ok["err"])
+    } finally { stop(s) }
+}
+
+mt.test("test_publishing_to_a_url_is_refused_like_the_python_cli", test_publishing_to_a_url_is_refused_like_the_python_cli)
+mt.test("test_https_registry_requires_signed_packages_by_default", test_https_registry_requires_signed_packages_by_default)
+mt.test("test_https_registry_without_the_helper_is_refused_with_exit_3", test_https_registry_without_the_helper_is_refused_with_exit_3)
+mt.test("test_https_registry_matches_the_python_cli", test_https_registry_matches_the_python_cli)
+mt.test("test_https_registry_errors", test_https_registry_errors)
+system.exit(mt.run())

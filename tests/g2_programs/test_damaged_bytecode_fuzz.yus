@@ -1,0 +1,147 @@
+// Direct YumiScript port of tests/test_native_runtime.py Differential.test_damaged_object_bytecode_never_crashes (G.3): bounded fuzz with the Python method's fixed seed.  The program
+// with classes, enums and contracts (OBJECT_CASES inheritance + enum_match, State renamed S2: SOURCE below) is compiled by the native `yumiscript compile` (byte-identical to the
+// reference's compile, checked when this port was written); 150 rounds each make 1 to 3 random edits of the chunk table (a slot of data[1], depth-first like the Python
+// generator slots(), replaced by one of the JUNK values) with CPython's random.Random(20261207) (tests/g2_programs/mt19937_lib.yus: randint, choice), and every damaged
+// program must end on the native yumiscript-vm (the runner mapping of docs/G3_RUST_REFERENCE_ONLY.md: yumiscript-rt -> yumiscript-vm) with a normal status (0 ok, 1 error, 3 unsupported),
+// never a crash or a hang (--max-steps 20000, 30 s).  The 150 damaged payloads were compared with the ones the Python generator makes (equal, item for item).
+// Run: testrun --yus tests/g2_programs/test_damaged_bytecode_fuzz.yus
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import "mt19937_lib.yus" as rnd
+import std.collections as collections
+import std.files as files
+import std.json as json
+import std.string as string
+import std.system as system
+
+let SOURCE = "\ninterface Named { fn label(suffix: str = \"!\") -> str }\nabstract class Base(_name: str = \"YumiScript\") implements Named {\n    fn label(suffix: str = \"!\") -> str { return self._name + suffix }\n    fn shout() -> str { return self.label(\"!!\") }\n}\nclass Item(id: int = 2) extends Base { fn change(id: int) { self.id = id } }\nclass Special(tag: str = \"x\") extends Item {\n    fn label(suffix: str = \"!\") -> str { return \"special \" + self.tag + suffix }\n}\nfn describe(x: Named) -> str { return x.label(suffix=\"?\") }\nlet item = Item(id=6)\nitem.change(9)\nlet sp = Special(\"t\", 4)\nprint(describe(item), item.id, describe(sp), sp.shout(), sp.id, sp.tag)\n\nenum S2 { idle, ready, done }\nfn name(s: S2) -> str {\n    match s {\n        case S2.idle { return \"idle\" }\n        case S2.ready { return \"ready\" }\n        case S2.done { return \"done\" }\n    }\n    return \"?\"\n}\nlet s = S2.ready\nprint(name(s), s, S2.idle == S2.idle, S2.idle == S2.done, s != S2.done)\nlet all = [S2.idle, S2.ready, S2.done]\nvar i = 0\nwhile i < len(all) { print(name(all[i])); i = i + 1 }\ntry { print(S2.missing) } catch e { print(e) }\n"
+let JUNK = [null, true, -1, 0, 1, 99999, "", "x", "self", "int", [], [null], ["int", []], ["nominal", []], ["union", []], {"a": 1}]
+
+fn listprobe(x: list[any]) { return 0 }
+fn mapprobe(x: map[any, any]) { return 0 }
+fn strprobe(x: str) { return 0 }
+
+fn is_list(v) {
+    try {
+        listprobe(v)
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_map(v) {
+    try {
+        mapprobe(v)
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_str(v) {
+    try {
+        strprobe(v)
+        return true
+    } catch e {
+        return false
+    }
+}
+
+// every slot of NODE, depth first: the path of a child, then the slots below it (the Python generator slots())
+fn slots(node, path, out) {
+    if is_list(node) {
+        var i = 0
+        while i < len(node) {
+            out.push(path + [i])
+            slots(node[i], path + [i], out)
+            i = i + 1
+        }
+    } else if is_map(node) {
+        for pair in collections.items(node) {
+            out.push(path + [pair[0]])
+            slots(pair[1], path + [pair[0]], out)
+        }
+    }
+}
+
+// NODE with the slot PATH (from index I) set to VALUE, where the Python generator sets it: below a map always, below a list when the index is in range
+fn edited(node, path, i, value) {
+    let key = path[i]
+    if i == len(path) - 1 {
+        if is_map(node) {
+            var m = node
+            m[key] = value
+            return m
+        }
+        if is_list(node) {
+            if key < len(node) {
+                var l = node
+                l[key] = value
+                return l
+            }
+            return node
+        }
+        throw "the Python generator would fail here: a slot below a " + str(node)
+    }
+    if is_map(node) {
+        var m = node
+        m[key] = edited(node[key], path, i + 1, value)
+        return m
+    }
+    if is_list(node) {
+        var l = node
+        l[key] = edited(node[key], path, i + 1, value)
+        return l
+    }
+    throw "the Python generator would fail here: a step into " + str(node)
+}
+
+fn test_damaged_object_bytecode_never_crashes() {
+    tl.tools(["yumiscript", "yumiscript-vm", "yumic"])
+    let t = tl.tools_dir()
+    let env = {"PATH": "/usr/bin:/bin", "YUMI_VM": t + "/yumiscript-vm", "YUMI_YUMIC": t + "/yumic", "TMPDIR": pl.scratch_base()}
+    let d = pl.scratch("fuzz")
+    files.write_text(d + "/p.yus", SOURCE)
+    let c = procs.run([tl.tool("yumiscript"), "compile", d + "/p.yus", "-o", d + "/p.ybc"], {"env": env, "cwd": d, "timeout_ms": 60000})
+    mt.assert_equal(c["code"], 0, c["out"] + c["err"])
+    let raw = files.read_text(d + "/p.ybc")
+    let nl = string.split(raw, "\n")
+    let head = nl[0] + "\n"
+    let data = json.parse(string.slice(raw, len(head), len(raw)))
+    let found = collections.list_builder()
+    slots(data[1], [], found)
+    let sites = found.to_list()
+    mt.assert_equal(len(sites), 1360, "the slots of the chunk table (the Python generator saw 1360)")
+    rnd.seed(20261207)
+    var all = []
+    var statuses = {}
+    var round = 0
+    while round < 150 {
+        var mutated = json.parse(json.encode(data))
+        var edits = rnd.randint(1, 3)
+        while edits > 0 {
+            let path = rnd.choice(sites)
+            let value = rnd.choice(JUNK)
+            mutated[1] = edited(mutated[1], path, 0, value)
+            edits = edits - 1
+        }
+        all = all + [mutated]
+        files.write_text(d + "/fuzz.ybc", head + json.encode(mutated))
+        let r = procs.run([t + "/yumiscript-vm", "--max-steps", "20000", d + "/fuzz.ybc"], {"env": env, "cwd": d, "timeout_ms": 30000})
+        mt.assert_false(r["timed_out"], "round " + str(round) + " hangs")
+        mt.assert_true(r["code"] == 0 or r["code"] == 1 or r["code"] == 3, "round " + str(round) + ": status " + str(r["code"]) + " " + r["err"])
+        let k = str(r["code"])
+        var s = statuses
+        if collections.contains(s, k) { s[k] = s[k] + 1 } else { s[k] = 1 }
+        statuses = s
+        round = round + 1
+    }
+    files.write_text(d + "/mutated.json", json.encode(all))
+    print("[damaged bytecode] statuses: " + json.encode(statuses))
+}
+
+mt.test("test_damaged_object_bytecode_never_crashes", test_damaged_object_bytecode_never_crashes)
+system.exit(mt.run())

@@ -1,0 +1,159 @@
+// Dynamic tests of running programs, written in YumiScript (no recording, no Python, no shell): selfhost/build/procs.yus over real processes - exit statuses, standard error, merged
+// output, environment, a missing program, a timeout that kills a sleeping child, and a LARGE standard input to a program that answers while it reads, which used to deadlock.
+// The children are the helper program proc_probe.yus, built by this test with the same compiler (probe_lib.yus): nothing of the system is needed (no /bin/sh, cat, wc, sleep).
+// The only exception: procs.run feeds an input over 30000 bytes through /bin/sh (std.process cannot write and read at the same time); the two tests of a child that answers
+// while it reads, and the one that writes first, are a SKIP (NOT MEASURED, never a pass) on a machine without /bin/sh.
+// The time bounds are loose (they only prove that a 30 s sleep is not waited for), nothing here compares a speed.   Run: testrun --yus tests/g2_programs
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import std.files as files
+import std.string as string
+import std.system as system
+import std.time as time
+
+var DIR = ""
+
+fn dir() {
+    if DIR == "" { DIR = pl.scratch("procs-dynamic") }
+    return DIR
+}
+
+fn P() { return pl.probe(dir()) }
+
+fn lines(n, text) {
+    var parts = []
+    var i = 0
+    while i < n {
+        parts = parts + [text(i)]
+        i = i + 1
+    }
+    return string.join("", parts)
+}
+
+fn test_exit_status_and_streams() {
+    let r = procs.run([P(), "streams", "7"], {"env": {}})
+    mt.assert_equal(r["code"], 7)
+    mt.assert_equal(r["out"], "out\n")
+    mt.assert_equal(r["err"], "err\n")
+    mt.assert_true(r["started"])
+    mt.assert_false(r["timed_out"])
+}
+
+fn test_merge_puts_standard_error_into_the_output() {
+    let r = procs.run([P(), "merge"], {"env": {}, "merge": true})
+    mt.assert_equal(r["err"], "")
+    mt.assert_in("a", r["out"])
+    mt.assert_in("b", r["out"])
+}
+
+fn test_the_environment_is_exactly_what_is_given() {
+    let r = procs.run([P(), "getenv", "A", "HOME"], {"env": {"A": "x y"}})
+    mt.assert_equal(r["out"], "[x y][]\n")
+}
+
+fn test_a_missing_program_is_status_127_and_not_started() {
+    let r = procs.run(["/nonexistent/program"], {})
+    mt.assert_equal(r["code"], 127)
+    mt.assert_false(r["started"])
+}
+
+fn test_a_timeout_kills_the_child() {
+    let r = procs.run([P(), "sleep", "30"], {"timeout_ms": 300})
+    mt.assert_true(r["timed_out"])
+    mt.assert_equal(r["code"], -9)
+    mt.assert_true(r["ms"] < 20000, "the 30 s sleep was waited for: " + str(r["ms"]) + " ms")
+}
+
+fn grandchild_state(pid) {
+    let path = "/proc/" + str(pid) + "/stat"
+    if not files.exists(path) { return "gone" }
+    var text = ""
+    try { text = files.read_text(path) } catch e { return "gone" }
+    let parts = string.split(text, ") ")
+    return string.slice(parts[len(parts) - 1], 0, 1)
+}
+
+// what the kernel says about a process that should be gone (for the failure message: its state, its process group and session, the signals pending for it)
+fn proc_facts(pid) {
+    var out = ""
+    try {
+        let stat = files.read_text("/proc/" + str(pid) + "/stat")
+        let rest = string.split(stat, ") ")
+        let f = string.split(rest[len(rest) - 1], " ")
+        out = "state " + f[0] + ", parent " + f[1] + ", group " + f[2] + ", session " + f[3]
+        for line in string.split(files.read_text("/proc/" + str(pid) + "/status"), "\n") {
+            if string.starts_with(line, "SigPnd:") or string.starts_with(line, "ShdPnd:") or string.starts_with(line, "SigBlk:") { out = out + ", " + line }
+        }
+        out = out + ", wchan " + files.read_text("/proc/" + str(pid) + "/wchan")
+    } catch e { out = out + " (" + str(e) + ")" }
+    return out
+}
+
+// the timeout of procs.run kills the child AND the programs the child started (its process group), like std.process.run
+fn test_a_timeout_kills_the_grandchild_too() {
+    if not pl.have_proc() { mt.skip("/proc is not mounted: the state of the grandchild cannot be read (NOT MEASURED)") }
+    let pidfile = dir() + "/procs-grandchild.pid"
+    let r = procs.run([P(), "grandchild", P(), pidfile], {"timeout_ms": 1500})
+    mt.assert_true(r["timed_out"])
+    mt.assert_equal(r["code"], -9)
+    let pid = int(string.trim(files.read_text(pidfile)))
+    mt.assert_true(pid > 1)
+    var waited = 0
+    // (asked once each round: between two questions a zombie can be gone)
+    var state = grandchild_state(pid)
+    while waited < 20000 and state != "gone" and state != "Z" {
+        time.sleep(0.1)
+        waited = waited + 100
+        state = grandchild_state(pid)
+    }
+    mt.assert_true(state == "gone" or state == "Z", "the grandchild " + str(pid) + " is still running after the timeout: " + proc_facts(pid))
+}
+
+fn test_a_small_input_reaches_the_program() {
+    let r = procs.run([P(), "echo"], {"stdin": "hello\nworld\n"})
+    mt.assert_equal(r["out"], "hello\nworld\n")
+}
+
+fn test_a_large_input_does_not_deadlock_a_program_that_answers_while_it_reads() {
+    if not pl.have_sh() { mt.skip("no /bin/sh: procs.run feeds a large input through it (NOT MEASURED)") }
+    let text = lines(20000, fn(i) => "line " + str(i) + " of a large input\n")
+    mt.assert_true(len(text) > 300000)
+    let r = procs.run([P(), "echo"], {"stdin": text, "timeout_ms": 60000})
+    mt.assert_false(r["timed_out"], "echo did not finish: the input and the output block each other")
+    mt.assert_equal(r["code"], 0)
+    mt.assert_equal(len(r["out"]), len(text))
+    mt.assert_equal(r["out"], text)
+}
+
+fn test_a_large_input_to_a_program_that_writes_a_lot_before_it_reads() {
+    // the child fills its output pipe first and reads its input afterwards: a parent that writes the whole input before it reads the output blocks for ever
+    if not pl.have_sh() { mt.skip("no /bin/sh: procs.run feeds a large input through it (NOT MEASURED)") }
+    let text = lines(20000, fn(i) => "line " + str(i) + " of a large input\n")
+    let r = procs.run([P(), "flood-then-count", "2000000"], {"stdin": text, "timeout_ms": 60000, "env": {}})
+    mt.assert_false(r["timed_out"], "the input and the output block each other")
+    mt.assert_equal(r["code"], 0)
+    // 2000000 bytes of flood (cut in the middle of a line), then the byte count of the input, then "done"
+    mt.assert_equal(len(r["out"]), 2000000 + len(str(len(text))) + 1 + 5)
+    mt.assert_equal(string.slice(r["out"], len(r["out"]) - 5, len(r["out"])), "done\n")
+}
+
+fn test_a_large_input_keeps_the_arguments_of_the_program() {
+    let text = lines(4000, fn(i) => "012345678\n")
+    let r = procs.run([P(), "count"], {"stdin": text, "env": {}})
+    mt.assert_equal(string.trim(r["out"]), "40000")
+}
+
+mt.test("test_exit_status_and_streams", test_exit_status_and_streams)
+mt.test("test_merge_puts_standard_error_into_the_output", test_merge_puts_standard_error_into_the_output)
+mt.test("test_the_environment_is_exactly_what_is_given", test_the_environment_is_exactly_what_is_given)
+mt.test("test_a_missing_program_is_status_127_and_not_started", test_a_missing_program_is_status_127_and_not_started)
+mt.test("test_a_timeout_kills_the_child", test_a_timeout_kills_the_child)
+mt.test("test_a_timeout_kills_the_grandchild_too", test_a_timeout_kills_the_grandchild_too)
+mt.test("test_a_small_input_reaches_the_program", test_a_small_input_reaches_the_program)
+mt.test("test_a_large_input_does_not_deadlock_a_program_that_answers_while_it_reads", test_a_large_input_does_not_deadlock_a_program_that_answers_while_it_reads)
+mt.test("test_a_large_input_to_a_program_that_writes_a_lot_before_it_reads", test_a_large_input_to_a_program_that_writes_a_lot_before_it_reads)
+mt.test("test_a_large_input_keeps_the_arguments_of_the_program", test_a_large_input_keeps_the_arguments_of_the_program)
+let code = mt.run()
+if DIR != "" { pl.finish(DIR) }
+system.exit(code)

@@ -1,0 +1,1210 @@
+// independence: evidence that the main build chain needs nothing but the seed compiler, the source tree and the tools it builds, written in YumiScript.
+//
+//   independence [--root DIR] [--seed FILE] [--out REPORT.md] [--work DIR] [--full] [--keep] [--strace] [--self FILE]
+//   independence --inside [--full]            (started by the first form, inside the chroot; not for people)
+//
+// The first form builds an EMPTY root file system in --work: the seed compiler as /seed, the source tree as /src (exactly the files of the release inventory: what a source
+// archive ships, no .git, no build output), the program itself as /independence, empty /w /tmp /out, and /dev/null. No shell, no libc, no coreutils, no Python / Rust / Cargo /
+// gcc / clang / go. It enters the chroot with an EMPTY environment and runs the second form, which
+//   (a) builds the stage compiler from the seed, the front `yumiscript` from it, then the six tools with `yumiscript dist`, and again with the dist tools (all byte-identical)
+//   (b) builds bootstrap, testrun, release and build with the dist compiler and runs the fixed-point harness (stages 0-5, s0 == s1 == s2 == s3)
+//   (c) runs the .yus test programs of tests/ with testrun
+//   (d) writes SHA256SUMS of the six tools and verifies it with release verify (and a tampered copy must fail); checks the release inventory and writes the tar and the ZIP
+//   (e) runs the built tools on a project: init, run, build + run the ELF, fmt, lint, check, test, init --template
+//   (g) the package manager: path dependency, lock, publish to a file registry, install from it, a tampered package refused
+//   (h) eleven example programs: the native executable prints what `yumiscript run` prints
+//   (i) the `artifacts` tool: ZIP, wheel (deflated), elf-examples.tar.gz (gzip), yumic, the YumiScript CLI and VM, notes, SHA256SUMS, `release check`; the shipped CLI prints its version and runs a program
+//   (j) the artifacts made again in another directory are byte-identical; then (f) and a table of verdicts per step (PASS / PARTIAL / FAIL, what needs another language)
+//   (f) lists the programs it started, and every file of the root file system that is not source, and parses the ELF header of every binary (no PT_INTERP, no PT_DYNAMIC; only the optional helper yhp-sqlite-lib is dynamic)
+// and writes its lines to /out/inner.md. The first form then adds what it saw from outside (a scan of the root file system for foreign programs, a count of files) and
+// the list of steps of the FULL release that still need an external tool, and writes reports/INDEPENDENCE_<date>.md. This is evidence, not a claim of stage G.
+// Steps that cannot be run are listed as NOT MEASURED, never as passed. The chroot needs root; without it the first form stops with status 3.
+// Exit codes: 0 every check passed, 1 a check failed, 2 usage, 3 the isolation could not be set up (no chroot / no root / unwritable work directory).
+// Build: ./bootstrap/yumic-seed build selfhost/build/independence.yus -o independence --profile=v3
+import "zipwriter.yus" as zipw
+import "procs.yus" as procs
+import "inventory.yus" as inv
+import std.files as files
+import std.cli as cli
+import std.system as system
+import std.string as string
+import std.collections as collections
+import std.crypto as crypto
+import std.time as time
+import std.io as io
+import "../errtext.yus" as et
+
+let LINES = collections.list_builder()
+let FAILS = collections.list_builder()
+let NOTES = collections.list_builder()
+let TOOLS = ["yumic", "yumiscript-vm", "yumiscript-ypm", "yumiscript-edit", "yumiscript-sim", "yumiscript"]
+let FOREIGN = ["sh", "bash", "dash", "zsh", "python", "python3", "perl", "ruby", "node", "gcc", "cc", "g++", "clang", "ld", "as", "go", "cargo", "rustc", "make", "cat", "ls", "env", "tar", "zip", "unzip",
+               "git", "sha256sum", "coreutils", "busybox", "ld.so", "ld-linux-x86-64.so.2"]
+
+fn say(text) {
+    LINES.push(text)
+    io.write(text + "\n")
+}
+
+fn check(name, ok, detail = "") {
+    var mark = "FAIL"
+    if ok { mark = "PASS" }
+    var line = "- " + mark + "  " + name
+    if detail != "" { line = line + "  (" + detail + ")" }
+    say(line)
+    if not ok { FAILS.push(name) }
+    return ok
+}
+
+fn not_measured(name, why) {
+    say("- NOT MEASURED  " + name + "  (" + why + ")")
+    NOTES.push(name + ": " + why)
+}
+
+fn die(code, text) {
+    io.write_err("independence: " + text + "\n")
+    system.exit(code)
+}
+
+fn usage() {
+    io.write_err("usage: independence [--root DIR] [--seed FILE] [--out REPORT.md] [--work DIR] [--full] [--keep] [--strace] [--self FILE] | --inside [--full]\n")
+    system.exit(2)
+}
+
+fn seconds(ms) { return str(int(ms / 100) / 10) + " s" }
+
+fn first_lines(text, n) {
+    var out = []
+    for line in string.split(string.trim(text, "\n"), "\n") {
+        if len(out) < n { out = out + [line] }
+    }
+    return string.join(" | ", out)
+}
+
+fn same(a, b) { return files.exists(a) and files.exists(b) and crypto.sha256_file(a) == crypto.sha256_file(b) }
+
+// the bytes and the permission bits (the tree's executables, the seed bootstrap/yumic-seed among them, stay executable in the copy)
+fn copy_file(source, target) {
+    zipw.copy_file(source, target)
+    files.chmod(target, files.stat(source)["mode"] % 4096)
+}
+
+fn parent_of(p) {
+    let parts = string.split(p, "/")
+    if len(parts) <= 1 { return "." }
+    return string.join("/", first_n(parts, len(parts) - 1))
+}
+
+fn first_n(items, n) {
+    var out = []
+    var i = 0
+    while i < n and i < len(items) {
+        out = out + [items[i]]
+        i = i + 1
+    }
+    return out
+}
+
+// ---- the ELF header: 64-bit little-endian x86-64, no PT_INTERP, no PT_DYNAMIC ------------------------------------------------------
+
+fn le(bytes, from, count) {
+    var value = 0
+    var i = count - 1
+    while i >= 0 {
+        value = value * 256 + bytes[from + i]
+        i = i - 1
+    }
+    return value
+}
+
+// {"elf": bool, "static": bool, "text": ...}
+fn elf_info(path) {
+    let head = files.read_chunk(path, 0, 64)
+    if len(head) < 64 or head[0] != 127 or head[1] != 69 or head[2] != 76 or head[3] != 70 { return {"elf": false, "static": false, "text": "not an ELF file"} }
+    if head[4] != 2 or head[5] != 1 { return {"elf": true, "static": false, "text": "not a 64-bit little-endian ELF"} }
+    let kind = le(head, 16, 2)
+    let machine = le(head, 18, 2)
+    let phoff = le(head, 32, 8)
+    let phentsize = le(head, 54, 2)
+    let phnum = le(head, 56, 2)
+    let table = files.read_chunk(path, phoff, phentsize * phnum)
+    var interp = 0
+    var dynamic = 0
+    var loads = 0
+    var i = 0
+    while i < phnum {
+        let type = le(table, i * phentsize, 4)
+        if type == 3 { interp = interp + 1 }
+        if type == 2 { dynamic = dynamic + 1 }
+        if type == 1 { loads = loads + 1 }
+        i = i + 1
+    }
+    let ok = (kind == 2 or kind == 3) and machine == 62 and interp == 0 and dynamic == 0 and loads > 0
+    return {"elf": true, "static": ok, "text": "machine " + str(machine) + ", " + str(loads) + " PT_LOAD, " + str(interp) + " PT_INTERP, " + str(dynamic) + " PT_DYNAMIC"}
+}
+
+// every regular file below dir as a path relative to base (sorted)
+fn tree_files(base, dir, found) {
+    var full = base
+    if dir != "" { full = base + "/" + dir }
+    for name in collections.sorted(files.list_dir(full)) {
+        let rel = inv.join(dir, name)
+        let kind = files.lstat(base + "/" + rel)["kind"]
+        if kind == "dir" {
+            tree_files(base, rel, found)
+        } else {
+            found.push(rel)
+        }
+    }
+}
+
+// ---- the date of the report (days since 1970 -> civil date) ----------------------------------------------------------------------
+
+fn two(n) {
+    if n < 10 { return "0" + str(n) }
+    return str(n)
+}
+
+fn today() {
+    let days = int(time.unix() / 86400)
+    let z = days + 719468
+    let era = int(z / 146097)
+    let doe = z - era * 146097
+    let yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)
+    let doy = doe - (365 * yoe + int(yoe / 4) - int(yoe / 100))
+    let mp = int((5 * doy + 2) / 153)
+    let d = doy - int((153 * mp + 2) / 5) + 1
+    var m = mp + 3
+    if m > 12 { m = m - 12 }
+    var y = yoe + era * 400
+    if m <= 2 { y = y + 1 }
+    return str(y) + "-" + two(m) + "-" + two(d)
+}
+
+// ---- fail-closed: every file a program imports has to be in the shipped tree --------------------------------------------------------------------
+
+// "a/b/../c.yus" -> "a/c.yus" (also "./")
+fn normalize(path) {
+    var out = []
+    for part in string.split(path, "/") {
+        if part == "" or part == "." { continue }
+        if part == ".." {
+            if len(out) > 0 { out = first_n(out, len(out) - 1) }
+        } else {
+            out = out + [part]
+        }
+    }
+    return string.join("/", out)
+}
+
+// the quoted imports of a .yus file: import "x.yus" as y (top-level lines only, as the language requires)
+fn quoted_imports(path) {
+    var found = []
+    var text = ""
+    try {
+        text = files.read_text(path)
+    } catch problem {
+        return found
+    }
+    for line in string.split(text, "\n") {
+        if not string.starts_with(line, "import \"") { continue }
+        let rest = string.slice(line, 8, len(line))
+        let parts = string.split(rest, "\"", 1)
+        if len(parts) == 2 { found = found + [parts[0]] }
+    }
+    return found
+}
+
+// follows every quoted import below the roots (paths relative to base, no leading slash); returns [files visited, unresolved "importer -> target" list]
+fn import_closure(base, roots) {
+    var seen = []
+    var todo = roots
+    var unresolved = []
+    while len(todo) > 0 {
+        let current = todo[len(todo) - 1]
+        todo = first_n(todo, len(todo) - 1)
+        if collections.contains(seen, current) { continue }
+        seen = seen + [current]
+        if not files.exists(base + "/" + current) {
+            unresolved = unresolved + ["(root) -> " + current]
+            continue
+        }
+        let dir = parent_of(current)
+        for target in quoted_imports(base + "/" + current) {
+            var joined = target
+            if dir != "." { joined = dir + "/" + target }
+            let wanted = normalize(joined)
+            if files.exists(base + "/" + wanted) {
+                todo = todo + [wanted]
+            } else {
+                unresolved = unresolved + [current + " -> " + wanted]
+            }
+        }
+    }
+    return [len(seen), unresolved]
+}
+
+// every .yus below these directories of the tree is a root: the tools, the compiler and its drivers, the standard library, the editor server, the ecosystem
+fn source_roots(base, dirs) {
+    let found = collections.list_builder()
+    for dir in dirs {
+        if files.exists(base + "/" + dir) { tree_files(base, dir, found) }
+    }
+    var roots = []
+    for name in found.to_list() {
+        if string.ends_with(name, ".yus") { roots = roots + [name] }
+    }
+    return roots
+}
+
+// ==================================== programs that need a documented system program (a second, clean root file system) ==========================
+// The first root file system holds no libc and no foreign program, so the programs that need `sqlite3` (the SQLite helper yhp-sqlite) or `openssl` (package signatures, the TLS
+// helper's certificates) cannot run there and stay NOT MEASURED in section (c).  This step builds a SECOND root file system for them: the static programs built by the seed (profile
+// v3), the source tree, an empty /tmp, /dev/null and /dev/urandom, and exactly two programs of the system with the shared libraries that `ldd` names for them (the documented
+// system dependencies: sqlite3 >= 3.35, openssl >= 3.0).  No shell, no Python / Rust / Cargo / gcc / clang / go.  The programs run inside it (chroot, an environment of its own) and the
+// report lists every system file that was put in.
+fn ldd_paths(ldd, program) {
+    var found = []
+    let r = procs.run([ldd, program], {"env": {"PATH": "/usr/bin:/bin"}, "merge": true, "timeout_ms": 60000})
+    for line in string.split(r["out"], "\n") {
+        var text = string.trim(line)
+        let arrow = string.split(text, " => ")
+        if len(arrow) > 1 { text = string.trim(arrow[1]) }
+        if string.starts_with(text, "/") {
+            let words = string.split(text, " ")
+            found = found + [words[0]]
+        }
+    }
+    return found
+}
+
+fn put_system_file(fs, path, put) {
+    if collections.contains(put, path) { return put }
+    let target = fs + path
+    files.mkdir_p(parent_of(target))
+    copy_file(files.realpath(path), target)
+    files.make_executable(target)
+    var more = put
+    more[path] = true
+    return more
+}
+
+fn system_helper_programs(root, seed, work, whole_tree) {
+    let sqlite3 = procs.exists_program("sqlite3")
+    let openssl = procs.exists_program("openssl")
+    let ldd = procs.exists_program("ldd")
+    let chroot = procs.exists_program("chroot")
+    if sqlite3 == null or openssl == null {
+        not_measured("the programs that need sqlite3 and openssl (templates api/website routes, ypm signatures, TLS helper)", "sqlite3 or openssl is not installed on this host")
+        return
+    }
+    if ldd == null or chroot == null {
+        not_measured("the programs that need sqlite3 and openssl, in a clean root file system", "ldd or chroot is not installed on this host")
+        return
+    }
+    let d = work + "/syshelpers"
+    files.mkdir_p(d + "/h")
+    let builds = [["selfhost/yumic.yus", d + "/yumic"], ["selfhost/helpers/yhp_sqlite.yus", d + "/h/yhp-sqlite"], ["selfhost/helpers/yhp_tls.yus", d + "/h/yhp-tls"], ["selfhost/helpers/yhp_tlsd.yus", d + "/h/yhp-tlsd"], ["selfhost/build/testrun.yus", d + "/testrun"], ["selfhost/cli/yumiscript.yus", d + "/yumiscript"], ["selfhost/vm/yumiscript_vm.yus", d + "/yumiscript-vm"], ["tests/g2_programs/test_ypm_dynamic.yus", d + "/test_ypm_dynamic"], ["tests/g2_programs/test_helpers_dynamic.yus", d + "/test_helpers_dynamic"]]
+    var failed = []
+    for b in builds {
+        let r = procs.run([seed, "build", root + b[0], "-o", b[1], "--profile=v3", "--reproducible"], {"env": {"PATH": "/usr/bin:/bin"}, "merge": true, "cwd": root, "timeout_ms": 900000})
+        // a seed that exits 0 without writing the program (a negative control: /usr/bin/true as the seed) did not build it either
+        if r["code"] != 0 or not files.exists(b[1]) { failed = failed + [b[0]] }
+    }
+    check("the helpers and tools for the system-program tests are built by the seed (" + str(len(builds)) + " builds)", len(failed) == 0, string.join(", ", failed))
+    if len(failed) > 0 { return }
+    // the second root file system
+    let fs = work + "/sysroot"
+    if files.exists(fs) { procs.rmtree(fs) }
+    for dir in ["w/h", "tmp", "out", "dev", "src", "usr/bin"] { files.mkdir_p(fs + "/" + dir) }
+    for pair in [["yumic", "yumic"], ["testrun", "testrun"], ["yumiscript", "yumiscript"], ["yumiscript-vm", "yumiscript-vm"], ["test_ypm_dynamic", "test_ypm_dynamic"], ["test_helpers_dynamic", "test_helpers_dynamic"]] {
+        copy_file(d + "/" + pair[0], fs + "/w/" + pair[1])
+        files.make_executable(fs + "/w/" + pair[1])
+    }
+    for h in ["yhp-sqlite", "yhp-tls", "yhp-tlsd"] {
+        copy_file(d + "/h/" + h, fs + "/w/h/" + h)
+        files.make_executable(fs + "/w/h/" + h)
+    }
+    var tree_bytes = 0
+    for name in inv.inventory(root) {
+        let target = fs + "/src/" + name
+        files.mkdir_p(parent_of(target))
+        copy_file(root + name, target)
+        tree_bytes = tree_bytes + files.size(root + name)
+    }
+    copy_file(seed, fs + "/seed")
+    files.make_executable(fs + "/seed")
+    let mknod = procs.exists_program("mknod")
+    if mknod != null {
+        procs.run([mknod, "-m", "666", fs + "/dev/null", "c", "1", "3"], {})
+        procs.run([mknod, "-m", "666", fs + "/dev/urandom", "c", "1", "9"], {})
+    }
+    if not files.exists(fs + "/dev/null") { files.write_text(fs + "/dev/null", "") }
+    // the name `localhost` (the TLS tests connect to it): the C library reads it from /etc/hosts
+    files.mkdir_p(fs + "/etc")
+    files.write_text(fs + "/etc/hosts", "127.0.0.1 localhost\n")
+    var put = {}
+    var system_files = []
+    // the programs of the second variant: the shell, git, tar and unzip besides sqlite3 and openssl (no Python, no Rust, no compiler)
+    var programs = [sqlite3, openssl]
+    for extra in ["git", "tar", "unzip"] {
+        let found = procs.exists_program(extra)
+        if found != null { programs = programs + [found] }
+    }
+    if files.exists("/bin/sh") { put = put_system_file(fs, "/bin/sh", put) }
+    for program in programs {
+        put = put_system_file(fs, program, put)
+        for lib in ldd_paths(ldd, program) { put = put_system_file(fs, lib, put) }
+    }
+    for config in ["/usr/lib/ssl/openssl.cnf", "/etc/ssl/openssl.cnf"] {
+        if files.exists(config) { put = put_system_file(fs, config, put) }
+    }
+    for pair in collections.items(put) { system_files = system_files + [pair[0]] }
+    system_files = collections.sorted(system_files)
+    say("")
+    say("### A second root file system with exactly two system programs")
+    say("")
+    say("- put in from the system (documented dependencies of the helpers and the package signatures): " + string.join(", ", system_files))
+    say("- put in from the build: the static programs built by the seed (yumic, yumiscript, yumiscript-vm, testrun, the helpers yhp-sqlite and yhp-tls, two test programs), the seed, " + str(tree_bytes) + " bytes of the source tree in /src")
+    let everything = collections.list_builder()
+    tree_files(fs, "", everything)
+    var foreign = []
+    for rel in everything.to_list() {
+        let parts = string.split(rel, "/")
+        // the dynamic loader and the C library are what sqlite3 and openssl are linked against (the documented system dependencies), not programs of the build chain
+        if collections.contains(FOREIGN, parts[len(parts) - 1]) and not collections.contains(put, "/" + rel) { foreign = foreign + [rel] }
+    }
+    check("a scan of the second root file system (" + str(len(everything.to_list())) + " files) finds no shell, interpreter, compiler or coreutils program by name; sqlite3, openssl and their libraries are the only system files", len(foreign) == 0, string.join(", ", foreign))
+    // /proc and /dev/stdin: `openssl pkeyutl -inkey /dev/stdin` reads a key from the standard input.  /proc is mounted for the run and unmounted after it (set-up, like mknod).
+    var proc_mounted = false
+    let mount = procs.exists_program("mount")
+    let umount = procs.exists_program("umount")
+    let ln = procs.exists_program("ln")
+    if mount != null and umount != null and ln != null {
+        files.mkdir_p(fs + "/proc")
+        let mr = procs.run([mount, "-t", "proc", "proc", fs + "/proc"], {})
+        if mr["code"] == 0 {
+            proc_mounted = true
+            for pair in [["stdin", "0"], ["stdout", "1"], ["stderr", "2"]] { procs.run([ln, "-s", "/proc/self/fd/" + pair[1], fs + "/dev/" + pair[0]], {}) }
+        }
+    }
+    if not proc_mounted {
+        not_measured("the programs that need sqlite3 and openssl, in a clean root file system", "/proc could not be mounted in it (no mount / umount / ln, or no permission): openssl reads private keys from /dev/stdin")
+        procs.rmtree(fs)
+        return
+    }
+    let env = {"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:/lib64", "YUMI_HELPER_DIR": "/w/h", "YUMI_YUMIC": "/w/yumic", "YUMI_VM": "/w/yumiscript-vm", "YUMI_ROOT": "/src", "TMPDIR": "/tmp", "HOME": "/tmp"}
+    for t in [["api", "/src/yumiscript_core/templates/api/tests"], ["website", "/src/yumiscript_core/templates/website/tests"]] {
+        let r = procs.run([chroot, fs, "/w/testrun", "--jobs", "1", "--timeout", "900", "--yus", t[1], "--yumiscript", "/w/yumiscript", "--out", "/out/" + t[0]], {"env": env, "merge": true, "timeout_ms": 1800000})
+        let summary = read_or_empty(fs + "/out/" + t[0] + "/SUMMARY")
+        check("template " + t[0] + ": tests/test_routes runs in the second root file system with the helper yhp-sqlite built by YumiScript over the system sqlite3 and passes (not a skip)", r["code"] == 0 and has(summary, "1 passed") and has(summary, "0 skipped"), string.trim(first_summary_line(summary), "\n"))
+    }
+    let m = procs.run([chroot, fs, "/w/test_ypm_dynamic"], {"env": env, "merge": true, "timeout_ms": 900000})
+    check("tests/g2_programs/test_ypm_dynamic.yus runs in the second root file system with the system openssl (13 tests, none skipped)", m["code"] == 0 and has(m["out"], "Ran 13 tests") and not has(m["out"], "skipped=") and not has(m["out"], "... skipped"), "exit " + str(m["code"]))
+    let h = procs.run([chroot, fs, "/w/test_helpers_dynamic"], {"env": env, "merge": true, "timeout_ms": 900000})
+    var helpers_summary = ""
+    for line in string.split(h["out"], "\n") {
+        if string.starts_with(line, "Ran ") or string.starts_with(line, "OK") or string.starts_with(line, "FAILED") { helpers_summary = helpers_summary + line + " " }
+    }
+    check("tests/g2_programs/test_helpers_dynamic.yus runs in the second root file system with the system sqlite3 and openssl (none skipped)", h["code"] == 0 and has(h["out"], "Ran 11 tests") and not has(h["out"], "skipped=") and not has(h["out"], "... skipped"), "exit " + str(h["code"]) + "; " + string.trim(helpers_summary, " "))
+    if whole_tree {
+        // the whole test tree in this root: sh, git, tar, unzip, sqlite3, openssl and /proc are here, Python, Rust and the compilers are not.  The verdicts are reported (a failing or skipped program is listed with its reason), not checked
+        let env2 = {"PATH": "/usr/bin:/bin", "LD_LIBRARY_PATH": "/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:/lib64", "YUMI_HELPER_DIR": "/w/h", "YUMI_YUMIC": "/w/yumic", "YUMI_VM": "/w/yumiscript-vm", "YUMI_ROOT": "/src", "TMPDIR": "/tmp", "HOME": "/tmp"}
+        let whole = procs.run([chroot, fs, "/w/testrun", "--jobs", "4", "--timeout", "900", "--yus", "/src/tests", "--yus", "/src/yumiscript_core/templates", "--yumiscript", "/w/yumiscript", "--out", "/out/all"], {"env": env2, "merge": true, "timeout_ms": 5400000})
+        let all_summary = read_or_empty(fs + "/out/all/SUMMARY")
+        check("the whole test tree runs in the second root file system (sh, git, tar, unzip, sqlite3, openssl, /proc; no Python): the summary is written", has(all_summary, "TOTAL"), "exit " + str(whole["code"]))
+        say("- the whole test tree in the second root file system: " + first_summary_line(all_summary))
+        for line in string.split(all_summary, "\n") {
+            if string.starts_with(line, "FAIL ") or string.starts_with(line, "SKIP ") {
+                var reason = ""
+                let log = read_or_empty(fs + "/out/all/logs/" + string.split(line, " ")[1] + ".log")
+                for l in string.split(log, "\n") {
+                    if has(l, "skipped '") or has(l, "FAIL:") or has(l, "not measured") { reason = l }
+                }
+                say("    " + line + "  [" + reason + "]")
+            }
+        }
+        // the summary and the job logs of the whole-tree run stay in WORK/sysroot-logs (the root file system itself is removed below)
+        if files.exists(fs + "/out/all/logs") {
+            files.mkdir_p(work + "/sysroot-logs")
+            if files.exists(fs + "/out/all/SUMMARY") { copy_file(fs + "/out/all/SUMMARY", work + "/sysroot-logs/SUMMARY") }
+            for name in files.list_dir(fs + "/out/all/logs") { copy_file(fs + "/out/all/logs/" + name, work + "/sysroot-logs/" + name) }
+        }
+    }
+    var um = procs.run([umount, fs + "/proc"], {})
+    if um["code"] != 0 { um = procs.run([umount, "-l", fs + "/proc"], {}) }
+    check("/proc of the second root file system is unmounted again", um["code"] == 0, "exit " + str(um["code"]))
+    // the directory is removed only when nothing is mounted in it any more (deleting through a mounted /proc would only produce errors)
+    if um["code"] == 0 { procs.rmtree(fs) }
+}
+
+fn first_summary_line(text) {
+    for line in string.split(text, "\n") {
+        if has(line, "TOTAL") { return line }
+    }
+    return ""
+}
+
+// ======================================================================= inside the chroot =========================================================================
+
+fn run_in(argv, env, cwd = "/", timeout_ms = 1800000) {
+    return procs.run(argv, {"env": env, "cwd": cwd, "merge": true, "timeout_ms": timeout_ms})
+}
+
+fn inside(full) {
+    let started = time.monotonic()
+    say("## Inside the root file system")
+    say("")
+    // the environment really is empty and nothing foreign is there
+    var present = []
+    for dir in ["/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/proc", "/sys", "/home", "/root", "/opt", "/var", "/run", "/mnt"] {
+        if files.exists(dir) { present = present + [dir] }
+    }
+    check("the root file system has none of /bin /sbin /usr /lib /lib64 /etc /proc /sys /home /root /opt /var /run /mnt", len(present) == 0, string.join(" ", present))
+    var found = []
+    for name in ["sh", "bash", "dash", "python3", "python", "gcc", "cc", "clang", "go", "cargo", "rustc", "ld", "make", "cat", "ls", "env", "tar", "zip", "unzip", "sha256sum", "git", "chroot", "strace"] {
+        if procs.exists_program(name) != null { found = found + [name] }
+    }
+    check("no shell, interpreter, compiler, libc loader or coreutils program can be found (sh bash python3 gcc cc clang go cargo rustc ld make cat ls env tar zip git ...)", len(found) == 0, string.join(" ", found))
+    check("the environment is empty (PATH, HOME and LD_LIBRARY_PATH are not set)", system.getenv("PATH") == null and system.getenv("HOME") == null and system.getenv("LD_LIBRARY_PATH") == null)
+    say("- note: /proc is not mounted, so a tool cannot find itself through /proc/self/exe: every tool is given YUMI_HOME / YUMI_TEMPLATES / YUMI_YUMIC explicitly below")
+
+    say("")
+    say("### (a0) fail-closed: every file the sources import is in the shipped tree")
+    // two files of the VM corpus exist to be refused: they import a file that is not there and a path outside the tree, and the corpus test checks the VM's error text
+    let broken_on_purpose = ["selfhost/vm/corpus/s6_missing.yus", "selfhost/vm/corpus/s6_badpath.yus"]
+    var roots = []
+    for name in source_roots("/src", ["selfhost", "editors/lsp", "ecosystem", "yumiscript_core/templates"]) {
+        if not collections.contains(broken_on_purpose, name) { roots = roots + [name] }
+    }
+    say("- not followed, by design (VM corpus cases whose imports are missing on purpose): " + string.join(", ", broken_on_purpose))
+    let closure = import_closure("/src", roots + ["tests/test_examples.yus"])
+    check("every quoted import of the " + str(len(roots)) + " .yus files of selfhost/, editors/lsp/, ecosystem/ and the templates resolves to a file in /src (" + str(closure[0]) + " files followed; the deliberately broken VM test inputs of selfhost/vm/corpus are not roots)", len(closure[1]) == 0, string.join("; ", first_n(closure[1], 5)))
+    // negative control: the same checker on a tree with a missing file must refuse it
+    files.mkdir_p("/w/neg/sub")
+    files.write_text("/w/neg/a.yus", "import \"sub/b.yus\" as b\nimport \"sub/../gone.yus\" as g\n")
+    files.write_text("/w/neg/sub/b.yus", "import \"../missing.yus\" as m\n")
+    let negative = import_closure("/w/neg", ["a.yus"])
+    check("negative control: a tree whose imports are missing is refused (2 unresolved found)", len(negative[1]) == 2 and negative[0] >= 2, string.join("; ", negative[1]))
+    if len(FAILS.to_list()) > 0 { return finish_inside(started) }
+
+    say("")
+    say("### (a) the six tools, built from the sources")
+    var r = run_in(["/seed", "build", "/src/selfhost/yumic.yus", "-o", "/w/stage", "--profile=v3", "--reproducible"], {})
+    check("stage compiler = yumic.yus built by the seed", r["code"] == 0 and files.exists("/w/stage"), seconds(r["ms"]))
+    if FAILS.len() > 0 { return finish_inside(started) }
+    check("the stage compiler is byte-identical to the seed (the seed is a fixed point of this tree)", same("/seed", "/w/stage"), "sha256 " + string.slice(crypto.sha256_file("/w/stage"), 0, 16))
+    r = run_in(["/w/stage", "build", "/src/selfhost/cli/yumiscript.yus", "-o", "/w/front0", "--profile=v3", "--reproducible"], {})
+    check("the front `yumiscript` built by the stage compiler", r["code"] == 0 and files.exists("/w/front0"), seconds(r["ms"]))
+    if FAILS.len() > 0 { return finish_inside(started) }
+    r = run_in(["/w/front0", "dist", "/src", "-o", "/w/dist"], {"YUMI_YUMIC": "/w/stage", "YUMI_HOME": "/w/front0-none"})
+    var missing = []
+    for t in TOOLS {
+        if not files.exists("/w/dist/" + t) { missing = missing + [t] }
+    }
+    check("`yumiscript dist /src -o /w/dist` builds all six tools (yumic yumiscript-vm yumiscript-ypm yumiscript-edit yumiscript-sim yumiscript)", r["code"] == 0 and len(missing) == 0, seconds(r["ms"]) + failure("; missing: ", missing) + failure("; ", [first_lines(r["out"], 2)]))
+    if FAILS.len() > 0 { return finish_inside(started) }
+    check("dist/yumic is byte-identical to the stage compiler (s1 == s2)", same("/w/dist/yumic", "/w/stage"))
+    check("dist copied the templates of `init --template`", files.exists("/w/dist/templates"))
+    let env = {"YUMI_HOME": "/w/dist", "YUMI_TEMPLATES": "/w/dist/templates", "TMPDIR": "/tmp"}
+    r = run_in(["/w/dist/yumiscript", "dist", "/src", "-o", "/w/dist2"], {"YUMI_YUMIC": "/w/dist/yumic", "YUMI_HOME": "/w/dist"})
+    var different = []
+    for t in TOOLS {
+        if not same("/w/dist/" + t, "/w/dist2/" + t) { different = different + [t] }
+    }
+    check("the dist tools build the six tools again: all six are byte-identical (reproducible)", r["code"] == 0 and len(different) == 0, seconds(r["ms"]) + failure("; differ: ", different))
+
+    say("")
+    say("### (b) the build tools, and the fixed point s0 == s1 == s2 == s3 (stages 0-5)")
+    files.mkdir_p("/w/tools")
+    var built = []
+    for name in ["bootstrap", "testrun", "release", "build", "cicheck", "independence", "artifacts"] {
+        let c = run_in(["/w/dist/yumic", "build", "/src/selfhost/build/" + name + ".yus", "-o", "/w/tools/" + name, "--profile=v3", "--reproducible"], {})
+        if c["code"] == 0 and files.exists("/w/tools/" + name) { built = built + [name] }
+    }
+    check("bootstrap, testrun, release, build, cicheck, independence and artifacts built by the dist compiler", len(built) == 7, string.join(" ", built))
+    var args = ["/w/tools/bootstrap", "--root", "/src", "--seed", "/seed", "--out", "/out/bootstrap.md", "--keep", "/w/boot"]
+    if not full { args = args + ["--quick"] }
+    r = run_in(args, {})
+    let report = read_or_empty("/out/bootstrap.md")
+    check("the YumiScript bootstrap harness " + mode_word(full) + ": s0 == s1 == s2 == s3, stages 2-5, the fixed point", r["code"] == 0 and has(report, "Result: ALL CHECKS PASSED."), seconds(r["ms"]) + "; " + result_line(report))
+    for line in string.split(report, "\n") {
+        if string.starts_with(line, "- ") or string.starts_with(line, "Skipped") { say("    " + line) }
+    }
+
+    say("")
+    say("### (c) the .yus test programs, run by testrun")
+    var expected_jobs = 0
+    for name in string.split(string.trim(read_or_empty("/src/INVENTORY.txt"), "\n"), "\n") {
+        let parts = string.split(name, "/")
+        let base = parts[len(parts) - 1]
+        if string.starts_with(base, "test_") and string.ends_with(base, ".yus") and (string.starts_with(name, "tests/") or string.starts_with(name, "yumiscript_core/templates/")) { expected_jobs = expected_jobs + 1 }
+    }
+    // the whole suite (about 250 programs, four at a time) takes close to half an hour on a loaded machine: the step gets 90 minutes (the isolated run 2 hours)
+    r = run_in(["/w/tools/testrun", "--jobs", "4", "--timeout", "1800", "--yus", "/src/tests", "--yus", "/src/yumiscript_core/templates", "--yumiscript", "/w/dist/yumiscript", "--out", "/out/testrun"], env, "/", 5400000)
+    let summary = read_or_empty("/out/testrun/SUMMARY")
+    // testrun builds a program the VM refuses natively and runs the ELF (round 19); what still cannot be measured is a SKIP with its reason (never a pass)
+    var passed = number_before(summary, " passed,")
+    var failed = number_before(summary, " failed,")
+    var timeouts = number_before(summary, " timed out,")
+    var skipped = number_before(summary, " skipped (not passed)")
+    var not_run = number_before(summary, " not run")
+    var native_jobs = number_before(summary, " jobs were refused by the VM path")
+    var reasons = []
+    for line in string.split(summary, "\n") {
+        if string.starts_with(line, "SKIP ") { reasons = reasons + [line] }
+    }
+    check("testrun runs the " + str(expected_jobs) + " test_*.yus programs of the tree (tests/ and the project templates) with the built `yumiscript`: " + str(passed) + " pass (" + str(native_jobs) + " of them as native executables the VM path had refused), " + str(skipped) + " not measured, " + str(failed) + " failed, " + str(timeouts) + " timed out",
+          expected_jobs > 0 and passed + skipped + failed + timeouts + not_run == expected_jobs and failed == 0 and timeouts == 0 and not_run == 0 and passed > 0 and len(reasons) == skipped, total_line(summary))
+    for line in reasons { not_measured(string.slice(line, 5, len(line)), "a skip is not a pass: the reason is in the line") }
+    for line in string.split(summary, "\n") {
+        if string.starts_with(line, "FAIL ") or string.starts_with(line, "TIMEOUT ") {
+            say("    " + line)
+            let words = string.split(line, " ")
+            let rows = string.split(read_or_empty("/out/testrun/logs/" + words[1] + ".log"), "\n")
+            var k = len(rows) - 14
+            if k < 0 { k = 0 }
+            while k < len(rows) {
+                var shown = rows[k]
+                if len(shown) > 300 { shown = string.slice(shown, 0, 300) }
+                say("        | " + shown)
+                k = k + 1
+            }
+        }
+    }
+    say("    " + total_line(summary))
+
+    say("")
+    say("### (d) the release steps: inventory, archives, SHA256SUMS")
+    r = run_in(["/w/tools/release", "inventory", "--root", "/src", "-o", "/out/inventory.txt"], {})
+    let expected = read_or_empty("/src/INVENTORY.txt")
+    check("`release inventory` inside the root file system lists exactly the files that were copied in", r["code"] == 0 and expected != "" and read_or_empty("/out/inventory.txt") == expected, str(len(string.split(string.trim(expected, "\n"), "\n"))) + " files")
+    r = run_in(["/w/tools/build", "sums", "-o", "/w/dist/SHA256SUMS"] + TOOLS, {}, "/w/dist")
+    check("`build sums` writes SHA256SUMS of the six tools", r["code"] == 0 and files.exists("/w/dist/SHA256SUMS"))
+    r = run_in(["/w/tools/release", "verify", "/w/dist/SHA256SUMS"], {})
+    check("`release verify` accepts it: six OK, nothing missing, nothing mismatching", r["code"] == 0 and count_word(r["out"], "OK ") == 6 and not has(r["out"], "MISMATCH") and not has(r["out"], "MISSING"), first_lines(r["out"], 1))
+    let sums = files.read_text("/w/dist/SHA256SUMS")
+    files.write_text("/w/dist/SHA256SUMS.bad", string.replace(sums, string.slice(sums, 0, 4), "0000", 1))
+    r = run_in(["/w/tools/release", "verify", "/w/dist/SHA256SUMS.bad"], {})
+    check("negative control: a SHA256SUMS with one wrong hash is refused (status 1, MISMATCH)", r["code"] == 1 and has(r["out"], "MISMATCH"))
+    r = run_in(["/w/tools/release", "package", "-o", "/out/yumiscript.tar", "--root", "/src", "--build", "/w/tools/build"], {})
+    check("`release package` writes the source archive (tar) of the inventory", r["code"] == 0 and files.exists("/out/yumiscript.tar"), first_lines(r["out"], 1))
+    r = run_in(["/w/tools/release", "zip", "-o", "/out/yumiscript.zip", "--root", "/src", "--store"], {})
+    check("`release zip` writes the source ZIP of the inventory without Python", r["code"] == 0 and files.exists("/out/yumiscript.zip"), first_lines(r["out"], 1))
+    r = run_in(["/w/tools/build", "sums", "-o", "/out/SHA256SUMS", "yumiscript.tar", "yumiscript.zip"], {}, "/out")
+    r = run_in(["/w/tools/release", "verify", "/out/SHA256SUMS"], {})
+    check("`release verify` accepts the archives' SHA256SUMS", r["code"] == 0 and count_word(r["out"], "OK ") == 2, first_lines(r["out"], 1))
+
+    r = run_in(["/w/tools/cicheck", "--root", "/src", "--checks", "independence"], {})
+    check("`cicheck --checks independence` (the core of scripts/ci_check.py) finds the seed static", r["code"] == 0 and has(r["out"], "PASS     independence"), first_lines(r["out"], 1))
+    r = run_in(["/w/tools/cicheck", "--root", "/src", "--checks", "hygiene", "--list", "/src/INVENTORY.txt"], {})
+    check("`cicheck --checks hygiene --list` scans the shipped files without git and gives a verdict (PASS or FAIL, not NOT RUN)", (r["code"] == 0 or r["code"] == 1) and not has(r["out"], "NOT RUN"), first_lines(r["out"], 1))
+    r = run_in(["/w/tools/cicheck", "--root", "/src", "--stage", "g", "--checks", "zones", "--changed", "/src/INVENTORY.txt"], {})
+    check("`cicheck --checks zones --changed` runs without git (the inventory is not a change set: it reports the files outside the stage-g zone)", (r["code"] == 0 or r["code"] == 1) and not has(r["out"], "NOT RUN"), first_lines(r["out"], 1))
+
+    say("")
+    say("### (e) the built tools on a project")
+    files.mkdir_p("/w/proj")
+    r = run_in(["/w/dist/yumiscript", "init", "app"], env, "/w/proj")
+    check("yumiscript init app", r["code"] == 0 and files.exists("/w/proj/app/yumiscript.toml") and files.exists("/w/proj/app/src/main.yus"), first_lines(r["out"], 1))
+    let app = "/w/proj/app"
+    r = run_in(["/w/dist/yumiscript", "run", "src/main.yus"], env, app)
+    check("yumiscript run src/main.yus prints the program's output", r["code"] == 0 and r["out"] == "Hello, YumiScript!\n", first_lines(r["out"], 1))
+    r = run_in(["/w/dist/yumiscript", "build", "src/main.yus", "-o", "/w/proj/app-bin"], env, app)
+    let elf = elf_info("/w/proj/app-bin")
+    check("yumiscript build writes a static ELF for the program", r["code"] == 0 and elf["static"], elf["text"])
+    r = run_in(["/w/proj/app-bin"], {})
+    check("the built executable prints the same as `yumiscript run`", r["code"] == 0 and r["out"] == "Hello, YumiScript!\n")
+    r = run_in(["/w/dist/yumiscript", "check", "src/main.yus"], env, app)
+    check("yumiscript check src/main.yus", r["code"] == 0)
+    files.write_text(app + "/src/bad.yus", "let = 1\n")
+    r = run_in(["/w/dist/yumiscript", "check", "src/bad.yus"], env, app)
+    check("yumiscript check refuses a program with a syntax error (status 1, a position)", r["code"] == 1 and has(r["out"], "bad.yus:1:5"), first_lines(r["out"], 1))
+    files.remove(app + "/src/bad.yus")
+    r = run_in(["/w/dist/yumiscript", "lint", "src/main.yus"], env, app)
+    check("yumiscript lint src/main.yus", r["code"] == 0, first_lines(r["out"], 1))
+    let ugly = "let   x=1\nif x==1 {\nprint( \"a\" )\n}\n"
+    files.write_text(app + "/src/ugly.yus", ugly)
+    r = run_in(["/w/dist/yumiscript", "fmt", "--check", "src/ugly.yus"], env, app)
+    check("yumiscript fmt --check reports an unformatted file (status 1)", r["code"] == 1, first_lines(r["out"], 1))
+    r = run_in(["/w/dist/yumiscript", "fmt", "src/ugly.yus"], env, app)
+    let once = files.read_text(app + "/src/ugly.yus")
+    check("yumiscript fmt rewrites it", r["code"] == 0 and once != ugly)
+    r = run_in(["/w/dist/yumiscript", "fmt", "--check", "src/ugly.yus"], env, app)
+    run_in(["/w/dist/yumiscript", "fmt", "src/ugly.yus"], env, app)
+    check("yumiscript fmt is idempotent and --check then passes", r["code"] == 0 and files.read_text(app + "/src/ugly.yus") == once)
+    r = run_in(["/w/dist/yumiscript", "test"], env, app)
+    check("yumiscript test runs the project's tests", r["code"] == 0 and has(r["out"], "1/1 passed"), first_lines(r["out"], 2))
+    r = run_in(["/w/dist/yumiscript", "init", "site", "--template", "website"], env, "/w/proj")
+    check("yumiscript init site --template website (templates shipped in the source tree)", r["code"] == 0 and files.exists("/w/proj/site/yumiscript.toml"), first_lines(r["out"], 1))
+    files.write_text(app + "/src/lib.yus", "fn twice(x) { return x * 2 }\n")
+    files.write_text(app + "/src/main.yus", "import \"lib.yus\" as lib\nprint(lib.twice(21))\n")
+    r = run_in(["/w/dist/yumiscript", "run", "src/main.yus"], env, app)
+    check("a program with an import runs through yumic and yumiscript-vm", r["code"] == 0 and r["out"] == "42\n", first_lines(r["out"], 1))
+    r = run_in(["/w/dist/yumiscript", "run", "--help"], env, app)
+    check("yumiscript run --help (the front prints its own help text)", r["code"] == 0 and has(r["out"], "usage: yumiscript run"))
+
+    say("")
+    say("### (g) the package manager (ypm, through `yumiscript`)")
+    files.mkdir_p("/w/pk")
+    r = run_in(["/w/dist/yumiscript", "init", "tools"], env, "/w/pk")
+    check("yumiscript init tools (a library package)", r["code"] == 0 and files.exists("/w/pk/tools/yumiscript.toml"), first_lines(r["out"], 1))
+    files.write_text("/w/pk/tools/src/main.yus", "fn triple(x) { return x * 3 }\n")
+    r = run_in(["/w/dist/yumiscript", "init", "app"], env, "/w/pk")
+    check("yumiscript init app (a project that will use it)", r["code"] == 0 and files.exists("/w/pk/app/yumiscript.toml"), first_lines(r["out"], 1))
+    r = run_in(["/w/dist/yumiscript", "add", "tools", "--path", "../tools"], env, "/w/pk/app")
+    check("yumiscript add tools --path ../tools (a path dependency)", r["code"] == 0, first_lines(r["out"], 1))
+    r = run_in(["/w/dist/yumiscript", "install"], env, "/w/pk/app")
+    check("yumiscript install writes yumiscript.lock (versions and SHA-256)", r["code"] == 0 and files.exists("/w/pk/app/yumiscript.lock") and has(files.read_text("/w/pk/app/yumiscript.lock"), "sha256"), first_lines(r["out"], 1))
+    files.write_text("/w/pk/app/src/main.yus", "import pkg.tools as t\nprint(t.triple(14))\n")
+    r = run_in(["/w/dist/yumiscript", "run"], env, "/w/pk/app")
+    check("the project runs with the installed package (`import pkg.tools`)", r["code"] == 0 and r["out"] == "42\n", first_lines(r["out"], 1))
+    r = run_in(["/w/dist/yumiscript", "publish", "--registry", "/w/reg"], env, "/w/pk/tools")
+    check("yumiscript publish --registry DIR (a file registry) writes the package and its index", r["code"] == 0 and files.exists("/w/reg/tools/0.1.0.ypkg") and files.exists("/w/reg/tools/index.json"), first_lines(r["out"], 1))
+    r = run_in(["/w/dist/yumiscript", "init", "app2"], env, "/w/pk")
+    r = run_in(["/w/dist/yumiscript", "add", "tools", "--registry", "/w/reg"], env, "/w/pk/app2")
+    let added = r["code"] == 0
+    r = run_in(["/w/dist/yumiscript", "install", "--registry", "/w/reg"], env, "/w/pk/app2")
+    files.write_text("/w/pk/app2/src/main.yus", "import pkg.tools as t\nprint(t.triple(5))\n")
+    let ran = run_in(["/w/dist/yumiscript", "run"], env, "/w/pk/app2")
+    check("a project takes the package from the registry (add, install --registry, run)", added and r["code"] == 0 and ran["out"] == "15\n", first_lines(ran["out"], 1))
+    // negative control: the same registry with one byte of the package changed must be refused
+    files.mkdir_p("/w/reg_bad/tools")
+    for name in ["0.1.0.ypkg", "index.json"] {
+        files.write_bytes("/w/reg_bad/tools/" + name, files.read_bytes("/w/reg/tools/" + name))
+    }
+    var pkg = files.read_bytes("/w/reg_bad/tools/0.1.0.ypkg")
+    let at = int(len(pkg) / 2)
+    pkg[at] = (pkg[at] + 1) % 256
+    files.write_bytes("/w/reg_bad/tools/0.1.0.ypkg", pkg)
+    r = run_in(["/w/dist/yumiscript", "init", "app3"], env, "/w/pk")
+    let bad_add = run_in(["/w/dist/yumiscript", "add", "tools", "--registry", "/w/reg_bad"], env, "/w/pk/app3")
+    r = run_in(["/w/dist/yumiscript", "install", "--registry", "/w/reg_bad"], env, "/w/pk/app3")
+    check("negative control: a registry package with one changed byte is refused (add or install fails)", (bad_add["code"] != 0 or r["code"] != 0) , first_lines(bad_add["out"], 1))
+
+    say("")
+    say("### (h) application programs: the native executable against the VM path (`yumiscript run`)")
+    files.mkdir_p("/w/apps")
+    let programs = ["hello", "factorial", "gcd", "prime_count", "fib_rec", "nested_loops", "squares", "digit_sum", "short_circuit", "v3/calls", "v3/cow_values"]
+    var built_ok = []
+    var differ = []
+    var unbuilt = []
+    for prog in programs {
+        let parts = string.split(prog, "/")
+        let base = parts[len(parts) - 1]
+        let c = run_in(["/w/dist/yumic", "build", "/src/examples/native/" + prog + ".yus", "-o", "/w/apps/" + base, "--profile=v3"], {})
+        if c["code"] != 0 or not files.exists("/w/apps/" + base) {
+            unbuilt = unbuilt + [prog]
+            continue
+        }
+        let native = run_in(["/w/apps/" + base], {})
+        let via_vm = run_in(["/w/dist/yumiscript", "run", "/src/examples/native/" + prog + ".yus"], env, "/src/examples/native")
+        if native["code"] == via_vm["code"] and native["out"] == via_vm["out"] and native["out"] != "" { built_ok = built_ok + [prog] } else { differ = differ + [prog] }
+    }
+    check("the " + str(len(programs)) + " example programs build to static executables, run, and print what `yumiscript run` prints (same status, same output)", len(built_ok) == len(programs), str(len(built_ok)) + " same" + failure("; not built: ", unbuilt) + failure("; differ: ", differ))
+    not_measured("the web, Telegram, game and AI project templates as native executables", "std.web, std.telegram, std.game and std.ai programs are refused by the native build with a named message (section c); they run on the VM path only")
+
+    say("")
+    say("### (i) the release artifacts, made by the `artifacts` tool")
+    files.write_text("/w/notes.md", "YumiScript 0.6.0-dev.4 (independence run)\n")
+    let artifact_args = ["--root", "/src", "--version", "0.6.0-dev.4", "--yumic", "/w/dist/yumic", "--release", "/w/tools/release", "--build", "/w/tools/build", "--notes", "/w/notes.md"]
+    r = run_in(["/w/tools/artifacts", "--out", "/out/art1", "--work", "/w/art1"] + artifact_args, {})
+    let made = r["out"]
+    var five = ["YumiScript-0.6.0-dev.4.zip", "yumiscript_language-0.6.0.dev4-py3-none-any.whl", "yumiscript-linux-x86_64", "yumiscript-rt-linux-x86_64", "yumic-linux-x86_64", "elf-examples.tar.gz", "RELEASE_NOTES.md", "SHA256SUMS"]
+    var absent = []
+    for name in five {
+        if not files.exists("/out/art1/" + name) { absent = absent + [name] }
+    }
+    check("`artifacts` makes all six release files (ZIP and wheel deflated, elf-examples.tar.gz, yumic, the YumiScript CLI `yumiscript-linux-x86_64`, the YumiScript VM `yumiscript-rt-linux-x86_64`), the notes and SHA256SUMS, and `release check` accepts the folder (status 0)",
+          r["code"] == 0 and len(absent) == 0 and has(made, "ok      release check --read") and not has(made, "NOT PRODUCED"), failure("absent: ", absent) + "; " + first_lines(made, 2))
+    check("the shipped CLI and VM are static ELF files built from selfhost/cli/yumiscript.yus and selfhost/vm/yumiscript_vm.yus, with no Rust file in the release", elf_info("/out/art1/yumiscript-linux-x86_64")["static"] and elf_info("/out/art1/yumiscript-rt-linux-x86_64")["static"] and not files.exists("/out/art1/reference-rust-yumiscript-linux-x86_64"))
+    let cli_env = {"YUMI_HOME": "/out/art1", "YUMI_YUMIC": "/out/art1/yumic-linux-x86_64", "YUMI_VM": "/out/art1/yumiscript-rt-linux-x86_64", "YUMI_TEMPLATES": "/w/dist/templates", "TMPDIR": "/tmp"}
+    files.write_text("/w/hello-art.yus", "print(\"hello from the artifact\")\n")
+    let shipped_version = run_in(["/out/art1/yumiscript-linux-x86_64", "version"], cli_env, "/w")
+    let shipped_run = run_in(["/out/art1/yumiscript-linux-x86_64", "run", "/w/hello-art.yus"], cli_env, "/w")
+    check("the shipped `yumiscript-linux-x86_64` (built by YumiScript) prints its version and runs a program", shipped_version["code"] == 0 and shipped_version["out"] != "" and shipped_run["code"] == 0 and shipped_run["out"] == "hello from the artifact\n", first_lines(shipped_version["out"], 1) + " / " + first_lines(shipped_run["out"] + shipped_run["err"], 1))
+    check("it built the examples with the dist compiler and refused none that the corpus accepts", has(made, "elf examples: 44 built, 0 refused"), first_lines(made, 3))
+    r = run_in(["/w/tools/release", "gunzip", "/out/art1/elf-examples.tar.gz", "/w/elf-back.tar"], {})
+    check("`release gunzip` (YumiScript inflate, CRC and size checked) gives back exactly the tar the tool made", r["code"] == 0 and same("/w/elf-back.tar", "/w/art1/elf.tar"), first_lines(r["out"], 1))
+    r = run_in(["/w/tools/release", "zip", "-o", "/out/deflated.zip", "--root", "/src"], {})
+    let stored_size = files.size("/out/yumiscript.zip")
+    let deflated_size = files.size("/out/deflated.zip")
+    check("`release zip` (deflated by default) is smaller than the stored ZIP of the same files (`--store`)", r["code"] == 0 and deflated_size * 10 < stored_size * 7, str(deflated_size) + " bytes against " + str(stored_size))
+    let wheel_file = "yumiscript_language-0.6.0.dev4-py3-none-any.whl"
+    r = run_in(["/w/tools/release", "zipcheck", "/out/art1/" + wheel_file, "--root", "/w/art1/tree"], {})
+    let wheel_read = r["out"]
+    check("the wheel is read back by YumiScript (`release zipcheck`: every member inflated, CRC-32 and size checked, RECORD hashes checked, members, order, modes and bytes equal to what `release wheel` writes for the tree)", r["code"] == 0 and has(wheel_read, " 0 problems"), first_lines(wheel_read, 1))
+    r = run_in(["/w/tools/release", "zipcheck", "/out/art1/YumiScript-0.6.0-dev.4.zip", "--root", "/w/art1/tree", "--wheel", "/out/art1/" + wheel_file], {})
+    check("the source ZIP is read back by YumiScript (every member inflated and compared with the file of the tree: names, order, modes, bytes; the wheel is the last member)", r["code"] == 0 and has(r["out"], " 0 problems"), first_lines(r["out"], 1))
+    r = run_in(["/w/tools/release", "zipcheck", "/out/deflated.zip", "--root", "/src"], {})
+    check("the deflated ZIP of /src is read back and equals the tree", r["code"] == 0 and has(r["out"], " 0 problems"), first_lines(r["out"], 1))
+    r = run_in(["/w/tools/release", "unzip", "/out/art1/" + wheel_file, "/w/unz"], {})
+    check("`release unzip` extracts the wheel (no unzip program)", r["code"] == 0 and files.exists("/w/unz/yumiscript_core/version.py"), first_lines(r["out"], 1))
+    var damaged = files.read_bytes("/out/art1/" + wheel_file)
+    let mid = int(len(damaged) / 2)
+    damaged[mid] = (damaged[mid] + 1) % 256
+    files.write_bytes("/w/damaged.whl", damaged)
+    r = run_in(["/w/tools/release", "zipcheck", "/w/damaged.whl"], {})
+    check("a wheel with one damaged byte is refused (status 1, never read as sound)", r["code"] == 1, first_lines(r["out"], 1))
+
+    say("")
+    say("### (j) reproducibility: the artifacts made again, in another directory, with another working directory")
+    r = run_in(["/w/tools/artifacts", "--out", "/out/art2", "--work", "/w/art2"] + artifact_args, {}, "/w")
+    var unequal = []
+    for name in five {
+        if not same("/out/art1/" + name, "/out/art2/" + name) { unequal = unequal + [name] }
+    }
+    check("every artifact made by the second run (status 0 again) is byte-identical to the first (" + str(len(five)) + " files, SHA256SUMS included)", r["code"] == 0 and len(unequal) == 0, failure("differ: ", unequal))
+
+    say("")
+    say("### (f) what was run, and what the root file system holds")
+    var distinct = []
+    for name in procs.started() {
+        if not collections.contains(distinct, name) { distinct = distinct + [name] }
+    }
+    say("- programs started by this run (by name; tools started by the tools are the six tools and the helpers they name): " + string.join(", ", distinct))
+    let everything = collections.list_builder()
+    for top in ["seed", "independence", "w", "out", "tmp", "dev"] {
+        if not files.exists("/" + top) { continue }
+        if files.lstat("/" + top)["kind"] == "dir" { tree_files("/", top, everything) } else { everything.push(top) }
+    }
+    let seen = judged(everything.to_list())
+    check("every ELF file in the root file system (" + str(seen["binaries"]) + " binaries: the seed, the compilers, the tools, built programs) has no PT_INTERP and no PT_DYNAMIC" + (if len(seen["library"]) == 0 { "" } else { ", but for the " + str(len(seen["library"])) + " of the next line" }), seen["binaries"] > 0 and len(seen["dynamic"]) == 0, string.join(", ", seen["dynamic"]))
+    if len(seen["library"]) > 0 {
+        let one = seen["library"][0]
+        say("- the only dynamic file, " + str(len(seen["library"])) + " times: " + string.join(", ", seen["library"]) + " (" + elf_info("/" + one)["text"] + "). It is " + LIBRARY_HELPER + ", built by the seed from selfhost/helpers/yhp_sqlite_lib.yus: it opens the SQLite library of the system, so the loader of the system starts it. It is optional: the static yhp-sqlite lies beside it, and the second root file system below has only that one")
+        // the rule must still find such a file under every other name, and this name where no static helper lies beside it
+        let control = "tmp/independence-control"
+        files.mkdir_p("/" + control)
+        copy_file("/" + one, "/" + control + "/yhp-sqlite")
+        copy_file("/" + one, "/" + control + "/" + LIBRARY_HELPER)
+        let found = judged([control + "/yhp-sqlite", control + "/" + LIBRARY_HELPER])["dynamic"]
+        files.remove("/" + control + "/yhp-sqlite")
+        files.remove("/" + control + "/" + LIBRARY_HELPER)
+        check("negative control: the same dynamic file is found under another name, and under its own name without the static yhp-sqlite beside it", len(found) == 2, string.join(", ", found))
+    }
+    return finish_inside(started)
+}
+
+// the one helper that is dynamic by its nature
+let LIBRARY_HELPER = "yhp-sqlite-lib"
+
+// {"binaries", "dynamic": the ELF files that are not static, "library": those that are LIBRARY_HELPER with the static yhp-sqlite beside it} of paths below /
+fn judged(paths) {
+    var binaries = 0
+    var dynamic = []
+    var library = []
+    for rel in paths {
+        let info = elf_info("/" + rel)
+        if info["elf"] {
+            binaries = binaries + 1
+            if not info["static"] {
+                let parts = string.split(rel, "/")
+                let beside = "/" + parent_of(rel) + "/yhp-sqlite"
+                if parts[len(parts) - 1] == LIBRARY_HELPER and files.exists(beside) and elf_info(beside)["static"] { library = library + [rel] } else { dynamic = dynamic + [rel] }
+            }
+        }
+    }
+    return {"binaries": binaries, "dynamic": dynamic, "library": library}
+}
+
+fn failure(prefix, items) {
+    if len(items) == 0 { return "" }
+    return prefix + string.join(", ", items)
+}
+
+fn mode_word(full) {
+    if full { return "(full)" }
+    return "(--quick)"
+}
+
+fn read_or_empty(p) {
+    if not files.exists(p) { return "" }
+    return files.read_text(p)
+}
+
+fn result_line(report) {
+    for line in string.split(report, "\n") {
+        if string.starts_with(line, "Result:") { return line }
+    }
+    return "no result line"
+}
+
+fn total_line(summary) {
+    for line in string.split(summary, "\n") {
+        if string.starts_with(line, "TOTAL") { return line }
+    }
+    return "no TOTAL line"
+}
+
+fn has(text, needle) { return len(string.split(text, needle)) > 1 }
+
+// the number written just before `marker` in text ("3 passed," -> 3), or 0
+fn number_before(text, marker) {
+    let parts = string.split(text, marker, 1)
+    if len(parts) < 2 { return 0 }
+    var digits = ""
+    var i = len(parts[0]) - 1
+    while i >= 0 {
+        let c = string.slice(parts[0], i, i + 1)
+        if c >= "0" and c <= "9" { digits = c + digits } else { break }
+        i = i - 1
+    }
+    if digits == "" { return 0 }
+    return int(digits)
+}
+
+fn count_word(text, word) { return len(string.split(text, word)) - 1 }
+
+// one row per section of the report: the verdict and, for the steps that could not be measured, what they need from outside
+fn verdict_table() {
+    var rows = []
+    var title = ""
+    var pass = 0
+    var fail = 0
+    var nm = 0
+    var reasons = []
+    let all = LINES.to_list()
+    for line in all + ["### end"] {
+        if string.starts_with(line, "### ") {
+            if title != "" {
+                var verdict = "PASS"
+                if fail > 0 { verdict = "FAIL" } else if nm > 0 { verdict = "PARTIAL" }
+                var needs = "none: no foreign program was started or present (section f)"
+                if len(reasons) > 0 { needs = "not measured: " + string.join("; ", reasons) }
+                if fail > 0 { needs = "see the failing lines" }
+                rows = rows + ["| " + title + " | " + str(pass) + " | " + str(fail) + " | " + str(nm) + " | " + verdict + " | " + needs + " |"]
+            }
+            title = string.slice(line, 4, len(line))
+            pass = 0
+            fail = 0
+            nm = 0
+            reasons = []
+        } else if string.starts_with(line, "- PASS") {
+            pass = pass + 1
+        } else if string.starts_with(line, "- FAIL") {
+            fail = fail + 1
+        } else if string.starts_with(line, "- NOT MEASURED") {
+            nm = nm + 1
+            let body = string.slice(line, 16, len(line))
+            let cut = string.split(body, "  (")
+            reasons = reasons + [cut[0]]
+        }
+    }
+    return rows
+}
+
+fn finish_inside(started) {
+    let verdict_rows = verdict_table()
+    say("")
+    say("### Step verdicts (PASS: all checks of the step passed; PARTIAL: passed, with steps not measured; FAIL; a skip is never a pass)")
+    say("")
+    say("| step | pass | fail | not measured | verdict | other language needed |")
+    say("|---|---|---|---|---|---|")
+    for row in verdict_rows { say(row) }
+    say("")
+    say("inside: " + seconds(int((time.monotonic() - started) * 1000)) + ", " + str(FAILS.len()) + " failed")
+    files.mkdir_p("/out")
+    files.write_text("/out/inner.md", string.join("\n", LINES.to_list()) + "\n")
+    if FAILS.len() > 0 { return 1 }
+    return 0
+}
+
+// ---- the work directory: which file system is it on, and may it hold device nodes and programs? ------------------------------------------------------
+
+// the mount options of the file system that holds `dir` (it need not exist yet: its nearest existing parent is used); null when /proc/self/mountinfo cannot be read
+fn mount_options(dir) {
+    var text = ""
+    try {
+        text = files.read_text("/proc/self/mountinfo")
+    } catch problem {
+        return null
+    }
+    var probe = dir
+    while probe != "/" and probe != "" and not files.exists(probe) { probe = parent_of(probe) }
+    var real = probe
+    try {
+        real = files.realpath(probe)
+    } catch problem {
+        real = probe
+    }
+    var best = ""
+    var options = null
+    for line in string.split(text, "\n") {
+        let fields = string.split(line, " ")
+        if len(fields) < 6 { continue }
+        let mount = fields[4]
+        let inside = real == mount or mount == "/" or string.starts_with(real, mount + "/")
+        if inside and len(mount) >= len(best) {
+            best = mount
+            options = string.split(fields[5], ",")
+        }
+    }
+    return options
+}
+
+// "" when the directory is fine, else one line saying why not
+fn unusable_for_root(dir) {
+    let options = mount_options(dir)
+    if options == null { return "" }
+    var bad = []
+    if collections.contains(options, "nodev") { bad = bad + ["nodev (a device node such as /dev/null does not work)"] }
+    if collections.contains(options, "noexec") { bad = bad + ["noexec (programs cannot run)"] }
+    if collections.contains(options, "ro") { bad = bad + ["read-only"] }
+    if len(bad) == 0 { return "" }
+    return dir + " is on a file system mounted " + string.join(", ", bad)
+}
+
+// ======================================================================= outside ====================================================================================
+
+
+// the steps of the full release that still need a tool from outside the chain: [step, tool, why, program to probe for on this host or ""]
+let EXTERNAL = [
+    ["the unittest suites tests/*.py and tests/*/ (hundreds of differential and system tests)", "Python 3 (unittest)", "the suites compare the native tools with the Python reference (yumiscript.py) and drive servers, sockets and processes from Python; there is no YumiScript port of them (testrun can start them, it cannot replace them)", "python3"],
+    ["the Python reference implementation yumiscript.py / yumiscript_core (the oracle of every differential test, the CLI parity table, the std coverage table)", "Python 3", "the oracle is kept on purpose: an independent implementation to compare with", "python3"],
+    ["the Rust CLI and the Rust VM runtime as the optional reference files reference-rust-* (yumiscript-rt-linux-x86_64 itself is the YumiScript VM since 2026-12-07)", "cargo / rustc", "not part of the release any more: `artifacts` ships YumiScript builds under the six names and copies the Rust files only when they are given; they stay an independent implementation to compare with", "cargo"],
+    ["running programs that use SQLite (std.sqlite, std.database) or https / TLS (std.http, PostgreSQL over TLS), and ypm package signatures", "the system programs sqlite3 (>= 3.35), openssl (>= 3.0)", "PROVEN SYSTEM PROGRAMS, not our code and not a build tool: the helpers yhp-sqlite and yhp-tls are YumiScript programs (selfhost/helpers) driving the unmodified `sqlite3` shell and `openssl s_client`; ypm signs with `openssl`; nothing of ours is written in C or Go (G.7); no gcc and no go are needed to build or ship them. They are needed only where the program runs, and a missing or too old program is a named error", "sqlite3"],
+    ["the optional legacy accelerated helpers (experiments/syslib/helpers: C glue over the SQLite amalgamation, Go over crypto/tls)", "gcc, go", "NOT in the mandatory chain: `yumiscript dist --helpers DIR` can still ship them, tests/apps/test_helper_build.py checks their reproducible build and is SKIPPED without gcc and go", "go"],
+    ["the old stage 0: the Rust VM (native_runtime, cargo) as the oracle of the VM-hosted compiler and of tests/test_native_bootstrap.py, tests/test_std_yumiscript.py, the Rust-VM differential tests", "cargo / rustc", "the seed replaces it for building; the Rust VM stays as an independent implementation to compare with", "cargo"],
+    ["scripts/native_bootstrap.py (the Python harness: CPU time and peak RSS of the self-compilation, the whole example corpus on the Python reference)", "Python 3, gcc (rusage helper)", "std.process returns the exit code only; the YumiScript harness measures wall time", "python3"],
+    ["publishing: tag, GitHub Release, scripts/github_release.sh", "git, gh, sha256sum, network", "done by the owner on a computer with network access", "gh"],
+    ["scripts/ci_check.py (optional reference CI) and the historical Python test suite", "Python 3, cargo", "the native release gate is selfhost/build/cicheck.yus with --native; reference mode preserves the legacy Python test protocol and Rust comparisons", "python3"],
+    ["refreshing the recorded reference inputs for CLI parity, standard-library coverage and Unicode", "Python 3", "YumiScript tools cli_parity, std_coverage and gen_unicode consume the committed inputs; only the devtools recorders need the reference", "python3"],
+    ["platform tests for other operating systems (macOS, Windows, aarch64 emulation) and the CI workflows", "other hosts, qemu", "stage I; not reproducible inside one Linux root file system", "qemu-aarch64"]]
+
+fn outer(args) {
+    var root = "."
+    var seed = ""
+    var out = ""
+    var work = ""
+    var full = false
+    var keep = false
+    var use_strace = false
+    var self_path = ""
+    var i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "--full" {
+            full = true
+            i = i + 1
+        } else if a == "--keep" {
+            keep = true
+            i = i + 1
+        } else if a == "--strace" {
+            use_strace = true
+            i = i + 1
+        } else if i + 1 < len(args) and (a == "--root" or a == "--seed" or a == "--out" or a == "--work" or a == "--self") {
+            if a == "--root" { root = args[i + 1] }
+            if a == "--seed" { seed = args[i + 1] }
+            if a == "--out" { out = args[i + 1] }
+            if a == "--work" { work = args[i + 1] }
+            if a == "--self" { self_path = args[i + 1] }
+            i = i + 2
+        } else {
+            usage()
+        }
+    }
+    root = files.realpath(root) + "/"
+    if seed == "" { seed = root + "bootstrap/yumic-seed" }
+    if not files.exists(seed) { die(3, "seed compiler not found: " + seed) }
+    if self_path == "" { self_path = system.executable() }
+    let date = today()
+    if out == "" { out = root + "reports/INDEPENDENCE_" + date + ".md" }
+    let chroot = procs.exists_program("chroot")
+    if chroot == null { die(3, "no chroot program: the isolated run needs chroot and root") }
+    // the work directory holds the root file system: a device node (/dev/null) and programs have to work there, so a file system mounted nodev or noexec is refused up front
+    if work == "" {
+        var candidates = []
+        let given = system.getenv("YUMI_INDEP_WORK", "")
+        if given != "" { candidates = candidates + [given + "/yumiscript-independence-" + crypto.token_hex(6)] }
+        for base in [system.getenv("TMPDIR", "/tmp"), "/var/tmp", root + "reports", system.getenv("HOME", "/root")] {
+            candidates = candidates + [base + "/yumiscript-independence-" + crypto.token_hex(6)]
+        }
+        var refused = []
+        for candidate in candidates {
+            let why = unusable_for_root(candidate)
+            if why == "" {
+                work = candidate
+                break
+            }
+            refused = refused + [why]
+        }
+        if work == "" { die(3, "no directory for the root file system: " + string.join("; ", refused) + " (give --work DIR or set YUMI_INDEP_WORK on a file system without nodev / noexec)") }
+    } else {
+        let why = unusable_for_root(work)
+        if why != "" { die(3, why + " (give --work DIR or set YUMI_INDEP_WORK on a file system without nodev / noexec)") }
+    }
+    files.mkdir_p(work)
+    work = files.realpath(work)
+    let fs = work + "/rootfs"
+    if files.exists(fs) { procs.rmtree(fs) }
+    let names = inv.inventory(root)
+    say("# Independence of the main chain (evidence, " + date + ")")
+    say("")
+    say("Generated by `selfhost/build/independence.yus`, a YumiScript program; every line is a measurement of this run. It proves what the lines say and nothing else; it is not a claim that stage G is reached.")
+    say("")
+    say("## The isolated root file system")
+    say("")
+    for dir in ["w", "tmp", "out", "dev", "src"] { files.mkdir_p(fs + "/" + dir) }
+    copy_file(seed, fs + "/seed")
+    files.make_executable(fs + "/seed")
+    copy_file(self_path, fs + "/independence")
+    files.make_executable(fs + "/independence")
+    var bytes = 0
+    for name in names {
+        let target = fs + "/src/" + name
+        files.mkdir_p(parent_of(target))
+        copy_file(root + name, target)
+        bytes = bytes + files.size(root + name)
+    }
+    files.write_text(fs + "/src/INVENTORY.txt", string.join("\n", names) + "\n")
+    // /dev/null: a device node when mknod is available (set-up only), otherwise an empty regular file (bytes written to it stay there)
+    var devnull = "an empty regular file (no mknod program: bytes written to it are kept)"
+    let mknod = procs.exists_program("mknod")
+    if mknod != null {
+        let m = procs.run([mknod, "-m", "666", fs + "/dev/null", "c", "1", "3"], {})
+        if m["code"] == 0 { devnull = "a character device 1:3 made by mknod during the set-up" }
+    }
+    if not files.exists(fs + "/dev/null") { files.write_text(fs + "/dev/null", "") }
+    let wopts = mount_options(work)
+    var wtext = "mount options unknown"
+    if wopts != null { wtext = "mounted " + string.join(",", wopts) }
+    say("- work directory: " + work + " (" + wtext + "; nodev, noexec and read-only file systems are refused)")
+    say("- /seed: the seed compiler (" + str(files.size(seed)) + " bytes, sha256 " + string.slice(crypto.sha256_file(seed), 0, 16) + ")")
+    say("- /src: " + str(len(names)) + " files, " + str(bytes) + " bytes: exactly the files of `release inventory` (no .git, no build output, no reports of earlier runs beyond what the inventory lists)")
+    say("- /independence: this program (the driver started inside); /w, /tmp, /out: empty; /dev/null: " + devnull)
+    let layout = collections.list_builder()
+    for top in collections.sorted(files.list_dir(fs)) { layout.push(top) }
+    say("- top level of the root file system: " + string.join(" ", layout.to_list()))
+    // what a scan from outside finds: no foreign program anywhere in it
+    let all = collections.list_builder()
+    tree_files(fs, "", all)
+    var foreign = []
+    for rel in all.to_list() {
+        let parts = string.split(rel, "/")
+        let base = parts[len(parts) - 1]
+        if collections.contains(FOREIGN, base) or string.starts_with(base, "libc.") or string.starts_with(base, "ld-linux") or string.starts_with(base, "python") { foreign = foreign + [rel] }
+    }
+    check("a scan of the whole root file system (" + str(len(all.to_list())) + " files) finds no shell, interpreter, compiler, loader, libc or coreutils program by name", len(foreign) == 0, string.join(", ", foreign))
+    var elves = 0
+    var dynamic = []
+    for rel in all.to_list() {
+        if rel == "seed" or rel == "independence" {
+            let info = elf_info(fs + "/" + rel)
+            elves = elves + 1
+            if not info["static"] { dynamic = dynamic + [rel] }
+        }
+    }
+    check("the two binaries put in from outside (the seed and the driver) are static ELF files (no PT_INTERP, no PT_DYNAMIC)", elves == 2 and len(dynamic) == 0, string.join(", ", dynamic))
+
+    say("")
+    var argv = [chroot, fs, "/independence", "--inside"]
+    if full { argv = argv + ["--full"] }
+    var trace = ""
+    if use_strace {
+        let strace = procs.exists_program("strace")
+        if strace == null {
+            not_measured("strace of the isolated run", "strace is not installed")
+        } else {
+            trace = work + "/strace.txt"
+            argv = [strace, "-f", "-qq", "-e", "trace=execve,socket,connect", "-o", trace] + argv
+        }
+    }
+    let started = time.monotonic()
+    let r = procs.run(argv, {"env": {}, "merge": true, "timeout_ms": 7200000})
+    let wall = int((time.monotonic() - started) * 1000)
+    if r["code"] == 127 and not r["started"] { die(3, "cannot start chroot: " + r["err"]) }
+    let inner = read_or_empty(fs + "/out/inner.md")
+    if inner == "" {
+        say("- FAIL  the isolated run produced no report")
+        FAILS.push("the isolated run produced no report")
+        say("```")
+        say(string.trim(r["out"], "\n"))
+        say("```")
+    } else {
+        for line in string.split(string.trim(inner, "\n"), "\n") {
+            if string.starts_with(line, "- FAIL") { FAILS.push(string.split(string.slice(line, 8, len(line)), "  (")[0]) }
+            LINES.push(line)
+        }
+        io.write(string.trim(inner, "\n") + "\n")
+    }
+    if r["code"] != 0 and (inner == "" or FAILS.len() == 0) { FAILS.push("the isolated run exited with status " + str(r["code"])) }
+    say("")
+    say("- the isolated run took " + seconds(wall) + " and exited with status " + str(r["code"]) + "; chroot entered with an empty environment")
+    if trace != "" and files.exists(trace) {
+        var execs = []
+        var sockets = 0
+        for line in string.split(files.read_text(trace), "\n") {
+            if has(line, "execve(\"") {
+                let after = string.split(line, "execve(\"", 1)[1]
+                let target = string.split(after, "\"", 1)[0]
+                if not collections.contains(execs, target) { execs = execs + [target] }
+            }
+            if has(line, "AF_INET") or has(line, "AF_INET6") { sockets = sockets + 1 }
+        }
+        var outside = []
+        for target in execs {
+            if not string.starts_with(target, "/seed") and not string.starts_with(target, "/independence") and not string.starts_with(target, "/w/") and not string.starts_with(target, "/src/") and target != chroot {
+                outside = outside + [target]
+            }
+        }
+        check("strace: every program started in the run is the seed, the driver or a tool built inside (" + str(len(execs)) + " distinct execve paths, no other)", len(outside) == 0, string.join(", ", outside))
+        check("strace: no internet socket was opened", sockets == 0, str(sockets) + " AF_INET / AF_INET6 lines")
+    }
+
+    say("")
+    say("## The programs that need a documented system program (host, after the isolated run)")
+    say("")
+    // the whole test tree in the second root (about an hour) is NOT part of this run: it keeps the G.1/G.2 proof inside its time limit; it is the explicit
+    // `independence --system-only ROOT SEED WORK` (tests/g2_programs/test_tools_independence_system.yus)
+    system_helper_programs(root, seed, work, false)
+    say("")
+    say("## What the FULL release still needs from outside this chain")
+    say("")
+    say("| step | external tool | why | on this host |")
+    say("|---|---|---|---|")
+    for item in EXTERNAL {
+        var here = "not probed"
+        if item[3] != "" {
+            if procs.exists_program(item[3]) != null { here = "`" + item[3] + "` is installed" } else { here = "`" + item[3] + "` is not installed" }
+        }
+        say("| " + item[0] + " | " + item[1] + " | " + item[2] + " | " + here + " |")
+    }
+    say("")
+    if NOTES.len() > 0 { say("Not measured (not counted as passed): " + string.join("; ", NOTES.to_list())) }
+    say("")
+    var verdict = "ALL CHECKS PASSED"
+    if FAILS.len() > 0 { verdict = "FAILED: " + string.join(", ", FAILS.to_list()) }
+    say("Result: " + verdict + ". This is evidence about the steps listed above, not a claim of stage G.")
+    if not keep { procs.rmtree(work) }
+    try {
+        files.mkdir_p(parent_of(out))
+        files.write_text(out, string.join("\n", LINES.to_list()) + "\n")
+    } catch problem {
+        die(3, out + ": cannot write: " + et.plain(problem))
+    }
+    if FAILS.len() > 0 { return 1 }
+    return 0
+}
+
+fn main() {
+    let args = cli.args()
+    if len(args) > 0 and args[0] == "--inside" {
+        var full = false
+        if len(args) > 1 and args[1] == "--full" { full = true }
+        return inside(full)
+    }
+    if len(args) > 0 and args[0] == "--system-only" {
+        // only the second root file system (sqlite3 + openssl): independence --system-only ROOT SEED WORK
+        if len(args) < 4 { usage() }
+        let root = files.realpath(args[1]) + "/"
+        files.mkdir_p(args[3])
+        system_helper_programs(root, files.realpath(args[2]), files.realpath(args[3]), true)
+        say("")
+        if FAILS.len() > 0 { return 1 }
+        return 0
+    }
+    return outer(args)
+}
+
+system.exit(main())

@@ -1,0 +1,219 @@
+// Direct YumiScript port of the process and native-fallback methods of tests/test_build_tools_yumiscript.py (G.3): testrun kills its jobs when it is killed, testrun and the
+// native fallback (a program the VM path refuses is built natively and run), the patterns of selfhost/build/inventory.yus are those of scripts/release.py
+// (its source read as text), the bootstrap driver refuses a stale runtime bundle, a missing seed and bad arguments.
+// The tools are built from this tree by the seed (tools_lib.yus).  The verdicts the Python reference (`python3 yumiscript.py test`) gives the three fallback cases
+// were recorded once: test_csv_pass PASS, test_csv_fail FAIL, test_plain_pass PASS (WANT below).  One YumiScript test per Python method, with the same name.
+// Run: testrun --yus tests/g2_programs/test_tools_build_tools.yus
+import "../../selfhost/build/zipwriter.yus" as large
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.files as files
+import std.process as process
+import std.string as string
+import std.system as system
+import std.time as time
+
+let SYS = {"PATH": "/usr/bin:/bin"}
+let CASES = {"test_csv_pass.yus": "import std.csv as csv\nimport std.testing as test\ntest.equal(len(csv.parse(\"a,1\\nb,2\")), 2)\nprint(\"csv ok\")\n", "test_csv_fail.yus": "import std.csv as csv\nimport std.testing as test\ntest.equal(len(csv.parse(\"a,1\\nb,2\")), 3)\n", "test_plain_pass.yus": "print(\"plain\")\n"}
+// recorded once from the Python reference (`python3 yumiscript.py test DIR`, CPython 3.13)
+let WANT = {"test_csv_fail": "FAIL", "test_csv_pass": "PASS", "test_plain_pass": "PASS"}
+let REFUSED_TEST = "import std.web as web\nimport std.testing as test\nlet x: int | str | bool | float | list[int] = 1\ntest.equal(x, 1)\n"
+
+fn with(env, more) {
+    var out = {}
+    for pair in collections.items(env) { out[pair[0]] = pair[1] }
+    for pair in collections.items(more) { out[pair[0]] = pair[1] }
+    return out
+}
+
+// ------------------------------------------------------------------------------------------------ ReleaseTests
+
+// the single-quoted strings of a piece of Python source text (the tuples of scripts/release.py hold plain literals)
+fn quoted(text) {
+    var out = []
+    let parts = string.split(text, "'")
+    var i = 1
+    while i < len(parts) {
+        out = out + [parts[i]]
+        i = i + 2
+    }
+    return out
+}
+
+fn between(text, start, stop) { return string.split(string.split(text, start, 1)[1], stop, 1)[0] }
+
+// the glob patterns of scripts/release.py (the tuple the loop in build() iterates over) and its EXCLUDED tuple, read from its source text
+fn test_the_patterns_are_the_references() {
+    let py = files.read_text(pl.root() + "/scripts/release.py")
+    let source = files.read_text(pl.root() + "/selfhost/build/inventory.yus")
+    let patterns = quoted(between(py, "for pattern in (", "):"))
+    mt.assert_true(len(patterns) > 20, str(patterns))
+    for pattern in patterns { mt.assert_in("\"" + pattern + "\"", source, pattern) }
+    let excluded = quoted(between(py, "\nEXCLUDED = (", ")"))
+    mt.assert_in("HANDOFF.md", excluded)
+    var shown = []
+    for e in excluded { shown = shown + ["\"" + e + "\""] }
+    mt.assert_in("let EXCLUDED = [" + string.join(", ", shown) + "]", source)
+}
+
+// ------------------------------------------------------------------------------------------------ TestRunTests
+
+fn test_children_die_with_the_runner() {
+    tl.need_file("/bin/sh", "a shell")
+    tl.need_proc()
+    let base = tl.fresh("tr-")
+    let marker = base + "/pid"
+    files.write_text(base + "/spec.json", "[{\"name\": \"long\", \"argv\": [\"/bin/sh\", \"-c\", \"echo $$ > " + marker + "; exec sleep 60\"]}]")
+    let runner = process.spawn([tl.tool("testrun"), "--spec", base + "/spec.json", "--out", base + "/out"], {"stdin": "null", "stdout": "null", "stderr": "null", "env": SYS, "new_session": true})
+    let began = tl.now_ms()
+    while tl.now_ms() - began < 20000 and not (files.exists(marker) and string.trim(files.read_text(marker)) != "") { time.sleep(0.05) }
+    let pid = int(string.trim(files.read_text(marker)))
+    // os.kill(runner.pid, SIGKILL): the runner alone, not its group
+    tl.signal_pid(process.pid(runner), "KILL")
+    process.wait(runner)
+    let t = tl.now_ms()
+    var alive = true
+    while alive and tl.now_ms() - t < 10000 {
+        let f = tl.stat_fields(pid)
+        alive = f != null and f[0] != "Z" and f[0] != "X"
+        if alive { time.sleep(0.05) }
+    }
+    if alive { procs.run(tl.kill_argv("KILL", pid), {"env": SYS}) }
+    mt.assert_false(alive, "the job survived SIGKILL of the runner")
+}
+
+// ------------------------------------------------------------------------------------------------ NativeFallbackTests
+
+fn fallback_base() {
+    let base = tl.fresh("native-")
+    files.mkdir_p(base + "/t")
+    for pair in collections.items(CASES) { files.write_text(base + "/t/" + pair[0], pair[1]) }
+    return base
+}
+
+fn invoke(base, args, extra = {}) {
+    tl.tools(["yumiscript", "yumiscript-vm", "yumic", "testrun"])
+    let t = tl.tools_dir()
+    let env = with(with(SYS, {"YUMI_VM": t + "/yumiscript-vm", "YUMI_YUMIC": t + "/yumic", "TMPDIR": base}), extra)
+    return procs.run([t + "/testrun", "--yumiscript", t + "/yumiscript", "--out", base + "/out"] + args, {"env": env, "cwd": base, "timeout_ms": 600000})
+}
+
+// {last part of the job name: verdict} and the SUMMARY text
+fn verdicts(base) {
+    let text = files.read_text(base + "/out/SUMMARY")
+    var got = {}
+    for pair in collections.items(tl.verdicts(text)) {
+        let parts = string.split(pair[0], ".")
+        got[parts[len(parts) - 1]] = pair[1]
+    }
+    return [got, text]
+}
+
+fn values(m) {
+    var out = []
+    for pair in collections.items(m) { out = out + [pair[1]] }
+    return out
+}
+
+fn test_testrun_measures_programs_the_vm_refuses_and_agrees_with_the_python_reference() {
+    let base = fallback_base()
+    let done = invoke(base, ["--yus", base + "/t", "--jobs", "2"])
+    let v = verdicts(base)
+    mt.assert_equal(v[0], WANT, v[1])
+    mt.assert_in("NATIVE 2 jobs", v[1])
+    mt.assert_equal(done["code"], 1)
+    let log = files.read_text(base + "/out/logs/t.test_csv_pass.log")
+    mt.assert_in("the VM path refused this program", log)
+    mt.assert_in("csv ok", log)
+    mt.assert_true(len(tl.names(base + "/out/native")) > 0)
+}
+
+fn test_what_the_native_runtime_lacks_is_a_skip_naming_the_reason() {
+    let base = fallback_base()
+    let ai = base + "/test_ws.yus"
+    files.write_text(ai, REFUSED_TEST)
+    let done = invoke(base, ["--yus", ai])
+    let v = verdicts(base)
+    mt.assert_equal(values(v[0]), ["SKIP"], v[1])
+    mt.assert_in("not measured: the native build refuses it", v[1])
+    mt.assert_in("RESULT: PASSED WITH SKIPS", v[1])
+    mt.assert_equal(done["code"], 0)
+    mt.assert_equal(invoke(base, ["--yus", ai, "--strict"])["code"], 1)
+}
+
+fn test_the_ai_game_and_telegram_templates_are_measured_natively_now() {
+    let base = fallback_base()
+    let t = pl.root() + "/yumiscript_core/templates"
+    let done = invoke(base, ["--yus", t + "/ai/tests/test_ai.yus", "--yus", t + "/game/tests/test_routes.yus", "--yus", t + "/fullstack/tests/test_project.yus", "--jobs", "2"])
+    let v = verdicts(base)
+    mt.assert_equal(collections.sorted(values(v[0])), ["PASS", "PASS", "PASS"], v[1])
+    mt.assert_in("NATIVE 3 jobs", v[1])
+    mt.assert_equal(done["code"], 0)
+}
+
+fn test_a_missing_helper_is_a_named_skip_and_with_the_helper_the_test_passes() {
+    let base = fallback_base()
+    let api = pl.root() + "/yumiscript_core/templates/api/tests/test_routes.yus"
+    invoke(base, ["--yus", api], {"YUMI_HELPER_DIR": base + "/nohelpers"})
+    var v = verdicts(base)
+    mt.assert_equal(values(v[0]), ["SKIP"], v[1])
+    mt.assert_in("needs the helper yhp-sqlite, which is not installed", v[1])
+    // the helper yhp-sqlite drives the system program sqlite3
+    tl.need_program("sqlite3")
+    // the helper built from selfhost/helpers by the seed (the Python test looks for a prebuilt one and skips without it)
+    tl.tool("yhp-sqlite")
+    invoke(base, ["--yus", api], {"YUMI_HELPER_DIR": tl.tools_dir()})
+    v = verdicts(base)
+    mt.assert_equal(values(v[0]), ["PASS"], v[1])
+}
+
+// ------------------------------------------------------------------------------------------------ BootstrapFailureTests
+
+fn copy_tree(src, dst) {
+    files.mkdir_p(dst)
+    for name in files.list_dir(src) {
+        if name != "__pycache__" {
+            let a = src + "/" + name
+            let b = dst + "/" + name
+            let st = files.lstat(a)
+            if st["kind"] == "dir" {
+                copy_tree(a, b)
+            } else if st["kind"] == "file" {
+                large.copy_file(a, b)
+                files.chmod(b, st["mode"])
+            }
+        }
+    }
+}
+
+fn test_a_stale_runtime_bundle_fails_the_run() {
+    let tree = tl.fresh("stale-")
+    copy_tree(pl.root() + "/selfhost", tree + "/selfhost")
+    files.mkdir_p(tree + "/bootstrap")
+    large.copy_file(pl.compiler(), tree + "/bootstrap/yumic-seed")
+    files.chmod(tree + "/bootstrap/yumic-seed", 493)
+    let core = tree + "/selfhost/native/rt/core.yus"
+    files.write_text(core, files.read_text(core) + "\n// a change that the embedded bundle does not have\n")
+    let done = procs.run([tl.tool("bootstrap"), "--quick", "--root", tree, "--out", tree + "/report.md"], {"env": SYS, "timeout_ms": 900000})
+    mt.assert_equal(done["code"], 1, done["out"])
+    mt.assert_in("- FAIL  embedded runtime bundle (rtbundle.yus) matches rt/*.yus", done["out"])
+    mt.assert_in("Result: FAILED: embedded runtime bundle", done["out"])
+}
+
+fn test_a_missing_seed_and_bad_arguments() {
+    mt.assert_equal(procs.run([tl.tool("bootstrap"), "--seed", "/nonexistent/seed", "--root", pl.root(), "--out", tl.scratch() + "/r.md"], {"env": SYS, "timeout_ms": 900000})["code"], 3)
+    mt.assert_equal(procs.run([tl.tool("bootstrap"), "--bogus"], {"env": SYS})["code"], 2)
+}
+
+mt.test("test_the_patterns_are_the_references", test_the_patterns_are_the_references)
+mt.test("test_children_die_with_the_runner", test_children_die_with_the_runner)
+mt.test("test_testrun_measures_programs_the_vm_refuses_and_agrees_with_the_python_reference", test_testrun_measures_programs_the_vm_refuses_and_agrees_with_the_python_reference)
+mt.test("test_what_the_native_runtime_lacks_is_a_skip_naming_the_reason", test_what_the_native_runtime_lacks_is_a_skip_naming_the_reason)
+mt.test("test_the_ai_game_and_telegram_templates_are_measured_natively_now", test_the_ai_game_and_telegram_templates_are_measured_natively_now)
+mt.test("test_a_missing_helper_is_a_named_skip_and_with_the_helper_the_test_passes", test_a_missing_helper_is_a_named_skip_and_with_the_helper_the_test_passes)
+mt.test("test_a_stale_runtime_bundle_fails_the_run", test_a_stale_runtime_bundle_fails_the_run)
+mt.test("test_a_missing_seed_and_bad_arguments", test_a_missing_seed_and_bad_arguments)
+system.exit(mt.run())

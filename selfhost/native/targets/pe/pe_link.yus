@@ -1,0 +1,239 @@
+// Windows x86-64 linkage of the native code generator (codegen.yus, target "x86_64-windows"; PARTIAL, executed under Wine only so far).
+//
+// The code generator, the register model and the runtime (rt/*.yus) are the ones of Linux x86-64.  What differs is here and in winrt.yus:
+//   * x86.yus `syscall()` emits `call dispatcher` instead of the `syscall` instruction (Windows has no stable system-call interface).  The dispatcher keeps the
+//     register contract of the instruction (only rax, rcx, r11 change), switches to a stack area reserved at the top of the thread's stack (green threads run on
+//     stacks Windows does not know) and calls the runtime function `win_syscall(number, a1..a6)` of winrt.yus, which answers like the Linux kernel;
+//   * `sys(-100 - k, a, b, ...)` calls import k of IMPORTS with the Microsoft x64 convention; `sys(-1100 - k, p, n)` the same with n arguments read from memory at p;
+//   * the entry point builds the Linux start-up block (argc, argv, envp) and enters the ordinary `_start`;
+//   * the image is a PE32+ console executable (pe.yus has the layout of the import tables).
+import "../../x86.yus" as asm
+import "pe.yus" as pe
+import std.collections as collections
+
+// import number k (W_name = -100 - k in winrt.yus) counts through these lists in order
+// <imports>
+let IMPORTS = [
+    ["KERNEL32.dll", ["ExitProcess", "GetStdHandle", "WriteFile", "ReadFile", "GetFileType", "GetConsoleMode", "WriteConsoleW", "ReadConsoleW", "GetLastError", "VirtualAlloc", "VirtualFree", "VirtualQuery", "VirtualProtect", "GetCommandLineW", "GetEnvironmentStringsW", "MultiByteToWideChar", "WideCharToMultiByte", "CreateFileW", "CloseHandle", "GetFullPathNameW", "GetFileAttributesW", "SetFileAttributesW", "GetFileInformationByHandle", "GetFileInformationByHandleEx", "SetEndOfFile", "DeleteFileW", "MoveFileExW", "CreateDirectoryW", "RemoveDirectoryW", "GetCurrentDirectoryW", "SetCurrentDirectoryW", "FindFirstFileExW", "FindNextFileW", "FindClose", "GetModuleFileNameW", "GetFinalPathNameByHandleW", "GetSystemTimePreciseAsFileTime", "QueryPerformanceCounter", "QueryPerformanceFrequency", "GetProcessTimes", "Sleep", "GetCurrentProcess", "GetCurrentProcessId", "CreatePipe", "PeekNamedPipe", "SetNamedPipeHandleState", "DuplicateHandle", "CreateProcessW", "ResumeThread", "TerminateProcess", "WaitForSingleObject", "GetExitCodeProcess", "CreateJobObjectW", "AssignProcessToJobObject", "TerminateJobObject", "SetInformationJobObject", "CreateTimerQueueTimer", "DeleteTimerQueueTimer"]],
+    ["ADVAPI32.dll", ["SystemFunction036"]],
+    ["WS2_32.dll", ["WSAStartup", "WSAGetLastError", "WSASocketW", "WSAPoll", "closesocket", "connect", "bind", "listen", "accept", "send", "recv", "shutdown", "getsockname", "getpeername", "setsockopt", "getsockopt", "ioctlsocket"]],
+    ["KERNEL32.dll", ["GetUserDefaultLocaleName", "SetConsoleCtrlHandler", "LoadLibraryExA", "GetProcAddress"]]
+]
+// </imports>
+
+let SYS_AREA = 1048576               // stack bytes above the program's stack for winrt.yus and the Windows functions
+let STACK_BYTES = 16777216           // reserved AND committed: the program needs no guard-page probing
+let BSS_WORDS = 6                    // words this file needs in the zeroed data: 0 top of the system area, 1 rsp to leave the dispatcher with, 2 saved recursion limit,
+                                     // 3 address of the console handler, 4 set to 1 by it (Ctrl+C, Ctrl+Break), 5 set by winrt.yus: the loops of the program are told too
+
+fn import_name(k) {
+    var i = k
+    for dll in IMPORTS {
+        if i < len(dll[1]) { return dll[1][i] }
+        i = i - len(dll[1])
+    }
+    throw "native: internal error: no Windows import number " + str(k)
+}
+
+var iat_offsets = {}                 // import name -> offset of its address slot from the start of the constants (negative)
+
+fn begin() {
+    let p = pe.layout(0, IMPORTS, 0, 0)
+    var offsets = {}
+    for dll in IMPORTS {
+        for name in dll[1] { offsets[name] = p["iat"][name] - p["const_rva"] }
+    }
+    iat_offsets = offsets
+}
+
+fn import_address(name) { asm.mov_load_data(asm.RAX, 0, iat_offsets[name]) }
+
+fn call_import(k) {
+    asm.mov_load_data(asm.RAX, 0, iat_offsets[import_name(k)])
+    asm.call_r(asm.RAX)
+}
+
+// the n arguments of an import call were pushed left to right; the result is in rax, the arguments are popped
+fn call_pushed(k, n) {
+    asm.lea_rm(asm.R10, asm.RSP, 8 * n)
+    if n > 0 { asm.lea_rm(asm.R11, asm.RSP, 8 * (n - 1)) }
+    emit_call(k, n, -8)
+}
+
+// the n arguments of an import call are in memory at r11, first one first
+fn call_array(k, n) {
+    asm.mov_rr(asm.R10, asm.RSP)
+    emit_call(k, n, 8)
+}
+
+// r11 = address of argument 0, `step` = distance to the next one, r10 = rsp afterwards
+fn emit_call(k, n, step) {
+    var extra = 0
+    if n > 4 { extra = n - 4 }
+    let saved = 32 + 8 * extra
+    asm.alu_ri(asm.SUB, asm.RSP, saved + 8)
+    asm.alu_ri(asm.AND, asm.RSP, -16)
+    asm.mov_mr(asm.RSP, saved, asm.R10)
+    var i = 4
+    while i < n {
+        asm.mov_rm(asm.RAX, asm.R11, step * i)
+        asm.mov_mr(asm.RSP, 32 + 8 * (i - 4), asm.RAX)
+        i = i + 1
+    }
+    let regs = [asm.RCX, asm.RDX, asm.R8, asm.R9]
+    i = 0
+    while i < n and i < 4 {
+        asm.mov_rm(regs[i], asm.R11, step * i)
+        i = i + 1
+    }
+    call_import(k)
+    asm.mov_rm(asm.RSP, asm.RSP, saved)
+}
+
+let SAVED = [3, 5, 12, 13, 14, 15, 7, 6, 2, 8, 9, 10]      // rbx rbp r12-r15 rdi rsi rdx r8 r9 r10
+
+// `l_dispatch`: what `syscall()` calls.  at = offset of this file's words in the zeroed data, limit_at = offset of the recursion limit, l_syscall = win_syscall
+fn emit_dispatcher(l_dispatch, l_syscall, at, limit_at) {
+    asm.bind(l_dispatch)
+    for r in SAVED { asm.push(r) }
+    asm.mov_store_data(1, at + 8, asm.RSP)
+    asm.mov_load_data(asm.RSP, 1, at)
+    asm.mov_load_data(asm.R11, 1, limit_at)
+    asm.mov_store_data(1, at + 16, asm.R11)
+    asm.mov_ri(asm.RCX, 0)
+    asm.mov_store_data(1, limit_at, asm.RCX)
+    asm.push(asm.R9)
+    asm.push(asm.R9)                           // the seventh argument is on the stack; twice: 16-byte alignment
+    asm.mov_rr(asm.R9, asm.R8)
+    asm.mov_rr(asm.R8, asm.R10)
+    asm.mov_rr(asm.RCX, asm.RDX)
+    asm.mov_rr(asm.RDX, asm.RSI)
+    asm.mov_rr(asm.RSI, asm.RDI)
+    asm.mov_rr(asm.RDI, asm.RAX)
+    asm.call(l_syscall)
+    asm.mov_load_data(asm.R11, 1, at + 16)
+    asm.mov_store_data(1, limit_at, asm.R11)
+    asm.mov_load_data(asm.RSP, 1, at + 8)      // changed by winrt.yus when a "child" of fork ends: the caller of fork continues (win_fork)
+    var i = len(SAVED) - 1
+    while i >= 0 {
+        asm.pop(SAVED[i])
+        i = i - 1
+    }
+    asm.ret()
+}
+
+// the entry point of the image: l_init = win_init(address of this file's words) -> address of [word count][argc][argv...][0][envp...][0]..., l_start = _start
+// attn: the place of the runtime global rt_attn, that every loop reads; -1 without one
+fn emit_entry(l_entry, l_init, l_start, at, attn) {
+    asm.bind(l_entry)
+    asm.alu_ri(asm.AND, asm.RSP, -16)
+    asm.mov_store_data(1, at, asm.RSP)
+    let l_console = asm.new_label()
+    asm.lea_label(asm.RAX, l_console)
+    asm.mov_store_data(1, at + 24, asm.RAX)
+    asm.lea_data(asm.RDI, 1, at)
+    asm.call(l_init)
+    asm.mov_rm(asm.RCX, asm.RAX, 0)
+    asm.lea_rm(asm.RSI, asm.RAX, 8)
+    asm.alu_ri(asm.SUB, asm.RSP, SYS_AREA)
+    asm.mov_rr(asm.RDX, asm.RCX)
+    asm.shl_ri(asm.RDX, 3)
+    asm.alu_rr(asm.SUB, asm.RSP, asm.RDX)
+    asm.alu_ri(asm.AND, asm.RSP, -16)
+    asm.mov_rr(asm.RDI, asm.RSP)
+    asm.rep_movsq()
+    asm.jmp(l_start)
+    // the console handler (std.signal.watch, SetConsoleCtrlHandler): Windows calls it on a thread of its own with the kind of event in ecx.  0 (Ctrl+C) and 1 (Ctrl+Break):
+    // store 1 for w_ready and answer "handled"; anything else (window closed, log off): 0, the usual end of the process.  It touches nothing of the program.
+    let l_other = asm.new_label()
+    asm.bind(l_console)
+    asm.mov_rr32(asm.RAX, asm.RCX)
+    asm.alu_ri(asm.CMP, asm.RAX, 1)
+    asm.jcc(asm.CC_A, l_other)
+    asm.mov_ri(asm.RAX, 1)
+    asm.mov_store_data(1, at + 32, asm.RAX)
+    if attn >= 0 {
+        let l_told = asm.new_label()
+        asm.mov_load_data(asm.RCX, 1, at + 40)
+        asm.alu_ri(asm.CMP, asm.RCX, 0)
+        asm.jcc(asm.CC_E, l_told)
+        asm.mov_ri(asm.RCX, 2)
+        asm.mov_store_data(1, attn, asm.RCX)
+        asm.bind(l_told)
+    }
+    asm.ret()
+    asm.bind(l_other)
+    asm.mov_ri(asm.RAX, 0)
+    asm.ret()
+}
+
+fn layout(code_len, const_len, bss_len) {
+    let p = pe.layout(code_len, IMPORTS, const_len, bss_len)
+    return p
+}
+
+fn put_section(out, name, virtual_size, rva, raw_size, raw_offset, flags) {
+    out.extend(pe.name8(name))
+    for v in [virtual_size, rva, raw_size, raw_offset, 0, 0, 0, flags] { out.put_u32_le(v) }
+}
+
+// The executable.  Four sections: .text, .rdata (import tables, then the constants), .data (zeroed, no bytes in the file), .reloc (one empty block: the code is position
+// independent, the block only tells the loader that the image may be placed anywhere, so ASLR applies).
+fn build(p, code, constants, entry_offset) {
+    let header = 1024
+    let reloc_rva = p["image_size"]
+    let head = pe.rdata_bytes(p, IMPORTS, [])
+    let out = collections.byte_buffer()
+    out.extend(pe.ascii("MZ"))
+    out.pad_to(60)
+    out.put_u32_le(pe.E_LFANEW)
+    out.extend([0x0e, 0x1f, 0xba, 0x0e, 0x00, 0xb4, 0x09, 0xcd, 0x21, 0xb8, 0x01, 0x4c, 0xcd, 0x21])
+    out.extend(pe.ascii("This program cannot be run in DOS mode."))
+    out.extend([13, 13, 10, 36])
+    out.pad_to(pe.E_LFANEW)
+    out.extend([0x50, 0x45, 0, 0])
+    // COFF header: AMD64, 4 sections, EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    out.put_u16_le(0x8664)
+    out.put_u16_le(4)
+    for v in [0, 0, 0] { out.put_u32_le(v) }
+    out.put_u16_le(pe.OPTIONAL_SIZE)
+    out.put_u16_le(0x0022)
+    // optional header, PE32+
+    out.put_u16_le(0x20b)
+    out.extend([14, 0])
+    for v in [p["text_raw_size"], p["rdata_raw_size"] + 512, p["data_len"], p["text_rva"] + entry_offset, p["text_rva"]] { out.put_u32_le(v) }
+    out.put_u64_le(pe.IMAGE_BASE)
+    out.put_u32_le(pe.SECTION_ALIGN)
+    out.put_u32_le(pe.FILE_ALIGN)
+    for v in [6, 0, 0, 0, 6, 0] { out.put_u16_le(v) }
+    for v in [0, reloc_rva + pe.SECTION_ALIGN, header, 0] { out.put_u32_le(v) }
+    out.put_u16_le(3)                                    // console
+    out.put_u16_le(0x8160)                               // TERMINAL_SERVER_AWARE | NX_COMPAT | DYNAMIC_BASE | HIGH_ENTROPY_VA
+    for v in [STACK_BYTES, STACK_BYTES, 1048576, 4096] { out.put_u64_le(v) }
+    out.put_u32_le(0)
+    out.put_u32_le(16)
+    for i in range(16) {
+        var d = [0, 0]
+        if i == 1 { d = [p["import_dir_rva"], p["import_dir_size"]] }
+        if i == 5 { d = [reloc_rva, 12] }
+        if i == 12 { d = [p["iat_dir_rva"], p["iat_size"]] }
+        out.put_u32_le(d[0])
+        out.put_u32_le(d[1])
+    }
+    let text_raw = header
+    let rdata_raw = text_raw + p["text_raw_size"]
+    let reloc_raw = rdata_raw + p["rdata_raw_size"]
+    put_section(out, ".text", p["code_len"], p["text_rva"], p["text_raw_size"], text_raw, 0x60000020)
+    put_section(out, ".rdata", p["rdata_len"], p["rdata_rva"], p["rdata_raw_size"], rdata_raw, 0x40000040)
+    put_section(out, ".data", p["data_len"], p["data_rva"], 0, 0, 0xc0000080)
+    put_section(out, ".reloc", 12, reloc_rva, 512, reloc_raw, 0x42000040)
+    out.pad_to(header)
+    out.extend(code)
+    out.pad_to(pe.FILE_ALIGN)
+    out.extend(head)
+    out.extend(constants)
+    out.pad_to(pe.FILE_ALIGN)
+    for v in [p["text_rva"], 12, 0] { out.put_u32_le(v) }
+    out.pad_to(pe.FILE_ALIGN)
+    return out.to_list()
+}

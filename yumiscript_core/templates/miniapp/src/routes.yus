@@ -1,0 +1,128 @@
+import "data.yus" as data
+import std.web as web
+import std.telegram as tg
+import std.system as sys
+import std.crypto as crypto
+
+let bot_token = sys.getenv("TELEGRAM_BOT_TOKEN", "")
+let init_max_age = int(sys.getenv("MINIAPP_INIT_MAX_AGE", "3600"))
+let session_ttl = int(sys.getenv("MINIAPP_SESSION_TTL", "3600"))
+# Без YUMI_SESSION_SECRET ключ случайный: после перезапуска мини-приложение просто войдёт заново.
+var secret = sys.getenv("YUMI_SESSION_SECRET", "")
+if secret == "" { secret = crypto.token_hex(32) }
+# Хранилище отзыва: отозванные токены и уже использованный initData. Файл (по умолчанию auth.sqlite) переживает перезапуск;
+# YUMI_AUTH_DB=memory — только в памяти. MINIAPP_REPLAY_GUARD=0 выключает одноразовость initData.
+let auth_path = sys.getenv("YUMI_AUTH_DB", "auth.sqlite")
+var store = tg.auth_store(null)
+if auth_path != "memory" { store = tg.auth_store(auth_path) }
+let replay_guard = sys.getenv("MINIAPP_REPLAY_GUARD", "1") != "0"
+fn checked_init(init_data, max_age) {
+    if replay_guard { return tg.verify_init_data(init_data, bot_token, max_age, store) }
+    return tg.verify_init_data(init_data, bot_token, max_age)
+}
+
+let app = web.app()
+web.csp(app, "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self'; img-src 'self' data: https:; connect-src 'self'; base-uri 'none'; form-action 'self'")
+web.embed(app, ["https://web.telegram.org", "https://*.telegram.org"])
+web.limits(app, 16384, 1048576)
+
+fn fail(status, message) { return web.json({"error": message}, status) }
+
+fn login(req) {
+    var checked = null
+    try { checked = checked_init(req["body"]["init_data"], init_max_age) }
+    catch e { return fail(401, "Откройте мини-приложение из Telegram заново") }
+    data.upsert_user(checked["user"])
+    let token = tg.session_token(secret, checked["user"]["id"], session_ttl)
+    return web.json({"token": token, "expires_in": session_ttl, "user": {"id": checked["user"]["id"], "name": checked["user"].get("first_name", "")}})
+}
+
+let api = web.group(app, "/api")
+web.rate_limit(api, 240, 60)
+
+# Запрос в YumiScript неизменяемый, поэтому обработчики сами спрашивают, кто вошёл (проверка подписи дешёвая).
+fn session_user(req) {
+    let header = req["headers"].get("authorization", "")
+    let parts = header.split(" ")
+    if len(parts) != 2 or parts[0] != "Bearer" { return null }
+    try { return tg.check_session(secret, parts[1], store) } catch e { return null }
+}
+fn auth(req) {
+    if session_user(req) == null { return fail(401, "Нужен вход или сессия истекла") }
+    return null
+}
+web.before(api, auth)
+
+fn task_id(req) {
+    let raw = req["params"]["id"]
+    if len(raw) > 18 { return 0 }
+    try { return int(raw) } catch e { return 0 }
+}
+fn clean_title(value) {
+    try { let text: str = value
+        if len(text) >= 1 and len(text) <= 200 { return text }
+    } catch e { return null }
+    return null
+}
+
+fn me(req) { return web.json({"id": session_user(req)}) }
+fn list(req) { return web.json(data.list_tasks(session_user(req))) }
+fn create(req) {
+    var title = null
+    try { title = clean_title(req["body"]["title"]) } catch e { title = null }
+    if title == null { return fail(400, "Название от 1 до 200 символов") }
+    let task = data.add_task(session_user(req), title)
+    if task == null { return fail(409, "Слишком много задач") }
+    return web.json(task, 201)
+}
+fn change(req) {
+    let id = task_id(req)
+    if id < 1 { return fail(404, "Не найдено") }
+    var values = {}
+    try {
+        if "title" in req["body"] {
+            let title = clean_title(req["body"]["title"])
+            if title == null { return fail(400, "Название от 1 до 200 символов") }
+            values["title"] = title
+        }
+        if "done" in req["body"] {
+            let flag: bool = req["body"]["done"]
+            if flag { values["done"] = 1 } else { values["done"] = 0 }
+        }
+    } catch e { return fail(400, "Неверные данные") }
+    if len(values) == 0 { return fail(400, "Нечего менять") }
+    let task = data.change_task(session_user(req), id, values)
+    if task == null { return fail(404, "Не найдено") }
+    return web.json(task)
+}
+fn remove(req) {
+    let id = task_id(req)
+    if id < 1 or data.remove_task(session_user(req), id) == 0 { return fail(404, "Не найдено") }
+    return web.json({"deleted": id})
+}
+
+let entry = web.group(app, "/api/auth")
+web.rate_limit(entry, 30, 60)
+web.post(entry, "/", login)
+
+# Выход: токен перестаёт работать сразу и везде. «logout-all» закрывает входы на всех устройствах этого человека.
+fn bearer_token(req) {
+    let parts = req["headers"].get("authorization", "").split(" ")
+    return parts[1]
+}
+fn logout(req) {
+    tg.revoke_session(secret, bearer_token(req), store)
+    return web.json({"ok": true})
+}
+fn logout_all(req) {
+    tg.revoke_user_sessions(store, session_user(req))
+    return web.json({"ok": true})
+}
+web.get(api, "/me", me)
+web.post(api, "/logout", logout)
+web.post(api, "/logout-all", logout_all)
+web.get(api, "/tasks", list)
+web.post(api, "/tasks", create)
+web.patch(api, "/tasks/:id", change)
+web.delete(api, "/tasks/:id", remove)
+web.program(app, "/", "client.yus", {"title": "Задачи", "language": "ru", "telegram": true})

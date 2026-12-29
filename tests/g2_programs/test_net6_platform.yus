@@ -1,0 +1,477 @@
+// tests/test_platform.py without Python (G.3): AdminTests.test_staff_login_roles_csrf_refund_and_audit, AdminTests.test_login_code_single_use_expiry_and_bruteforce_lockout and
+// PostgresPlatformTests.test_whole_flow_on_real_postgresql.  The `platform` template is created by the NATIVE `yumiscript init`, the web service and the payment simulator are run by the
+// NATIVE `yumiscript run`, the bot is run against the native Telegram simulator (yumiscript-sim telegram-sim) to ask for /panel exactly as an employee would, the database is read and changed
+// with std.database, and the panel is driven by a cookie-keeping client that does not follow redirects.  Every assertion of the Python methods is made.
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "cliruns_lib.yus" as cl
+import std.collections as collections
+import std.crypto as crypto
+import std.database as D
+import std.encoding as encoding
+import std.files as files
+import std.http as http
+import std.json as json
+import std.net as net
+import std.process as process
+import std.regex as regex
+import std.string as string
+import std.system as system
+import std.telegram as tg
+import std.time as time
+
+let TOKEN = "123456:TEST_TOKEN_NOT_REAL"
+let SECRET = "platform-test-session-secret-0123456789"
+let HOOK = "webhook-secret-0123456789abcdef"
+let SIM_KEY = "paysim-key-0123456789abcdef"
+
+var SERIAL = 0
+var LAUNCH = 0
+var JARS = {}
+var BASE = ""
+var DBFILE = ""
+var PROJECT = ""
+var DBURL = ""
+var PROCS = []
+
+fn now_ms() { return int(time.monotonic() * 1000) }
+
+fn free_port() {
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    net.close(l)
+    return port
+}
+
+fn init_for(user_id) {
+    LAUNCH = LAUNCH + 1
+    return tg.sign_init_data(TOKEN, {"id": user_id, "first_name": "Аня"}, int(time.unix()), {"query_id": "AAH" + str(LAUNCH)})
+}
+
+fn signature(body) {
+    let stamp = str(int(time.unix()))
+    return "t=" + stamp + ",v1=" + crypto.hmac_sha256(HOOK, stamp + "." + body)
+}
+
+fn env_for(extra) {
+    var env = {"PATH": "/usr/bin:/bin", "HOME": PROJECT, "YUMI_HELPER_DIR": cl.tools(), "YUMI_HOME": cl.tools(), "YUMI_TEMPLATES": pl.root() + "/yumiscript_core/templates", "TELEGRAM_BOT_TOKEN": TOKEN, "YUMI_SESSION_SECRET": SECRET, "YUMI_DB": DBFILE, "DATABASE_URL": "", "PAY_WEBHOOK_SECRET": HOOK, "PAYSIM_API_KEY": SIM_KEY, "TELEGRAM_ADMIN_IDS": "1", "MINIAPP_URL": "https://shop.example.test/app/"}
+    for entry in collections.items(extra) { env[entry[0]] = entry[1] }
+    return env
+}
+
+fn setup() {
+    SERIAL = SERIAL + 1
+    let base = pl.scratch("net6platform") + "/b" + str(SERIAL)
+    files.mkdir_p(base)
+    PROJECT = base + "/shop"
+    DBFILE = base + "/platform.sqlite"
+    JARS = {}
+    PROCS = []
+    let got = procs.run([cl.tools() + "/yumiscript", "init", PROJECT, "--template", "platform"], {"cwd": base, "env": {"PATH": "/usr/bin:/bin", "YUMI_TEMPLATES": pl.root() + "/yumiscript_core/templates"}, "timeout_ms": 120000})
+    mt.assert_equal(got["code"], 0, got["err"] + got["out"])
+}
+
+fn spawn(args, env) {
+    let p = process.spawn([cl.tools() + "/yumiscript"] + args, {"stdin": "null", "stdout": "null", "stderr": "null", "env": env, "cwd": PROJECT, "die_with_parent": true})
+    PROCS = PROCS + [p]
+    return p
+}
+
+fn stop_all() {
+    for p in PROCS {
+        try { process.kill(p, 15) } catch e { }
+        try { process.wait(p) } catch e { }
+    }
+    PROCS = []
+}
+
+fn wait_health(url) {
+    let begin = now_ms()
+    while now_ms() - begin < 60000 {
+        try {
+            if http.request("GET", url, null, {}, 2)["status"] == 200 { return true }
+        } catch e { }
+        time.sleep(0.1)
+    }
+    mt.fail("no answer from " + url)
+}
+
+// web + payment simulator wired together: sets BASE
+fn service(extra) {
+    let web = free_port()
+    let sim = free_port()
+    var more = {"YUMI_PORT": str(web), "PAYSIM_PORT": str(sim), "PAYSIM_URL": "http://127.0.0.1:" + str(sim), "PLATFORM_WEBHOOK_URL": "http://127.0.0.1:" + str(web) + "/webhooks/pay", "TELEGRAM_API_URL": "http://127.0.0.1:9"}
+    for entry in collections.items(extra) { more[entry[0]] = entry[1] }
+    let env = env_for(more)
+    spawn(["run", "src/paysim.yus"], env)
+    spawn(["run"], env)
+    BASE = "http://127.0.0.1:" + str(web)
+    wait_health(BASE + "/health")
+    time.sleep(0.5)
+}
+
+// Client.call: [status, text]
+fn call(path, method = "GET", body = null, token = null, raw = null, headers = null) {
+    var head = {"Content-Type": "application/json"}
+    if headers != null { for entry in collections.items(headers) { head[entry[0]] = entry[1] } }
+    if token != null { head["Authorization"] = "Bearer " + token }
+    var data = raw
+    if raw == null and body != null { data = json.encode(body) }
+    let r = http.request(method, BASE + path, data, head, 10)
+    return [r["status"], r["body"]]
+}
+
+fn login(user_id) {
+    let r = call("/api/auth", "POST", {"init_data": init_for(user_id)})
+    if r[0] != 200 { return null }
+    return json.parse(r[1])["token"]
+}
+
+fn order_for(token, plan = "basic") {
+    let r = call("/api/orders", "POST", {"plan": plan}, token)
+    mt.assert_equal(r[0], 201, r[1])
+    return json.parse(r[1])
+}
+
+// the database file of the service
+fn rows(sql, args = []) {
+    let db = D.open(DBFILE)
+    var out = []
+    try { out = D.query(db, sql, args) } catch e { D.close(db); throw e }
+    D.close(db)
+    return out
+}
+
+fn sql(text, args = []) {
+    let db = D.open(DBFILE)
+    try { D.execute(db, text, args) } catch e { D.close(db); throw e }
+    D.close(db)
+}
+
+// ---- the cookie-keeping client that does not follow redirects (Browserless): clients are named by a string
+fn set_cookies(client, response) {
+    var jar = {}
+    if collections.contains(JARS, client) { jar = JARS[client] }
+    for entry in collections.items(response["headers"]) {
+        if string.lower(entry[0]) == "set-cookie" {
+            let first = string.split(entry[1], ";")[0]
+            let kv = string.split(first, "=")
+            if len(kv) >= 2 {
+                let name = string.trim(kv[0])
+                var value = ""
+                var k = 1
+                while k < len(kv) {
+                    if k > 1 { value = value + "=" }
+                    value = value + kv[k]
+                    k = k + 1
+                }
+                var more = jar
+                if value == "" or collections.contains(entry[1], "Max-Age=0") { more[name] = null } else { more[name] = value }
+                jar = more
+            }
+        }
+    }
+    var all = JARS
+    all[client] = jar
+    JARS = all
+}
+
+fn cookie_header(client) {
+    var parts = []
+    if collections.contains(JARS, client) {
+        for entry in collections.items(JARS[client]) {
+            if entry[1] != null { parts = parts + [entry[0] + "=" + entry[1]] }
+        }
+    }
+    return string.join("; ", parts)
+}
+
+fn form_text(form) {
+    var parts = []
+    for entry in collections.items(form) { parts = parts + [http.quote(entry[0]) + "=" + http.quote(entry[1])] }
+    return string.join("&", parts)
+}
+
+// Browserless.go: [status, body]
+fn go(client, path, form = null) {
+    var headers = {}
+    let cookie = cookie_header(client)
+    if cookie != "" { headers["Cookie"] = cookie }
+    var body = null
+    var method = "GET"
+    if form != null {
+        method = "POST"
+        body = form_text(form)
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    }
+    let r = http.request(method, BASE + path, body, headers, 10)
+    set_cookies(client, r)
+    return [r["status"], r["body"]]
+}
+
+fn csrf(client, path = "/admin") {
+    let m = regex.find("name=\"csrf\" value=\"[0-9a-f]+\"", go(client, path)[1])[0]
+    return string.slice(m, len("name=\"csrf\" value=\""), len(m) - 1)
+}
+
+fn sent_texts(sim_url) {
+    let hist = json.parse(http.request("GET", sim_url + "/_sim/history", null, {}, 10)["body"])
+    var texts = []
+    for c in hist["calls"] {
+        if c["method"] == "sendMessage" { texts = texts + [c["data"]["text"]] }
+    }
+    return texts
+}
+
+// panel_code: ask the bot for /panel exactly as an employee would; the text of the last message
+fn panel_code(user_id) {
+    let sdir = pl.scratch("net6sim") + "/p" + str(now_ms())
+    files.mkdir_p(sdir)
+    let updates = [{"update_id": 1, "message": {"message_id": 1, "chat": {"id": user_id, "type": "private"}, "from": {"id": user_id}, "text": "/start"}}, {"update_id": 2, "message": {"message_id": 2, "chat": {"id": user_id, "type": "private"}, "from": {"id": user_id}, "text": "/panel"}}]
+    files.write_text(sdir + "/scenario.json", json.encode({"updates": updates, "strict": false}))
+    let port = free_port()
+    let url = "http://127.0.0.1:" + str(port)
+    let sim = process.spawn([cl.tools() + "/yumiscript-sim", "telegram-sim", sdir + "/scenario.json", "--port", str(port)], {"stdin": "null", "stdout": "null", "stderr": "null", "env": {"PATH": "/usr/bin:/bin"}, "cwd": sdir, "die_with_parent": true})
+    wait_health_sim(url)
+    let bot = process.spawn([cl.tools() + "/yumiscript", "run", "src/bot.yus"], {"stdin": "null", "stdout": "null", "stderr": "null", "env": env_for({"YUMI_ROLE": "bot", "TELEGRAM_API_URL": url}), "cwd": PROJECT, "die_with_parent": true})
+    let begin = now_ms()
+    while now_ms() - begin < 60000 and len(sent_texts(url)) < 2 { time.sleep(0.05) }
+    time.sleep(0.3)
+    let texts = sent_texts(url)
+    try { process.kill(bot, 15) } catch e { }
+    try { process.wait(bot) } catch e { }
+    try { process.kill(sim, 15) } catch e { }
+    try { process.wait(sim) } catch e { }
+    mt.assert_true(len(texts) >= 2, "the bot sent fewer than two messages: " + str(texts))
+    return texts[len(texts) - 1]
+}
+
+fn wait_health_sim(url) {
+    let begin = now_ms()
+    while now_ms() - begin < 60000 {
+        try {
+            if http.request("GET", url + "/_sim/history", null, {}, 2)["status"] == 200 { return true }
+        } catch e { }
+        time.sleep(0.05)
+    }
+    mt.fail("the Telegram simulator did not answer")
+}
+
+// re.search(r": (\w+)", text).group(1)
+fn code_of(text) {
+    let m = regex.find(": \\w+", text)[0]
+    return string.slice(m, 2, len(m))
+}
+
+fn login_as(client, user_id, code = null) {
+    var c = code
+    if c == null { c = code_of(panel_code(user_id)) }
+    return go(client, "/admin/login", {"user_id": str(user_id), "code": c})
+}
+
+fn guard(body) {
+    try { body() } catch e { stop_all(); throw e }
+    stop_all()
+}
+
+fn body_staff() {
+    service({})
+    let customer = login(7)
+    let order = order_for(customer)
+    call("/api/orders/" + str(order["id"]) + "/pay", "POST", {}, customer)
+    login(2)  // becomes a manager below
+    sql("UPDATE users SET role='manager' WHERE id=2")
+
+    mt.assert_equal(go("anonymous", "/admin")[0], 303)
+    mt.assert_equal(go("anonymous", "/admin/orders")[0], 303)
+    mt.assert_equal(go("anonymous", "/admin/refund", {"id": "1"})[0], 401)
+
+    // a plain customer gets no code and cannot log in with a guessed one
+    mt.assert_in("сотрудников", panel_code(7))
+    mt.assert_equal(login_as("anonymous", 7, "00000000")[0], 403)
+
+    mt.assert_equal(login_as("manager", 2)[0], 303)
+    mt.assert_equal(go("manager", "/admin")[0], 200)
+    mt.assert_in("RUB", go("manager", "/admin")[1])
+    let token = csrf("manager")
+    mt.assert_equal(go("manager", "/admin/refund", {"id": str(order["id"]), "csrf": token})[0], 403)
+    mt.assert_equal(go("manager", "/admin/role", {"id": "7", "role": "admin", "csrf": token})[0], 403)
+    mt.assert_equal(go("manager", "/admin/settings", {"welcome": "x", "csrf": token})[0], 403)
+    mt.assert_false(collections.contains(go("manager", "/admin/orders")[1], "action=\"/admin/refund\""))
+
+    mt.assert_equal(login_as("admin", 1)[0], 303)
+    let tok = csrf("admin")
+    mt.assert_equal(go("admin", "/admin/refund", {"id": str(order["id"])})[0], 403)                      // no token
+    mt.assert_equal(go("admin", "/admin/refund", {"id": str(order["id"]), "csrf": "00000000000000000000000000000000"})[0], 403)    // wrong token
+    mt.assert_equal(go("admin", "/admin/refund", {"id": "abc", "csrf": tok})[0], 400)
+    mt.assert_equal(go("admin", "/admin/refund", {"id": str(order["id"]), "csrf": tok})[0], 303)
+    mt.assert_equal(go("admin", "/admin/refund", {"id": str(order["id"]), "csrf": tok})[0], 409)        // only paid orders
+    mt.assert_equal(rows("SELECT status FROM orders")[0]["status"], "refunded")
+    // roles: valid change works, bad role and the last admin are protected
+    mt.assert_equal(go("admin", "/admin/role", {"id": "7", "role": "manager", "csrf": tok})[0], 303)
+    mt.assert_equal(go("admin", "/admin/role", {"id": "7", "role": "root", "csrf": tok})[0], 409)
+    mt.assert_equal(go("admin", "/admin/role", {"id": "1", "role": "user", "csrf": tok})[0], 409)
+    // settings are validated and appear in the bot welcome
+    mt.assert_equal(go("admin", "/admin/settings", {"welcome": "", "csrf": tok})[0], 400)
+    mt.assert_equal(go("admin", "/admin/settings", {"welcome": "Привет, <b>друг</b>", "csrf": tok})[0], 303)
+    let page = go("admin", "/admin/settings")[1]
+    mt.assert_in("&lt;b&gt;", page)
+    mt.assert_false(collections.contains(page, "<b>друг"))
+    let log = go("admin", "/admin/audit")[1]
+    for action in ["login", "refund", "role", "setting"] { mt.assert_in(action, log) }
+    // logout really ends the session
+    mt.assert_equal(go("admin", "/admin/logout", {"csrf": tok})[0], 303)
+    mt.assert_equal(go("admin", "/admin")[0], 303)
+}
+
+fn test_staff_login_roles_csrf_refund_and_audit() {
+    pl.need_sqlite3()
+    setup()
+    guard(body_staff)
+}
+
+fn body_codes() {
+    service({})
+    login(1)
+    let real = code_of(panel_code(1))
+    var i = 0
+    while i < 5 {
+        mt.assert_equal(go("bf" + str(i), "/admin/login", {"user_id": "1", "code": "badbadba"})[0], 403)
+        i = i + 1
+    }
+    // five wrong tries burn the code: even the right one no longer works
+    mt.assert_equal(go("late", "/admin/login", {"user_id": "1", "code": real})[0], 403)
+    let fresh = code_of(panel_code(1))
+    mt.assert_equal(go("panel", "/admin/login", {"user_id": "1", "code": fresh})[0], 303)
+    mt.assert_equal(go("again", "/admin/login", {"user_id": "1", "code": fresh})[0], 403)   // single use
+    let expired = code_of(panel_code(1))
+    sql("UPDATE login_codes SET expires = 1")
+    mt.assert_equal(go("old", "/admin/login", {"user_id": "1", "code": expired})[0], 403)
+    mt.assert_equal(rows("SELECT COUNT(*) AS n FROM login_codes WHERE code_hash=?", [expired])[0]["n"], 0)  // only a hash is stored
+}
+
+fn test_login_code_single_use_expiry_and_bruteforce_lockout() {
+    pl.need_sqlite3()
+    setup()
+    guard(body_codes)
+}
+
+// ---------------------------------------------------------------------------------------------- PostgreSQL (the helpers of test_net5_miniapp.yus)
+fn uid_is_root() {
+    if not pl.have_proc() { return false }
+    for l in string.split(files.read_text("/proc/self/status"), "\n") {
+        if string.starts_with(l, "Uid:") { return string.split(l, "\t")[1] == "0" }
+    }
+    return false
+}
+
+fn pg_bindir() {
+    let given = system.getenv("YUMI_PG_BINDIR")
+    if given != null and given != "" and files.exists(given + "/initdb") { return given }
+    var versions = []
+    try { versions = files.list_dir("/usr/lib/postgresql") } catch e { }
+    var best = null
+    for v in versions {
+        if files.exists("/usr/lib/postgresql/" + v + "/bin/initdb") { best = "/usr/lib/postgresql/" + v + "/bin" }
+    }
+    return best
+}
+
+fn pg_user() {
+    let u = system.getenv("YUMI_PG_USER")
+    if u != null and u != "" { return u }
+    return "postgres"
+}
+
+fn user_exists(name) {
+    try {
+        for l in string.split(files.read_text("/etc/passwd"), "\n") {
+            if string.starts_with(l, name + ":") { return true }
+        }
+    } catch e { }
+    return false
+}
+
+fn need_pg() {
+    if pg_bindir() == null { mt.skip("PostgreSQL server binaries (initdb, pg_ctl) are not installed: YUMI_PG_BINDIR or /usr/lib/postgresql/*/bin (NOT MEASURED)") }
+    if uid_is_root() and not user_exists(pg_user()) { mt.skip("running as root and no OS user " + pg_user() + " exists: PostgreSQL refuses root (NOT MEASURED)") }
+}
+
+fn pg_env() {
+    var env = {"PATH": pg_bindir() + ":/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C.UTF-8"}
+    let lib = system.getenv("LD_LIBRARY_PATH")
+    if lib != null and lib != "" { env["LD_LIBRARY_PATH"] = lib }
+    return env
+}
+
+fn pg_run(argv, ms) {
+    var full = argv
+    if uid_is_root() { full = ["runuser", "-u", pg_user(), "--"] + argv }
+    return procs.run(full, {"env": pg_env(), "merge": true, "timeout_ms": ms})
+}
+
+fn pg_start() {
+    var base = pl.scratch_base()
+    if uid_is_root() { base = "/tmp" }
+    let d = base + "/yumi-pg-" + crypto.token_hex(5)
+    let made = pg_run(["mkdir", "-m", "700", d], 60000)
+    mt.assert_equal(made["code"], 0, made["out"])
+    let init = pg_run([pg_bindir() + "/initdb", "-D", d + "/data", "-A", "trust", "-U", "postgres", "--no-sync", "-E", "UTF8"], 300000)
+    mt.assert_equal(init["code"], 0, init["out"])
+    let port = free_port()
+    let options = "-p " + str(port) + " -c listen_addresses=127.0.0.1 -c unix_socket_directories=" + d + " -c fsync=off -c max_connections=60"
+    let started = pg_run([pg_bindir() + "/pg_ctl", "-D", d + "/data", "-o", options, "-w", "-l", d + "/log", "start"], 300000)
+    if started["code"] != 0 {
+        var log = ""
+        if files.exists(d + "/log") { log = files.read_text(d + "/log") }
+        mt.fail("pg_ctl start failed: " + started["out"] + "\n" + log)
+    }
+    return {"dir": d, "port": port}
+}
+
+fn pg_stop(s) {
+    pg_run([pg_bindir() + "/pg_ctl", "-D", s["dir"] + "/data", "-m", "immediate", "-w", "stop"], 120000)
+    procs.rmtree(s["dir"])
+}
+
+fn body_pg() {
+    let url = DBURL
+    service({"DATABASE_URL": url})
+    let token = login(7)
+    let order = order_for(token)
+    let r = call("/api/orders/" + str(order["id"]) + "/pay", "POST", {"deliver_twice": true}, token)
+    mt.assert_equal(json.parse(r[1])["status"], "paid")
+    let raw = json.encode({"event_id": "evt_dup", "type": "payment.succeeded", "order_id": order["id"], "amount_minor": 49900, "currency": "RUB", "payment_ref": "r"})
+    var i = 0
+    while i < 2 {
+        call("/webhooks/pay", "POST", null, null, raw, {"X-Pay-Signature": signature(raw)})
+        i = i + 1
+    }
+    stop_all()
+    let con = D.open(url, 2)
+    let status = D.query(con, "SELECT status FROM orders")[0]["status"]
+    let events = D.query(con, "SELECT COUNT(*) AS n FROM payment_events")[0]["n"]
+    D.close(con)
+    mt.assert_equal(status, "paid")
+    mt.assert_equal(events, 2)
+}
+
+fn test_whole_flow_on_real_postgresql() {
+    need_pg()
+    setup()
+    let s = pg_start()
+    try {
+        let admin = D.open("postgresql://postgres@127.0.0.1:" + str(s["port"]) + "/postgres", 2)
+        D.execute(admin, "CREATE DATABASE platform")
+        D.close(admin)
+        DBURL = "postgresql://postgres@127.0.0.1:" + str(s["port"]) + "/platform"
+        guard(body_pg)
+    } catch e { pg_stop(s); throw e }
+    pg_stop(s)
+}
+
+mt.test("test_staff_login_roles_csrf_refund_and_audit", test_staff_login_roles_csrf_refund_and_audit)
+mt.test("test_login_code_single_use_expiry_and_bruteforce_lockout", test_login_code_single_use_expiry_and_bruteforce_lockout)
+mt.test("test_whole_flow_on_real_postgresql", test_whole_flow_on_real_postgresql)
+system.exit(mt.run())

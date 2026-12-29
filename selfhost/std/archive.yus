@@ -1,0 +1,236 @@
+// std.archive: ZIP files.  Native programs only (the reference has no such module).
+//
+//   import std.archive as archive
+//   archive.zip("photos", "photos.zip")          the files of a folder with their folders, or one file; returns how many files
+//   archive.unzip("photos.zip", "copy")          returns how many files
+//   for entry in archive.list("photos.zip") { print(entry["name"], entry["size"]) }
+//
+// zip writes beside the target and renames at the end: a broken run leaves no half archive.  Names are UTF-8.  A link to a file is stored as that file, a link to a folder is left out,
+// and so is the archive itself when it lies in the folder.
+// unzip looks at the whole table of contents before it writes anything, and refuses an archive with a name that leads outside of the folder (../x, /x, C:x), a link, two entries of the
+// same name, an encrypted entry, or more than `limit` bytes of contents (256 MiB): what an entry announces is also the most it may give.  It never writes through a link.
+// Existing files are replaced.
+// Limits (explicit): no ZIP64 (65535 files, 4 GiB), no encryption; at most `limit` bytes.  Memory: a file up to 8 MiB takes about nine times its size, a larger
+// one goes through in pieces of 1 MiB.
+import std.collections as collections
+import std.datetime as datetime
+import std.encoding as encoding
+import std.files as files
+import std.path as path
+import std.string as string
+import "_py.yus" as py
+import "../build/deflate.yus" as df
+import "../build/zipreader.yus" as reader
+import "../build/zipwriter.yus" as writer
+
+fn _wrong(name, detail) { py.fail("archive." + name, detail) }
+
+fn _texts(name, a, b) { if not py.is_str(a) or not py.is_str(b) or a == "" or b == "" { _wrong(name, "expected two paths") } }
+
+fn _limit(name, limit) { if not py.is_int(limit) or limit < 1 { _wrong(name, "limit is a number of bytes") } }
+
+// [name in the archive, path, stat] of everything inside; a folder ends with "/"
+fn _walk(folder, inside, skip, out) {
+    for name in files.list(path.join(folder, inside)) {
+        let entry = inside + name
+        let full = path.join(folder, entry)
+        let link = files.lstat(full)["kind"] == "symlink"
+        var about = null
+        try { about = files.stat(full) } catch problem { _wrong("zip", "a link that leads nowhere: " + full) }
+        if about["kind"] == "dir" {
+            if not link {
+                out.push([entry + "/", full, about])
+                _walk(folder, entry + "/", skip, out)
+            }
+        } else if about["kind"] == "file" { if files.realpath(full) != skip { out.push([entry, full, about]) } }
+    }
+    return null
+}
+
+fn _le(n, size) { return encoding.int_to_bytes(n, size, "little") }
+
+// date and time of MS-DOS: local time, two seconds are the smallest step, 1980 the first year
+fn _stamp(about) {
+    let t = datetime.parts(datetime.local(int(about["mtime_ns"] / 1000000000)))
+    if t["year"] < 1980 or t["year"] > 2107 { return _le(0, 2) + _le(33, 2) }
+    return _le(t["hour"] * 2048 + t["minute"] * 32 + int(t["second"] / 2), 2) + _le((t["year"] - 1980) * 512 + t["month"] * 32 + t["day"], 2)
+}
+
+fn zip(source, file, limit = 268435456) {
+    _texts("zip", source, file)
+    _limit("zip", limit)
+    if not files.exists(source) { _wrong("zip", "no such file or folder: " + source) }
+    let found = collections.list_builder()
+    var skip = ""
+    if files.exists(file) { skip = files.realpath(file) }
+    if files.stat(source)["kind"] == "dir" { _walk(source, "", skip, found) } else { found.push([path.name(source), source, files.stat(source)]) }
+    let entries = found.to_list()
+    if len(entries) > 65534 { _wrong("zip", "more than 65534 files") }
+    var total = 0
+    for entry in entries {
+        if not string.ends_with(entry[0], "/") { total = total + entry[2]["size"] }
+        if reader.name_problem(string.trim(entry[0], "/")) != "" { _wrong("zip", "this name cannot stand in an archive: " + entry[0]) }
+    }
+    if total > limit { _wrong("zip", f"$total bytes of files are over the limit of $limit") }
+    let part = file + ".part"
+    files.write_bytes(part, [])
+    var count = 0
+    try {
+        let table = collections.list_builder()
+        var at = 0
+        for entry in entries {
+            let name = encoding.utf8(entry[0])
+            var data = []
+            var mode = 16877
+            var size = 0
+            if not string.ends_with(entry[0], "/") {
+                size = files.size(entry[1])
+                if size <= writer.LARGE {
+                    data = files.read_bytes(entry[1])
+                    size = len(data)
+                }
+                mode = 32768 + entry[2]["mode"] % 512
+                count = count + 1
+            }
+            var packed = data
+            var length = size
+            var method = 0
+            var crc = 0
+            var from = ""
+            if size > writer.LARGE {
+                // a large file is packed in pieces, into a file beside the archive
+                let made = writer.deflate_file(entry[1], part + ".packed")
+                size = made[0]
+                length = size
+                crc = made[2]
+                from = entry[1]
+                if made[1] < size {
+                    length = made[1]
+                    method = 8
+                    from = part + ".packed"
+                }
+            } else {
+                crc = writer.crc32(data)
+                if size > 0 {
+                    let smaller = df.deflate(data)
+                    if len(smaller) < size {
+                        packed = smaller
+                        length = len(smaller)
+                        method = 8
+                    }
+                }
+            }
+            // needed version, names in UTF-8, method, time, CRC-32, sizes, length of the name, no extra field
+            let head = _le(20, 2) + _le(2048, 2) + _le(method, 2) + _stamp(entry[2]) + _le(crc, 4) + _le(length, 4) + _le(size, 4) + _le(len(name), 2) + _le(0, 2)
+            files.append_bytes(part, [80, 75, 3, 4] + head + name)
+            if from == "" { files.append_bytes(part, packed) } else { writer.pieces(from, fn(piece, last) => files.append_bytes(part, piece)) }
+            if files.exists(part + ".packed") { files.remove(part + ".packed") }
+            var folder = 0
+            if mode == 16877 { folder = 16 }
+            table.extend([80, 75, 1, 2] + _le(788, 2) + head + _le(0, 2) + _le(0, 2) + _le(0, 2) + _le(mode * 65536 + folder, 4) + _le(at, 4) + name)
+            at = at + 30 + len(name) + length
+        }
+        let size = table.len()
+        files.append_bytes(part, table.take())
+        files.append_bytes(part, [80, 75, 5, 6] + _le(0, 4) + _le(len(entries), 2) + _le(len(entries), 2) + _le(size, 4) + _le(at, 4) + _le(0, 2))
+        files.rename(part, file)
+    } catch problem {
+        files.remove(part)
+        if files.exists(part + ".packed") { files.remove(part + ".packed") }
+        throw problem
+    }
+    return count
+}
+
+// a name of an archive in a message: its control characters would be commands for the terminal
+fn _visible(name) {
+    let out = collections.string_builder()
+    for c in name { if ord(c) < 32 or ord(c) == 127 { out.push("?") } else { out.push(c) } }
+    return out.to_string()
+}
+
+// the entries, checked; name is the function that asks
+fn _entries(name, file, limit) {
+    if not files.exists(file) { _wrong(name, "no such file: " + file) }
+    let data = reader.open_file(file)
+    var all = []
+    try { all = reader.parse(data) } catch problem { _wrong(name, _plain(problem)) }
+    var seen = {}
+    var total = 0
+    for m in all {
+        let shown = _visible(m["name"])
+        // "a//b" and "./a/b" are the file "a/b" too
+        var parts = []
+        for part in string.split(m["name"], "/") { if part != "" and part != "." { parts = parts + [part] } }
+        let plain = string.join("/", parts)
+        var trouble = reader.name_problem(m["name"])
+        if m["dir"] and trouble != "" { trouble = reader.name_problem(string.slice(m["name"], 0, len(m["name"]) - 1)) }
+        if trouble != "" { _wrong(name, f"the entry \"$shown\" is refused: $trouble") }
+        if not m["utf8_ok"] { _wrong(name, f"the entry \"$shown\" is refused: its name is not UTF-8") }
+        // 0120000: a symbolic link; 0040000 and 0100000 are folders and files
+        if m["mode"] >= 0 {
+            let kind = int(m["mode"] / 4096)
+            if kind != 0 and kind != 4 and kind != 8 { _wrong(name, f"the entry \"$shown\" is refused: a link or a device") }
+        }
+        if m["flags"] % 2 == 1 { _wrong(name, f"the entry \"$shown\" is encrypted") }
+        if collections.contains(seen, plain) { _wrong(name, f"the entry \"$shown\" is refused: it is there twice") }
+        seen[plain] = true
+        total = total + m["usize"]
+    }
+    if total > limit { _wrong(name, f"$total bytes of contents are over the limit of $limit") }
+    return all
+}
+
+fn _plain(problem) { return string.replace(py.strip_position(str(problem)), "zip: ", "") }
+
+fn list(file) {
+    if not py.is_str(file) { _wrong("list", "expected a path") }
+    var out = []
+    for m in _entries("list", file, 4611686018427387903) { if not m["dir"] { out = out + [{"name": m["name"], "size": m["usize"]}] } }
+    return out
+}
+
+// the folders of `inside` below `folder`, made when they are missing; a link among them would lead the files elsewhere
+fn _folders(folder, inside) {
+    var at = folder
+    for part in string.split(inside, "/") {
+        if part == "" { continue }
+        at = path.join(at, part)
+        var kind = ""
+        try { kind = files.lstat(at)["kind"] } catch problem { files.mkdir(at) }
+        if kind != "" and kind != "dir" { _wrong("unzip", at + " is not a folder") }
+    }
+    return null
+}
+
+fn unzip(file, folder, limit = 268435456) {
+    _texts("unzip", file, folder)
+    _limit("unzip", limit)
+    let all = _entries("unzip", file, limit)
+    files.mkdir_p(folder)
+    let data = reader.open_file(file)
+    var count = 0
+    for m in all {
+        if m["dir"] {
+            _folders(folder, m["name"])
+            continue
+        }
+        let target = path.join(folder, m["name"])
+        _folders(folder, string.slice(m["name"], 0, len(m["name"]) - len(path.name(m["name"]))))
+        var kind = ""
+        try { kind = files.lstat(target)["kind"] } catch problem { kind = "" }
+        if kind == "dir" { _wrong("unzip", target + " is a folder") }
+        // a link in the place of the file is replaced, not followed
+        if kind != "" { files.remove(target) }
+        if m["usize"] > writer.LARGE or m["csize"] > writer.LARGE {
+            try { reader.extract_to(data, m, target) } catch problem { _wrong("unzip", _plain(problem)) }
+        } else {
+            var contents = []
+            try { contents = reader.extract(data, m) } catch problem { _wrong("unzip", _plain(problem)) }
+            files.write_bytes(target, contents)
+        }
+        if m["mode"] >= 0 and int(m["mode"] / 64) % 2 == 1 { files.make_executable(target) }
+        count = count + 1
+    }
+    return count
+}

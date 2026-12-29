@@ -1,0 +1,180 @@
+// The pages and the interface for programs, through HTTP: the server and its visitor live in this one test.
+import std.testing as test
+import std.api as api
+import std.html as html
+import std.tasks as tasks
+import std.system as system
+import std.web as web
+import std.random as random
+import "common.yus" as common
+import "../src/app.yus" as backoffice
+import "../src/demo.yus" as demo
+import "../src/data/db.yus" as db
+import "../src/people/tokens.yus" as tokens
+import "../src/people/users.yus" as users
+
+let PORT = random.integer(20000, 40000)
+let file = common.fresh()
+let boss = common.person("ann", "owner")
+users.set_password(null, boss["id"], "correct horse")
+demo.fill(boss, "2026-12-23")
+let app = backoffice.build()
+let service = api.client("http://127.0.0.1:" + str(PORT), retries = 0, redirects = 0)
+
+// a visitor with a browser: keeps the cookie and the secret of the forms
+class Visitor(cookie: str = "", secret: str = "", place: str = "/") {
+    fn headers() { return if self.cookie == "" { {} } else { {"Cookie": self.cookie} } }
+
+    fn seen(answer) {
+        for name, value in answer["headers"] { if name.lower() == "set-cookie" { self.cookie = value.split(";")[0] } }
+        return answer
+    }
+
+    // the page as std.html reads it
+    fn open(address: str, status: int = 200) {
+        let answer = self.seen(api.get(service, address, null, self.headers()))
+        if answer["status"] != status { throw f"$address answered ${answer["status"]}, not $status: ${answer["body"][:300]}" }
+        self.place = address
+        let page = html.parse(answer["body"])
+        let secret = page.first("input[name=secret]")
+        if secret != null { self.secret = secret.attributes["value"] }
+        return page
+    }
+
+    // sends a form and returns where the server sends the visitor
+    fn send(address: str, fields = {}) -> str {
+        var body = fields
+        body["secret"] = self.secret
+        let answer = self.seen(self.post(address, body))
+        if answer["status"] != 303 { throw f"$address answered ${answer["status"]}: ${answer["body"][:300]}" }
+        for name, value in answer["headers"] { if name.lower() == "location" { return value } }
+        throw address + " answered 303 without a place"
+    }
+
+    fn post(address: str, fields) {
+        var headers = self.headers()
+        headers["Referer"] = f"http://127.0.0.1:$PORT${self.place}"
+        return api.send_form(service, address, fields, "POST", headers)
+    }
+}
+
+fn said(page) -> str {
+    let part = page.first("#said")
+    return if part == null { "" } else { part.text().trim() }
+}
+
+fn visit() {
+    // the door
+    let ann = Visitor()
+    common.same(ann.seen(api.get(service, "/orders"))["status"], 303)
+    ann.open("/sign-in")
+    common.same(ann.post("/sign-in", {"name": "ann", "password": "wrong"})["status"], 401)
+    let before = ann.cookie
+    common.same(ann.seen(ann.post("/sign-in", {"name": "ann", "password": "correct horse"}))["status"], 303)
+    test.require(ann.cookie != "" and ann.cookie != before, "a new session after signing in")
+    common.same(api.get(service, "/health")["json"], {"status": "ok", "people": 1})
+
+    // every page of the menu opens
+    for address in ["/", "/orders", "/invoices", "/customers", "/products", "/purchases", "/reports", "/exchange", "/users", "/jobs", "/account", "/log", "/discounts",
+        "/customers/new", "/products/new", "/customers/1", "/products/1", "/orders/1", "/invoices/1", "/purchases/1", "/customers/1/edit", "/products/1/edit", "/products?only=low", "/invoices?only=late&page=99"] {
+        test.require(ann.open(address).first("h1") != null, address)
+    }
+    common.same(ann.open("/customers/999", 404).first("h1").text(), "This did not work")
+    ann.open("/customers/x", 404)
+
+    // without the secret of the session nothing happens
+    ann.secret = "0"
+    ann.send("/customers/1/archive")
+    common.same(said(ann.open("/customers/1")), "the page was open for too long, please try again")
+    common.same(db.get("customers", {"id": 1})["archived"], 0)
+
+    // a new customer: the form comes back with what was typed and what is wrong
+    ann.open("/customers/new")
+    let wrong = ann.post("/customers/new", {"secret": ann.secret, "name": "Elm & < Co", "email": "nobody", "credit_limit": "x"})
+    common.same(wrong["status"], 422)
+    let form = html.parse(wrong["body"])
+    common.same(form.first("input[name=name]").attributes["value"], "Elm & < Co")
+    for text in ["is not an e-mail address", "must be an amount such as 12.50"] { test.require(text in form.text(), text) }
+    let elm = ann.send("/customers/new", {"name": "Elm & < Co", "email": "elm@test.example", "credit_limit": "5000", "pay_days": "14"})
+    common.same(ann.open(elm).first("h1").text(), "Elm & < Co")
+
+    // from the first line to the payment
+    let order = ann.send(elm.replace("/customers/", "/orders/new/"))
+    ann.open(order)
+    ann.send(order + "/lines", {"product": "5", "count": "2"})
+    ann.send(order + "/lines", {"product": "11", "count": "1"})
+    common.same(ann.open(order).first("#total").text(), "201.86")
+    ann.send(order + "/confirm")
+    let bill = ann.send(order + "/ship")
+    let page = ann.open(bill)
+    test.require(said(page).starts("Shipped. The invoice is "), said(page))
+    common.same(page.first("#open").text(), "201.86")
+    ann.send(bill + "/pay", {"amount": "500", "day": "2026-12-23", "method": "bank"})
+    common.same(said(ann.open(bill)), "the amount must be between 0.01 and 201.86")
+    ann.send(bill + "/pay", {"amount": "201,86", "day": "2026-12-23", "method": "bank"})
+    common.same(ann.open(bill).first("#open").text(), "0.00")
+    let pdf = api.get(service, bill + "/pdf", null, ann.headers())
+    test.require(pdf["body"].starts("%PDF-1.4") and pdf["headers"]["content-type"] == "application/pdf", "the PDF")
+
+    // files
+    ann.open("/exchange")
+    ann.send("/exchange/import", {"kind": "products", "table": "sku,name,price,vat\nNEW-1,New thing,5,21\n"})
+    common.same(said(ann.open("/exchange")), "1 new, 0 changed, 0 as before.")
+    ann.send("/exchange/import", {"kind": "products", "table": "sku,name,price\nNEW-1,,5\n"})
+    test.require("line 2: name is required" in said(ann.open("/exchange")), "what is wrong in the file")
+    test.require("NEW-1,New thing,,5.00" in api.get(service, "/exchange/export?kind=products", null, ann.headers())["body"], "the file out")
+
+    // somebody from the warehouse sees less and may do less
+    ann.open("/users")
+    ann.send("/users", {"name": "pat", "full_name": "Pat Moe", "role": "stock", "password": "battery staple"})
+    let pat = Visitor()
+    pat.open("/sign-in")
+    pat.seen(pat.post("/sign-in", {"name": "pat", "password": "battery staple"}))
+    let menu = pat.open("/").find("nav a").map(fn(link) => link.text())
+    common.same(menu, ["Today", "Orders", "Products", "Purchases", "Pat Moe"])
+    pat.open("/customers", 403)
+    pat.open("/products/1")
+    pat.send("/products/1/archive")
+    common.same(said(pat.open("/products/1")), "you may not do this")
+    pat.send("/products/1/count", {"count": "7"})
+    common.same(pat.open("/products/1").first("#on-hand").text(), "7")
+
+    programs()
+
+    // the way out
+    ann.open("/account")
+    ann.send("/sign-out")
+    common.same(ann.seen(api.get(service, "/", null, ann.headers()))["status"], 303)
+}
+
+fn programs() {
+    let c = api.client(f"http://127.0.0.1:$PORT/api/v1", retries = 0, auth = api.bearer(tokens.create(boss, boss["id"], "test")))
+    common.same(api.get(api.client(f"http://127.0.0.1:$PORT/api/v1", retries = 0), "/orders")["status"], 401)
+    let mug = api.must(api.get(c, "/products/mug-b"))
+    common.same([mug["price"], mug["vat"]], ["9.50", "21.00"])
+    let made = api.post(c, "/customers", {"name": "Robot Shop", "pay_days": 10})
+    common.same([made["status"], made["json"]["owes"]], [201, "0.00"])
+    common.same(api.post(c, "/customers", {"name": ""})["json"]["fields"], {"name": "is required"})
+    common.same(api.post(c, "/customers", ["x"])["status"], 422)
+    let id = made["json"]["id"]
+    let wrong = api.post(c, "/orders", {"customer": id, "lines": [{"sku": "MUG-B", "count": 0}, {"sku": "NOPE", "count": 1}]})
+    common.same(wrong["json"]["fields"], {"lines[0]": "count must be between 1 and 1000000", "lines[1]": "sku is unknown"})
+    let orders_before = db.count("orders")
+    let too_many = api.post(c, "/orders", {"customer": id, "lines": [{"sku": "MUG-B", "count": 99999}], "confirm": true})
+    common.same([too_many["status"], too_many["json"]["kind"], db.count("orders")], [422, "refused", orders_before])
+    let order = api.must(api.post(c, "/orders", {"customer": id, "lines": [{"sku": "MUG-B", "count": 2}], "confirm": true}))
+    common.same([order["status"], order["net"], order["vat"], order["total"]], ["confirmed", "19.00", "3.99", "22.99"])
+    let bill = api.must(api.post(c, f"/orders/${order["id"]}/ship"))
+    common.same([bill["status"], bill["open"]], ["open", "22.99"])
+    common.same(api.must(api.post(c, f"/invoices/${bill["id"]}/payments", {"amount": "22.99"}))["status"], "paid")
+    common.same(api.get(c, "/invoices/99999")["json"], {"error": "there is no such invoice", "kind": "missing"})
+    test.require(api.must(api.get(c, "/orders", {"status": "shipped"}))["total"] > 40, "the list of orders")
+}
+
+tasks.spawn(fn() {
+    tasks.sleep(0.2)
+    try { visit() } catch problem { system.exit("web: " + str(problem)) }
+    common.finish(file, "web")
+    system.exit(0)
+})
+web.serve(app, PORT)

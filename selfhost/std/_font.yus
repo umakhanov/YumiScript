@@ -1,0 +1,418 @@
+// Fonts for std.image: the outlines of letters out of a TrueType file (.ttf, also packed as .woff), and lines of words made of them.
+// What is read: which letter has which outline (cmap 4, 6, 12), how wide it is (hmtx), pairs that stand closer (kern), the outlines (glyf).  Letters stand one behind the other from left to right:
+// scripts that join or turn letters (Arabic, Hindi) are not laid out here.  The outlines are filled in selfhost/native/rt/image.yus.
+import std._image as raw
+import std.collections as collections
+import std.math as math
+import std.string as string
+
+let _INFLATE = 22
+let _MOVE = 21
+let _SHADE = 40
+
+fn _no(why) { throw "this font cannot be read: " + why }
+
+// file: the bytes, tables: name -> [first byte, how many], letters: the part of cmap that is used [first byte, format]; kept: outlines and pairs that were looked up
+class Font(file, tables, letters, units, high, low, gap, wide_count, long_places, kept) {
+    // how many pixels these words take in one line
+    fn width(words, size) { return int(math.ceil(_length(self, words, size / self.units))) }
+}
+
+fn _name(file, at) {
+    var out = ""
+    for i in range(4) { out = out + chr(file.get(at + i)) }
+    return out
+}
+
+fn opened(given) {
+    var file = given
+    if file.len() < 12 { _no("it ends in the middle") }
+    var tables = {}
+    let kind = _name(file, 0)
+    if kind == "wOF2" { _no("it is packed as WOFF2. Take the same font as .ttf or .woff") }
+    if kind == "OTTO" { _no("its outlines are of another kind (OpenType with CFF). Take the same font as .ttf") }
+    if kind == "wOFF" {
+        // the same tables, each of them packed
+        if file.len() < 44 { _no("it ends in the middle") }
+        let count = file.read_u16_be(12)
+        let total = file.read_u32_be(16)
+        if total > 67108864 or 44 + count * 20 > file.len() { _no("it is damaged") }
+        let out = raw.room(total + count * 4)
+        var to = 0
+        for i in range(count) {
+            let row = 44 + i * 20
+            let from = file.read_u32_be(row + 4)
+            let packed = file.read_u32_be(row + 8)
+            let size = file.read_u32_be(row + 12)
+            if from + packed > file.len() or to + size > out.len() { _no("it is damaged") }
+            if packed < size {
+                let part = raw.room(size)
+                if packed < 6 or raw.do(_INFLATE, [from + 2, from + packed, size], [file, part]) != size { _no("it is damaged") }
+                raw.do(_MOVE, [0, to, size], [part, out])
+            } else { raw.do(_MOVE, [from, to, size], [file, out]) }
+            tables[_name(file, row)] = [to, size]
+            to = to + size
+        }
+        file = out
+    } else {
+        var at = 0
+        if kind == "ttcf" { at = if file.len() < 16 { 0 } else { file.read_u32_be(12) } }
+        if at + 12 > file.len() { _no("it ends in the middle") }
+        if kind != "ttcf" and kind != "true" and file.read_u32_be(at) != 65536 { throw "this is no font: expected a .ttf or .woff file" }
+        let count = file.read_u16_be(at + 4)
+        if at + 12 + count * 16 > file.len() { _no("it ends in the middle") }
+        for i in range(count) {
+            let row = at + 12 + i * 16
+            let from = file.read_u32_be(row + 8)
+            let size = file.read_u32_be(row + 12)
+            if from + size > file.len() { _no("it ends in the middle") }
+            tables[_name(file, row)] = [from, size]
+        }
+    }
+    for need in [["head", 54], ["hhea", 36], ["maxp", 6], ["cmap", 4], ["hmtx", 4], ["loca", 4], ["glyf", 0]] {
+        if not collections.contains(tables, need[0]) or tables[need[0]][1] < need[1] { _no("its part \"" + need[0] + "\" is missing") }
+    }
+    let head = tables["head"][0]
+    let units = file.read_u16_be(head + 18)
+    if units < 16 or units > 16384 { _no("it is damaged") }
+    let hhea = tables["hhea"][0]
+    let wide_count = file.read_u16_be(hhea + 34)
+    if wide_count < 1 or wide_count * 4 > tables["hmtx"][1] { _no("it is damaged") }
+    let high = file.read_i16_be(hhea + 4)
+    let low = file.read_i16_be(hhea + 6)
+    if high - low < 1 { _no("it is damaged") }
+    // the space between lines: less than nothing is a damaged file or a mistake of the font
+    var gap = file.read_i16_be(hhea + 8)
+    if gap < 0 { gap = 0 }
+    return Font(file, tables, _letters(file, tables["cmap"]), units, high, low, gap, wide_count, file.read_u16_be(head + 50) == 1, {})
+}
+
+fn _letters(file, table) {
+    let from = table[0]
+    let end = from + table[1]
+    var best = null
+    var rank = 0
+    for i in range(file.read_u16_be(from + 2)) {
+        let row = from + 4 + i * 8
+        if row + 8 > end { break }
+        let platform = file.read_u16_be(row)
+        let at = from + file.read_u32_be(row + 4)
+        if at + 16 > end { continue }
+        let format = file.read_u16_be(at)
+        if not (format in [4, 6, 12]) or platform == 1 { continue }
+        let worth = if format == 12 { 3 } else if format == 4 { 2 } else { 1 }
+        if worth > rank {
+            rank = worth
+            best = [at, format, end]
+        }
+    }
+    if best == null { _no("it does not say which letters it has") }
+    return best
+}
+
+// the number of the outline of a letter, 0 when the font has none
+fn _outline_of(font, code) {
+    let file = font.file
+    let at = font.letters[0]
+    let end = font.letters[2]
+    if font.letters[1] == 12 {
+        let count = file.read_u32_be(at + 12)
+        if at + 16 + count * 12 > end { return 0 }
+        var low = 0
+        var high = count
+        while low < high {
+            let middle = (low + high) div 2
+            let row = at + 16 + middle * 12
+            if code < file.read_u32_be(row) { high = middle } else if code > file.read_u32_be(row + 4) { low = middle + 1 } else { return file.read_u32_be(row + 8) + code - file.read_u32_be(row) }
+        }
+        return 0
+    }
+    if code > 65535 { return 0 }
+    if font.letters[1] == 6 {
+        let first = file.read_u16_be(at + 6)
+        if code < first or code >= first + file.read_u16_be(at + 8) or at + 12 + (code - first) * 2 > end { return 0 }
+        return file.read_u16_be(at + 10 + (code - first) * 2)
+    }
+    let twice = file.read_u16_be(at + 6) div 2 * 2
+    if at + 16 + twice * 4 > end { return 0 }
+    var i = 0
+    while i < twice {
+        if code <= file.read_u16_be(at + 14 + i) {
+            let first = file.read_u16_be(at + 16 + twice + i)
+            if code < first { return 0 }
+            let change = file.read_u16_be(at + 16 + twice * 2 + i)
+            let place = at + 16 + twice * 3 + i
+            let far = file.read_u16_be(place)
+            if far == 0 { return (code + change) % 65536 }
+            let where = place + far + (code - first) * 2
+            if where + 2 > end { return 0 }
+            let got = file.read_u16_be(where)
+            return if got == 0 { 0 } else { (got + change) % 65536 }
+        }
+        i = i + 2
+    }
+    return 0
+}
+
+fn _advance(font, number) {
+    let table = font.tables["hmtx"][0]
+    let i = if number < font.wide_count { number } else { font.wide_count - 1 }
+    return font.file.read_u16_be(table + i * 4)
+}
+
+// how much closer (or farther) this letter stands to the one before it
+fn _pairs(font) {
+    var out = {}
+    if not collections.contains(font.tables, "kern") { return out }
+    let file = font.file
+    let from = font.tables["kern"][0]
+    let end = from + font.tables["kern"][1]
+    if from + 18 > end or file.read_u16_be(from) != 0 or file.read_u16_be(from + 8) div 256 != 0 { return out }
+    for i in range(file.read_u16_be(from + 10)) {
+        let row = from + 18 + i * 6
+        if row + 6 > end { break }
+        out[file.read_u32_be(row)] = file.read_i16_be(row + 4)
+    }
+    return out
+}
+
+// [outline, place from the left] of every letter, and how long the line is, in units of the font
+fn _line(font, words) {
+    var kept = font.kept
+    if not collections.contains(kept, "pairs") { kept["pairs"] = _pairs(font) }
+    let pairs = kept["pairs"]
+    var numbers = kept.get("numbers", {})
+    var out = []
+    var x = 0
+    var before = 0
+    for c in words {
+        var number = numbers.get(c)
+        if number == null {
+            number = if ord(c) < 32 { _outline_of(font, 32) } else { _outline_of(font, ord(c)) }
+            numbers[c] = number
+        }
+        if len(pairs) > 0 and before > 0 { x = x + pairs.get(before * 65536 + number, 0) }
+        out.add([number, x])
+        x = x + _advance(font, number)
+        before = number
+    }
+    kept["numbers"] = numbers
+    font.kept = kept
+    return [out, x]
+}
+
+fn _length(font, words, scale) { return _line(font, words)[1] * scale }
+
+// An outline as pieces of straight lines [x, y, x, y] in units of the font.  deep: outlines that are made of others, fine: pieces of a curve
+fn _pieces(font, number, deep, fine) {
+    let file = font.file
+    let loca = font.tables["loca"]
+    let step = if font.long_places { 4 } else { 2 }
+    if number < 0 or (number + 2) * step > loca[1] { return [] }
+    let from = if font.long_places { file.read_u32_be(loca[0] + number * 4) } else { 2 * file.read_u16_be(loca[0] + number * 2) }
+    let to = if font.long_places { file.read_u32_be(loca[0] + number * 4 + 4) } else { 2 * file.read_u16_be(loca[0] + number * 2 + 2) }
+    if to - from < 10 or to > font.tables["glyf"][1] { return [] }
+    let base = font.tables["glyf"][0]
+    var at = base + from
+    let end = base + to
+    fn two() {
+        if at + 2 > end { _no("an outline of it is damaged") }
+        at = at + 2
+        return file.read_i16_be(at - 2)
+    }
+    fn one() {
+        if at >= end { _no("an outline of it is damaged") }
+        at = at + 1
+        return file.get(at - 1)
+    }
+    let count = two()
+    at = at + 8
+    let out = collections.list_builder()
+    if count < 0 {
+        // made of others, each of them moved and maybe turned
+        if deep > 5 { return [] }
+        var more = true
+        while more {
+            let flags = two() % 65536
+            let other = two() % 65536
+            var dx = 0
+            var dy = 0
+            if flags % 2 == 1 {
+                dx = two()
+                dy = two()
+            } else {
+                dx = one()
+                dy = one()
+                if dx > 127 { dx = dx - 256 }
+                if dy > 127 { dy = dy - 256 }
+            }
+            if flags div 2 % 2 == 0 {
+                dx = 0
+                dy = 0
+            }
+            var a = 1.0
+            var b = 0.0
+            var c = 0.0
+            var d = 1.0
+            if flags div 8 % 2 == 1 {
+                a = two() / 16384.0
+                d = a
+            } else if flags div 64 % 2 == 1 {
+                a = two() / 16384.0
+                d = two() / 16384.0
+            } else if flags div 128 % 2 == 1 {
+                a = two() / 16384.0
+                b = two() / 16384.0
+                c = two() / 16384.0
+                d = two() / 16384.0
+            }
+            for p in _pieces(font, other, deep + 1, fine) { out.push([p[0] * a + p[1] * c + dx, p[0] * b + p[1] * d + dy, p[2] * a + p[3] * c + dx, p[2] * b + p[3] * d + dy]) }
+            if out.len() > 100000 { _no("an outline of it is damaged") }
+            more = flags div 32 % 2 == 1
+        }
+        return out.to_list()
+    }
+    var ends = []
+    for i in range(count) { ends.add(two() % 65536) }
+    let points = if count > 0 { ends[count - 1] + 1 } else { 0 }
+    let passed = two() % 65536          // what a screen of long ago would do with the outline
+    at = at + passed
+    let flags = collections.list_builder()
+    while flags.len() < points {
+        let f = one()
+        flags.push(f)
+        if f div 8 % 2 == 1 { for i in range(one()) { flags.push(f) } }
+    }
+    fn places(short, same) {
+        let list = collections.list_builder()
+        var v = 0
+        for i in range(points) {
+            let f = flags.get(i)
+            if f div short % 2 == 1 { v = if f div same % 2 == 1 { v + one() } else { v - one() } } else if f div same % 2 == 0 { v = v + two() }
+            list.push(v)
+        }
+        return list.to_list()
+    }
+    let xs = places(2, 16)
+    let ys = places(4, 32)
+    var first = 0
+    for last in ends {
+        if last < first or last >= points { break }
+        // a curve between two points that both lie beside the line has its own point in the middle
+        let n = last - first + 1
+        var x = 0.0
+        var y = 0.0
+        var start = -1
+        for i in range(n) { if start < 0 and flags.get(first + i) % 2 == 1 { start = i } }
+        if start < 0 {
+            x = (xs[first] + xs[last]) / 2
+            y = (ys[first] + ys[last]) / 2
+            start = n - 1
+        } else {
+            x = xs[first + start]
+            y = ys[first + start]
+        }
+        let begin_x = x
+        let begin_y = y
+        var pull = null
+        for k in range(1, n + 1) {
+            let i = first + (start + k) % n
+            let px = xs[i]
+            let py = ys[i]
+            if flags.get(i) % 2 == 1 {
+                if pull == null { out.push([x, y, px, py]) } else { _bend(out, fine, x, y, pull[0], pull[1], px, py) }
+                x = px
+                y = py
+                pull = null
+            } else {
+                if pull != null {
+                    let mx = (pull[0] + px) / 2
+                    let my = (pull[1] + py) / 2
+                    _bend(out, fine, x, y, pull[0], pull[1], mx, my)
+                    x = mx
+                    y = my
+                }
+                pull = [px, py]
+            }
+        }
+        if pull != null { _bend(out, fine, x, y, pull[0], pull[1], begin_x, begin_y) } else if x != begin_x or y != begin_y { out.push([x, y, begin_x, begin_y]) }
+        first = last + 1
+    }
+    return out.to_list()
+}
+
+// a curve as `fine` straight pieces
+fn _bend(out, fine, ax, ay, bx, by, cx, cy) {
+    var x = ax
+    var y = ay
+    for i in range(1, fine + 1) {
+        let t = i / fine
+        let s = 1 - t
+        let nx = s * s * ax + 2 * s * t * bx + t * t * cx
+        let ny = s * s * ay + 2 * s * t * by + t * t * cy
+        out.push([x, y, nx, ny])
+        x = nx
+        y = ny
+    }
+}
+
+// Words as a mask: [buffer with how solid each pixel is, width, height, how far left of the place it begins].  wide: a longer line goes on in the next one; align: left, center, right
+fn mask(font, words, size, wide, align) {
+    let scale = size / font.units
+    var lines = []
+    for line in string.split(words, "\n") {
+        if wide == null {
+            lines.add(line)
+            continue
+        }
+        var now = ""
+        for word in string.split(line, " ") {
+            let next = if now == "" { word } else { now + " " + word }
+            if now != "" and _length(font, next, scale) > wide {
+                lines.add(now)
+                now = word
+            } else { now = next }
+        }
+        lines.add(now)
+    }
+    let rows = lines.map(fn(line) => _line(font, line))
+    var most = 0.0
+    for row in rows { if row[1] * scale > most { most = row[1] * scale } }
+    let room = if wide == null { most } else { wide * 1.0 }
+    let tall = (font.high - font.low + font.gap) * scale
+    // letters lean out of their places: a border of one size around everything
+    let border = int(size) + 1
+    let w = int(math.ceil(if most > room { most } else { room })) + 2 * border
+    let h = int(math.ceil(tall * len(rows))) + 2 * border
+    if w * h > 100000000 or w > 4000000 or h > 4000000 { throw "std.image: the words take more than 100 million pixels" }
+    // eight pieces are within a tenth of a pixel of the curve up to letters of this size
+    let fine = if size > 120 { 32 } else { 8 }
+    let lines_out = collections.byte_buffer()
+    var count = 0
+    var kept = font.kept
+    var outlines = kept.get("outlines", {})
+    for i, row in rows {
+        let left = border + (if align == "center" { (room - row[1] * scale) / 2 } else if align == "right" { room - row[1] * scale } else { 0.0 })
+        let under = border + tall * i + (font.high + font.gap / 2) * scale
+        for letter in row[0] {
+            var pieces = outlines.get(letter[0] * 64 + fine)
+            if pieces == null {
+                pieces = _pieces(font, letter[0], 0, fine)
+                outlines[letter[0] * 64 + fine] = pieces
+            }
+            let x = left + letter[1] * scale
+            for p in pieces {
+                lines_out.put_i32_le(int(math.floor((x + p[0] * scale) * 256 + 0.5)))
+                lines_out.put_i32_le(int(math.floor((under - p[1] * scale) * 256 + 0.5)))
+                lines_out.put_i32_le(int(math.floor((x + p[2] * scale) * 256 + 0.5)))
+                lines_out.put_i32_le(int(math.floor((under - p[3] * scale) * 256 + 0.5)))
+                count = count + 1
+            }
+        }
+    }
+    kept["outlines"] = outlines
+    font.kept = kept
+    let out = raw.room(w * h)
+    raw.do(_SHADE, [w, h, count], [out, lines_out])
+    return [out, w, h, border]
+}

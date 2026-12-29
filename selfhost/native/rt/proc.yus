@@ -1,0 +1,1132 @@
+// Profile v3 runtime, part 8: PROCESSES (std.process) and the HANDLE TABLE shared with std.net (rt/net.yus).
+//
+// Raw subset (see ir3.yus).  Purpose: the native ELF has no libc, so the application stack (SQLite, TLS, ...) is reached by starting a
+// prebuilt static HELPER program and talking to it over pipes (docs/SYSLIB_MECHANISM.md).  This file is the native side of that: fork /
+// execve / pipe2 / wait4 / kill / poll on raw Linux x86-64 system calls.  No shell is ever involved: argv is passed as given.
+//
+// Decisions:
+//  * A handle is a small int (an id, never reused) that names a record of a fixed table (HS_MAX records of HS_REC bytes, rt_blk_alloc'ed
+//    once, kept alive by the global hs_tab).  Record: id, kind, fd_in (write end / socket), fd_out (stdout read end / socket), fd_err,
+//    pid, then per read stream (1 = stdout, 2 = stderr) a buffer pointer, a read position and a fill length.
+//  * Every descriptor the runtime creates is close-on-exec, so a child never inherits the pipe ends of another child (EOF detection
+//    depends on it).  Pipe ends are moved to descriptors >= 3 so the child's dup2 calls cannot clobber each other.
+//  * exec failures (and chdir failures) are reported by the child through a close-on-exec pipe (4 bytes of errno); spawn then reaps the
+//    child and throws.  No zombie is left on any path of spawn / run; wait / poll release the record and every descriptor.
+//  * SIGPIPE is ignored (set once, on first use) so writing to a dead helper is an error text, not a process kill; the child gets the default
+//    disposition back before exec (an ignored signal would survive exec).
+//  * Program lookup without a "/" in argv[0] follows Python / execvp: the directories of PATH of the CHILD's environment (default
+//    "/bin:/usr/bin"; an empty element means the current directory); the error is the first errno other than ENOENT / ENOTDIR, else the last.
+//  * spawn texts: "std.process.spawn: [Errno N] text".  run (the reference's std.process.run) texts are the reference's: the NAME of the Python
+//    exception class ("FileNotFoundError", "PermissionError", "TimeoutExpired", "ValueError", "UnicodeDecodeError", ...), no argv, no paths.
+//  * Reads are buffered (16 KiB per stream).  Text is decoded leniently (invalid UTF-8 -> U+FFFD, like arguments); read_bytes gives exact bytes.
+
+let HS_MAX = 8192      // H4: 1024 limited a server to about 1000 connections; the table is one block, untouched pages cost nothing
+let HS_REC = 104
+let HK_PROC = 1
+let HK_LISTEN = 2
+let HK_CONN = 3
+let RB_SIZE = 16384
+let READ_LIMIT = 67108864
+let PR_OUT_LIMIT = 8388608
+let M_INHERIT = 0
+let M_PIPE = 1
+let M_NULL = 2
+let M_MERGE = 3
+let M_SOCK = 4       // H1: stdin and stdout of the child are a connection of std.net (option stdio_socket of std.process.spawn)
+
+var hs_tab = 0
+var hs_next = 0
+var hs_hint = 0
+var lp_session = 0
+var lp_pdeath = 0
+var lp_sockfd = 0    // the descriptor + 1 of the connection for M_SOCK (0: none; a runtime global starts at 0), set by rt_proc_spawn around rt_proc_launch
+var hs_sigpipe = 0
+var sg_active = 0
+var lp_pid = 0
+var lp_in = 0
+var lp_out = 0
+var lp_err = 0
+
+// ---------------------------------------------------------------------------------------------- handle table
+
+fn rt_hs_new(kind, name) {
+    if hs_tab == 0 { hs_tab = rt_blk_alloc(HS_MAX * HS_REC, 1) }
+    // a free record, searched from the one after the last allocation (so a long-lived table does not rescan its busy front every time)
+    var n = 0
+    while n < HS_MAX {
+        let slot = band(hs_hint + n, HS_MAX - 1)
+        let rec = hs_tab + slot * HS_REC
+        if ld(rec, 8) == 0 {
+            hs_hint = slot + 1
+            hs_next = hs_next + 1
+            // the id is a counter (never reused) times the table size plus the slot: finding a record by its id is one load
+            st(rec, 0, hs_next * HS_MAX + slot)
+            st(rec, 8, kind)
+            st(rec, 16, -1)
+            st(rec, 24, -1)
+            st(rec, 32, -1)
+            st(rec, 40, 0)
+            st(rec, 48, 0)
+            st(rec, 56, 0)
+            st(rec, 64, 0)
+            st(rec, 72, 0)
+            st(rec, 80, 0)
+            st(rec, 88, 0)
+            st(rec, 96, 0)
+            return rec
+        }
+        n = n + 1
+    }
+    return rt_fail(rt_concat(name, ": too many open handles"))
+}
+
+// the record of handle h (a tagged int) when it is open, whatever its kind: 0 when there is none
+fn rt_hs_lookup(h) {
+    if band(h, 1) == 1 and hs_tab != 0 {
+        let id = sar(h, 1)
+        if id > 0 {
+            let rec = hs_tab + band(id, HS_MAX - 1) * HS_REC
+            if ld(rec, 0) == id and ld(rec, 8) != 0 { return rec }
+        }
+    }
+    return 0
+}
+
+// the record of handle h (a tagged int) when it is open and of the given kind
+fn rt_hs_get(h, kind, name) {
+    let rec = rt_hs_lookup(h)
+    if rec != 0 and ld(rec, 8) == kind { return rec }
+    return rt_fail(rt_concat(name, ": invalid or closed handle"))
+}
+
+fn rt_hs_free(rec) {
+    if ld(rec, 48) != 0 { rt_blk_free(ld(rec, 48), RB_SIZE) }
+    if ld(rec, 72) != 0 { rt_blk_free(ld(rec, 72), RB_SIZE) }
+    st(rec, 8, 0)
+    st(rec, 0, 0)
+    st(rec, 48, 0)
+    st(rec, 72, 0)
+    st(rec, 96, 0)
+    st(rec, 16, -1)
+    st(rec, 24, -1)
+    st(rec, 32, -1)
+    return 0
+}
+
+// close the descriptors of a record once each (a socket keeps the same descriptor in fd_in and fd_out)
+fn rt_hs_close_fds(rec) {
+    let a = ld(rec, 16)
+    let b = ld(rec, 24)
+    let c = ld(rec, 32)
+    if a >= 0 { rt_sys_close(a) }
+    if b >= 0 and b != a { rt_sys_close(b) }
+    if c >= 0 and c != a and c != b { rt_sys_close(c) }
+    st(rec, 16, -1)
+    st(rec, 24, -1)
+    st(rec, 32, -1)
+    return 0
+}
+
+fn rt_hs_err(name, r) {
+    if r == -11 { return rt_fail(rt_concat(name, ": timed out")) }
+    return rt_os_fail_plain(name, 0 - r)
+}
+
+// ---------------------------------------------------------------------------------------------- argument helpers
+
+// the int behind a tagged small int, or -1 when v is not one (callers check ranges)
+fn rt_small(v) {
+    if band(v, 1) == 1 { return sar(v, 1) }
+    return -1
+}
+
+// the text of a byte block as a string (invalid UTF-8 replaced), and the block released
+fn rt_bb_text(b) {
+    let s = rt_text_lossy(ld(b, 24), ld(b, 8))
+    rt_blk_free(ld(b, 24), ld(b, 16))
+    return s
+}
+
+// A pointer to the bytes of `data` (a string, or a list of ints 0..255) and its length: hs_data_p / hs_data_n; hs_data_tmp is the block to
+// release afterwards (0 for a string).  Anything else is an error naming the function.
+var hs_data_p = 0
+var hs_data_n = 0
+var hs_data_tmp = 0
+
+fn rt_hs_data(data, name) {
+    hs_data_tmp = 0
+    let t = rt_tag(data)
+    if t == T_STR {
+        hs_data_p = data + 8
+        hs_data_n = shr(ld(data, 0), 16)
+        return 0
+    }
+    if t == T_LIST and band(ld(data, 0), 1024) == 0 {
+        let n = ld(data, 8)
+        let d = ld(data, 24)
+        let blk = rt_blk_alloc_raw(n + 1, 0)
+        var i = 0
+        while i < n {
+            let v = ld(d, i * 8)
+            if band(v, 1) == 0 or v < 1 or v > 511 {
+                rt_blk_free(blk, n + 1)
+                return rt_fail(rt_concat(name, ": bytes must be integers in 0..255"))
+            }
+            stb(blk, i, sar(v, 1))
+            i = i + 1
+        }
+        hs_data_p = blk
+        hs_data_n = n
+        hs_data_tmp = blk
+        return 0
+    }
+    return rt_fail(rt_concat(name, ": data must be text or a list of bytes"))
+}
+
+fn rt_hs_data_done() {
+    if hs_data_tmp != 0 { rt_blk_free(hs_data_tmp, hs_data_n + 1) }
+    hs_data_tmp = 0
+    hs_data_p = 0        // it would keep the text alive that was sent last
+    return 0
+}
+
+// ---------------------------------------------------------------------------------------------- buffered reads (shared with std.net)
+
+// refill stream s of rec: the number of bytes now buffered, 0 at end of stream, or -errno
+fn rt_hs_fill(rec, s) {
+    let fd = ld(rec, 16 + s * 8)
+    if s == 1 { return rt_hs_fill_at(rec, 48, ld(rec, 24)) }
+    return rt_hs_fill_at(rec, 72, ld(rec, 32))
+}
+
+fn rt_hs_fill_at(rec, base, fd) {
+    if fd < 0 { return 0 }
+    if ld(rec, base) == 0 { st(rec, base, rt_blk_alloc_raw(RB_SIZE, 0)) }
+    let id = ld(rec, 0)
+    if ld(rec, 8) == HK_PROC { rt_spin(fd) }
+    if co_wait_io(fd, 1) == 0 { return 0 - 11 }
+    if ld(rec, 0) != id { return 0 - 9 }      // another green thread closed the handle during the wait: its buffer is freed and the descriptor may be another one's
+    var r = sys(0, fd, ld(rec, base), RB_SIZE)
+    while r == -4 { r = sys(0, fd, ld(rec, base), RB_SIZE) }
+    if r < 0 { return r }
+    st(rec, base + 8, 0)
+    st(rec, base + 16, r)
+    return r
+}
+
+fn rt_hs_base(s) {
+    if s == 2 { return 72 }
+    return 48
+}
+
+// the argument `stream` of read_*: 1 (stdout / socket) or 2 (stderr)
+fn rt_hs_stream(v, name) {
+    let s = rt_small(v)
+    if s != 1 and s != 2 { return rt_fail(rt_concat(name, ": stream must be 1 (stdout) or 2 (stderr)")) }
+    return s
+}
+
+// the `max` argument of read_line (0 = not given): the longest line accepted in bytes, without its "\n"
+fn rt_line_limit(mv, name) {
+    if mv == 0 { return 65536 }
+    let mx = rt_small(mv)
+    if mx < 1 or mx > READ_LIMIT { return rt_fail(rt_concat(name, ": line limit must be an integer in 1..67108864")) }
+    return mx
+}
+
+// one line without its "\n" (text), or null at the end of the stream when nothing was read.  A line longer than `limit` bytes is an error
+// ("line too long"; the bytes read so far are dropped, what is left of the line, if only its "\n", is the next line).
+fn rt_hs_read_line(rec, s, name, limit) {
+    let base = rt_hs_base(s)
+    let b = rt_bb_new()
+    while true {
+        var pos = ld(rec, base + 8)
+        var len = ld(rec, base + 16)
+        if pos >= len {
+            let r = rt_hs_fill(rec, s)
+            if r < 0 { return rt_hs_err(name, r) }
+            if r == 0 {
+                if ld(b, 8) == 0 { return NULL }
+                return rt_bb_text(b)
+            }
+            pos = 0
+            len = r
+        }
+        let p = ld(rec, base) + pos
+        let n = len - pos
+        var i = 0
+        while i < n and ldb(p, i) != 10 { i = i + 1 }
+        rt_bytes_put(b, p, i)
+        if ld(b, 8) > limit {
+            st(rec, base + 8, pos + i)
+            rt_blk_free(ld(b, 24), ld(b, 16))
+            var m = rt_concat(name, ": line too long (limit ")
+            m = rt_concat(m, rt_itos(limit))
+            return rt_fail(rt_concat(m, " bytes)"))
+        }
+        if i < n {
+            st(rec, base + 8, pos + i + 1)
+            return rt_bb_text(b)
+        }
+        st(rec, base + 8, len)
+    }
+    return NULL
+}
+
+// exactly n bytes as text; the end of the stream before n bytes is an error
+fn rt_hs_read_exact(rec, s, nv, name) {
+    let n = rt_small(nv)
+    if n < 0 or n > READ_LIMIT { return rt_fail(rt_concat(name, ": byte count must be an integer in 0..67108864")) }
+    let base = rt_hs_base(s)
+    let b = rt_bb_new()
+    var got = 0
+    while got < n {
+        var pos = ld(rec, base + 8)
+        var len = ld(rec, base + 16)
+        if pos >= len {
+            let r = rt_hs_fill(rec, s)
+            if r < 0 { return rt_hs_err(name, r) }
+            if r == 0 {
+                var m = rt_concat(name, ": unexpected end of stream after ")
+                m = rt_concat(m, rt_itos(got))
+                m = rt_concat(m, " of ")
+                m = rt_concat(m, rt_itos(n))
+                return rt_fail(rt_concat(m, " bytes"))
+            }
+            pos = 0
+            len = r
+        }
+        var take = len - pos
+        if take > n - got { take = n - got }
+        rt_bytes_put(b, ld(rec, base) + pos, take)
+        st(rec, base + 8, pos + take)
+        got = got + take
+    }
+    return rt_bb_text(b)
+}
+
+// up to max bytes (at least one unless the stream ended) as a list of ints; [] at the end of the stream
+fn rt_hs_read_bytes(rec, s, mv, name) {
+    let mx = rt_small(mv)
+    if mx < 1 or mx > READ_LIMIT { return rt_fail(rt_concat(name, ": byte count must be an integer in 1..67108864")) }
+    let base = rt_hs_base(s)
+    var pos = ld(rec, base + 8)
+    var len = ld(rec, base + 16)
+    if pos >= len {
+        let r = rt_hs_fill(rec, s)
+        if r < 0 { return rt_hs_err(name, r) }
+        if r == 0 { return rt_list_new(0) }
+        pos = 0
+        len = r
+    }
+    var take = len - pos
+    if take > mx { take = mx }
+    let l = rt_list_new(take)
+    let d = ld(l, 24)
+    let p = ld(rec, base) + pos
+    var i = 0
+    while i < take {
+        st(d, i * 8, shl(ldb(p, i), 1) + 1)
+        i = i + 1
+    }
+    st(rec, base + 8, pos + take)
+    return l
+}
+
+// ---------------------------------------------------------------------------------------------- spawn
+
+fn rt_ignore_sigpipe() {
+    if hs_sigpipe == 1 { return 0 }
+    let act = rt_blk_alloc(32, 1)
+    st(act, 0, 1)
+    sys(13, 13, act, 0, 8)
+    rt_blk_free(act, 32)
+    hs_sigpipe = 1
+    return 0
+}
+
+// A pipe: the read end and the write end are stored into the two words of `out` (raw ints), both >= 3 and close-on-exec; 0 or -errno
+fn rt_make_pipe(out) {
+    let blk = rt_blk_alloc_raw(8, 1)
+    let r = sys(293, blk, 524288)
+    if r < 0 {
+        rt_blk_free(blk, 8)
+        return r
+    }
+    var rd = band(ld(blk, 0), 4294967295)
+    var wr = shr(ld(blk, 0), 32)
+    rt_blk_free(blk, 8)
+    if rd < 3 {
+        let n = sys(72, rd, 1030, 3)
+        rt_sys_close(rd)
+        if n < 0 {
+            rt_sys_close(wr)
+            return n
+        }
+        rd = n
+    }
+    if wr < 3 {
+        let n = sys(72, wr, 1030, 3)
+        rt_sys_close(wr)
+        if n < 0 {
+            rt_sys_close(rd)
+            return n
+        }
+        wr = n
+    }
+    st(out, 0, rd)
+    st(out, 8, wr)
+    return 0
+}
+
+fn rt_close_all(blk, n) {
+    var i = 0
+    while i < n {
+        let fd = ld(blk, i * 8)
+        if fd >= 0 { rt_sys_close(fd) }
+        st(blk, i * 8, -1)
+        i = i + 1
+    }
+    return 0
+}
+
+// a NUL-terminated copy of the bytes p[0..n)
+fn rt_cbytes(p, n) {
+    let c = rt_blk_alloc_raw(n + 1, 0)
+    memcpy(c, p, n)
+    stb(c, n, 0)
+    return c
+}
+
+// does the environment entry p ("NAME=value") have the name key (a string)?
+fn rt_env_name_is(p, key) {
+    let kn = shr(ld(key, 0), 16)
+    var i = 0
+    while i < kn {
+        if ldb(p, i) != ldb(key + 8, i) { return 0 }
+        i = i + 1
+    }
+    if ldb(p, kn) == 61 { return 1 }
+    return 0
+}
+
+fn rt_env_count(envp) {
+    var n = 0
+    while ld(envp, n * 8) != 0 { n = n + 1 }
+    return n
+}
+
+// the value of NAME in the C environment envp: a pointer, or 0
+fn rt_env_find(envp, key) {
+    var found = 0
+    var i = 0
+    while ld(envp, i * 8) != 0 {
+        let p = ld(envp, i * 8)
+        if rt_env_name_is(p, key) == 1 { found = p + shr(ld(key, 0), 16) + 1 }
+        i = i + 1
+    }
+    return found
+}
+
+// the entries of the map `m` (strings to strings) as "k=v" C strings stored into arr from index `at`; returns the new count
+fn rt_env_put_map(arr, at, m, name) {
+    let n = ld(m, 8)
+    var i = 0
+    var k = at
+    while i < n {
+        let ent = ld(m, 24) + i * 24
+        let key = ld(ent, 0)
+        let val = ld(ent, 8)
+        if rt_tag(key) != T_STR or rt_tag(val) != T_STR { return rt_fail(rt_concat(name, ": environment names and values must be text")) }
+        let kn = shr(ld(key, 0), 16)
+        if kn == 0 or rt_has_nul(key) == 1 or rt_has_nul(val) == 1 { return rt_fail(rt_concat(name, ": invalid environment entry")) }
+        var j = 0
+        while j < kn {
+            if ldb(key + 8, j) == 61 { return rt_fail(rt_concat(name, ": environment names cannot contain '='")) }
+            j = j + 1
+        }
+        let vn = shr(ld(val, 0), 16)
+        let c = rt_blk_alloc_raw(kn + vn + 2, 0)
+        memcpy(c, key + 8, kn)
+        stb(c, kn, 61)
+        memcpy(c + kn + 1, val + 8, vn)
+        stb(c, kn + 1 + vn, 0)
+        st(arr, k * 8, c)
+        k = k + 1
+        i = i + 1
+    }
+    return k
+}
+
+// the child's environment as a NULL-terminated array of C strings: `env` (a map, or 0) replaces the inherited environment,
+// `extra` (a map, or 0) is added to it (the inherited entries with the same name are dropped)
+fn rt_env_build(env, extra, name) {
+    let argc = ld(entry_sp, 0)
+    let inherited = entry_sp + 8 * (argc + 2)
+    if env == 0 and extra == 0 { return inherited }
+    if env != 0 {
+        let arr = rt_blk_alloc(8 * (ld(env, 8) + 1), 1)
+        rt_env_put_map(arr, 0, env, name)
+        if extra == 0 { return arr }
+        // env and env_extra together: extra entries are appended (a later duplicate wins, like os.environ with update)
+        let both = rt_blk_alloc(8 * (ld(env, 8) + ld(extra, 8) + 1), 1)
+        let k = rt_env_put_map(both, 0, env, name)
+        rt_env_put_map(both, k, extra, name)
+        return both
+    }
+    let count = rt_env_count(inherited)
+    let arr = rt_blk_alloc(8 * (count + ld(extra, 8) + 1), 1)
+    var k = 0
+    var i = 0
+    while i < count {
+        let p = ld(inherited, i * 8)
+        var drop = 0
+        var j = 0
+        while j < ld(extra, 8) {
+            let key = ld(ld(extra, 24) + j * 24, 0)
+            if rt_tag(key) == T_STR and rt_env_name_is(p, key) == 1 { drop = 1 }
+            j = j + 1
+        }
+        if drop == 0 {
+            st(arr, k * 8, p)
+            k = k + 1
+        }
+        i = i + 1
+    }
+    rt_env_put_map(arr, k, extra, name)
+    return arr
+}
+
+// candidate paths to execve, as a NULL-terminated array of C strings (Windows has its own: targets/pe/winrt.yus)
+fn rt_exec_candidates(prog, envp) {
+    let n = shr(ld(prog, 0), 16)
+    var slash = 0
+    var i = 0
+    while i < n {
+        if ldb(prog + 8, i) == 47 { slash = 1 }
+        i = i + 1
+    }
+    if slash == 1 {
+        let arr = rt_blk_alloc(16, 1)
+        st(arr, 0, rt_cbytes(prog + 8, n))
+        return arr
+    }
+    var path = rt_env_find(envp, "PATH")
+    var plen = 0
+    if path == 0 {
+        path = rt_cpath("/bin:/usr/bin")
+        plen = 13
+    } else {
+        plen = rt_cstr_len(path)
+    }
+    var parts = 1
+    i = 0
+    while i < plen {
+        if ldb(path, i) == 58 { parts = parts + 1 }
+        i = i + 1
+    }
+    let arr = rt_blk_alloc(8 * (parts + 1), 1)
+    var start = 0
+    var k = 0
+    i = 0
+    while i <= plen {
+        if i == plen or ldb(path, i) == 58 {
+            let dn = i - start
+            var c = 0
+            if dn == 0 {
+                c = rt_cbytes(prog + 8, n)
+            } else {
+                c = rt_blk_alloc_raw(dn + n + 2, 0)
+                memcpy(c, path + start, dn)
+                stb(c, dn, 47)
+                memcpy(c + dn + 1, prog + 8, n)
+                stb(c, dn + 1 + n, 0)
+            }
+            st(arr, k * 8, c)
+            k = k + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return arr
+}
+
+// the child after fork: never returns.  plan: 0 argv, 8 envp, 16 candidates, 24 cwd (C string or 0), 32 stdin source fd (or -1),
+// 40 stdout source, 48 stderr source, 56 merge stderr into stdout (1/0), 64 error pipe write end, 72 pid of the parent (for die_with_parent)
+fn rt_proc_child(plan) {
+    let act = rt_blk_alloc(32, 1)
+    sys(13, 13, act, 0, 8)
+    // signals blocked for std.signal.watch stay blocked across fork and execve: the child starts with an empty mask (act is all zeros)
+    if sg_active == 1 { sys(14, 2, act, 0, 8) }
+    // std.process.run puts the child in a session of its own (its process group id is its pid), so a timeout can kill the grandchildren too
+    if lp_session == 1 { sys(112) }
+    // die_with_parent (std.process.spawn, native only): the kernel kills the child with SIGKILL when the parent dies (prctl PR_SET_PDEATHSIG = 1; it survives execve);
+    // a parent that died before the call is noticed by its pid having changed (getppid), and the child then exits at once
+    if lp_pdeath == 1 {
+        sys(157, 1, 9)
+        if sys(110) != ld(plan, 72) { sys(231, 137) }
+    }
+    if ld(plan, 24) != 0 {
+        let r = sys(80, ld(plan, 24))
+        if r < 0 { rt_proc_child_fail(plan, 0 - r) }
+    }
+    if ld(plan, 32) >= 0 { sys(33, ld(plan, 32), 0) }
+    if ld(plan, 40) >= 0 { sys(33, ld(plan, 40), 1) }
+    if ld(plan, 48) >= 0 { sys(33, ld(plan, 48), 2) }
+    if ld(plan, 56) == 1 { sys(33, 1, 2) }
+    var saved = 0
+    var last = 2
+    var i = 0
+    while ld(ld(plan, 16), i * 8) != 0 {
+        let r = sys(59, ld(ld(plan, 16), i * 8), ld(plan, 0), ld(plan, 8))
+        let e = 0 - r
+        if e != 2 and e != 20 and saved == 0 { saved = e }
+        last = e
+        i = i + 1
+    }
+    if saved != 0 { last = saved }
+    rt_proc_child_fail(plan, last)
+    return 0
+}
+
+fn rt_proc_child_fail(plan, e) {
+    let b = rt_blk_alloc_raw(8, 1)
+    st(b, 0, e)
+    sys(1, ld(plan, 64), b, 4)
+    sys(231, 127)
+    return 0
+}
+
+// Start a program.  argv: validated list of strings.  Modes (M_*) of stdin / stdout / stderr.  Sets lp_pid / lp_in (write end or -1) /
+// lp_out / lp_err (read ends or -1) and returns 0, or returns -errno (nothing left open, the child reaped).
+fn rt_proc_launch(argv, env, extra, cwd, mi, mo, me, name) {
+    rt_ignore_sigpipe()
+    let n = ld(argv, 8)
+    let d = ld(argv, 24)
+    let argv_c = rt_blk_alloc(8 * (n + 1), 1)
+    var i = 0
+    while i < n {
+        let s = ld(d, i * 8)
+        st(argv_c, i * 8, rt_cbytes(s + 8, shr(ld(s, 0), 16)))
+        i = i + 1
+    }
+    let envp = rt_env_build(env, extra, name)
+    let cand = rt_exec_candidates(ld(d, 0), envp)
+    var cwd_c = 0
+    if cwd != 0 { cwd_c = rt_cbytes(cwd + 8, shr(ld(cwd, 0), 16)) }
+    // descriptors: 0 in_r 1 in_w 2 out_r 3 out_w 4 err_r 5 err_w 6 null 7 errpipe_r 8 errpipe_w
+    let fds = rt_blk_alloc_raw(72, 0)
+    i = 0
+    while i < 9 {
+        st(fds, i * 8, -1)
+        i = i + 1
+    }
+    let pr = rt_blk_alloc_raw(16, 0)
+    var r = 0
+    if mi == M_PIPE {
+        r = rt_make_pipe(pr)
+        if r < 0 { return rt_launch_fail(fds, r) }
+        st(fds, 0, ld(pr, 0))
+        st(fds, 8, ld(pr, 8))
+    }
+    if mo == M_PIPE {
+        r = rt_make_pipe(pr)
+        if r < 0 { return rt_launch_fail(fds, r) }
+        st(fds, 16, ld(pr, 0))
+        st(fds, 24, ld(pr, 8))
+    }
+    if me == M_PIPE {
+        r = rt_make_pipe(pr)
+        if r < 0 { return rt_launch_fail(fds, r) }
+        st(fds, 32, ld(pr, 0))
+        st(fds, 40, ld(pr, 8))
+    }
+    if mi == M_NULL or mo == M_NULL or me == M_NULL {
+        let devnull = rt_cpath("/dev/null")
+        var nfd = sys(2, devnull, 524290, 0)
+        rt_cpath_free(devnull, "/dev/null")
+        if nfd < 0 { return rt_launch_fail(fds, nfd) }
+        if nfd < 3 {
+            let m = sys(72, nfd, 1030, 3)
+            rt_sys_close(nfd)
+            if m < 0 { return rt_launch_fail(fds, m) }
+            nfd = m
+        }
+        st(fds, 48, nfd)
+    }
+    r = rt_make_pipe(pr)
+    if r < 0 { return rt_launch_fail(fds, r) }
+    st(fds, 56, ld(pr, 0))
+    st(fds, 64, ld(pr, 8))
+    rt_blk_free(pr, 16)
+    let plan = rt_blk_alloc(80, 1)
+    st(plan, 72, sys(39))
+    st(plan, 0, argv_c)
+    st(plan, 8, envp)
+    st(plan, 16, cand)
+    st(plan, 24, cwd_c)
+    st(plan, 32, -1)
+    st(plan, 40, -1)
+    st(plan, 48, -1)
+    st(plan, 56, 0)
+    st(plan, 64, ld(fds, 64))
+    if mi == M_PIPE { st(plan, 32, ld(fds, 0)) }
+    if mi == M_NULL { st(plan, 32, ld(fds, 48)) }
+    if mi == M_SOCK { st(plan, 32, lp_sockfd - 1) }
+    if mo == M_PIPE { st(plan, 40, ld(fds, 24)) }
+    if mo == M_NULL { st(plan, 40, ld(fds, 48)) }
+    if mo == M_SOCK { st(plan, 40, lp_sockfd - 1) }
+    if me == M_PIPE { st(plan, 48, ld(fds, 40)) }
+    if me == M_NULL { st(plan, 48, ld(fds, 48)) }
+    if me == M_MERGE { st(plan, 56, 1) }
+    let pid = sys(57)
+    if pid < 0 { return rt_launch_fail(fds, pid) }
+    if pid == 0 { rt_proc_child(plan) }
+    // parent: drop the child's ends, then wait for exec (the error pipe closes) or for the child's errno
+    rt_sys_close(ld(fds, 64))
+    st(fds, 64, -1)
+    if ld(fds, 0) >= 0 { rt_sys_close(ld(fds, 0)) }
+    st(fds, 0, -1)
+    if ld(fds, 24) >= 0 { rt_sys_close(ld(fds, 24)) }
+    st(fds, 24, -1)
+    if ld(fds, 40) >= 0 { rt_sys_close(ld(fds, 40)) }
+    st(fds, 40, -1)
+    if ld(fds, 48) >= 0 { rt_sys_close(ld(fds, 48)) }
+    st(fds, 48, -1)
+    let eb = rt_blk_alloc_raw(8, 1)
+    var got = sys(0, ld(fds, 56), eb, 4)
+    while got == -4 { got = sys(0, ld(fds, 56), eb, 4) }
+    rt_sys_close(ld(fds, 56))
+    st(fds, 56, -1)
+    if got == 4 {
+        let e = band(ld(eb, 0), 4294967295)
+        let status = rt_blk_alloc_raw(8, 1)
+        var w = sys(61, pid, status, 0, 0)
+        while w == -4 { w = sys(61, pid, status, 0, 0) }
+        rt_close_all(fds, 9)
+        return 0 - e
+    }
+    lp_pid = pid
+    lp_in = ld(fds, 8)
+    lp_out = ld(fds, 16)
+    lp_err = ld(fds, 32)
+    return 0
+}
+
+fn rt_launch_fail(fds, r) {
+    rt_close_all(fds, 9)
+    return r
+}
+
+// ---------------------------------------------------------------------------------------------- std.process.spawn
+
+fn rt_proc_mode(v, name, key, allow_merge) {
+    if rt_tag(v) == T_STR {
+        if rt_str_eq(v, "pipe") == 1 { return M_PIPE }
+        if rt_str_eq(v, "null") == 1 { return M_NULL }
+        if rt_str_eq(v, "inherit") == 1 { return M_INHERIT }
+        if allow_merge == 1 and rt_str_eq(v, "stdout") == 1 { return M_MERGE }
+    }
+    var m = rt_concat(name, ": option ")
+    m = rt_concat(m, rt_quote(key))
+    if allow_merge == 1 { return rt_fail(rt_concat(m, " must be \"pipe\", \"null\", \"inherit\" or \"stdout\"")) }
+    return rt_fail(rt_concat(m, " must be \"pipe\", \"null\" or \"inherit\""))
+}
+
+// the value of option `key` of map m, or the word `dflt` when absent
+fn rt_opt(m, key, dflt) {
+    if m == 0 { return rt_share(dflt) }
+    let e = rt_map_find(m, key, rt_hash(key))
+    if e < 0 { return rt_share(dflt) }
+    return ld(ld(m, 24) + e * 24, 8)
+}
+
+fn rt_argv_check(argv, name) {
+    if rt_tag(argv) != T_LIST or band(ld(argv, 0), 1024) != 0 or ld(argv, 8) == 0 { return rt_fail(rt_concat(name, ": argv must be a nonempty list of text")) }
+    let n = ld(argv, 8)
+    var i = 0
+    while i < n {
+        let s = ld(ld(argv, 24), i * 8)
+        if rt_tag(s) != T_STR { return rt_fail(rt_concat(name, ": argv must be a nonempty list of text")) }
+        if rt_has_nul(s) == 1 { return rt_fail(rt_concat(name, ": embedded null byte in argv")) }
+        i = i + 1
+    }
+    return 0
+}
+
+// std.process.spawn(argv, options = null) -> handle.  options (all optional): "stdin" / "stdout" ("pipe" default, "null", "inherit"),
+// "stderr" ("inherit" default, "pipe", "null", "stdout" = the same pipe as stdout), "env" (map, replaces the environment), "env_extra"
+// (map, added to the inherited environment), "cwd" (text), "stdio_socket" (a connection of std.net, native only: the child gets it as its standard input AND output, like
+// inetd; the program keeps its own copy, so close the connection after the call to hand it over completely; excludes "stdin" and "stdout").  No shell.
+fn rt_proc_spawn(argv, options) {
+    let name = "std.process.spawn"
+    rt_argv_check(argv, name)
+    if options != 0 and rt_tag(options) != T_MAP { return rt_fail(rt_concat(name, ": options must be a map")) }
+    if options != 0 {
+        let n = ld(options, 8)
+        var i = 0
+        while i < n {
+            let key = ld(ld(options, 24) + i * 24, 0)
+            var known = 0
+            if rt_tag(key) == T_STR {
+                if rt_str_eq(key, "stdin") == 1 or rt_str_eq(key, "stdout") == 1 or rt_str_eq(key, "stderr") == 1 { known = 1 }
+                if rt_str_eq(key, "env") == 1 or rt_str_eq(key, "env_extra") == 1 or rt_str_eq(key, "cwd") == 1 or rt_str_eq(key, "die_with_parent") == 1 or rt_str_eq(key, "new_session") == 1 or rt_str_eq(key, "stdio_socket") == 1 { known = 1 }
+            }
+            if known == 0 { return rt_fail(rt_concat(rt_concat(name, ": unknown option "), rt_quote(rt_display(key)))) }
+            i = i + 1
+        }
+    }
+    var mi = M_PIPE
+    var mo = M_PIPE
+    var me = M_INHERIT
+    let vi = rt_opt(options, "stdin", 0)
+    let vo = rt_opt(options, "stdout", 0)
+    let ve = rt_opt(options, "stderr", 0)
+    if vi != 0 { mi = rt_proc_mode(vi, name, "stdin", 0) }
+    if vo != 0 { mo = rt_proc_mode(vo, name, "stdout", 0) }
+    if ve != 0 { me = rt_proc_mode(ve, name, "stderr", 1) }
+    var sockfd = -1
+    let vs = rt_opt(options, "stdio_socket", 0)
+    if vs != 0 {
+        if vi != 0 or vo != 0 { return rt_fail(rt_concat(name, ": option 'stdio_socket' cannot be combined with 'stdin' or 'stdout'")) }
+        let crec = rt_hs_get(vs, HK_CONN, name)
+        sockfd = ld(crec, 16)
+        if sockfd < 0 or ld(crec, 24) != sockfd { return rt_fail(rt_concat(name, ": option 'stdio_socket' needs an open connection")) }
+        mi = M_SOCK
+        mo = M_SOCK
+    }
+    let env = rt_opt(options, "env", 0)
+    let extra = rt_opt(options, "env_extra", 0)
+    if env != 0 and rt_tag(env) != T_MAP { return rt_fail(rt_concat(name, ": option 'env' must be a map")) }
+    if extra != 0 and rt_tag(extra) != T_MAP { return rt_fail(rt_concat(name, ": option 'env_extra' must be a map")) }
+    let cwd = rt_opt(options, "cwd", 0)
+    if cwd != 0 and (rt_tag(cwd) != T_STR or rt_has_nul(cwd) == 1) { return rt_fail(rt_concat(name, ": option 'cwd' must be text")) }
+    let dwp = rt_opt(options, "die_with_parent", 0)
+    if dwp != 0 and dwp != 2 and dwp != 4 { return rt_fail(rt_concat(name, ": option 'die_with_parent' must be true or false")) }
+    // new_session (std.process.spawn, native only): the child is a session leader, so its process group id is its pid, and std.process.kill signals the whole group:
+    // a program that starts helpers of its own does not leave them running when it is killed (std.process.run does the same on a timeout)
+    let nsn = rt_opt(options, "new_session", 0)
+    if nsn != 0 and nsn != 2 and nsn != 4 { return rt_fail(rt_concat(name, ": option 'new_session' must be true or false")) }
+    let rec = rt_hs_new(HK_PROC, name)
+    if dwp == 4 { lp_pdeath = 1 }
+    if nsn == 4 { lp_session = 1 }
+    lp_sockfd = sockfd + 1
+    let r = rt_proc_launch(argv, env, extra, cwd, mi, mo, me, name)
+    lp_pdeath = 0
+    lp_session = 0
+    lp_sockfd = 0
+    if r < 0 {
+        rt_hs_free(rec)
+        return rt_os_fail_plain(name, 0 - r)
+    }
+    st(rec, 40, lp_pid)
+    if nsn == 4 { st(rec, 96, 1) }
+    st(rec, 16, lp_in)
+    st(rec, 24, lp_out)
+    st(rec, 32, lp_err)
+    return rt_tagint(ld(rec, 0))
+}
+
+fn rt_proc_pid(h) {
+    let rec = rt_hs_get(h, HK_PROC, "std.process.pid")
+    return rt_tagint(ld(rec, 40))
+}
+
+// std.process.write(h, data): all of data (text or a list of bytes) to the child's stdin
+fn rt_proc_write(h, data) {
+    let name = "std.process.write"
+    let rec = rt_hs_get(h, HK_PROC, name)
+    if ld(rec, 16) < 0 { return rt_fail(rt_concat(name, ": stdin is not a pipe or is already closed")) }
+    rt_hs_data(data, name)
+    let r = rt_sys_write_all(ld(rec, 16), hs_data_p, hs_data_n)
+    rt_hs_data_done()
+    if r < 0 { return rt_os_fail_plain(name, 0 - r) }
+    return NULL
+}
+
+fn rt_proc_close_stdin(h) {
+    let rec = rt_hs_get(h, HK_PROC, "std.process.close_stdin")
+    if ld(rec, 16) >= 0 {
+        rt_sys_close(ld(rec, 16))
+        st(rec, 16, -1)
+    }
+    return NULL
+}
+
+fn rt_proc_stream_check(rec, s, name) {
+    var fd = ld(rec, 24)
+    if s == 2 { fd = ld(rec, 32) }
+    if fd < 0 { return rt_fail(rt_concat(name, ": that stream is not a pipe or is already closed")) }
+    return 0
+}
+
+// std.process.read_line(h, stream = 1, max = 65536)
+fn rt_proc_read_line(h, sv, mv) {
+    let name = "std.process.read_line"
+    let rec = rt_hs_get(h, HK_PROC, name)
+    var sw = sv
+    if sw == 0 { sw = 3 }
+    let s = rt_hs_stream(sw, name)
+    let limit = rt_line_limit(mv, name)
+    rt_proc_stream_check(rec, s, name)
+    return rt_hs_read_line(rec, s, name, limit)
+}
+
+fn rt_proc_read_exact(h, n, sv) {
+    let name = "std.process.read_exact"
+    let rec = rt_hs_get(h, HK_PROC, name)
+    let s = rt_hs_stream(sv, name)
+    rt_proc_stream_check(rec, s, name)
+    return rt_hs_read_exact(rec, s, n, name)
+}
+
+fn rt_proc_read_bytes(h, mx, sv) {
+    let name = "std.process.read_bytes"
+    let rec = rt_hs_get(h, HK_PROC, name)
+    let s = rt_hs_stream(sv, name)
+    rt_proc_stream_check(rec, s, name)
+    return rt_hs_read_bytes(rec, s, mx, name)
+}
+
+// close our ends of the pipes (the child is not touched and must still be waited for)
+fn rt_proc_close(h) {
+    let rec = rt_hs_get(h, HK_PROC, "std.process.close")
+    rt_hs_close_fds(rec)
+    return NULL
+}
+
+fn rt_proc_kill(h, sv) {
+    let name = "std.process.kill"
+    let rec = rt_hs_get(h, HK_PROC, name)
+    let sig = rt_small(sv)
+    if sig < 0 or sig > 64 { return rt_fail(rt_concat(name, ": signal must be an integer in 0..64")) }
+    // a child started with new_session: the signal goes to its whole process group (the group is gone when the child and all of its descendants are), and to the
+    // child itself only when it is not in that group (it left it, or the group is gone): one signal per process.  A second TERM sent straight after the group's
+    // could arrive after a child that watches TERM (std.signal) had read the first and closed its watcher, and kill it (seen: `yumiscript run --workers` ending -15)
+    if ld(rec, 96) == 1 {
+        let pid = ld(rec, 40)
+        let g = sys(62, 0 - pid, sig)
+        if g == 0 and sys(121, pid) == pid { return NULL }
+        let d = sys(62, pid, sig)
+        if g < 0 and d < 0 { return rt_os_fail_plain(name, 0 - d) }
+        return NULL
+    }
+    let r = sys(62, ld(rec, 40), sig)
+    if r < 0 { return rt_os_fail_plain(name, 0 - r) }
+    return NULL
+}
+
+// the Python-style status of a wait4 status word: the exit code, or minus the signal number
+fn rt_wait_code(word) {
+    if band(word, 127) == 0 { return band(shr(word, 8), 255) }
+    return 0 - band(word, 127)
+}
+
+fn rt_now_ms() {
+    let ts = rt_blk_alloc_raw(16, 1)
+    sys(228, 1, ts)
+    let ms = ld(ts, 0) * 1000 + wdiv(ld(ts, 8), 1000000)
+    rt_blk_free(ts, 16)
+    return ms
+}
+
+fn rt_sleep_ms(ms) {
+    let ts = rt_blk_alloc_raw(16, 1)
+    st(ts, 0, wdiv(ms, 1000))
+    st(ts, 8, wrem(ms, 1000) * 1000000)
+    sys(35, ts, 0)
+    rt_blk_free(ts, 16)
+    return 0
+}
+
+// wait4 on pid: with limit_ms < 0 blocking, otherwise polling up to that many milliseconds.  Returns the raw status word (>= 0), -1000 on
+// timeout, or -errno.  The status is stored in a global to keep the return value free for the error codes.
+var wait_status = 0
+
+fn rt_wait_pid(pid, limit_ms) {
+    let buf = rt_blk_alloc_raw(8, 1)
+    var result = 0
+    if limit_ms < 0 {
+        var w = sys(61, pid, buf, 0, 0)
+        while w == -4 { w = sys(61, pid, buf, 0, 0) }
+        if w < 0 { result = w } else { wait_status = ld(buf, 0) }
+    } else {
+        let start = rt_now_ms()
+        var nap = 1
+        var done = 0
+        while done == 0 {
+            let w = sys(61, pid, buf, 1, 0)
+            if w == pid {
+                wait_status = ld(buf, 0)
+                done = 1
+            } else if w < 0 and w != -4 {
+                result = w
+                done = 1
+            } else {
+                let left = limit_ms - (rt_now_ms() - start)
+                if left <= 0 {
+                    result = -1000
+                    done = 1
+                } else {
+                    var d = nap
+                    if d > left { d = left }
+                    rt_sleep_ms(d)
+                    if nap < 10 { nap = nap * 2 }
+                }
+            }
+        }
+    }
+    rt_blk_free(buf, 8)
+    return result
+}
+
+// std.process.wait(h, timeout_ms = null): the exit code (minus the signal number when killed by a signal); the record and every descriptor
+// are released.  With a timeout in milliseconds: null when the child is still running (the handle stays valid).
+fn rt_proc_wait(h, timeout) {
+    let name = "std.process.wait"
+    let rec = rt_hs_get(h, HK_PROC, name)
+    var limit = -1
+    if timeout != 0 {
+        limit = rt_small(timeout)
+        if limit < 0 { return rt_fail(rt_concat(name, ": timeout must be a non-negative integer (milliseconds) or null")) }
+    }
+    let r = rt_wait_pid(ld(rec, 40), limit)
+    if r == -1000 { return NULL }
+    if r < 0 { return rt_os_fail_plain(name, 0 - r) }
+    rt_hs_close_fds(rec)
+    rt_hs_free(rec)
+    return rt_tagint(rt_wait_code(wait_status))
+}
+
+// std.process.poll(h): null while the child runs, else like wait
+fn rt_proc_poll(h) {
+    let name = "std.process.poll"
+    let rec = rt_hs_get(h, HK_PROC, name)
+    let buf = rt_blk_alloc_raw(8, 1)
+    var w = sys(61, ld(rec, 40), buf, 1, 0)
+    while w == -4 { w = sys(61, ld(rec, 40), buf, 1, 0) }
+    if w == 0 { return NULL }
+    if w < 0 { return rt_os_fail_plain(name, 0 - w) }
+    let code = rt_wait_code(ld(buf, 0))
+    rt_hs_close_fds(rec)
+    rt_hs_free(rec)
+    return rt_tagint(code)
+}
+
+// ---------------------------------------------------------------------------------------------- std.process.run (the reference's)
+
+fn rt_run_fail(what) { return rt_fail(rt_concat("std.process.run: ", what)) }
+
+// the Python exception class name for an errno of a failed exec
+fn rt_run_errname(e) {
+    if e == 2 { return "FileNotFoundError" }
+    if e == 13 or e == 1 { return "PermissionError" }
+    if e == 20 { return "NotADirectoryError" }
+    if e == 21 { return "IsADirectoryError" }
+    return "OSError"
+}
+
+// kill the child, reap it, close our ends
+fn rt_run_abort(pid, fds, what) {
+    sys(62, 0 - pid, 9)
+    sys(62, pid, 9)
+    let buf = rt_blk_alloc_raw(8, 1)
+    var w = sys(61, pid, buf, 0, 0)
+    while w == -4 { w = sys(61, pid, buf, 0, 0) }
+    rt_close_all(fds, 2)
+    return rt_run_fail(what)
+}
+
+// std.process.run(argv, timeout = 10): {"code", "stdout", "stderr"}; stdin is /dev/null; the output of each stream is limited to 8 MiB
+fn rt_proc_run(argv, timeout) {
+    // validation first, like the reference (every failure is the bare class name)
+    var tmo = 10000
+    // the compiler passes the word 6 (not a value) for a missing timeout, so an explicit null is rejected like the reference rejects None
+    if timeout != 6 {
+        if band(timeout, 1) == 1 {
+            let x = sar(timeout, 1)
+            if x <= 0 or x > 120 { return rt_run_fail("ValueError") }
+            tmo = x * 1000
+        } else if rt_tag(timeout) == T_FLOAT {
+            let bits = ld(timeout, 8)
+            if flt(i2f(0), bits) == 0 or flt(i2f(120), bits) == 1 { return rt_run_fail("ValueError") }
+            tmo = f2i(fmul(bits, i2f(1000)))
+            if tmo < 1 { tmo = 1 }
+        } else {
+            return rt_run_fail("ValueError")
+        }
+    }
+    if rt_tag(argv) != T_LIST or band(ld(argv, 0), 1024) != 0 or ld(argv, 8) == 0 { return rt_run_fail("ValueError") }
+    var i = 0
+    while i < ld(argv, 8) {
+        let s = ld(ld(argv, 24), i * 8)
+        if rt_tag(s) != T_STR { return rt_run_fail("ValueError") }
+        if rt_has_nul(s) == 1 { return rt_run_fail("ValueError") }
+        i = i + 1
+    }
+    lp_session = 1
+    let r = rt_proc_launch(argv, 0, 0, 0, M_NULL, M_PIPE, M_PIPE, "std.process.run")
+    lp_session = 0
+    if r < 0 { return rt_run_fail(rt_run_errname(0 - r)) }
+    let pid = lp_pid
+    let fds = rt_blk_alloc_raw(16, 0)
+    st(fds, 0, lp_out)
+    st(fds, 8, lp_err)
+    let outb = rt_bb_new()
+    let errb = rt_bb_new()
+    let tmp = rt_blk_alloc_raw(65536, 0)
+    let pfd = rt_blk_alloc_raw(16, 1)
+    let start = rt_now_ms()
+    while ld(fds, 0) >= 0 or ld(fds, 8) >= 0 {
+        let left = tmo - (rt_now_ms() - start)
+        if left <= 0 { return rt_run_abort(pid, fds, "TimeoutExpired") }
+        var k = 0
+        while k < 2 {
+            let fd = ld(fds, k * 8)
+            if fd >= 0 { st(pfd, k * 8, band(fd, 4294967295) + shl(1, 32)) } else { st(pfd, k * 8, shl(4294967295, 0)) }
+            k = k + 1
+        }
+        let pr = sys(7, pfd, 2, left)
+        if pr == 0 { return rt_run_abort(pid, fds, "TimeoutExpired") }
+        if pr < 0 and pr != -4 { return rt_run_abort(pid, fds, "OSError") }
+        if pr > 0 {
+            k = 0
+            while k < 2 {
+                let fd = ld(fds, k * 8)
+                let rev = band(shr(ld(pfd, k * 8), 48), 65535)
+                if fd >= 0 and rev != 0 {
+                    let n = sys(0, fd, tmp, 65536)
+                    if n > 0 {
+                        var b = outb
+                        if k == 1 { b = errb }
+                        rt_bytes_put(b, tmp, n)
+                        if ld(b, 8) > PR_OUT_LIMIT { return rt_run_abort(pid, fds, "ValueError") }
+                    } else if n != -4 {
+                        rt_sys_close(fd)
+                        st(fds, k * 8, -1)
+                    }
+                }
+                k = k + 1
+            }
+        }
+    }
+    let left2 = tmo - (rt_now_ms() - start)
+    var limit = left2
+    if limit < 0 { limit = 0 }
+    let w = rt_wait_pid(pid, limit)
+    if w == -1000 { return rt_run_abort(pid, fds, "TimeoutExpired") }
+    if w < 0 { return rt_run_fail("OSError") }
+    let code = rt_wait_code(wait_status)
+    if rt_u8_scan(ld(outb, 24), ld(outb, 8)) >= 0 { return rt_run_fail("UnicodeDecodeError") }
+    if rt_u8_scan(ld(errb, 24), ld(errb, 8)) >= 0 { return rt_run_fail("UnicodeDecodeError") }
+    let so = rt_str_from(ld(outb, 24), ld(outb, 8))
+    let se = rt_str_from(ld(errb, 24), ld(errb, 8))
+    rt_blk_free(ld(outb, 24), ld(outb, 16))
+    rt_blk_free(ld(errb, 24), ld(errb, 16))
+    rt_blk_free(tmp, 65536)
+    let m = rt_map_new()
+    rt_map_put(m, "code", rt_tagint(code))
+    rt_map_put(m, "stdout", so)
+    rt_map_put(m, "stderr", se)
+    return m
+}

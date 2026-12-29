@@ -1,0 +1,164 @@
+// tests/test_native_web_tier3.py::Tier3UploadStaticCase.test_static_files_match_the_reference without Python (G.3): the program of the Python method (web.static with three mounts: /assets,
+// /dl with max-age 60 as an attachment, /site with an index file; a dynamic route inside /assets) is built by the YumiScript compiler and run natively over a public tree whose files all have the
+// modification time 1700000000 s; the 39 raw HTTP/1.1 requests of the Python method (traversal, %2e%2e, hidden files, directory indexes, HEAD, ETag / If-None-Match, odd methods ...) must get the
+// replies of the REFERENCE recorded ONCE by devtools/record_static.py (tests/manifests/web_static_replies.json: status, headers without date/server/connection/x-request-id/keep-alive, body bytes).
+// The Python method's own assertions are kept (200 css with "text/css; charset=utf-8" and "public, max-age=3600", 304, 404, attachment + sandbox for /dl, "dynamic route wins").
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.json as json
+import std.net as net
+import std.process as process
+import std.string as string
+import std.system as system
+import std.time as time
+
+fn now_ms() { return int(time.monotonic() * 1000) }
+fn has(text, part) { return len(string.split(text, part)) > 1 }
+
+fn sh(script) {
+    let r = procs.run(["/bin/sh", "-c", script], {"env": {"PATH": "/usr/bin:/bin"}, "timeout_ms": 60000})
+    mt.assert_equal(r["code"], 0, script + ": " + r["err"])
+}
+
+fn png() {
+    var out = []
+    var k = 0
+    while k < 3 {
+        var i = 0
+        while i < 256 {
+            out = out + [i]
+            i = i + 1
+        }
+        k = k + 1
+    }
+    return out
+}
+
+fn make_tree(d) {
+    let public = d + "/public"
+    files.mkdir_p(public + "/sub")
+    files.write_text(public + "/app.css", "body { color: red }\n")
+    files.write_text(public + "/index.html", "<h1>index</h1>")
+    files.write_text(public + "/sub/a.txt", "sub file\n")
+    files.write_text(public + "/sub/index.html", "sub index")
+    files.write_text(public + "/.hidden", "secret")
+    files.write_text(public + "/data.json", "{\"a\": 1}")
+    files.write_text(public + "/icon.svg", "<svg/>")
+    files.write_bytes(public + "/pic.png", png())
+    files.write_text(public + "/weird.unknownext", "???")
+    files.write_text(public + "/UPPER.CSS", "a{}")
+    files.write_text(public + "/app.js", "let x = 1")
+    files.write_bytes(public + "/archive.txt.gz", [31, 139, 8, 0])
+    files.write_text(public + "/a b.txt", "with space")
+    files.write_text(d + "/secret.txt", "outside")
+    // the reference's answers (Last-Modified, ETag) were recorded for files dated 1700000000: std.files cannot set a modification time, so the system programs
+    // find and touch do it; a SKIP naming them where they are not installed (the isolated root file system; NOT MEASURED, never a pass)
+    for p in ["find", "touch"] {
+        if procs.exists_program(p) == null or not files.exists("/bin/sh") { mt.skip("the system program " + p + " (and /bin/sh) is not installed: the files must be dated 1700000000 like the recording (NOT MEASURED)") }
+    }
+    sh("find '" + public + "' '" + d + "/secret.txt' -exec touch -d @1700000000 {} +")
+    return public
+}
+
+// [status, [[name, value]...] sorted, body base64] of one raw request (Connection: close, read to the end)
+fn ask(port, req) {
+    var head = req[0] + " " + req[1] + " HTTP/1.1\r\nHost: 127.0.0.1:" + str(port) + "\r\nConnection: close\r\n"
+    for h in req[2] { head = head + h[0] + ": " + h[1] + "\r\n" }
+    var body = ""
+    if req[3] != null {
+        body = req[3]
+        head = head + "Content-Length: " + str(len(encoding.utf8(body))) + "\r\n"
+    }
+    let sock = net.connect("127.0.0.1", port, 10)
+    net.send(sock, encoding.utf8(head + "\r\n" + body))
+    var raw = []
+    let began = now_ms()
+    var open = true
+    while open and now_ms() - began < 15000 {
+        net.poll([sock], 200)
+        let chunk = net.read_some(sock, 1048576)
+        if chunk == null { open = false } else if len(chunk) > 0 { raw = raw + chunk }
+    }
+    net.close(sock)
+    mt.assert_true(not open, "the server closed the connection")
+    var at = 0
+    while at + 3 < len(raw) and not (raw[at] == 13 and raw[at + 1] == 10 and raw[at + 2] == 13 and raw[at + 3] == 10) { at = at + 1 }
+    mt.assert_true(at + 3 < len(raw), "end of the head")
+    var top = []
+    var i = 0
+    while i < at {
+        top = top + [raw[i]]
+        i = i + 1
+    }
+    var payload = []
+    i = at + 4
+    while i < len(raw) {
+        payload = payload + [raw[i]]
+        i = i + 1
+    }
+    let lines = string.split(encoding.text(top), "\r\n")
+    var pairs = []
+    var k = 1
+    while k < len(lines) {
+        let colon = string.split(lines[k], ":")
+        let name = string.lower(string.trim(colon[0]))
+        var value = string.trim(string.slice(lines[k], len(colon[0]) + 1, len(lines[k])))
+        if not collections.contains(["date", "server", "connection", "x-request-id", "keep-alive"], name) { pairs = pairs + [[name, value]] }
+        k = k + 1
+    }
+    return [int(string.split(lines[0], " ")[1]), collections.sorted(pairs), encoding.base64(payload)]
+}
+
+fn test_static_files_match_the_reference() {
+    let rec = json.parse(files.read_text(pl.root() + "/tests/manifests/web_static_replies.json"))
+    mt.assert_equal(rec["schema"], 1)
+    mt.assert_equal(len(rec["requests"]), 39)
+    let d = pl.scratch("net7static")
+    let public = make_tree(d)
+    let program = "import std.web as web\nlet app = web.app()\nweb.static(app, \"/assets\", \"" + public + "\")\nweb.static(app, \"/dl\", \"" + public + "\", 60, true)\nweb.static(app, \"/site\", \"" + public + "\", 0, false, \"index.html\")\nweb.route(app, \"GET\", \"/assets/dynamic\", fn(req) => web.text(\"dynamic route wins\"))\nweb.serve(app, 0)\n"
+    let bin = pl.build_text(d, "static_app", program)
+    let proc = process.spawn([bin], {"stdin": "null", "stdout": "pipe", "stderr": "pipe", "env": {"PATH": "/nonexistent", "LANG": "C.UTF-8"}, "cwd": pl.root(), "die_with_parent": true})
+    var out = ""
+    var failed = ""
+    let begin = now_ms()
+    while not has(out, "\n") and failed == "" {
+        if now_ms() - begin > 60000 { failed = "no address: " + out }
+        let chunk = process.read_some(proc, 65536, 1)
+        if chunk == null { failed = "the server ended: " + out } else if len(chunk) > 0 { out = out + encoding.text(chunk) } else { time.sleep(0.02) }
+    }
+    var got = []
+    if failed == "" {
+        let parts = string.split(string.trim(string.split(out, "\n")[0]), ":")
+        let port = int(parts[len(parts) - 1])
+        try {
+            for req in rec["requests"] { got = got + [ask(port, req)] }
+        } catch e { failed = "request: " + str(e) }
+    }
+    try { process.kill(proc, 15) } catch e { }
+    try { process.wait(proc) } catch e { }
+    mt.assert_equal(failed, "")
+    var i = 0
+    while i < len(got) {
+        mt.assert_equal(got[i], rec["replies"][i], str(rec["requests"][i][0]) + " " + str(rec["requests"][i][1]))
+        i = i + 1
+    }
+    var h0 = {}
+    for p in got[0][1] { h0[p[0]] = p[1] }
+    mt.assert_equal(got[0][0], 200)
+    mt.assert_equal(h0["content-type"], "text/css; charset=utf-8")
+    mt.assert_equal(h0["cache-control"], "public, max-age=3600")
+    mt.assert_equal(got[2][0], 304)
+    mt.assert_equal(got[5][0], 404)
+    var h29 = {}
+    for p in got[29][1] { h29[p[0]] = p[1] }
+    mt.assert_equal(h29["content-disposition"], "attachment")
+    mt.assert_equal(h29["content-security-policy"], "sandbox")
+    mt.assert_equal(encoding.text(encoding.unbase64(got[26][2])), "dynamic route wins")
+}
+
+mt.test("test_static_files_match_the_reference", test_static_files_match_the_reference)
+system.exit(mt.run())

@@ -1,0 +1,82 @@
+// Test server for ecosystem/session/kdf.yus.  argv: PORT RECORD [WORKERS]   (started again with --kdf-worker it is the KDF worker)
+//   GET  /ok                    -> "ok" at once
+//   POST /check                 -> body = a password; derived in a WORKER process, answers "yes" / "no" (the loop is not blocked)
+//   POST /sync                  -> the same with session.check_password INLINE (blocks the loop for the whole derivation; for comparison)
+//   POST /hash?iter=N           -> body = a password; a NEW record (random salt) made in a worker
+//   GET  /kill                  -> kills every worker (the next derive starts new ones)
+import std.cli as cli
+import std.collections as collections
+import std.string as string
+import std.system as system
+import std.process as process
+import "../../../ecosystem/http/http.yus" as http
+import "../../../ecosystem/session/session.yus" as session
+import "../../../ecosystem/session/kdf.yus" as kdf
+
+if kdf.is_worker() { kdf.worker_main() }
+else {
+    let argv = cli.args()
+    var workers = 2
+    if len(argv) >= 3 { workers = int(argv[2]) }
+    let record = argv[1]
+    let srv = http.server_new("127.0.0.1", int(argv[0]), http.default_limits())
+    let pool = kdf.pool_new(srv, kdf.worker_argv(), workers)
+    print("PORT " + str(srv["port"]))
+    var parked = {}
+    var next_key = 0
+
+    fn park(ex) {
+        next_key = next_key + 1
+        let k = "k" + str(next_key)
+        parked[k] = ex
+        return k
+    }
+
+    while true {
+        let ev = http.next_event(srv, 500)
+        let t = ev["type"]
+        if t == "request" {
+            let req = ev["req"]
+            let p = req["path"]
+            if p == "/ok" {
+                http.reply(ev, http.text(200, "ok"))
+            } else if p == "/check" {
+                let key = park(ev)
+                let id = kdf.check(srv, pool, req["body"], record, {"op": "check", "key": key})
+                if id == null {
+                    http.reply(ev, http.text(500, "bad record"))
+                }
+            } else if p == "/sync" {
+                if session.check_password(req["body"], record) { http.reply(ev, http.text(200, "yes")) } else { http.reply(ev, http.text(200, "no")) }
+            } else if p == "/hash" {
+                let key = park(ev)
+                let salt = session.new_salt_hex()
+                kdf.derive(srv, pool, req["body"], salt, int(req["query"]["iter"]), {"op": "hash", "key": key, "salt": salt, "iter": int(req["query"]["iter"])})
+            } else if p == "/kill" {
+                for id in pool["ids"].to_list() {
+                    http.pipe_close(srv, id)
+                }
+                http.reply(ev, http.text(200, "killed"))
+            } else {
+                http.reply(ev, http.text(404, "nf"))
+            }
+        } else if kdf.is_kdf_event(ev) {
+            if t == "pipe_reply" {
+                let tag = ev["tag"]
+                let ex = parked[tag["key"]]
+                if tag["op"] == "check" {
+                    if not kdf.result(ev)["ok"] {
+                        http.reply(ex, http.text(502, "kdf failed: " + kdf.result(ev)["error"]))
+                    } else if kdf.matches(ev, session.record_params(record)["hash_hex"]) {
+                        http.reply(ex, http.text(200, "yes"))
+                    } else {
+                        http.reply(ex, http.text(200, "no"))
+                    }
+                } else {
+                    let r = kdf.result(ev)
+                    if r["ok"] { http.reply(ex, http.text(200, session.make_record(tag["iter"], tag["salt"], r["hash_hex"]))) } else { http.reply(ex, http.text(502, "kdf failed: " + r["error"])) }
+                }
+            }
+        }
+    }
+}

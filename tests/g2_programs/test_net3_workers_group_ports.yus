@@ -1,0 +1,255 @@
+// Direct YumiScript ports of tests/test_cli_yumiscript.py WorkersGroupTests on the NATIVE `yumiscript run --workers N` (fixture tests/fixtures/workersapp/app.yus, the PROGRAM of test_native_web_workers.py):
+//  - test_two_workers_share_sessions_guards_and_limits_like_the_reference: the request script STEPS (visits, login with rotation, stash / restore of the cookie, kick, the login guard, the rate limits
+//    by address and by session, a bad and a two-value session, logout) is sent to a group of two workers; the reference (Uvicorn, not installed here) answers are written out below as the
+//    expected (status, JSON without the worker index) of every step; both workers served requests, a 429 was seen, SIGTERM ends the group with status 0, no worker is left and
+//    the executable and the shared directory are gone from TMPDIR.
+//  - test_a_killed_worker_is_restarted_and_the_group_goes_on: SIGKILL of one of 3 workers: the supervisor starts another one, the group answers, SIGTERM ends it, stderr says "worker N exited with code -9; restarting".
+//  - test_when_the_supervisor_is_killed_no_worker_survives: SIGKILL of the supervisor: no worker survives (die_with_parent); the one leftover in TMPDIR carries the dead pid.
+// NOT MEASURED (a SKIP with the reason, never a pass): no /proc, no tools / compiler.
+import "../../selfhost/build/mtest.yus" as mt
+import "apiruns_lib.yus" as lib
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.files as files
+import std.http as http
+import std.json as json
+import std.process as process
+import std.regex as regex
+import std.string as string
+import std.system as system
+import std.time as time
+
+fn begin(name, n) {
+    tl.tools(["yumiscript", "yumic", "yumiscript-vm", "yumiscript-ypm", "yhp-sqlite"])
+    let d = files.realpath(tl.fresh(name))
+    files.mkdir_p(d + "/tmp")
+    files.write_text(d + "/app.yus", files.read_text(pl.root() + "/tests/fixtures/workersapp/app.yus"))
+    let env = {"PATH": "/usr/bin:/bin", "TMPDIR": d + "/tmp", "YUMI_HELPER_DIR": tl.tools_dir(), "YUMI_HOME": tl.tools_dir()}
+    let h = tl.start([tl.tools_dir() + "/yumiscript", "run", "--workers", str(n), "app.yus"], env, d, false)
+    let line = process.read_line(h, 1)
+    if line == null or not string.starts_with(string.trim(line), "http://127.0.0.1:") {
+        try { process.kill(h, 9) } catch e { }
+        mt.fail("no address: " + str(line))
+    }
+    return {"d": d, "h": h, "pid": process.pid(h), "url": string.trim(line)}
+}
+
+fn reap(g) {
+    try { process.kill(g["h"], 9) } catch e { }
+    try { process.wait(g["h"], 5000) } catch e { }
+}
+
+fn group_pids(g) {
+    var out = []
+    for line in tl.session_members(g["pid"]) {
+        let pid = string.split(line, " ")[0]
+        if pid != str(g["pid"]) { out = out + [pid] }
+    }
+    return out
+}
+
+fn stop_group(g) {
+    try { process.kill(g["h"], 15) } catch e { }
+    return tl.finish(g["h"])
+}
+
+fn tmp_names(g) { return tl.names(g["d"] + "/tmp") }
+
+// the cookie of one browser
+var JAR = ""
+
+fn exchange(g, method, path, body) {
+    var headers = {}
+    if JAR != "" { headers["Cookie"] = JAR }
+    var data = null
+    if body != null {
+        headers["Content-Type"] = "application/json"
+        data = body
+    }
+    let r = http.request(method, g["url"] + path, data, headers, 10)
+    for k in r["headers"] {
+        if string.lower(k) == "set-cookie" {
+            let c = r["headers"][k]
+            let first = string.split(c, ";")[0]
+            if collections.contains(c, "Max-Age=0") { JAR = "" } else { JAR = first }
+        }
+    }
+    return r
+}
+
+fn shape(r) {
+    var parsed = null
+    try { parsed = json.parse(r["body"]) } catch e { parsed = null }
+    var worker = "-"
+    if parsed != null and collections.contains(r["body"], "\"worker\"") {
+        worker = parsed["worker"]
+        var copy = {}
+        for k in parsed { if k != "worker" { copy[k] = parsed[k] } }
+        parsed = copy
+    }
+    if parsed == null { return [r["status"], "text", worker] }
+    return [r["status"], json.encode(parsed), worker]
+}
+
+let POST = "POST"
+let GET = "GET"
+
+fn script() {
+    var s = []
+    var i = 0
+    while i < 6 { s = s + [[GET, "/visit", null]]; i = i + 1 }
+    s = s + [[POST, "/login", "{\"user\": \"alice\"}"]]
+    i = 0
+    while i < 3 { s = s + [[GET, "/visit", null]]; i = i + 1 }
+    s = s + [["stash"], [POST, "/login", "{\"user\": \"alice\"}"], [GET, "/visit", null], ["restore"], [GET, "/visit", null]]
+    s = s + [[POST, "/kick", "{\"user\": \"alice\"}"], [GET, "/visit", null], [GET, "/visit", null]]
+    i = 0
+    while i < 5 { s = s + [[POST, "/attempt", "{\"key\": \"k1\"}"]]; i = i + 1 }
+    s = s + [[POST, "/attempt", "{\"key\": \"k2\"}"], [POST, "/forgive", "{\"key\": \"k2\"}"], [POST, "/attempt", "{\"key\": \"k2\"}"]]
+    i = 0
+    while i < 7 { s = s + [[GET, "/limited/tick", null]]; i = i + 1 }
+    s = s + [["forget"]]
+    i = 0
+    while i < 5 { s = s + [[GET, "/sess/tick", null]]; i = i + 1 }
+    s = s + [[GET, "/two", null], [GET, "/visit", null], [GET, "/bad", null], [GET, "/visit", null]]
+    s = s + [[POST, "/logout", "{}"], [GET, "/visit", null], [POST, "/logout", "{}"]]
+    return s
+}
+
+let EXPECTED = [
+    [200, "{\"n\":1,\"user\":null}"],
+    [200, "{\"n\":2,\"user\":null}"],
+    [200, "{\"n\":3,\"user\":null}"],
+    [200, "{\"n\":4,\"user\":null}"],
+    [200, "{\"n\":5,\"user\":null}"],
+    [200, "{\"n\":6,\"user\":null}"],
+    [200, "{\"ok\":true}"],
+    [200, "{\"n\":7,\"user\":\"alice\"}"],
+    [200, "{\"n\":8,\"user\":\"alice\"}"],
+    [200, "{\"n\":9,\"user\":\"alice\"}"],
+    [200, "{\"ok\":true}"],
+    [200, "{\"n\":10,\"user\":\"alice\"}"],
+    [200, "{\"n\":1,\"user\":null}"],
+    [200, "{\"ended\":1}"],
+    [200, "{\"n\":2,\"user\":null}"],
+    [200, "{\"n\":3,\"user\":null}"],
+    [200, "{\"locked_for\":0}"],
+    [200, "{\"locked_for\":0}"],
+    [200, "{\"locked_for\":30}"],
+    [429, "{\"blocked\":true}"],
+    [429, "{\"blocked\":true}"],
+    [200, "{\"locked_for\":0}"],
+    [200, "{\"ok\":true}"],
+    [200, "{\"locked_for\":0}"],
+    [200, "{\"ok\":true}"],
+    [200, "{\"ok\":true}"],
+    [200, "{\"ok\":true}"],
+    [200, "{\"ok\":true}"],
+    [429, "text"],
+    [429, "text"],
+    [429, "text"],
+    [200, "{\"n\":1,\"user\":null}"],
+    [200, "{\"n\":2,\"user\":null}"],
+    [200, "{\"n\":3,\"user\":null}"],
+    [200, "{\"n\":4,\"user\":null}"],
+    [429, "text"],
+    [200, "{\"data\":[[1,{\"x\":null,\"y\":2.5}],\"é\",4]}"],
+    [200, "{\"n\":5,\"user\":null}"],
+    [500, "text"],
+    [200, "{\"n\":6,\"user\":null}"],
+    [200, "{\"ok\":true}"],
+    [200, "{\"n\":1,\"user\":null}"],
+    [200, "{\"ok\":true}"]
+]
+
+fn test_two_workers_share_sessions_guards_and_limits_like_the_reference() {
+    let g = begin("wgroup-script", 2)
+    var answers = []
+    var served = []
+    var kept = ""
+    try {
+        JAR = ""
+        mt.assert_true(len(group_pids(g)) > 0)
+        for step in script() {
+            if step[0] == "stash" { kept = JAR }
+            else if step[0] == "restore" { JAR = kept }
+            else if step[0] == "forget" { JAR = "" }
+            else {
+                let a = shape(exchange(g, step[0], step[1], step[2]))
+                answers = answers + [[a[0], a[1]]]
+                if a[2] != "-" and not collections.contains(served, a[2]) { served = served + [a[2]] }
+            }
+        }
+    } catch e {
+        reap(g)
+        throw e
+    }
+    let ended = stop_group(g)
+    mt.assert_equal(ended["code"], 0, "a stop by SIGTERM is a normal end: " + ended["err"])
+    mt.assert_equal(group_pids(g), [], "no worker is left")
+    mt.assert_equal(len(answers), len(EXPECTED))
+    var i = 0
+    while i < len(answers) {
+        mt.assert_equal(answers[i], EXPECTED[i], "step " + str(i))
+        i = i + 1
+    }
+    mt.assert_equal(collections.sorted(served), ["0", "1"], "both native workers served requests")
+    var seen429 = false
+    for a in answers { if a[0] == 429 { seen429 = true } }
+    mt.assert_true(seen429)
+    mt.assert_equal(tmp_names(g), [], "the executable and the shared directory are removed")
+}
+
+fn test_a_killed_worker_is_restarted_and_the_group_goes_on() {
+    let g = begin("wgroup-kill", 3)
+    try {
+        JAR = ""
+        let workers = group_pids(g)
+        mt.assert_equal(len(workers), 3)
+        tl.signal_pid(workers[1], "KILL")
+        var ok = false
+        var n = 0
+        while not ok and n < 100 {
+            let now = group_pids(g)
+            if len(now) == 3 and not collections.contains(now, workers[1]) { ok = true } else { time.sleep(0.2); n = n + 1 }
+        }
+        mt.assert_true(ok, "the killed worker was not replaced: " + str(group_pids(g)))
+        mt.assert_equal(exchange(g, "GET", "/visit", null)["status"], 200)
+    } catch e {
+        reap(g)
+        throw e
+    }
+    let ended = stop_group(g)
+    mt.assert_equal(ended["code"], 0, ended["err"])
+    mt.assert_equal(group_pids(g), [])
+    let err = ended["err"]
+    mt.assert_true(regex.matches("worker [012] exited with code -9; restarting\n", err), err)
+    mt.assert_equal(tmp_names(g), [])
+}
+
+fn test_when_the_supervisor_is_killed_no_worker_survives() {
+    let g = begin("wgroup-sup", 2)
+    try {
+        mt.assert_equal(len(group_pids(g)), 2)
+        tl.signal_pid(g["pid"], "KILL")
+        try { process.wait(g["h"], 20000) } catch e { }
+        var n = 0
+        while len(group_pids(g)) > 0 and n < 100 { time.sleep(0.1); n = n + 1 }
+        mt.assert_equal(group_pids(g), [], "die_with_parent: the workers end with the supervisor")
+        // what is left (the directory, named with the dead pid; the executable was in memory) is removed by the next yumiscript once it is older than a minute
+        let left = tmp_names(g)
+        mt.assert_equal(len(left), 1, str(left))
+        mt.assert_true(string.starts_with(left[0], "yumiscript-" + str(g["pid"]) + "-") and string.ends_with(left[0], ".workers"), str(left))
+    } catch e {
+        reap(g)
+        throw e
+    }
+}
+
+let child = lib.helpers()
+if child >= 0 { system.exit(child) }
+mt.test("test_two_workers_share_sessions_guards_and_limits_like_the_reference", test_two_workers_share_sessions_guards_and_limits_like_the_reference)
+mt.test("test_a_killed_worker_is_restarted_and_the_group_goes_on", test_a_killed_worker_is_restarted_and_the_group_goes_on)
+mt.test("test_when_the_supervisor_is_killed_no_worker_survives", test_when_the_supervisor_is_killed_no_worker_survives)
+system.exit(mt.run())

@@ -1,0 +1,160 @@
+// replay: replays a manifest of recorded reference runs (devtools/record_reference.py) with YumiScript tools only, and reports every run as a test in the mtest format
+// (`NAME ... ok|FAIL|skipped 'reason'`, `Ran N tests`, `OK|FAILED (...)`, exit 0 / 1 / 77 / 5 as mtest.yus), so that testrun and the Python harness read it like any test.
+//
+//   replay MANIFEST --mode native --compiler YUMIC [--root DIR] [--filter TEXT] [--limit N] [--timeout-ms N]
+//       every run: `YUMIC build PROGRAM -o BIN --profile=v3` (a refusal that says "unsupported" is a SKIP with the compiler's first line, never a pass, unless the recorded run names `native_refusal`: the oracle refused the program too, and the native text and its position are asserted; any other
+//       compile error is a FAIL), then BIN ARGS with an empty environment (PATH=/nonexistent), working directory /, and the recorded standard input; the standard output has to
+//       equal the oracle's, the exit status too, and the first line of the standard error; as in tests/test_native_v3.py (same_text) the full texts are compared, with the
+//       oracle's "FILE:LINE:COL: " positions (a native error carries the reference's position); only the CPython wording of a modulo by zero is unified
+//   replay MANIFEST --mode vm --runner YUMISCRIPT [...]      every run: `YUMISCRIPT run PROGRAM ARGS` (the YumiScript command line, i.e. the VM written in YumiScript) in ROOT; the output, status
+//       and first line of stderr have to equal the oracle's exactly
+//   --root DIR (default the current directory) is the repository the "path" cases are relative to; programs recorded as files are written to a scratch directory
+//   (TMPDIR or /tmp, removed at the end) and "{DIR}" in the expected text is that directory.
+// Build: ./bootstrap/yumic-seed build selfhost/build/replay.yus -o replay --profile=v3
+import "mtest.yus" as mt
+import "procs.yus" as procs
+import std.cli as cli
+import std.collections as collections
+import std.crypto as crypto
+import std.files as files
+import std.io as io
+import std.json as json
+import std.path as path
+import std.string as string
+import std.system as system
+
+
+var MODE = "native"
+var COMPILER = ""
+var RUNNER = ""
+var ROOT = "."
+var WORK = ""
+var TIMEOUT_MS = 120000
+
+fn usage() {
+    io.write_err("usage: replay MANIFEST --mode native --compiler YUMIC | --mode vm --runner YUMISCRIPT [--root DIR] [--filter TEXT] [--limit N] [--timeout-ms N]\n")
+    system.exit(2)
+}
+
+// tests/test_native_v3.py same_text: the full text, positions kept; only the CPython wording of a modulo by zero is unified
+fn same_text(text) { return string.replace(text, "integer division or modulo by zero", "integer modulo by zero") }
+
+fn first_line(text) {
+    let lines = string.split(text, "\n")
+    if len(text) == 0 { return "" }
+    return lines[0]
+}
+
+// the relative path from a directory to ROOT (imports are resolved against the importing file)
+fn relroot(dir) {
+    var up = ""
+    var n = len(string.split(dir, "/")) - 1
+    while n > 0 {
+        up = up + "../"
+        n = n - 1
+    }
+    return up + string.slice(ROOT, 1, len(ROOT))
+}
+
+fn materialize(c) {
+    if collections.contains(c, "path") { return {"program": ROOT + "/" + c["path"], "dir": ""} }
+    let dir = WORK + "/" + c["id"]
+    files.mkdir_p(dir)
+    for pair in collections.items(c["files"]) {
+        let target = dir + "/" + pair[0]
+        files.mkdir_p(path.parent(target))
+        files.write_text(target, string.replace(string.replace(pair[1], "{RELROOT}", relroot(dir)), "{ROOT}", ROOT))
+    }
+    return {"program": dir + "/" + c["main"], "dir": dir}
+}
+
+fn run_case(c) {
+    let m = materialize(c)
+    var expected_out = string.replace(string.replace(c["stdout"], "{DIR}", m["dir"]), "{ROOT}", ROOT)
+    var expected_err = string.replace(string.replace(c["stderr1"], "{DIR}", m["dir"]), "{ROOT}", ROOT)
+    var options = {"timeout_ms": TIMEOUT_MS, "cwd": ROOT}
+    if c["stdin"] != null { options["stdin"] = c["stdin"] }
+    var argv = []
+    if MODE == "native" {
+        let binary = WORK + "/bin-" + c["id"]
+        let built = procs.run([COMPILER, "build", m["program"], "-o", binary, "--profile=v3", "--absolute-paths"], {"cwd": ROOT, "merge": true, "timeout_ms": 600000})
+        if built["code"] != 0 {
+            let reason = first_line(built["out"])
+            if collections.contains(c, "native_refusal") {
+                // the oracle refuses the program too (a compile-time error of the language); the native compiler's refusal has its own wording, which the recording names:
+                // the native text has to be there and its position `at L:C` has to be the oracle's position
+                mt.assert_true(c["code"] != 0, "the recording expects the program to run, the native compiler refuses it: " + reason)
+                mt.assert_true(collections.contains(built["out"], c["native_refusal"]), "the native refusal is not `" + c["native_refusal"] + "`: " + reason)
+                let at = string.split(c["native_refusal"], " at ")
+                mt.assert_true(len(at) > 1 and collections.contains(expected_err, ":" + at[len(at) - 1] + ":"), "the position of the refusal is not the oracle's: " + expected_err)
+                if m["dir"] != "" { procs.rmtree(m["dir"]) }
+                return null
+            }
+            if c["code"] == 1 and reason != "" and "YumiScript error: " + reason == expected_err {
+                // both refuse the program before it runs, with the same words at the same place
+                mt.assert_equal(expected_out, "", "the oracle printed something before it refused the program")
+                if m["dir"] != "" { procs.rmtree(m["dir"]) }
+                return null
+            }
+            if collections.contains(built["out"], "unsupported") { mt.skip("the native compiler refuses it: " + reason) }
+            mt.fail("compile failed (" + str(built["code"]) + "): " + reason)
+        }
+        expected_out = same_text(expected_out)
+        expected_err = same_text(expected_err)
+        options = {"timeout_ms": TIMEOUT_MS, "cwd": "/", "env": {"PATH": "/nonexistent"}}
+        if c["stdin"] != null { options["stdin"] = c["stdin"] }
+        argv = [binary] + c["args"]
+    } else {
+        argv = [RUNNER, "run", m["program"]] + c["args"]
+    }
+    let r = procs.run(argv, options)
+    mt.assert_false(r["timed_out"], "timed out after " + str(TIMEOUT_MS) + " ms")
+    mt.assert_equal(r["code"], c["code"], "exit status")
+    mt.assert_equal(r["out"], expected_out, "standard output")
+    mt.assert_equal(first_line(r["err"]), expected_err, "first line of standard error")
+    if m["dir"] != "" { procs.rmtree(m["dir"]) }
+    if MODE == "native" { files.remove(WORK + "/bin-" + c["id"]) }
+}
+
+fn make(c) {
+    return fn() => run_case(c)
+}
+
+fn main() {
+    let args = cli.args()
+    if len(args) < 1 { usage() }
+    var filter = ""
+    var limit = -1
+    var i = 1
+    while i < len(args) {
+        let a = args[i]
+        if i + 1 >= len(args) { usage() }
+        let v = args[i + 1]
+        if a == "--mode" { MODE = v } else if a == "--compiler" { COMPILER = v } else if a == "--runner" { RUNNER = v } else if a == "--root" { ROOT = v } else if a == "--filter" { filter = v } else if a == "--limit" { limit = int(v) } else if a == "--timeout-ms" { TIMEOUT_MS = int(v) } else { usage() }
+        i = i + 2
+    }
+    if (MODE == "native" and COMPILER == "") or (MODE == "vm" and RUNNER == "") or (MODE != "native" and MODE != "vm") { usage() }
+    ROOT = files.realpath(ROOT)
+    let manifest = json.parse(string.replace(files.read_text(args[0]), "\\u2063", ""))
+    if manifest["format"] != 1 {
+        io.write_err("replay: unsupported manifest format\n")
+        return 2
+    }
+    var base = system.getenv("TMPDIR")
+    if base == null or base == "" { base = "/tmp" }
+    WORK = base + "/replay-" + crypto.token_hex(6)
+    files.mkdir_p(WORK)
+    var count = 0
+    for c in manifest["cases"] {
+        let label = c["id"] + " " + string.join(",", c["tests"])
+        if filter != "" and not collections.contains(label + " " + str(collections.get(c, "path", "")), filter) { continue }
+        if limit >= 0 and count >= limit { break }
+        mt.test(c["id"] + " [" + c["tests"][0] + "]", make(c))
+        count = count + 1
+    }
+    let status = mt.run()
+    procs.rmtree(WORK)
+    return status
+}
+
+system.exit(main())

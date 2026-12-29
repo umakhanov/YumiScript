@@ -1,0 +1,1622 @@
+// std.ai in YumiScript for native programs: client, chat, structured, stream, image, dot (yumiscript_core/apps_ai.py), a client of OpenAI-compatible
+// "chat completions" endpoints (JSON answer or server-sent events) written over the native std.http (docs/stages/g.md round 15; std.net for loopback, the
+// yhp-tls helper for https:// and host names).  The reference has no local or mock provider: `ai.client(url, token, model)` talks to whatever endpoint it is
+// given, and tests use a fake server on the loopback interface.
+//
+// Behaviour kept from the reference: URL rules (https anywhere, plain http only to localhost, 127.0.0.1 and ::1, no user info, query or fragment), model and
+// token checks, request body `{"model", "messages", ...options}` as json.dumps writes it (ensure_ascii, ", " and ": " separators, allow_nan=False), the 4 MiB
+// request / response / stream limits, the 65536-byte SSE line limit, the order of the checks, the texts of every error ("AI provider connection failed",
+// "AI provider returned HTTP N", "AI response interrupted", "invalid AI response", "expected text in AI response", "invalid AI stream event", "AI stream ended
+// before [DONE]", ...), `Authorization: Bearer TOKEN` only for a non-empty token, math.fsum rounding in `dot`.
+//
+// Differences from the reference, all explicit (docs/stages/j.md has the full list):
+//   * a call with the wrong number of arguments is the compiler's error, not "TypeError".
+//   * `chat` and `structured`: bodies over 8 MiB, bodies that are not UTF-8 and answers whose body failed in transit are reported by std.http, so "AI response exceeds
+//     size limit" is only raised for 4..8 MiB, and a 4xx/5xx answer whose body is not UTF-8 is "invalid AI response", not "AI provider returned HTTP N".  `stream` reads
+//     the answer while it arrives (1.0; ecosystem/api/wire.yus) and calls the callback at once, as the reference does.
+//   * responses are parsed with the strict std.json.parse: NaN, Infinity and numbers that overflow to infinity are errors here (Python's json.loads accepts
+//     them); a UTF-16/UTF-32 body is not decoded.  `structured` errors keep the text of the parser ("Expecting value: line 1 column 1 (char 0)").
+//   * the client is an object whose fields are private; `print(client)` shows `<Client>` (the reference was changed to the same text).
+//   * the request carries the headers std.http writes (urllib style: Connection: close, Accept-Encoding: identity, User-agent), the reference sends the
+//     http.client headers; a non-ASCII host name is accepted by `client` (as in the reference) but a request to it fails with "AI provider connection failed".
+//   * a first argument that is not a client is "expected an AI client" (the reference raised a Python AttributeError no program can catch; the reference was
+//     changed to the same ValueError); a base URL that is not text is the "use an HTTPS provider URL ..." error for the same reason.
+//
+// ---- 1.0: one interface for several providers (native programs; the reference has only the functions above) ----
+//   let c = ai.client("openai", key, "MODEL")        # or "anthropic", "gemini", "ollama", "llamacpp", or the URL of any OpenAI-compatible server: this line is the whole change
+//   ai.chat(c, "Hi")                                 # the text of the answer; messages are text or a list of {"role", "content"}
+//   ai.ask(c, messages, {"max_tokens": 500})         # {"text", "tool_calls", "stop", "usage": {"input", "output", "total"}, "model", "message"}
+//   let s = ai.stream(c, messages)                   # for piece in s { io.write(piece) }; s.reply() is what ask returns (or: while s.next() { io.write(s.text) }).  With a function: ai.stream(c, messages, f)
+//   ai.structured(c, messages, {"city": "str", "population": "int"})      # a checked map; the shape language of api.check, or a JSON Schema
+//   ai.run(c, messages, [ai.tool("add", "Adds two numbers", {"a": "int", "b": "int"}, add)])      # the model calls ordinary functions until it has an answer
+//   ai.embed(c, ["one", "two"])   ai.create_image(c, "a red fox")   ai.speak(c, "Hello")   ai.transcribe(c, "talk.wav")
+//   content parts: {"type": "text", "text": t}, ai.image(mime, base64), ai.image_file(path), ai.audio(format, base64), ai.audio_file(path)
+//   ai.supports(c, "embeddings")   ai.failure(problem)        # {"kind": "rate_limit", "provider": "openai", "status": 429, "retry_after": 7, "message": ...}
+// The key: text, a Secret of std.secrets, or null = the usual environment variable (OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, ...).  It is sent in a header, never in a
+// URL, and every error text passes through a filter that replaces it with ***; print(client) shows <Client>.
+// Errors are text "std.ai: KIND (PROVIDER): ...", KIND one of auth, billing, not_found, too_large, rate_limit, overloaded, server, timeout, connection, interrupted, bad_answer,
+// refused, unsupported, tool_limit, invalid.  A client made from a URL keeps the short texts of the reference in chat, structured and stream without options.
+// Not handled: redirects, HTTP proxies, the OpenAI Responses and Gemini Interactions interfaces, sound in a stream.  Tested against local imitators (examples/ai_imitators), not against
+// the real services.
+import std.string as string
+import std.collections as collections
+import std.encoding as encoding
+import std.json as json
+import std.http as http
+import std.time as time
+import std.files as files
+import std.system as system
+import "_py.yus" as py
+import "_ai_providers.yus" as wires
+import "../../ecosystem/api/wire.yus" as wire
+import "../../ecosystem/api/forms.yus" as forms
+import "../../ecosystem/api/schema.yus" as schemas
+import "secrets.yus" as secrets
+
+let _MAX_BYTES = 4194304
+let _LINE_LIMIT = 65536
+let _SCHEME_TEXT = "use an HTTPS provider URL or a loopback HTTP endpoint"
+
+fn _fail(detail) {
+    throw native_failure(detail)
+}
+
+// ---------------------------------------------------------------- text helpers
+fn _find(s, needle, from) {
+    var i = from
+    let n = len(s)
+    while i < n {
+        if s[i] == needle { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn _has(s, needle) {
+    return _find(s, needle, 0) >= 0
+}
+
+fn _sub(s, a, b) {
+    return string.slice(s, a, b)
+}
+
+fn _is_alpha_ascii(c) {
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z")
+}
+
+fn _is_digit_ascii(c) {
+    return c >= "0" and c <= "9"
+}
+
+fn _lower_ascii(s) {
+    return string.lower(s)
+}
+
+fn _hex_digit(c) {
+    return (c >= "0" and c <= "9") or (c >= "a" and c <= "f") or (c >= "A" and c <= "F")
+}
+
+// ---------------------------------------------------------------- urlsplit (the part of Python's urllib.parse.urlsplit the reference uses)
+// IPv6 literal between brackets: groups of 1-4 hex digits, one "::", an optional dotted IPv4 tail, optional %zone
+fn _valid_v6(h) {
+    var host = h
+    let z = _find(h, "%", 0)
+    if z >= 0 {
+        host = _sub(h, 0, z)
+        if z + 1 >= len(h) { return false }
+    }
+    if len(host) < 2 { return false }
+    for c in host {
+        if not (_hex_digit(c) or c == ":" or c == ".") { return false }
+    }
+    var tail4 = false
+    var body = host
+    let last = string.split(host, ":")
+    let end = last[len(last) - 1]
+    if _has(end, ".") {
+        let parts = string.split(end, ".")
+        if len(parts) != 4 { return false }
+        for p in parts {
+            if len(p) == 0 or len(p) > 3 { return false }
+            for c in p {
+                if not _is_digit_ascii(c) { return false }
+            }
+            if int(p) > 255 or (len(p) > 1 and p[0] == "0") { return false }
+        }
+        tail4 = true
+        body = _sub(host, 0, len(host) - len(end)) + "0:0"
+    }
+    let halves = string.split(body, "::")
+    if len(halves) > 2 { return false }
+    var count = 0
+    for half in halves {
+        if half != "" {
+            for g in string.split(half, ":") {
+                if len(g) == 0 or len(g) > 4 { return false }
+                for c in g {
+                    if not _hex_digit(c) { return false }
+                }
+                count = count + 1
+            }
+        }
+    }
+    if len(halves) == 2 { return count < 8 }
+    return count == 8
+}
+
+fn _check_bracketed(h) {
+    if len(h) > 0 and h[0] == "v" {
+        // IPvFuture: v HEXDIG+ . anything
+        var i = 1
+        while i < len(h) and _hex_digit(h[i]) { i = i + 1 }
+        if i == 1 or i >= len(h) - 1 or h[i] != "." { _fail("IPvFuture address is invalid") }
+        return null
+    }
+    if _valid_v6(h) { return null }
+    var v4 = len(h) > 0
+    for c in h {
+        if not (_is_digit_ascii(c) or c == ".") { v4 = false }
+    }
+    if v4 and len(string.split(h, ".")) == 4 { _fail("An IPv4 address cannot be in brackets") }
+    _fail("'" + h + "' does not appear to be an IPv4 or IPv6 address")
+}
+
+// the part of a netloc after the last "@"
+fn _hostinfo(netloc) {
+    var p = len(netloc) - 1
+    while p >= 0 {
+        if netloc[p] == "@" { return _sub(netloc, p + 1, len(netloc)) }
+        p = p - 1
+    }
+    return netloc
+}
+
+// the fields the client needs: scheme, userinfo flag, hostname (lower-cased), port text (or null), path, query, fragment
+fn _urlsplit(text) {
+    var start = 0
+    while start < len(text) and ord(text[start]) <= 32 { start = start + 1 }
+    let kept = collections.string_builder()
+    var i = start
+    while i < len(text) {
+        let c = text[i]
+        if c != "\t" and c != "\r" and c != "\n" { kept.push(c) }
+        i = i + 1
+    }
+    var url = kept.to_string()
+    var scheme = ""
+    let colon = _find(url, ":", 0)
+    if colon > 0 and ord(url[0]) < 128 and _is_alpha_ascii(url[0]) {
+        var good = true
+        var k = 0
+        while k < colon {
+            let c = url[k]
+            if not (_is_alpha_ascii(c) or _is_digit_ascii(c) or c == "+" or c == "-" or c == ".") { good = false }
+            k = k + 1
+        }
+        if good {
+            scheme = _lower_ascii(_sub(url, 0, colon))
+            url = _sub(url, colon + 1, len(url))
+        }
+    }
+    var netloc = ""
+    if len(url) >= 2 and url[0] == "/" and url[1] == "/" {
+        var delim = len(url)
+        var j = 2
+        while j < len(url) {
+            let c = url[j]
+            if c == "/" or c == "?" or c == "#" {
+                delim = j
+                j = len(url)
+            } else {
+                j = j + 1
+            }
+        }
+        netloc = _sub(url, 2, delim)
+        url = _sub(url, delim, len(url))
+        let open = _has(netloc, "[")
+        let close = _has(netloc, "]")
+        if (open and not close) or (close and not open) { _fail("Invalid IPv6 URL") }
+        if open and close {
+            // the stricter rule of current CPython: nothing before the bracket, only ":port" after it (mirrors the splitting of hostname below)
+            let info = _hostinfo(netloc)
+            let b = _find(info, "[", 0)
+            if b != 0 { _fail("Invalid IPv6 URL") }
+            let after = _sub(info, 1, len(info))
+            let end = _find(after, "]", 0)
+            if end < 0 { _fail("Invalid IPv6 URL") }
+            let tail = _sub(after, end + 1, len(after))
+            if tail != "" and tail[0] != ":" { _fail("Invalid IPv6 URL") }
+            _check_bracketed(_sub(after, 0, end))
+        }
+    }
+    var fragment = ""
+    var query = ""
+    let hash = _find(url, "#", 0)
+    if hash >= 0 {
+        fragment = _sub(url, hash + 1, len(url))
+        url = _sub(url, 0, hash)
+    }
+    let ask = _find(url, "?", 0)
+    if ask >= 0 {
+        query = _sub(url, ask + 1, len(url))
+        url = _sub(url, 0, ask)
+    }
+    // userinfo / host / port of the netloc
+    var at = -1
+    var p = len(netloc) - 1
+    while p >= 0 {
+        if netloc[p] == "@" {
+            at = p
+            p = -1
+        } else {
+            p = p - 1
+        }
+    }
+    var userinfo_set = false
+    var hostinfo = netloc
+    if at >= 0 {
+        let userinfo = _sub(netloc, 0, at)
+        hostinfo = _sub(netloc, at + 1, len(netloc))
+        let uc = _find(userinfo, ":", 0)
+        var username = userinfo
+        var password = ""
+        if uc >= 0 {
+            username = _sub(userinfo, 0, uc)
+            password = _sub(userinfo, uc + 1, len(userinfo))
+        }
+        userinfo_set = username != "" or password != ""
+    }
+    var hostname = ""
+    var port = ""
+    let ob = _find(hostinfo, "[", 0)
+    if ob >= 0 {
+        let bracketed = _sub(hostinfo, ob + 1, len(hostinfo))
+        let cb = _find(bracketed, "]", 0)
+        if cb >= 0 {
+            hostname = _sub(bracketed, 0, cb)
+            let rest = _sub(bracketed, cb + 1, len(bracketed))
+            let pc = _find(rest, ":", 0)
+            if pc >= 0 { port = _sub(rest, pc + 1, len(rest)) }
+        } else {
+            hostname = bracketed
+        }
+    } else {
+        let pc = _find(hostinfo, ":", 0)
+        if pc >= 0 {
+            hostname = _sub(hostinfo, 0, pc)
+            port = _sub(hostinfo, pc + 1, len(hostinfo))
+        } else {
+            hostname = hostinfo
+        }
+    }
+    var host = null
+    if hostname != "" {
+        let pct = _find(hostname, "%", 0)
+        if pct >= 0 {
+            host = _lower_ascii(_sub(hostname, 0, pct)) + _sub(hostname, pct, len(hostname))
+        } else {
+            host = _lower_ascii(hostname)
+        }
+    }
+    var port_text = null
+    if port != "" { port_text = port }
+    return {"scheme": scheme, "userinfo": userinfo_set, "host": host, "port": port_text, "path": url, "query": query, "fragment": fragment}
+}
+
+// url.port: ValueError texts of Python's SplitResult.port; null when absent
+fn _port_number(text) {
+    if text == null { return null }
+    var digits = true
+    for c in text {
+        if not _is_digit_ascii(c) { digits = false }
+    }
+    if not digits { _fail("Port could not be cast to integer value as " + py.str_repr(text)) }
+    let n = int(text)
+    if n > 65535 { _fail("Port out of range 0-65535") }
+    return n
+}
+
+// ---------------------------------------------------------------- the client
+class Client(_scheme, _host, _port, _path, _model, _token, _provider = "compatible", _timeout = 30, _retries: int = 0, _by_url: bool = true) {
+    fn ai_kind() { return "client" }
+    fn provider() { return self._provider }
+    fn by_url() { return self._by_url }
+    fn timeout() { return self._timeout }
+    fn retries() { return self._retries }
+    fn base() {
+        var host = self._host
+        if _has(host, ":") { host = "[" + host + "]" }
+        if self._port != null { host = host + ":" + self._port }
+        var path = self._path
+        while len(path) > 0 and path[len(path) - 1] == "/" { path = _sub(path, 0, len(path) - 1) }
+        return self._scheme + "://" + host + path
+    }
+    // a text without the key; a problem that is no text (an object thrown by a callback) stays as it is
+    fn clean(problem) {
+        if not py.is_str(problem) or len(self._token) < 6 { return problem }
+        let key = secrets.secret(self._token)
+        var out = secrets.redact(problem, [key])
+        let quoted = json.encode(self._token)
+        if len(quoted) > len(self._token) + 2 { out = string.replace(out, _sub(quoted, 1, len(quoted) - 1), "***") }
+        return out
+    }
+    fn scheme() { return self._scheme }
+    fn host() { return self._host }
+    fn port_text() { return self._port }
+    fn path() { return self._path }
+    fn model() { return self._model }
+    fn token() { return self._token }
+}
+
+fn _is_client(v) {
+    try { return v.ai_kind() == "client" } catch problem { return false }
+}
+
+fn _printable_ascii(s) {
+    for c in s {
+        let o = ord(c)
+        if o < 32 or o > 126 { return false }
+    }
+    return true
+}
+
+// client(provider or URL, key, model, url = null, timeout = null, retries = 0): url is the address of a named provider's server when it is not the usual one, timeout (seconds) limits
+// every wait and, for an answer that is not streamed, the whole call (null = 30 for a URL, 120 for a named provider), retries repeats a call that failed with rate_limit, overloaded,
+// server or connection after the wait the server asked for (or 0.5 s, 1 s, 2 s ...)
+fn client(base_url, token, model, url = null, timeout = null, retries = 0) {
+    if timeout != null and (not (py.is_int(timeout) or py.is_float(timeout)) or not (timeout > 0 and timeout <= 3600)) { throw "std.ai: invalid: timeout must be seconds in (0, 3600]" }
+    if not py.is_int(retries) or retries < 0 or retries > 10 { throw "std.ai: invalid: retries must be an integer in 0..10" }
+    if py.is_str(base_url) and wires.is_provider(base_url) { return _named_client(base_url, token, model, url, timeout, retries) }
+    if url != null { throw "std.ai: invalid: url goes with a provider name (openai, anthropic, gemini, ollama, llamacpp)" }
+    var wait = timeout
+    if wait == null { wait = 30 }
+    return _url_client(base_url, _key_text_of(token), model, wait, retries)
+}
+
+fn _key_text_of(token) {
+    if token == null or py.is_str(token) or not py.type_name(token) == "object" { return token }
+    // asked for by its method: a program that imports secret.yus by its own path has another copy of the class than this library
+    try { return token.reveal() } catch problem { return token }
+}
+
+fn _named_client(provider, given, model, url, timeout, retries) {
+    var key = _key_text_of(given)
+    if key == null {
+        let variable = wires.KEY_VARIABLE[provider]
+        key = system.getenv(variable, "")
+        if key == "" and _is_in(wires.NEEDS_KEY, provider) { wires.fail("auth", provider, "no key: pass one to ai.client or set " + variable) }
+    }
+    if not py.is_str(key) or not _printable_ascii(key) { _fail("invalid access token") }
+    if key == "" and _is_in(wires.NEEDS_KEY, provider) { wires.fail("auth", provider, "the key is empty") }
+    if not py.is_str(model) or model == "" { _fail("model ID must be a nonempty string") }
+    for c in model { if ord(c) <= 32 or ord(c) > 126 or c == "?" or c == "#" { wires.fail("invalid", provider, "the model name has a character that cannot be sent") } }
+    var address = url
+    if address == null { address = wires.default_url(provider) }
+    if not py.is_str(address) { _fail(_SCHEME_TEXT) }
+    let u = _urlsplit(address)
+    if u["host"] == null or u["userinfo"] or u["query"] != "" or u["fragment"] != "" { _fail(_SCHEME_TEXT) }
+    // plain http leaves the machine only without a key (an Ollama or llama.cpp server in the local network)
+    if u["scheme"] != "https" and not (u["scheme"] == "http" and (wire.is_loopback(u["host"]) or key == "")) { _fail(_SCHEME_TEXT) }
+    var wait = timeout
+    if wait == null { wait = 120 }
+    return Client(u["scheme"], u["host"], u["port"], u["path"], model, key, provider, wait, retries, false)
+}
+
+fn _is_in(items, x) {
+    for i in items { if i == x { return true } }
+    return false
+}
+
+fn _url_client(base_url, token, model, timeout, retries) {
+    if not py.is_str(base_url) { _fail(_SCHEME_TEXT) }
+    let u = _urlsplit(base_url)
+    var ok = u["host"] != null and not u["userinfo"] and u["query"] == "" and u["fragment"] == ""
+    if ok {
+        if u["scheme"] == "https" {
+            ok = true
+        } else if u["scheme"] == "http" {
+            ok = u["host"] == "localhost" or u["host"] == "127.0.0.1" or u["host"] == "::1"
+        } else {
+            ok = false
+        }
+    }
+    if not ok { _fail(_SCHEME_TEXT) }
+    if not py.is_str(model) or model == "" { _fail("model ID must be a nonempty string") }
+    if not py.is_str(token) or not _printable_ascii(token) { _fail("invalid access token") }
+    return Client(u["scheme"], u["host"], u["port"], u["path"], model, token, "compatible", timeout, retries, true)
+}
+
+// ---------------------------------------------------------------- json.dumps(..., allow_nan=False) as Python writes it
+fn _json_text(s) {
+    let out = collections.string_builder()
+    out.push("\"")
+    for c in s {
+        let code = ord(c)
+        if c == "\"" {
+            out.push("\\\"")
+        } else if c == "\\" {
+            out.push("\\\\")
+        } else if c == "\n" {
+            out.push("\\n")
+        } else if c == "\r" {
+            out.push("\\r")
+        } else if c == "\t" {
+            out.push("\\t")
+        } else if code == 8 {
+            out.push("\\b")
+        } else if code == 12 {
+            out.push("\\f")
+        } else if code >= 32 and code <= 126 {
+            out.push(c)
+        } else if code < 65536 {
+            out.push("\\u" + py.hex_pad(code, 4))
+        } else {
+            let v = code - 65536
+            out.push("\\u" + py.hex_pad(55296 + int(v / 1024), 4) + "\\u" + py.hex_pad(56320 + v % 1024, 4))
+        }
+    }
+    out.push("\"")
+    return out.to_string()
+}
+
+fn _float_text(x) {
+    if x != x or x - x != 0.0 {
+        var shown = "nan"
+        if x == x {
+            shown = "inf"
+            if x < 0.0 { shown = "-inf" }
+        }
+        _fail("Out of range float values are not JSON compliant: " + shown)
+    }
+    return str(x)
+}
+
+fn _type_label(v) {
+    let name = py.type_name(v)
+    if name == "object" { return "Function" }
+    return name
+}
+
+fn _key_text(k) {
+    if py.is_str(k) { return k }
+    if py.is_bool(k) {
+        if k { return "true" }
+        return "false"
+    }
+    if py.is_int(k) { return str(k) }
+    if py.is_float(k) { return _float_text(k) }
+    if k == null { return "null" }
+    _fail("keys must be str, int, float, bool or None, not " + _type_label(k))
+}
+
+fn _dump(out, v, depth) {
+    if depth > 900 { _fail("maximum recursion depth exceeded while encoding a JSON object") }
+    if v == null {
+        out.push("null")
+    } else if py.is_str(v) {
+        out.push(_json_text(v))
+    } else if py.is_bool(v) {
+        if v { out.push("true") } else { out.push("false") }
+    } else if py.is_int(v) {
+        out.push(str(v))
+    } else if py.is_float(v) {
+        out.push(_float_text(v))
+    } else if py.is_list(v) or py.is_tuple(v) {
+        out.push("[")
+        var first = true
+        for item in v {
+            if not first { out.push(", ") }
+            first = false
+            _dump(out, item, depth + 1)
+        }
+        out.push("]")
+    } else if py.is_map(v) {
+        out.push("{")
+        var first = true
+        for k in v {
+            if not first { out.push(", ") }
+            first = false
+            out.push(_json_text(_key_text(k)))
+            out.push(": ")
+            _dump(out, v[k], depth + 1)
+        }
+        out.push("}")
+    } else {
+        _fail("Object of type " + _type_label(v) + " is not JSON serializable")
+    }
+}
+
+// ---------------------------------------------------------------- one request
+fn _byte_len(s) {
+    return len(encoding.utf8(s))
+}
+
+// the limit test of `raw = reply.read(MAX_BYTES + 1); len(raw) > MAX_BYTES` for a decoded body
+fn _over_limit(text) {
+    if len(text) > _MAX_BYTES { return true }
+    if len(text) * 4 <= _MAX_BYTES { return false }
+    return _byte_len(text) > _MAX_BYTES
+}
+
+fn _strip_bom(text) {
+    if len(text) > 0 and ord(text[0]) == 65279 { return _sub(text, 1, len(text)) }
+    return text
+}
+
+// one text is the shortest conversation
+fn _listed(messages) {
+    if py.is_str(messages) { return [{"role": "user", "content": messages}] }
+    return messages
+}
+
+// the request of the short form: [url, body, headers]
+fn _short_request(c, given, opts) {
+    if not _is_client(c) { _fail("expected an AI client") }
+    let messages = _listed(given)
+    if not py.is_list(messages) { _fail("expected a list of chat messages") }
+    let out = collections.string_builder()
+    out.push("{\"model\": ")
+    out.push(_json_text(c.model()))
+    out.push(", \"messages\": ")
+    _dump(out, messages, 0)
+    for pair in opts {
+        out.push(", ")
+        out.push(_json_text(pair[0]))
+        out.push(": ")
+        _dump(out, pair[1], 0)
+    }
+    out.push("}")
+    let body = out.to_string()
+    if len(body) > _MAX_BYTES { _fail("AI request exceeds size limit") }
+    let port = _port_number(c.port_text())
+    var host = c.host()
+    for hc in host {
+        if ord(hc) > 127 { _fail("AI provider connection failed") }
+    }
+    if _has(host, ":") { host = "[" + host + "]" }
+    var authority = host
+    let scheme = c.scheme()
+    if port != null and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)) { authority = host + ":" + str(port) }
+    var path = c.path()
+    while len(path) > 0 and path[len(path) - 1] == "/" { path = _sub(path, 0, len(path) - 1) }
+    path = path + "/chat/completions"
+    for ch in path {
+        if ord(ch) <= 32 or ord(ch) == 127 or ord(ch) > 127 { _fail("AI provider connection failed") }
+    }
+    var headers = {"Content-Type": "application/json"}
+    if c.token() != "" { headers["Authorization"] = "Bearer " + c.token() }
+    return [scheme + "://" + authority + path, body, headers]
+}
+
+// the body of the answer to POST BASE/chat/completions, after the status check.  `bad_text` is the error for a body that is not UTF-8 (std.http refuses it).
+fn _completion(c, messages, opts, bad_text) {
+    let ready = _short_request(c, messages, opts)
+    var reply = null
+    try {
+        reply = http.request("POST", ready[0], ready[1], ready[2], _at_most(c.timeout(), 120))
+    } catch problem {
+        if not py.is_str(problem) or not string.starts_with(problem, "std.http.request: ") { throw problem }
+        if string.ends_with(problem, "IncompleteRead") { _fail("AI response interrupted") }
+        if string.ends_with(problem, "UnicodeDecodeError") { _fail(bad_text) }
+        _fail("AI provider connection failed")
+    }
+    if reply["status"] < 200 or reply["status"] >= 300 { _fail("AI provider returned HTTP " + str(reply["status"])) }
+    return reply["body"]
+}
+
+fn _at_most(n, most) {
+    if n > most { return most }
+    return n
+}
+
+// Python truthiness of a JSON value
+fn _truthy(v) {
+    if v == null { return false }
+    if py.is_bool(v) { return v }
+    if py.is_int(v) { return v != 0 }
+    if py.is_float(v) { return v != 0.0 }
+    if py.is_str(v) or py.is_list(v) or py.is_map(v) or py.is_tuple(v) { return len(v) > 0 }
+    return true
+}
+
+fn _answer(c, messages, opts) {
+    let raw = _completion(c, messages, opts, "invalid AI response")
+    if _over_limit(raw) { _fail("AI response exceeds size limit") }
+    var value = null
+    var ok = true
+    try {
+        value = json.parse(_strip_bom(raw))
+    } catch problem {
+        ok = false
+    }
+    var content = null
+    if ok {
+        if not py.is_map(value) or not py.has(value, "choices") {
+            ok = false
+        } else {
+            let choices = value["choices"]
+            if not py.is_list(choices) or len(choices) == 0 {
+                ok = false
+            } else {
+                let first = choices[0]
+                if not py.is_map(first) or not py.has(first, "message") {
+                    ok = false
+                } else {
+                    let message = first["message"]
+                    if not py.is_map(message) or not py.has(message, "content") {
+                        ok = false
+                    } else {
+                        content = message["content"]
+                    }
+                }
+            }
+        }
+    }
+    if not ok { _fail("invalid AI response") }
+    if not py.is_str(content) { _fail("expected text in AI response") }
+    return content
+}
+
+fn chat(c, messages, options = null) {
+    if options == null and _short_form(c) { return _answer(c, messages, []) }
+    return ask(c, messages, options)["text"]
+}
+
+fn _short_form(c) {
+    if not _is_client(c) { _fail("expected an AI client") }
+    return c.by_url() and c.retries() == 0
+}
+
+fn structured(c, messages, shape = null, options = null) {
+    if shape == null and options == null and _short_form(c) { return _short_structured(c, messages) }
+    return _structured(c, messages, shape, options)
+}
+
+fn _short_structured(c, messages) {
+    let text = _answer(c, messages, [["response_format", {"type": "json_object"}]])
+    var value = null
+    try {
+        value = json.parse(text)
+    } catch problem {
+        // the text of Python's JSONDecodeError (std.json.parse names itself in front of it)
+        if py.is_str(problem) and string.starts_with(problem, "std.json.parse: ") { _fail(_sub(problem, 16, len(problem))) }
+        throw problem
+    }
+    if not py.is_map(value) { _fail("expected a JSON object in AI response") }
+    return value
+}
+
+fn _callable(v) {
+    if v == null { return false }
+    return not (py.is_str(v) or py.is_int(v) or py.is_float(v) or py.is_bool(v) or py.is_list(v) or py.is_map(v) or py.is_tuple(v) or py.is_set(v))
+}
+
+fn _rstrip_cr(line) {
+    var end = len(line)
+    while end > 0 and line[end - 1] == "\r" { end = end - 1 }
+    return _sub(line, 0, end)
+}
+
+fn _lstrip_spaces(s) {
+    var i = 0
+    while i < len(s) and s[i] == " " { i = i + 1 }
+    return _sub(s, i, len(s))
+}
+
+// one server-sent event: the text of its data lines -> the chunk to deliver (or null)
+fn _event_chunk(data) {
+    var value = null
+    var ok = true
+    try {
+        value = json.parse(_strip_bom(data))
+    } catch problem {
+        ok = false
+    }
+    var chunk = null
+    if ok {
+        if not py.is_map(value) or not py.has(value, "choices") {
+            ok = false
+        } else {
+            let choices = value["choices"]
+            if _truthy(choices) {
+                if not py.is_list(choices) {
+                    ok = false
+                } else {
+                    let first = choices[0]
+                    if not py.is_map(first) or not py.has(first, "delta") {
+                        ok = false
+                    } else if not py.is_map(first["delta"]) {
+                        ok = false
+                    } else if py.has(first["delta"], "content") {
+                        chunk = first["delta"]["content"]
+                        if chunk != null and not py.is_str(chunk) { ok = false }
+                    }
+                }
+            }
+        }
+    }
+    if not ok { _fail("invalid AI stream event") }
+    return chunk
+}
+
+fn _short_stream(c, messages, on_text) {
+    let ready = _short_request(c, messages, [["stream", true]])
+    var reply = null
+    try {
+        reply = wire.open("POST", ready[0], ready[2], ready[1], c.timeout())
+    } catch problem {
+        if py.is_str(problem) and string.starts_with(problem, "std.api.") { _fail("AI provider connection failed") }
+        throw problem
+    }
+    if reply.status < 200 or reply.status >= 300 {
+        reply.close()
+        _fail("AI provider returned HTTP " + str(reply.status))
+    }
+    try {
+        _short_events(reply, on_text)
+    } catch problem {
+        reply.close()
+        throw problem
+    }
+    reply.close()
+    return null
+}
+
+// a line of the stream as [text, size in bytes with its line end], null at the end
+fn _short_line(reply) {
+    var line = null
+    try {
+        line = reply.line(_LINE_LIMIT)
+    } catch problem {
+        if not py.is_str(problem) or not string.starts_with(problem, "std.api.") { throw problem }
+        if string.starts_with(problem, "std.api.limit") { _fail("AI stream exceeds size limit") }
+        if string.starts_with(problem, "std.api.text") { _fail("invalid AI stream event") }
+        // a body shorter than announced is the end of the stream, a broken connection is not (as in the reference)
+        if string.starts_with(problem, "std.api.interrupted: the answer") { return null }
+        _fail("AI response interrupted")
+    }
+    if line == null { return null }
+    return [line, _byte_len(line) + 1]
+}
+
+fn _short_events(reply, on_text) {
+    var total = 0
+    var event = []
+    while true {
+        let got = _short_line(reply)
+        if got == null { _fail("AI stream ended before [DONE]") }
+        total = total + got[1]
+        if total > _MAX_BYTES or got[1] > _LINE_LIMIT { _fail("AI stream exceeds size limit") }
+        let line = _rstrip_cr(got[0])
+        if string.starts_with(line, "data:") {
+            event = event + [_lstrip_spaces(_sub(line, 5, len(line)))]
+        } else if line == "" and len(event) > 0 {
+            let data = string.join("\n", event)
+            event = []
+            if data == "[DONE]" { return null }
+            let chunk = _event_chunk(data)
+            if chunk != null and chunk != "" { on_text(chunk) }
+        }
+    }
+}
+
+let _NO_FUNCTION = "std.ai: no function given"
+
+// stream(c, messages) -> a Stream to walk with next(); stream(c, messages, on_text) calls on_text(piece) for every piece while it arrives and returns the finished answer
+// (the one of ask; null for a client made from a URL without options, as before 1.0)
+fn stream(c, messages, on_text = _NO_FUNCTION, options = null) {
+    if py.is_str(on_text) and on_text == _NO_FUNCTION { return _open_stream(c, messages, _checked_options(c, options)) }
+    if not _callable(on_text) { _fail("expected a callback for token chunks") }
+    if options == null and _short_form(c) { return _short_stream(c, messages, on_text) }
+    let s = _open_stream(c, messages, _checked_options(c, options))
+    try {
+        while s.next() { on_text(s.text) }
+    } catch problem {
+        s.close()
+        throw c.clean(problem)
+    }
+    return s.reply()
+}
+
+// ---------------------------------------------------------------- image and dot
+fn _unhashable(v) {
+    if py.is_list(v) { return "list" }
+    if py.is_map(v) { return "dict" }
+    if py.is_tuple(v) {
+        for item in v {
+            let inner = _unhashable(item)
+            if inner != "" { return inner }
+        }
+    }
+    return ""
+}
+
+fn image(mime_type, encoded) {
+    let bad = _unhashable(mime_type)
+    if bad != "" { _fail("unhashable type: '" + bad + "'") }
+    if not py.is_str(mime_type) or not (mime_type == "image/jpeg" or mime_type == "image/png" or mime_type == "image/webp") { _fail("unsupported image MIME type") }
+    if py.is_int(encoded) or py.is_float(encoded) or py.is_bool(encoded) or encoded == null { _fail("object of type '" + py.type_name(encoded) + "' has no len()") }
+    if not py.is_str(encoded) or len(encoded) > _MAX_BYTES { _fail("invalid encoded image") }
+    try {
+        let ignored = encoding.unbase64(encoded)
+    } catch problem {
+        if py.is_str(problem) and string.starts_with(problem, "std.encoding.unbase64: ") { _fail(_sub(problem, 23, len(problem))) }
+        throw problem
+    }
+    return {"type": "image_url", "image_url": {"url": "data:" + mime_type + ";base64," + encoded}}
+}
+
+fn _is_number(v) {
+    return py.is_int(v) or py.is_float(v)
+}
+
+// math.isfinite(v) for an int or a float; a huge int is Python's OverflowError, which float() raises here with the same text
+fn _finite(v) {
+    if py.is_int(v) {
+        let f = float(v)
+        return true
+    }
+    return v - v == 0.0
+}
+
+// math.fsum: Shewchuk's exactly rounded sum, written the way CPython's math_fsum does it (partials, special values, half-even correction)
+fn _fsum(items) {
+    var partials = []
+    var n = 0
+    var special = 0.0
+    var inf_sum = 0.0
+    for item in items {
+        let saved = float(item)
+        var x = saved
+        var i = 0
+        var j = 0
+        while j < n {
+            var y = partials[j]
+            if abs(x) < abs(y) {
+                let t = x
+                x = y
+                y = t
+            }
+            let hi = x + y
+            let yr = hi - x
+            let lo = y - yr
+            if lo != 0.0 {
+                partials[i] = lo
+                i = i + 1
+            }
+            x = hi
+            j = j + 1
+        }
+        n = i
+        if x != 0.0 {
+            if x != x or x - x != 0.0 {
+                if saved == saved and saved - saved == 0.0 { _fail("intermediate overflow in fsum") }
+                if saved == saved { inf_sum = inf_sum + saved }
+                special = special + saved
+                n = 0
+            } else {
+                if n < len(partials) { partials[n] = x } else { partials = partials + [x] }
+                n = n + 1
+            }
+        }
+    }
+    if special != 0.0 {
+        if inf_sum != inf_sum { _fail("-inf + inf in fsum") }
+        return special
+    }
+    var hi = 0.0
+    if n > 0 {
+        n = n - 1
+        hi = partials[n]
+        var lo = 0.0
+        var broke = false
+        while n > 0 and not broke {
+            let x = hi
+            n = n - 1
+            let y = partials[n]
+            hi = x + y
+            let yr = hi - x
+            lo = y - yr
+            if lo != 0.0 { broke = true }
+        }
+        if n > 0 and ((lo < 0.0 and partials[n - 1] < 0.0) or (lo > 0.0 and partials[n - 1] > 0.0)) {
+            let y = lo * 2.0
+            let x = hi + y
+            let yr = x - hi
+            if y == yr { hi = x }
+        }
+    }
+    return hi
+}
+
+fn dot(left, right) {
+    var ok = py.is_list(left) and py.is_list(right)
+    if ok { ok = len(left) == len(right) }
+    if ok {
+        for v in left {
+            if ok {
+                if not _is_number(v) { ok = false } else if not _finite(v) { ok = false }
+            }
+        }
+        for v in right {
+            if ok {
+                if not _is_number(v) { ok = false } else if not _finite(v) { ok = false }
+            }
+        }
+    }
+    if not ok { _fail("expected equal-length finite numeric vectors") }
+    // the products are summed one by one, as CPython's fsum pulls them from the generator (an int product too large for a float stops the sum there)
+    var items = []
+    var i = 0
+    while i < len(left) {
+        items = items + [left[i] * right[i]]
+        i = i + 1
+    }
+    return _fsum(items)
+}
+
+// ---------------------------------------------------------------- 1.0: the calls of every provider
+let _ANSWER_LIMIT = 67108864
+let _MESSAGE_LIMIT = 300
+let _OPTIONS = ["system", "max_tokens", "temperature", "stop", "tools", "tool_choice", "schema", "extra", "max_steps", "on_text", "on_tool", "tool_errors"]
+
+fn _problem(c, kind, text) {
+    throw c.clean("std.ai: " + kind + " (" + c.provider() + "): " + text)
+}
+
+// the words of a server, on one line and not too long
+fn _short(text) {
+    var out = string.trim(string.replace(string.replace(text, "\n", " "), "\r", " "))
+    if len(out) > _MESSAGE_LIMIT { out = _sub(out, 0, _MESSAGE_LIMIT) + "..." }
+    return out
+}
+
+// an error of the transport as an error of std.ai; every other problem goes on unchanged (without the key)
+fn _translate(c, problem) {
+    if not py.is_str(problem) { throw problem }
+    let start = "std.api."
+    if not string.starts_with(problem, start) { throw c.clean(problem) }
+    let colon = _find(problem, ":", 0)
+    let word = _sub(problem, len(start), colon)
+    let kinds = {"timeout": "timeout", "connect": "connection", "interrupted": "interrupted", "limit": "too_large", "protocol": "bad_answer", "text": "bad_answer"}
+    var kind = "invalid"
+    if wires.has(kinds, word) { kind = kinds[word] }
+    _problem(c, kind, _sub(problem, colon + 2, len(problem)))
+}
+
+fn _refuse(c, reply) {
+    var body = ""
+    try { body = reply.text(1048576) } catch problem { body = "" }
+    reply.close()
+    var words = ""
+    var retry = wires.retry_after(reply.header("retry-after-ms"), reply.header("retry-after"))
+    var value = null
+    try { value = json.parse(body) } catch problem { value = null }
+    let e = wires.error_of(value)
+    if e != null {
+        words = e["message"]
+        if retry == null { retry = e["retry_after"] }
+    } else if value == null {
+        words = body
+    }
+    // a very short key cannot be told from ordinary words: then the words of the server, which may repeat it, are left out
+    let key = c.token()
+    if key != "" and len(key) < 6 { words = "" }
+    var text = "HTTP " + str(reply.status)
+    if retry != null { text = text + ", retry after " + str(retry) + " s" }
+    if words != "" { text = text + ": " + _short(c.clean(words)) }
+    _problem(c, wires.kind_of_status(reply.status), text)
+}
+
+fn _wait_before(c, attempt, problem) {
+    // null = do not try again
+    let about = failure(problem)
+    if about == null or attempt > c.retries() { return null }
+    let kind = about["kind"]
+    if kind != "rate_limit" and kind != "overloaded" and kind != "server" and kind != "connection" { return null }
+    if about["retry_after"] != null {
+        if about["retry_after"] > 60 { return null }
+        return about["retry_after"]
+    }
+    var wait = 0.5
+    var i = 1
+    while i < attempt and wait < 8.0 {
+        wait = wait * 2.0
+        i = i + 1
+    }
+    return wait
+}
+
+// one request with the client's retries; the answer has a 2xx status and its body is not read yet
+fn _post(c, path, body, type, streaming) {
+    var headers = wires.auth_headers(c.provider(), c.token())
+    headers["Content-Type"] = type
+    if streaming { headers["Accept"] = "text/event-stream, application/x-ndjson, application/json" } else { headers["Accept"] = "application/json, audio/*" }
+    var attempt = 1
+    while true {
+        var failed = null
+        try {
+            var total = null
+            if not streaming { total = c.timeout() }
+            let reply = wire.open("POST", c.base() + path, headers, body, c.timeout(), total)
+            if reply.status >= 200 and reply.status < 300 { return reply }
+            let hint = reply.header("x-should-retry")
+            try {
+                _refuse(c, reply)
+            } catch problem {
+                if hint == "false" { attempt = c.retries() + 1 }
+                throw problem
+            }
+        } catch problem {
+            failed = problem
+        }
+        var clean = failed
+        try { _translate(c, failed) } catch problem { clean = problem }
+        let wait = _wait_before(c, attempt, clean)
+        if wait == null { throw clean }
+        time.sleep(wait)
+        attempt = attempt + 1
+    }
+}
+
+fn _encoded(c, body) {
+    try {
+        return json.encode(body)
+    } catch problem {
+        _problem(c, "invalid", "the request cannot be written as JSON: " + str(problem))
+    }
+}
+
+fn _call_json(c, made) {
+    let reply = _post(c, made["path"], _encoded(c, made["body"]), "application/json", false)
+    var text = ""
+    try { text = reply.text(_ANSWER_LIMIT) } catch problem { _translate(c, problem) }
+    return _parsed(c, text)
+}
+
+fn _parsed(c, text) {
+    var value = null
+    var good = true
+    try { value = json.parse(_strip_bom(text)) } catch problem { good = false }
+    if not good or not (py.is_map(value) or py.is_list(value)) { _problem(c, "bad_answer", "the answer is not JSON") }
+    let e = wires.error_of(value)
+    if e != null { _reported(c, e) }
+    return value
+}
+
+// an error that arrives with status 200 (inside a stream, or in the body)
+fn _reported(c, e) {
+    var words = _short(c.clean(e["message"]))
+    if len(c.token()) > 0 and len(c.token()) < 6 { words = "" }
+    var text = "the provider reported an error"
+    if e["retry_after"] != null { text = text + ", retry after " + str(e["retry_after"]) + " s" }
+    if words != "" { text = text + ": " + words }
+    _problem(c, e["kind"], text)
+}
+
+// f() with the errors of the provider module (they know no key, but an answer they quote could)
+fn _safely(c, f) {
+    try {
+        return f()
+    } catch problem {
+        throw c.clean(problem)
+    }
+}
+
+// ---------------------------------------------------------------- options
+fn _checked_options(c, options) {
+    if not _is_client(c) { _fail("expected an AI client") }
+    let provider = c.provider()
+    var o = {}
+    if options == null { return o }
+    if not py.is_map(options) { wires.fail("invalid", provider, "options is a map") }
+    for pair in collections.items(options) {
+        if not _is_in(_OPTIONS, pair[0]) { wires.fail("invalid", provider, "unknown option " + str(pair[0]) + " (" + string.join(", ", _OPTIONS) + "; anything else goes into \"extra\")") }
+        if pair[1] != null { o[pair[0]] = pair[1] }
+    }
+    if wires.has(o, "max_tokens") and (not py.is_int(o["max_tokens"]) or o["max_tokens"] < 1) { wires.fail("invalid", provider, "max_tokens is a positive integer") }
+    if wires.has(o, "temperature") and not _is_number(o["temperature"]) { wires.fail("invalid", provider, "temperature is a number") }
+    if wires.has(o, "system") and not py.is_str(o["system"]) { wires.fail("invalid", provider, "system is text") }
+    if wires.has(o, "extra") and not py.is_map(o["extra"]) { wires.fail("invalid", provider, "extra is a map") }
+    if wires.has(o, "stop") {
+        if py.is_str(o["stop"]) { o["stop"] = [o["stop"]] }
+        if not py.is_list(o["stop"]) { wires.fail("invalid", provider, "stop is text or a list of texts") }
+    }
+    if wires.has(o, "schema") {
+        let made = schemas.of(o["schema"])
+        o["schema"] = made["schema"]
+        o["strict"] = made["strict"]
+    }
+    if wires.has(o, "tools") {
+        if not py.is_list(o["tools"]) or len(o["tools"]) == 0 { wires.fail("invalid", provider, "tools is a list of ai.tool(...)") }
+        var plain = []
+        var seen = {}
+        for t in o["tools"] {
+            if not _is_tool(t) { wires.fail("invalid", provider, "tools is a list of ai.tool(...)") }
+            if wires.has(seen, t.name) { wires.fail("invalid", provider, "two tools are called " + t.name) }
+            seen[t.name] = true
+            plain = plain + [{"name": t.name, "description": t.description, "schema": t.schema}]
+        }
+        o["tools"] = plain
+    }
+    return o
+}
+
+fn _chat_request(c, given, o, streaming) {
+    let messages = _listed(given)
+    if not py.is_list(messages) or len(messages) == 0 { wires.fail("invalid", c.provider(), "messages is a text or a list of messages with at least one of them") }
+    wires.check_messages(messages)
+    return _safely(c, fn() => wires.chat_request(c.provider(), c.model(), messages, o, streaming))
+}
+
+// ---------------------------------------------------------------- ask, structured
+fn ask(c, messages, options = null) {
+    return _ask(c, messages, _checked_options(c, options))
+}
+
+fn _ask(c, messages, o) {
+    let value = _call_json(c, _chat_request(c, messages, o, false))
+    let got = wires.gather(c.provider())
+    return _safely(c, fn() => _whole(got, value))
+}
+
+fn _whole(got, value) {
+    got.feed(value)
+    return got.reply()
+}
+
+fn _structured(c, messages, shape, options) {
+    var o = _checked_options(c, options)
+    if shape == null and not wires.has(o, "schema") {
+        o["json"] = true
+    } else if shape != null {
+        let made = schemas.of(shape)
+        o["schema"] = made["schema"]
+        o["strict"] = made["strict"]
+    }
+    let reply = _ask(c, messages, o)
+    if reply["stop"] == "refusal" { _problem(c, "refused", "the model declined to answer") }
+    if reply["stop"] == "length" { _problem(c, "bad_answer", "the answer was cut off at the token limit: raise max_tokens") }
+    var value = null
+    var good = true
+    try { value = json.parse(reply["text"]) } catch problem { good = false }
+    if not good { _problem(c, "bad_answer", "the answer of the model is not JSON") }
+    if wires.has(o, "schema") {
+        let bad = schemas.problem(o["schema"], value)
+        if bad != null { _problem(c, "bad_answer", "the answer does not fit the schema: " + bad) }
+    } else if not py.is_map(value) {
+        _problem(c, "bad_answer", "expected a JSON object")
+    }
+    return value
+}
+
+// ---------------------------------------------------------------- streams
+// next() waits for the next piece: true and the piece in `text`, false at the end; reply() is the finished answer (it reads what is left); close() stops early
+class Stream(_client, _answer, _got, text: str = "", _open: bool = true) {
+    fn next() {
+        self.text = ""
+        if not self._open { return false }
+        let c = self._client
+        try {
+            while true {
+                let event = _next_event(self._answer, c.provider())
+                if event == null { return self._end() }
+                let piece = _fed(c, self._got, event)
+                if self._got.finished and c.provider() != "gemini" { self.close() }
+                if piece != "" {
+                    self.text = piece
+                    return piece                 // `for piece in stream` gets the text, `while s.next()` a true value (it is not empty)
+                }
+                if not self._open { return false }
+            }
+        } catch problem {
+            self.close()
+            _translate(c, problem)
+        }
+    }
+    fn _end() {
+        self.close()
+        // a server that leaves out [DONE] but named a stop reason has said everything
+        let whole = self._got.finished or (self._client.provider() == "compatible" and self._got.stop != null)
+        if not whole { _problem(self._client, "interrupted", "the stream ended before the answer was complete") }
+        return false
+    }
+    fn reply() {
+        while self.next() { }
+        if not self._got.finished and self._got.stop == null { _problem(self._client, "interrupted", "the stream was closed before the answer was complete") }
+        let got = self._got
+        return _safely(self._client, fn() => got.reply())
+    }
+    fn close() {
+        self._open = false
+        self._answer.close()
+        return null
+    }
+}
+
+// the next event of the stream as text, null at the end of the body
+fn _next_event(answer, provider) {
+    if provider == "ollama" {
+        while true {
+            let line = answer.line()
+            if line == null { return null }
+            if string.trim(line) != "" { return line }
+        }
+    }
+    var data = []
+    while true {
+        let line = answer.line()
+        // the end of the body ends the last event too, except that an unfinished line cannot be a whole event: its JSON would not parse, and the end is reported
+        if line == null { return null }
+        if line == "" {
+            if len(data) > 0 { return string.join("\n", data) }
+        } else if string.starts_with(line, "data:") {
+            var value = _sub(line, 5, len(line))
+            if string.starts_with(value, " ") { value = _sub(value, 1, len(value)) }
+            data = data + [value]
+        }
+    }
+}
+
+fn _fed(c, got, event) {
+    if event == "[DONE]" {
+        got.finished = true
+        return ""
+    }
+    let value = _parsed(c, event)
+    return _safely(c, fn() => got.feed(value))
+}
+
+fn _open_stream(c, messages, o) {
+    let made = _chat_request(c, messages, o, true)
+    let answer = _post(c, made["path"], _encoded(c, made["body"]), "application/json", true)
+    let got = wires.gather(c.provider())
+    let type = answer.header("content-type")
+    if c.provider() != "ollama" and type != null and string.starts_with(string.lower(type), "application/json") {
+        // the server does not stream: its whole answer is one piece
+        var text = ""
+        try { text = answer.text(_ANSWER_LIMIT) } catch problem { _translate(c, problem) }
+        let s = Stream(c, _OnePiece(text), got)
+        return s
+    }
+    return Stream(c, answer, got)
+}
+
+class _OnePiece(_text, _step: int = 0) {
+    fn line() {
+        self._step = self._step + 1
+        if self._step == 1 { return "data: " + string.replace(string.replace(self._text, "\r", " "), "\n", " ") }
+        if self._step == 2 or self._step == 4 { return "" }
+        if self._step == 3 { return "data: [DONE]" }
+        return null
+    }
+    fn close() { return null }
+}
+
+// ---------------------------------------------------------------- tools
+class Tool(name: str, description: str, schema, names, _run) {
+    fn is_ai_tool() { return true }
+    fn call(args) {
+        let f = self._run
+        let n = len(args)
+        if n == 0 { return f() }
+        if n == 1 { return f(args[0]) }
+        if n == 2 { return f(args[0], args[1]) }
+        if n == 3 { return f(args[0], args[1], args[2]) }
+        if n == 4 { return f(args[0], args[1], args[2], args[3]) }
+        if n == 5 { return f(args[0], args[1], args[2], args[3], args[4]) }
+        if n == 6 { return f(args[0], args[1], args[2], args[3], args[4], args[5]) }
+        if n == 7 { return f(args[0], args[1], args[2], args[3], args[4], args[5], args[6]) }
+        return f(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7])
+    }
+}
+
+fn _is_tool(v) {
+    try { return v.is_ai_tool() } catch problem { return false }
+}
+
+// tool(name, description, parameters, function): parameters is a shape {"city": "str", "days?": "int"}; the function gets the values in this order (a missing "?" value at the end is left
+// out, so that the function's own default is used; one in the middle is null).  A parameter map that is a JSON Schema gives its "properties" in their order.
+fn tool(name, description, parameters, run) {
+    var good = py.is_str(name) and name != "" and len(name) <= 64
+    if good { for c in name { if not (_is_alpha_ascii(c) or _is_digit_ascii(c) or c == "_" or c == "-") { good = false } } }
+    if not good { throw "std.ai: invalid: the name of a tool has 1 to 64 letters, digits, _ and -" }
+    if not py.is_str(description) or description == "" { throw "std.ai: invalid: the tool " + name + " needs a description: the model reads it" }
+    if not _callable(run) { throw "std.ai: invalid: the last argument of ai.tool is a function" }
+    if parameters != null and not py.is_map(parameters) { throw "std.ai: invalid: the parameters of the tool " + name + " are a map {name: type}" }
+    var shape = parameters
+    if shape == null { shape = {} }
+    let schema = schemas.of(shape)["schema"]
+    var names = []
+    if wires.has(schema, "properties") {
+        for pair in collections.items(schema["properties"]) { names = names + [pair[0]] }
+    }
+    if len(names) > 8 { throw "std.ai: invalid: the tool " + name + " has more than 8 parameters: pass a map in one of them" }
+    return Tool(name, description, schema, names, run)
+}
+
+fn _tool_result(c, tools, call) {
+    // [text for the model, failed]
+    var chosen = null
+    for t in tools { if t.name == call["name"] { chosen = t } }
+    if chosen == null { return ["there is no tool called " + call["name"], true] }
+    let given = call["arguments"]
+    let bad = schemas.problem(chosen.schema, given)
+    if bad != null { return ["wrong arguments: " + bad, true] }
+    var last = 0
+    var i = 0
+    for n in chosen.names {
+        i = i + 1
+        if wires.has(given, n) { last = i }
+    }
+    var args = []
+    i = 0
+    for n in chosen.names {
+        i = i + 1
+        if i <= last { args = args + [py.lookup(given, n, null)] }
+    }
+    let result = chosen.call(args)
+    if py.is_str(result) { return [result, false] }
+    return [json.encode(result), false]
+}
+
+// run(c, messages, tools, options = null): asks, calls the functions the model wants, sends their results back, until the model answers with text.  Returns the answer of ask with
+// "messages" (the whole conversation) and "steps" (the number of requests).  Options besides those of ask: "max_steps" (default 10 requests, then the error tool_limit),
+// "tool_errors": "tell" (default: the model reads the error text and can try again) or "throw", "on_tool": f(name, arguments, result), "on_text": f(piece) (the answers are streamed).
+fn run(c, messages, tools, options = null) {
+    if not _is_client(c) { _fail("expected an AI client") }
+    var given = {}
+    if options != null { given = options }
+    var with_tools = {"tools": tools}
+    if py.is_map(given) { for pair in collections.items(given) { with_tools[pair[0]] = pair[1] } }
+    var o = _checked_options(c, with_tools)
+    let limit = py.lookup(o, "max_steps", 10)
+    let on_text = py.lookup(o, "on_text", null)
+    let on_tool = py.lookup(o, "on_tool", null)
+    let errors = py.lookup(o, "tool_errors", "tell")
+    if not py.is_int(limit) or limit < 1 { wires.fail("invalid", c.provider(), "max_steps is a positive integer") }
+    if errors != "tell" and errors != "throw" { wires.fail("invalid", c.provider(), "tool_errors is \"tell\" or \"throw\"") }
+    var talk = _listed(messages)
+    var step = 1
+    while step <= limit {
+        var reply = null
+        if on_text == null {
+            reply = _ask(c, talk, o)
+        } else {
+            let s = _open_stream(c, talk, o)
+            while s.next() { on_text(s.text) }
+            reply = s.reply()
+        }
+        talk = talk + [reply["message"]]
+        if len(reply["tool_calls"]) == 0 {
+            reply["messages"] = talk
+            reply["steps"] = step
+            return reply
+        }
+        for call in reply["tool_calls"] {
+            var result = null
+            try {
+                result = _tool_result(c, tools, call)
+            } catch problem {
+                if errors == "throw" { throw c.clean(problem) }
+                result = [c.clean(str(problem)), true]
+            }
+            if on_tool != null { on_tool(call["name"], call["arguments"], result[0]) }
+            var message = {"role": "tool", "tool_call_id": call["id"], "name": call["name"], "content": result[0]}
+            if result[1] { message["is_error"] = true }
+            talk = talk + [message]
+        }
+        step = step + 1
+        // a forced first call must not force every following one
+        o["tool_choice"] = null
+        o = _without_nulls(o)
+    }
+    _problem(c, "tool_limit", "no answer after " + str(limit) + " requests (max_steps)")
+}
+
+fn _without_nulls(m) {
+    var out = {}
+    for pair in collections.items(m) { if pair[1] != null { out[pair[0]] = pair[1] } }
+    return out
+}
+
+// ---------------------------------------------------------------- embeddings, images, sound
+// one text -> its vector; a list of texts -> the list of their vectors.  options: "dimensions"
+fn embed(c, texts, options = null) {
+    if not _is_client(c) { _fail("expected an AI client") }
+    let o = _extra_options(c, options, ["dimensions"])
+    var list = texts
+    if py.is_str(texts) { list = [texts] }
+    var good = py.is_list(list) and len(list) > 0
+    if good { for t in list { if not py.is_str(t) or t == "" { good = false } } }
+    if not good { wires.fail("invalid", c.provider(), "embed takes a text or a list of texts, none of them empty") }
+    let value = _call_json(c, wires.embed_request(c.provider(), c.model(), list, py.lookup(o, "dimensions", null)))
+    let vectors = _safely(c, fn() => wires.embed_answer(c.provider(), value, len(list)))
+    if py.is_str(texts) { return vectors[0] }
+    return vectors
+}
+
+fn _extra_options(c, options, names) {
+    if options == null { return {} }
+    if not py.is_map(options) { wires.fail("invalid", c.provider(), "options is a map") }
+    for pair in collections.items(options) {
+        if not _is_in(names, pair[0]) { wires.fail("invalid", c.provider(), "unknown option " + str(pair[0]) + " (" + string.join(", ", names) + ")") }
+    }
+    return options
+}
+
+fn _bytes_of(c, encoded) {
+    try {
+        return encoding.unbase64(encoded)
+    } catch problem {
+        _problem(c, "bad_answer", "the data in the answer is not Base64")
+    }
+}
+
+// {"mime", "data": bytes} of one new picture.  options: "extra", a map merged into the request ({"size": "1024x1024"} for OpenAI, {"generationConfig": {...}} for Gemini)
+fn create_image(c, prompt, options = null) {
+    if not _is_client(c) { _fail("expected an AI client") }
+    let o = _extra_options(c, options, ["extra"])
+    if not py.is_str(prompt) or prompt == "" { wires.fail("invalid", c.provider(), "the description of the picture is text") }
+    let value = _call_json(c, wires.picture_request(c.provider(), c.model(), prompt, py.lookup(o, "extra", {})))
+    let found = _safely(c, fn() => wires.picture_answer(c.provider(), value))
+    return {"mime": found[0], "data": _bytes_of(c, found[1])}
+}
+
+// {"mime", "data": bytes} of the spoken text.  options: "voice" and "format" (mp3, wav, ...) as the provider names them
+fn speak(c, text, options = null) {
+    if not _is_client(c) { _fail("expected an AI client") }
+    let o = _extra_options(c, options, ["voice", "format"])
+    if not py.is_str(text) or text == "" { wires.fail("invalid", c.provider(), "speak takes a text") }
+    let made = wires.speech_request(c.provider(), c.model(), text, py.lookup(o, "voice", null), py.lookup(o, "format", null))
+    if made["form"] != "bytes" {
+        let value = _call_json(c, made)
+        let found = _safely(c, fn() => wires.speech_answer(made["form"], value))
+        var mime = found[0]
+        if mime == null { mime = made["mime"] }
+        return {"mime": mime, "data": _bytes_of(c, found[1])}
+    }
+    let reply = _post(c, made["path"], _encoded(c, made["body"]), "application/json", false)
+    var mime = reply.header("content-type")
+    if mime == null { mime = "application/octet-stream" }
+    if string.starts_with(mime, "application/json") {
+        var words = ""
+        try { words = reply.text(1048576) } catch problem { _translate(c, problem) }
+        _parsed(c, words)
+        _problem(c, "bad_answer", "the server answered with JSON instead of sound")
+    }
+    var data = []
+    try { data = reply.all(_ANSWER_LIMIT) } catch problem { _translate(c, problem) }
+    return {"mime": mime, "data": data}
+}
+
+// the text spoken in a sound file.  sound: a path, or bytes with options {"format": "wav"}.  options: "format", "language" (ISO 639-1), "prompt"
+fn transcribe(c, sound, options = null) {
+    if not _is_client(c) { _fail("expected an AI client") }
+    let provider = c.provider()
+    let o = _extra_options(c, options, ["format", "language", "prompt"])
+    wires.need(provider, "transcription")
+    var format = py.lookup(o, "format", null)
+    if format == null {
+        if not py.is_str(sound) { wires.fail("invalid", provider, "bytes need the option format, for example {\"format\": \"wav\"}") }
+        let parts = string.split(forms.base_name(sound), ".")
+        format = string.lower(parts[len(parts) - 1])
+    }
+    if provider == "gemini" {
+        var ask_for = "Generate a transcript of the speech. Answer with the transcript only."
+        if wires.has(o, "language") { ask_for = ask_for + " The language is " + o["language"] + "." }
+        if wires.has(o, "prompt") { ask_for = ask_for + " " + o["prompt"] }
+        var data = sound
+        if py.is_str(sound) { data = files.read_bytes(sound) }
+        return string.trim(ask(c, [{"role": "user", "content": [{"type": "text", "text": ask_for}, audio(format, encoding.base64(data))]}])["text"])
+    }
+    var fields = {"model": c.model()}
+    if wires.has(o, "language") {
+        // the current OpenAI model takes the list form of this field, the older ones and the compatible servers the single one
+        if provider == "openai" and string.starts_with(c.model(), "gpt-transcribe") { fields["languages[]"] = o["language"] } else { fields["language"] = o["language"] }
+    }
+    if wires.has(o, "prompt") { fields["prompt"] = o["prompt"] }
+    var file = {"name": "audio." + format, "mime": wires.sound_mime(format)}
+    if py.is_str(sound) { file["path"] = sound } else { file["data"] = sound }
+    // a retried upload needs its source again, so the form is made for one attempt after the other by _post_form
+    let reply = _post_form(c, wires.transcription_path(provider), fields, {"file": file})
+    var text = ""
+    try { text = reply.text(_ANSWER_LIMIT) } catch problem { _translate(c, problem) }
+    let value = _parsed(c, text)
+    if not py.is_map(value) or not wires.has(value, "text") or not py.is_str(value["text"]) { _problem(c, "bad_answer", "no \"text\" in the answer") }
+    return value["text"]
+}
+
+fn _post_form(c, path, fields, given) {
+    if c.retries() > 0 {
+        // small enough to repeat: the whole form in memory
+        let form = forms.multipart(fields, given)
+        let all = collections.list_builder()
+        let next = form["body"]["next"]
+        var piece = next()
+        while piece != null {
+            all.extend(piece)
+            piece = next()
+        }
+        return _post(c, path, all.to_list(), form["type"], false)
+    }
+    let form = forms.multipart(fields, given)
+    return _post(c, path, form["body"], form["type"], false)
+}
+
+// ---------------------------------------------------------------- content parts from files
+// in pieces of three bytes, so that a picture never stands in memory as a list of numbers
+fn _base64_of(path) {
+    let out = collections.string_builder()
+    let size = files.size(path)
+    if size * 4 / 3 > _MAX_BYTES * 8 { _fail("the file is larger than a service takes") }
+    var at = 0
+    while at < size {
+        let piece = files.read_chunk(path, at, 98304)
+        if len(piece) == 0 { break }
+        // a short read in the middle would end a group too early
+        let whole = if at + len(piece) < size { len(piece) - len(piece) % 3 } else { len(piece) }
+        out.push(encoding.base64(if whole == len(piece) { piece } else { piece[0:whole] }))
+        at = at + whole
+    }
+    return out.to_string()
+}
+
+fn image_file(path) {
+    let mime = forms.mime_of(path)
+    if mime != "image/jpeg" and mime != "image/png" and mime != "image/webp" { _fail("unsupported image MIME type") }
+    let encoded = _base64_of(path)
+    if len(encoded) > _MAX_BYTES { _fail("the picture is larger than 3 MB, the services take no larger ones: make it smaller first (std.image, or ui.shrink in the page)") }
+    return {"type": "image_url", "image_url": {"url": "data:" + mime + ";base64," + encoded}}
+}
+
+// format: "wav" or "mp3" (OpenAI takes these two; Gemini also flac, ogg, aac)
+fn audio(format, encoded) {
+    if not py.is_str(format) or not py.is_str(encoded) or format == "" or encoded == "" { throw "std.ai: invalid: ai.audio takes a format and Base64 text" }
+    return {"type": "input_audio", "input_audio": {"data": encoded, "format": format}}
+}
+
+fn audio_file(path) {
+    let parts = string.split(forms.base_name(path), ".")
+    return audio(string.lower(parts[len(parts) - 1]), _base64_of(path))
+}
+
+// ---------------------------------------------------------------- questions about a client and about an error
+let _FEATURES = ["chat", "stream", "structured", "tools", "tool_choice", "temperature", "json", "image_input", "audio_input", "embeddings", "image_output", "speech", "transcription"]
+
+// true when the provider's interface has the feature; whether one model of it does is known only to the provider
+fn supports(c, feature) {
+    if not _is_client(c) { _fail("expected an AI client") }
+    if not _is_in(_FEATURES, feature) { throw "std.ai: invalid: unknown feature " + str(feature) + " (" + string.join(", ", _FEATURES) + ")" }
+    return wires.lacks(c.provider(), feature) == null
+}
+
+// what an error of std.ai says, as a map {"kind", "provider", "status", "retry_after", "message"}; null when the problem is not one of std.ai
+fn failure(given) {
+    if not py.is_str(given) { return null }
+    // the short texts carry the place of the call in front
+    let problem = py.strip_position(given)
+    let old = "AI provider returned HTTP "
+    if string.starts_with(problem, old) {
+        let status = int(_sub(problem, len(old), len(problem)))
+        return {"kind": wires.kind_of_status(status), "provider": "compatible", "status": status, "retry_after": null, "message": problem}
+    }
+    if problem == "AI provider connection failed" { return {"kind": "connection", "provider": "compatible", "status": null, "retry_after": null, "message": problem} }
+    if problem == "AI response interrupted" or problem == "AI stream ended before [DONE]" { return {"kind": "interrupted", "provider": "compatible", "status": null, "retry_after": null, "message": problem} }
+    if not string.starts_with(problem, "std.ai: ") { return null }
+    let rest = _sub(problem, 8, len(problem))
+    let open = _find(rest, " ", 0)
+    let close = _find(rest, ")", 0)
+    if open < 0 or close < 0 or rest[open + 1] != "(" {
+        return {"kind": "invalid", "provider": null, "status": null, "retry_after": null, "message": rest}
+    }
+    let words = _sub(rest, close + 3, len(rest))
+    var status = null
+    var retry = null
+    if string.starts_with(words, "HTTP ") { status = int(_sub(words, 5, 8)) }
+    let mark = ", retry after "
+    let head = string.split(words, ":", 1)[0]
+    let parts = string.split(head, mark)
+    if len(parts) == 2 { retry = int(string.split(parts[1], " ")[0]) }
+    return {"kind": _sub(rest, 0, open), "provider": _sub(rest, open + 2, close), "status": status, "retry_after": retry, "message": words}
+}

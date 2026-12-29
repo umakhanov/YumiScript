@@ -1,0 +1,2072 @@
+// Profile v3 runtime, part 8: the numeric tower (small int, big int, Float64) and std.math.  RAW subset (see ir3.yus).
+//
+// DESIGN (decisions of the numeric work of 0.5.0)
+//   * Float64 is a BOXED object: [header = T_FLOAT (7)][8 raw bytes of the IEEE-754 binary64 bit pattern]; no tagging tricks.
+//     Every float result allocates a fresh 16-byte box (nothing is freed, like every other object of profile v3); float
+//     literals and math.pi / math.e are built once per literal (cache keyed by the address of the literal text).
+//   * Float arithmetic uses SSE2 through eleven raw intrinsics (codegen.yus / x86.yus): the operands are the raw bit
+//     patterns held in ordinary words.  fadd fsub fmul fdiv fsqrt (addsd subsd mulsd divsd sqrtsd), i2f f2i (cvtsi2sd,
+//     cvttsd2si), feq flt fle fun (cmpsd with predicates 0 1 2 3, result 0 / 1; NaN compares false, fun = unordered).
+//   * int / int (`/`) is correctly rounded (also beyond 2^53) like CPython; int <-> float comparison is exact like CPython.
+//   * str(float) is the shortest round-trip text in CPython's repr style (Burger-Dybvig free-format digits computed with
+//     big-integer arithmetic on fixed scratch buffers: no leak per call); float("text") is correctly rounded (exact ratio of
+//     big integers, subnormals and overflow to inf handled).
+//   * Known, documented gaps: `**` is supported for int ** int only (a float operand fails loudly with "not supported");
+//     std.math has sqrt floor ceil is_finite gcd pi e (sin cos log are rejected at compile time).
+
+let F_ABS = 9223372036854775807
+let F_SIGN = -9223372036854775807 - 1
+let F_INF = 9218868437227405312
+let F_NAN = 9221120237041090560
+let F_2P62 = 1085 * 4503599627370496
+let M52 = 4503599627370495
+let B52 = 4503599627370496
+let TWO53 = 9007199254740992
+let FCAP = 48
+
+var fl_frac = 0
+var lit_cache = 0
+
+fn fl_box(bits) {
+    if mem_plain == 1 {
+        // the free list of the smallest blocks, without the general allocator
+        let head = ld(mem_boxes, 0)
+        if head != 0 {
+            st(mem_boxes, 0, ld(head, 0))
+            st_alloc = st_alloc + 16
+            st_count = st_count + 1
+            st(head, 0, T_FLOAT)
+            st(head, 8, bits)
+            return head
+        }
+    }
+    let p = alloc(16)
+    st(p, 0, T_FLOAT)
+    st(p, 8, bits)
+    return p
+}
+
+// ---- unboxed float locals (ir3.yus): `v` stands beside a float in an operation; code: the operation * 2, + 1 when v is on the right.  The double of v; a value that is no number fails as
+// the ordinary operation does
+fn rt_float_side(v, other, code) {
+    if band(v, 1) == 1 { return i2f(sar(v, 1)) }
+    if rt_tag(v) == T_FLOAT { return ld(v, 8) }
+    if rt_nk(v) != 0 { return rt_to_fbits(v) }
+    var a = v
+    var b = fl_box(other)
+    if band(code, 1) == 1 {
+        a = b
+        b = v
+    }
+    let op = shr(code, 1)
+    if op == 0 { return rt_add(a, b) }
+    if op == 1 { return rt_sub(a, b) }
+    if op == 2 { return rt_mul(a, b) }
+    return rt_div(a, b)
+}
+
+fn rt_float_div(a, b) {
+    if feq(b, 0) == 1 { return rt_fail("float division by zero") }
+    return fdiv(a, b)
+}
+
+fn rt_float_bits(v) {
+    if band(v, 1) == 1 { return i2f(sar(v, 1)) }
+    return ld(rt_float(v), 8)
+}
+
+// 0 not a number, 1 small int or bool, 2 big int, 3 float
+fn rt_nk(v) {
+    if band(v, 1) == 1 { return 1 }
+    if v < 4096 {
+        if v == FALSE or v == TRUE { return 1 }
+        return 0
+    }
+    let t = band(ld(v, 0), 255)
+    if t == T_BIGINT { return 2 }
+    if t == T_FLOAT { return 3 }
+    return 0
+}
+
+// a bool becomes the tagged 0 / 1; ints stay
+fn rt_int_word(v) {
+    if v == TRUE { return 3 }
+    if v == FALSE { return 1 }
+    return v
+}
+
+fn fl_is_nan(bits) { return band(bits, F_ABS) > F_INF }
+
+// ---------------------------------------------------------------------------------------------- bit pattern <-> numbers
+
+// round a positive integer t (< 2^63) times 2^e2 to the nearest double (ties to even; subnormals; overflow gives inf); returns bits
+fn fl_pack_round(t, e2) {
+    let lq = bg_bitlen(t)
+    let lead = lq - 1 + e2
+    var keep = 53
+    if lead < -1022 { keep = lead + 1075 }
+    if keep < 0 { return 0 }
+    let drop = lq - keep
+    var m = t
+    var x = e2
+    if drop > 0 {
+        m = shr(t, drop)
+        let rem = t - shl(m, drop)
+        let half = shl(1, drop - 1)
+        if rem > half or (rem == half and band(m, 1) == 1) { m = m + 1 }
+        x = e2 + drop
+    }
+    return fl_pack(m, x)
+}
+
+// m * 2^x for a result that is exactly representable (or overflows)
+fn fl_pack(m, x) {
+    if m == 0 { return 0 }
+    let lm = bg_bitlen(m)
+    if lm + x > 1024 { return F_INF }
+    var sc = 0
+    if x >= -1022 { sc = shl(x + 1023, 52) } else { sc = shl(1, x + 1074) }
+    return fmul(i2f(m), sc)
+}
+
+// the positive double nearest to (magnitude p of n limbs) * 2^e2
+fn fl_from_mag(p, n, e2) {
+    if n == 0 { return 0 }
+    let total = bg_bits(p, n)
+    if total <= 63 {
+        var t = 0
+        var i = n - 1
+        while i >= 0 {
+            t = shl(t, LBITS) + ld(p, i * 8)
+            i = i - 1
+        }
+        return fl_pack_round(t, e2)
+    }
+    let shift = total - 63
+    var t = 0
+    var b = total - 1
+    while b >= shift {
+        t = shl(t, 1) + bg_bit(p, n, b)
+        b = b - 1
+    }
+    if bg_low_nonzero(p, n, shift) == 1 { t = bor(t, 1) }
+    return fl_pack_round(t, e2 + shift)
+}
+
+// bits of an int value (tagged small int or bigint); fails when the int is too large
+fn fl_from_int(v) {
+    if band(v, 1) == 1 { return i2f(sar(v, 1)) }
+    let h = ld(v, 0)
+    var bits = fl_from_mag(v + 8, shr(h, 16), 0)
+    if bits >= F_INF { return rt_fail("int too large to convert to float") }
+    if band(h, H_NEG) != 0 { bits = bor(bits, F_SIGN) }
+    return bits
+}
+
+// bits of any number (small int, bool, bigint, float)
+fn rt_to_fbits(v) {
+    let k = rt_nk(v)
+    if k == 3 { return ld(v, 8) }
+    if k == 2 { return fl_from_int(v) }
+    return i2f(rt_numval(v))
+}
+
+// the int value of a finite integral double with |x| >= 2^62
+fn fl_big_from_bits(bits) {
+    let ex = band(shr(bits, 52), 2047)
+    let m = band(bits, M52) + B52
+    let sh = ex - 1075
+    let f = rt_blk_alloc(32, 0)
+    st(f, 0, band(m, LMASK))
+    st(f, 8, shr(m, LBITS))
+    let cap = 4 + wdiv(sh, LBITS)
+    let buf = rt_blk_alloc(cap * 8, 0)
+    let n = bg_shl_mag(f, 2, sh, buf)
+    rt_blk_free(f, 32)
+    return bg_finish(buf, cap, n, band(shr(bits, 63), 1))
+}
+
+// floor of a finite double as an int value; sets fl_frac to 1 when the double was not an integer
+fn fl_floor(bits) {
+    fl_frac = 0
+    if band(bits, F_ABS) >= F_2P62 { return fl_big_from_bits(bits) }
+    var t = f2i(bits)
+    if feq(i2f(t), bits) == 0 {
+        fl_frac = 1
+        if bits < 0 { t = t - 1 }
+    }
+    return shl(t, 1) + 1
+}
+
+// int(float): truncation; errors for nan and infinity like the reference
+fn rt_float_to_int(bits) {
+    let a = band(bits, F_ABS)
+    if a > F_INF { return rt_fail("cannot convert float NaN to integer") }
+    if a == F_INF { return rt_fail("cannot convert float infinity to integer") }
+    if a < F_2P62 { return shl(f2i(bits), 1) + 1 }
+    return fl_big_from_bits(bits)
+}
+
+// ---------------------------------------------------------------------------------------------- small helpers on big buffers
+
+fn bg_mulsmall(p, n0, m) {
+    var n = n0
+    var carry = 0
+    var i = 0
+    while i < n {
+        let t = ld(p, i * 8) * m + carry
+        st(p, i * 8, band(t, LMASK))
+        carry = shr(t, LBITS)
+        i = i + 1
+    }
+    if carry != 0 {
+        st(p, n * 8, carry)
+        n = n + 1
+    }
+    return n
+}
+
+fn bg_mulpow10(p, n0, k0) {
+    var n = n0
+    var k = k0
+    while k >= 9 {
+        n = bg_mulsmall(p, n, 1000000000)
+        k = k - 9
+    }
+    while k > 0 {
+        n = bg_mulsmall(p, n, 10)
+        k = k - 1
+    }
+    return n
+}
+
+// buf = 2^b; returns the limb count
+fn bg_set_pow2(buf, b) {
+    let q = wdiv(b, LBITS)
+    var i = 0
+    while i < q {
+        st(buf, i * 8, 0)
+        i = i + 1
+    }
+    st(buf, q * 8, shl(1, b - q * LBITS))
+    return q + 1
+}
+
+// ---------------------------------------------------------------------------------------------- float -> text (repr)
+
+fn fl_put(out, pos, c) {
+    stb(out, pos, c)
+    return pos + 1
+}
+
+fn rt_float_repr(bits) {
+    let neg = band(shr(bits, 63), 1)
+    let a = band(bits, F_ABS)
+    if a > F_INF { return "nan" }
+    if a == F_INF {
+        if neg == 1 { return "-inf" }
+        return "inf"
+    }
+    if a == 0 {
+        if neg == 1 { return "-0.0" }
+        return "0.0"
+    }
+    let ex = shr(a, 52)
+    var f = band(a, M52)
+    var e = -1074
+    if ex != 0 {
+        f = f + B52
+        e = ex - 1075
+    }
+    var even = 0
+    if band(f, 1) == 0 { even = 1 }
+    var edge = 0
+    if f == B52 and ex > 1 { edge = 1 }
+    let r = rt_blk_alloc(FCAP * 8, 0)
+    let s = rt_blk_alloc(FCAP * 8, 0)
+    let mp = rt_blk_alloc(FCAP * 8, 0)
+    let mm = rt_blk_alloc(FCAP * 8, 0)
+    let tmp = rt_blk_alloc(FCAP * 8, 0)
+    let ft = rt_blk_alloc(32, 0)
+    st(ft, 0, band(f, LMASK))
+    st(ft, 8, shr(f, LBITS))
+    var nr = 0
+    var ns = 0
+    var nmp = 0
+    var nmm = 0
+    if e >= 0 {
+        if edge == 0 {
+            nr = bg_shl_mag(ft, 2, e + 1, r)
+            ns = bg_set_pow2(s, 1)
+            nmp = bg_set_pow2(mp, e)
+        } else {
+            nr = bg_shl_mag(ft, 2, e + 2, r)
+            ns = bg_set_pow2(s, 2)
+            nmp = bg_set_pow2(mp, e + 1)
+        }
+        nmm = bg_set_pow2(mm, e)
+    } else {
+        if edge == 0 {
+            nr = bg_shl_mag(ft, 2, 1, r)
+            ns = bg_set_pow2(s, 1 - e)
+            nmp = bg_set_pow2(mp, 0)
+        } else {
+            nr = bg_shl_mag(ft, 2, 2, r)
+            ns = bg_set_pow2(s, 2 - e)
+            nmp = bg_set_pow2(mp, 1)
+        }
+        nmm = bg_set_pow2(mm, 0)
+    }
+    nr = bg_strip(r, nr)
+    // estimate of the decimal exponent k (value = 0.DIGITS * 10^k): never above the true one, raised by the loop below
+    var k = sar((e + bg_bitlen(f) - 1) * 78913, 18) - 1
+    if k >= 0 {
+        ns = bg_mulpow10(s, ns, k)
+    } else {
+        nr = bg_mulpow10(r, nr, 0 - k)
+        nmp = bg_mulpow10(mp, nmp, 0 - k)
+        nmm = bg_mulpow10(mm, nmm, 0 - k)
+    }
+    while true {
+        var nt = bg_add_mag(r, nr, mp, nmp, tmp)
+        nt = bg_strip(tmp, nt)
+        let c = bg_cmp_mag(tmp, nt, s, ns)
+        if (even == 1 and c >= 0) or (even == 0 and c > 0) {
+            ns = bg_mulsmall(s, ns, 10)
+            k = k + 1
+        } else {
+            break
+        }
+    }
+    let dg = rt_blk_alloc(64, 0)
+    var nd = 0
+    while true {
+        nr = bg_mulsmall(r, nr, 10)
+        nmp = bg_mulsmall(mp, nmp, 10)
+        nmm = bg_mulsmall(mm, nmm, 10)
+        var d = 0
+        while bg_cmp_mag(r, nr, s, ns) >= 0 {
+            nr = bg_strip(r, bg_sub_mag(r, nr, s, ns, r))
+            d = d + 1
+        }
+        let c1 = bg_cmp_mag(r, nr, mm, nmm)
+        var tc1 = 0
+        if (even == 1 and c1 <= 0) or (even == 0 and c1 < 0) { tc1 = 1 }
+        var nt = bg_add_mag(r, nr, mp, nmp, tmp)
+        nt = bg_strip(tmp, nt)
+        let c2 = bg_cmp_mag(tmp, nt, s, ns)
+        var tc2 = 0
+        if (even == 1 and c2 >= 0) or (even == 0 and c2 > 0) { tc2 = 1 }
+        if tc1 == 0 and tc2 == 0 {
+            stb(dg, nd, 48 + d)
+            nd = nd + 1
+        } else {
+            var dd = d
+            if tc1 == 0 and tc2 == 1 {
+                dd = d + 1
+            } else if tc1 == 1 and tc2 == 1 {
+                memcpy(tmp, r, nr * 8)
+                let n2 = bg_mulsmall(tmp, nr, 2)
+                let c3 = bg_cmp_mag(tmp, n2, s, ns)
+                if c3 > 0 { dd = d + 1 }
+                if c3 == 0 and band(d, 1) == 1 { dd = d + 1 }
+            }
+            stb(dg, nd, 48 + dd)
+            nd = nd + 1
+            break
+        }
+    }
+    let out = rt_blk_alloc(64, 0)
+    var pos = 0
+    if neg == 1 { pos = fl_put(out, pos, 45) }
+    if k > 16 or k <= -4 {
+        pos = fl_put(out, pos, ldb(dg, 0))
+        if nd > 1 {
+            pos = fl_put(out, pos, 46)
+            var i = 1
+            while i < nd {
+                pos = fl_put(out, pos, ldb(dg, i))
+                i = i + 1
+            }
+        }
+        pos = fl_put(out, pos, 101)
+        var x10 = k - 1
+        if x10 < 0 {
+            pos = fl_put(out, pos, 45)
+            x10 = 0 - x10
+        } else {
+            pos = fl_put(out, pos, 43)
+        }
+        if x10 >= 100 { pos = fl_put(out, pos, 48 + wdiv(x10, 100)) }
+        pos = fl_put(out, pos, 48 + wrem(wdiv(x10, 10), 10))
+        pos = fl_put(out, pos, 48 + wrem(x10, 10))
+    } else if k <= 0 {
+        pos = fl_put(out, pos, 48)
+        pos = fl_put(out, pos, 46)
+        var z = 0
+        while z < 0 - k {
+            pos = fl_put(out, pos, 48)
+            z = z + 1
+        }
+        var i = 0
+        while i < nd {
+            pos = fl_put(out, pos, ldb(dg, i))
+            i = i + 1
+        }
+    } else if k >= nd {
+        var i = 0
+        while i < nd {
+            pos = fl_put(out, pos, ldb(dg, i))
+            i = i + 1
+        }
+        while i < k {
+            pos = fl_put(out, pos, 48)
+            i = i + 1
+        }
+        pos = fl_put(out, pos, 46)
+        pos = fl_put(out, pos, 48)
+    } else {
+        var i = 0
+        while i < nd {
+            if i == k { pos = fl_put(out, pos, 46) }
+            pos = fl_put(out, pos, ldb(dg, i))
+            i = i + 1
+        }
+    }
+    let text = rt_str_from(out, pos)
+    rt_blk_free(out, 64)
+    rt_blk_free(dg, 64)
+    rt_blk_free(ft, 32)
+    rt_blk_free(tmp, FCAP * 8)
+    rt_blk_free(mm, FCAP * 8)
+    rt_blk_free(mp, FCAP * 8)
+    rt_blk_free(s, FCAP * 8)
+    rt_blk_free(r, FCAP * 8)
+    return text
+}
+
+// ---------------------------------------------------------------------------------------------- text -> float
+
+// the double nearest to a / b * 2^e0 (positive magnitudes, a != 0, b != 0); inf on overflow, 0 on underflow
+fn fl_ratio(a, na, b, nb, e0) {
+    let la = bg_bits(a, na)
+    let lb = bg_bits(b, nb)
+    let sh = 55 + lb - la
+    var aa = a
+    var naa = na
+    var bb = b
+    var nbb = nb
+    var ta = 0
+    var tb = 0
+    var capa = 0
+    var capb = 0
+    if sh > 0 {
+        capa = na + wdiv(sh, LBITS) + 2
+        ta = rt_blk_alloc(capa * 8, 0)
+        naa = bg_strip(ta, bg_shl_mag(a, na, sh, ta))
+        aa = ta
+    } else if sh < 0 {
+        capb = nb + wdiv(0 - sh, LBITS) + 2
+        tb = rt_blk_alloc(capb * 8, 0)
+        nbb = bg_strip(tb, bg_shl_mag(b, nb, 0 - sh, tb))
+        bb = tb
+    }
+    let qcap = naa - nbb + 2
+    let rcap = nbb + 1
+    let q = rt_blk_alloc(qcap * 8, 0)
+    let r = rt_blk_alloc(rcap * 8, 0)
+    bg_divrem(aa, naa, bb, nbb, q, r)
+    var t = ld(q, 0) + shl(ld(q, 8), LBITS)
+    if bg_rn > 0 { t = bor(t, 1) }
+    let bits = fl_pack_round(t, e0 - sh)
+    rt_blk_free(r, rcap * 8)
+    rt_blk_free(q, qcap * 8)
+    if tb != 0 { rt_blk_free(tb, capb * 8) }
+    if ta != 0 { rt_blk_free(ta, capa * 8) }
+    return bits
+}
+
+fn fl_match_ci(p, i, end, lit) {
+    let n = shr(ld(lit, 0), 16)
+    if end - i != n { return 0 }
+    var k = 0
+    while k < n {
+        var c = ldb(p, i + k)
+        if c >= 65 and c <= 90 { c = c + 32 }
+        if c != ldb(lit + 8, k) { return 0 }
+        k = k + 1
+    }
+    return 1
+}
+
+fn fl_text_fail(v) {
+    return rt_fail(rt_concat("could not convert string to float: ", rt_repr(v)))
+}
+
+// float("text"): returns the bits of the correctly rounded double
+fn rt_float_text(v) {
+    let n = shr(ld(v, 0), 16)
+    let p = v + 8
+    rt_ws_trim(p, n)
+    let i = ws_start
+    let end = ws_end
+    var neg = 0
+    var j = i
+    if j < end and (ldb(p, j) == 45 or ldb(p, j) == 43) {
+        if ldb(p, j) == 45 { neg = 1 }
+        j = j + 1
+    }
+    var sign = 0
+    if neg == 1 { sign = F_SIGN }
+    if fl_match_ci(p, j, end, "inf") == 1 or fl_match_ci(p, j, end, "infinity") == 1 { return bor(F_INF, sign) }
+    if fl_match_ci(p, j, end, "nan") == 1 { return F_NAN }
+    let dg = rt_blk_alloc(end - j + 8, 0)
+    var nd = 0
+    var fd = 0
+    var seen_dot = 0
+    var prev_digit = 0
+    var any = 0
+    var k = j
+    while k < end {
+        let c = ldb(p, k)
+        if c >= 48 and c <= 57 {
+            stb(dg, nd, c)
+            nd = nd + 1
+            if seen_dot == 1 { fd = fd + 1 }
+            prev_digit = 1
+            any = 1
+        } else if c == 95 {
+            if prev_digit == 0 or k + 1 >= end { return fl_text_fail(v) }
+            let nx = ldb(p, k + 1)
+            if nx < 48 or nx > 57 { return fl_text_fail(v) }
+            prev_digit = 0
+        } else if c == 46 {
+            if seen_dot == 1 { return fl_text_fail(v) }
+            seen_dot = 1
+            prev_digit = 0
+        } else {
+            break
+        }
+        k = k + 1
+    }
+    if any == 0 { return fl_text_fail(v) }
+    var ex = 0
+    var exneg = 0
+    if k < end {
+        let c = ldb(p, k)
+        if c != 101 and c != 69 { return fl_text_fail(v) }
+        k = k + 1
+        if k < end and (ldb(p, k) == 45 or ldb(p, k) == 43) {
+            if ldb(p, k) == 45 { exneg = 1 }
+            k = k + 1
+        }
+        if k >= end { return fl_text_fail(v) }
+        let ex_start = k
+        while k < end {
+            let c2 = ldb(p, k)
+            if c2 == 95 {
+                // between digits only
+                if k == ex_start or k + 1 >= end { return fl_text_fail(v) }
+                let nx2 = ldb(p, k + 1)
+                if nx2 < 48 or nx2 > 57 { return fl_text_fail(v) }
+            } else {
+                if c2 < 48 or c2 > 57 { return fl_text_fail(v) }
+                if ex < 100000000 { ex = ex * 10 + (c2 - 48) }
+            }
+            k = k + 1
+        }
+        if exneg == 1 { ex = 0 - ex }
+    }
+    var z = 0
+    while z < nd and ldb(dg, z) == 48 { z = z + 1 }
+    // no double and no middle between two of them has more than 767 digits: behind the first 800 only "is there anything" counts, one digit says it.  The work below grows with the square
+    // of the number of digits, and the text may come from a visitor
+    let all = nd
+    if nd - z > 801 {
+        var rest = 48
+        k = z + 800
+        while k < nd {
+            if ldb(dg, k) != 48 { rest = 49 }
+            k = k + 1
+        }
+        nd = z + 801
+        stb(dg, z + 800, rest)
+    }
+    let nde = nd - z
+    if nde == 0 {
+        rt_blk_free(dg, end - j + 8)
+        return sign
+    }
+    let x = ex - fd + (all - nd)
+    var bits = 0
+    if nde + x > 310 {
+        bits = F_INF
+    } else if nde + x < -326 {
+        bits = 0
+    } else if x >= 0 {
+        let cap = bg_cap_dec(nde + x) + 1
+        let num = rt_blk_alloc(cap * 8, 1)
+        let digits = bg_parse_dec(dg, z, nd)
+        memcpy(num, digits, bg_n * 8)
+        let n1 = bg_mulpow10(num, bg_n, x)
+        let one = rt_blk_alloc(8, 0)
+        st(one, 0, 1)
+        bits = fl_ratio(num, n1, one, 1, 0)
+        rt_blk_free(one, 8)
+        rt_blk_free(digits, bg_cap_dec(nde) * 8)
+        rt_blk_free(num, cap * 8)
+    } else {
+        let digits = bg_parse_dec(dg, z, nd)
+        let nn = bg_n
+        let cap = bg_cap_dec(0 - x + 1) + 1
+        let den = rt_blk_alloc(cap * 8, 0)
+        st(den, 0, 1)
+        let nden = bg_mulpow10(den, 1, 0 - x)
+        bits = fl_ratio(digits, nn, den, nden, 0)
+        rt_blk_free(den, cap * 8)
+        rt_blk_free(digits, bg_cap_dec(nde) * 8)
+    }
+    rt_blk_free(dg, end - j + 8)
+    return bor(bits, sign)
+}
+
+// ---------------------------------------------------------------------------------------------- comparison
+
+fn fl_cmp(x, y) {
+    if feq(x, y) == 1 { return 0 }
+    if flt(x, y) == 1 { return -1 }
+    if flt(y, x) == 1 { return 1 }
+    return 2
+}
+
+fn rt_int_cmp(a, b) {
+    if band(band(a, b), 1) == 1 {
+        if a < b { return -1 }
+        if a > b { return 1 }
+        return 0
+    }
+    return rt_big_cmp(a, b)
+}
+
+// float x against the int i (small or big): -1, 0, 1, or 2 when x is nan; exact
+fn fl_cmp_fi(x, i) {
+    let a = band(x, F_ABS)
+    if a > F_INF { return 2 }
+    if a == F_INF {
+        if x < 0 { return -1 }
+        return 1
+    }
+    let fl = fl_floor(x)
+    let frac = fl_frac
+    let c = rt_int_cmp(fl, i)
+    if c != 0 { return c }
+    if frac == 1 { return 1 }
+    return 0
+}
+
+// compare two numbers (both rt_nk != 0): -1, 0, 1, or 2 when unordered (a nan is involved)
+fn rt_num_cmp(a, b) {
+    let ka = rt_nk(a)
+    let kb = rt_nk(b)
+    if ka == 3 {
+        if kb == 3 { return fl_cmp(ld(a, 8), ld(b, 8)) }
+        return fl_cmp_fi(ld(a, 8), rt_int_word(b))
+    }
+    if kb == 3 {
+        let c = fl_cmp_fi(ld(b, 8), rt_int_word(a))
+        if c == 2 { return 2 }
+        return 0 - c
+    }
+    return rt_int_cmp(rt_int_word(a), rt_int_word(b))
+}
+
+// ---------------------------------------------------------------------------------------------- arithmetic
+
+fn rt_op_name(op) {
+    if op == 1 { return "+" }
+    if op == 2 { return "-" }
+    if op == 3 { return "*" }
+    if op == 4 { return "%" }
+    if op == 5 { return "/" }
+    return "**"
+}
+
+// a / b for two ints (small or big), b != 0: the correctly rounded double, as bits
+fn fl_int_div(a, b) {
+    if band(band(a, b), 1) == 1 {
+        let x = sar(a, 1)
+        let y = sar(b, 1)
+        if x < TWO53 and x > 0 - TWO53 and y < TWO53 and y > 0 - TWO53 { return fdiv(i2f(x), i2f(y)) }
+    }
+    let t1 = rt_blk_alloc(32, 0)
+    let t2 = rt_blk_alloc(32, 0)
+    let pa = bg_load(a, t1)
+    let na = bg_n
+    let sa = bg_neg
+    let pb = bg_load(b, t2)
+    let nb = bg_n
+    let sb = bg_neg
+    var bits = 0
+    if na != 0 { bits = fl_ratio(pa, na, pb, nb, 0) }
+    rt_blk_free(t1, 32)
+    rt_blk_free(t2, 32)
+    if bits >= F_INF { return rt_fail("integer division result too large for a float") }
+    if bxor(sa, sb) == 1 { bits = bor(bits, F_SIGN) }
+    return bits
+}
+
+// exact fmod for finite x, y with |x| >= |y| > 0 (bits); the result has the sign of x
+fn fl_fmod_exact(x, y) {
+    let ax = band(x, F_ABS)
+    let ay = band(y, F_ABS)
+    var ea = -1074
+    var ma = band(ax, M52)
+    if shr(ax, 52) != 0 {
+        ma = ma + B52
+        ea = shr(ax, 52) - 1075
+    }
+    var eb = -1074
+    var mb = band(ay, M52)
+    if shr(ay, 52) != 0 {
+        mb = mb + B52
+        eb = shr(ay, 52) - 1075
+    }
+    var emin = ea
+    if eb < emin { emin = eb }
+    let fa = rt_blk_alloc(32, 0)
+    let fb = rt_blk_alloc(32, 0)
+    st(fa, 0, band(ma, LMASK))
+    st(fa, 8, shr(ma, LBITS))
+    st(fb, 0, band(mb, LMASK))
+    st(fb, 8, shr(mb, LBITS))
+    let capa = 4 + wdiv(ea - emin, LBITS)
+    let capb = 4 + wdiv(eb - emin, LBITS)
+    let ba = rt_blk_alloc(capa * 8, 0)
+    let bb = rt_blk_alloc(capb * 8, 0)
+    let na = bg_strip(ba, bg_shl_mag(fa, 2, ea - emin, ba))
+    let nb = bg_strip(bb, bg_shl_mag(fb, 2, eb - emin, bb))
+    let q = rt_blk_alloc((na + 1) * 8, 0)
+    let r = rt_blk_alloc((nb + 1) * 8, 0)
+    bg_divrem(ba, na, bb, nb, q, r)
+    let bits = fl_from_mag(r, bg_rn, emin)
+    rt_blk_free(r, (nb + 1) * 8)
+    rt_blk_free(q, (na + 1) * 8)
+    rt_blk_free(bb, capb * 8)
+    rt_blk_free(ba, capa * 8)
+    rt_blk_free(fb, 32)
+    rt_blk_free(fa, 32)
+    return bor(bits, band(x, F_SIGN))
+}
+
+// Python float %: the result has the sign of y; y != 0
+fn fl_mod(x, y) {
+    let ax = band(x, F_ABS)
+    let ay = band(y, F_ABS)
+    if ax >= F_INF or ay > F_INF { return F_NAN }
+    var m = x
+    if ay != F_INF and ax >= ay { m = fl_fmod_exact(x, y) }
+    if band(m, F_ABS) != 0 {
+        if band(bxor(m, y), F_SIGN) != 0 { m = fadd(m, y) }
+        return m
+    }
+    return band(y, F_SIGN)
+}
+
+fn rt_int_pow(a, n0) {
+    if band(a, 1) == 1 and n0 > 1 {
+        let p2 = rt_pow2_pow(sar(a, 1), n0)
+        if p2 != 0 { return p2 }
+    }
+    var result = 3
+    var base = a
+    var n = n0
+    while n > 0 {
+        if band(n, 1) == 1 { result = rt_mul(result, base) }
+        n = shr(n, 1)
+        if n > 0 { base = rt_mul(base, base) }
+    }
+    return result
+}
+
+// (+-2^k) ** n for k >= 1 is +-2^(k n): its single set bit is written directly (the squaring of rt_int_pow is quadratic in the size: 2 ** 9000000 took
+// ~100 s that way, the reference answers at once).  0 when x is not such a power of two or the exponent is out of this path's range (the general path decides).
+fn rt_pow2_pow(x, n) {
+    var m = x
+    if m < 0 { m = 0 - m }
+    if m < 2 or band(m, m - 1) != 0 { return 0 }
+    let k = bg_bitlen(m) - 1
+    if n > wdiv(1152921504606846976, k) { return 0 }
+    let e = k * n
+    let limbs = wdiv(e, LBITS) + 1
+    let buf = rt_blk_alloc(limbs * 8, 0)
+    st(buf, (limbs - 1) * 8, shl(1, wrem(e, LBITS)))
+    var neg = 0
+    if x < 0 and band(n, 1) == 1 { neg = 1 }
+    return bg_finish(buf, limbs, limbs, neg)
+}
+
+// x ** n for a double x (bits) and an integer n (|n| <= 2048), correctly rounded from the exact power; overflow is an error
+// like the reference (OverflowError), underflow gives 0.0
+fn fl_pow_int(x, n) {
+    let ax = band(x, F_ABS)
+    var odd = band(n, 1)
+    var sign = 0
+    if band(x, F_SIGN) != 0 and odd == 1 { sign = F_SIGN }
+    if n == 0 { return 4607182418800017408 }
+    if ax > F_INF { return x }
+    if ax == F_INF {
+        if n > 0 { return bor(F_INF, sign) }
+        return sign
+    }
+    if ax == 0 {
+        if n < 0 { return rt_fail("0.0 cannot be raised to a negative power") }
+        return sign
+    }
+    let ex = shr(ax, 52)
+    var m = band(ax, M52)
+    var e = -1074
+    if ex != 0 {
+        m = m + B52
+        e = ex - 1075
+    }
+    var cnt = n
+    if n < 0 { cnt = 0 - n }
+    let pw = rt_int_pow(shl(m, 1) + 1, cnt)
+    let t1 = rt_blk_alloc(32, 0)
+    let pp = bg_load(pw, t1)
+    let np = bg_n
+    var bits = 0
+    if n > 0 {
+        bits = fl_from_mag(pp, np, e * cnt)
+    } else {
+        let one = rt_blk_alloc(8, 0)
+        st(one, 0, 1)
+        bits = fl_ratio(one, 1, pp, np, 0 - e * cnt)
+        rt_blk_free(one, 8)
+    }
+    rt_blk_free(t1, 32)
+    if bits >= F_INF { return rt_fail("(34, 'Numerical result out of range')") }
+    return bor(bits, sign)
+}
+
+// 1 when the finite double y is an odd integer; fl_frac is 1 afterwards when it is not integral
+fn fl_odd_integer(y) {
+    let fl = fl_floor(y)
+    if fl_frac == 1 { return 0 }
+    if band(fl, 1) == 1 { return band(sar(fl, 1), 1) }
+    return 0
+}
+
+// x ** y for two doubles (bits) with the rules of CPython's float_pow (C99 pow special cases); the finite general case is
+// exp(y * log|x|) in double-double (correctly rounded up to the same ~2^-47 doubt as sin / cos / log), an integral y with |y| <= 2048
+// is the exactly rounded power.  A negative base with a non-integral exponent is an error (Python answers a complex number, YumiScript has none).
+fn rt_pow_float(x, y) {
+    if band(y, F_ABS) == 0 { return fl_box(C_ONE) }
+    if fl_is_nan(x) == 1 { return fl_box(x) }
+    if fl_is_nan(y) == 1 {
+        if x == C_ONE { return fl_box(C_ONE) }
+        return fl_box(y)
+    }
+    let ax = band(x, F_ABS)
+    var yneg = 0
+    if band(y, F_SIGN) != 0 { yneg = 1 }
+    if band(y, F_ABS) == F_INF {
+        if ax == C_ONE { return fl_box(C_ONE) }
+        var big = 0
+        if ax > C_ONE { big = 1 }
+        if big != yneg { return fl_box(F_INF) }
+        return fl_box(0)
+    }
+    let odd = fl_odd_integer(y)
+    let integral = 1 - fl_frac
+    var sign = 0
+    if band(x, F_SIGN) != 0 and odd == 1 { sign = F_SIGN }
+    if ax == F_INF {
+        if band(x, F_SIGN) == 0 {
+            if yneg == 0 { return fl_box(F_INF) }
+            return fl_box(0)
+        }
+        if yneg == 0 { return fl_box(bor(F_INF, sign)) }
+        return fl_box(sign)
+    }
+    if ax == 0 {
+        if yneg == 1 { return rt_fail("0.0 cannot be raised to a negative power") }
+        return fl_box(sign)
+    }
+    if band(x, F_SIGN) != 0 and integral == 0 {
+        return rt_fail("a negative number cannot be raised to a fraction")
+    }
+    if ax == C_ONE { return fl_box(bor(C_ONE, sign)) }
+    if y == C_HALF { return fl_box(fsqrt(ax)) }
+    if integral == 1 {
+        let fl = fl_floor(y)
+        if band(fl, 1) == 1 and sar(fl, 1) <= 2048 and sar(fl, 1) >= -2048 { return fl_box(fl_pow_int(x, sar(fl, 1))) }
+    }
+    dd_log(ax)
+    // a rough size of y * ln|x| first (it may be huge or infinite: the dd product below must not see such a y)
+    let rough = fmul(dd_h, y)
+    if band(rough, F_ABS) > 4650248090236747776 {
+        if band(rough, F_SIGN) == 0 { return rt_fail("(34, 'Numerical result out of range')") }
+        return fl_box(sign)
+    }
+    dd_mul_d(dd_h, dd_l, y)
+    var out = 0
+    let k = dd_exp(dd_h, dd_l)
+    out = dd_scale(k)
+    if out >= F_INF { return rt_fail("(34, 'Numerical result out of range')") }
+    return fl_box(bor(out, sign))
+}
+
+fn rt_pow(a, b) {
+    if rt_dec_any(a, b) == 1 { return rt_dec_arith(6, a, b) }
+    let ka = rt_nk(a)
+    let kb = rt_nk(b)
+    if ka == 0 or kb == 0 { return rt_op_fail("** or pow()", a, b) }
+    if ka == 3 or kb == 3 { return rt_pow_float(rt_to_fbits(a), rt_to_fbits(b)) }
+    let ia = rt_int_word(a)
+    let ib = rt_int_word(b)
+    let less = rt_big_sign(ib) < 0
+    if less and ia == 1 { return rt_fail("0.0 cannot be raised to a negative power") }
+    if band(ib, 1) == 0 and less == false {
+        if ia == 1 or ia == 3 { return ia }                                                          // 0 and 1 stay what they are, -1 changes its sign
+        if ia == -1 { if rt_arith(4, ib, 5) == 1 { return 3 } else { return ia } }
+        return rt_fail("native: exponent too large")
+    }
+    let n = sar(ib, 1)
+    if less == false { return rt_int_pow(ia, n) }
+    if band(ib, 1) == 0 or n < -4096 { return rt_pow_float(rt_to_fbits(ia), rt_to_fbits(ib)) }        // the exact power would need all the memory
+    return fl_box(fl_int_div(3, rt_int_pow(ia, 0 - n)))
+}
+
+// + - * % / on any two numbers (op 1 2 3 4 5); `**` is rt_pow
+// text * int and list * int (also int * text): the sequence repeated count times; a count below 1 gives the empty sequence
+fn rt_seq_repeat(s, c) {
+    if rt_nk(c) == 2 and rt_big_fits64(c, 1) == 1 {
+        if rt_big_sign(c) < 0 { return rt_seq_repeat(s, 1) }
+        if rt_len(s) == 1 { return rt_seq_repeat(s, 1) }
+        return rt_fail("out of memory")
+    }
+    if rt_nk(c) == 2 { return rt_fail("cannot fit 'int' into an index-sized integer") }
+    let n = sar(rt_int_word(c), 1)
+    let t = rt_tag(s)
+    let len = ld(s, 8)
+    var bytes = 0
+    if t == T_STR { bytes = shr(ld(s, 0), 16) } else { bytes = len * 8 }
+    if n <= 0 or bytes == 0 {
+        if t == T_STR { return "" }
+        let e = rt_list_new(0)
+        st(e, 0, bor(ld(e, 0), band(ld(s, 0), 1024)))
+        return e
+    }
+    if t == T_LIST and len == 1 and n >= 8 and n < 1048576 and band(ld(s, 0), 1024) == 0 and sys(-11) == 1 {
+        if rt_floats_fit(ld(ld(s, 24), 0)) == 1 { return rt_floats_repeat(s, 1, n) }
+    }
+    if n > 1099511627776 or bytes > 1099511627776 or n * bytes > 1099511627776 { return rt_fail("out of memory") }
+    let total = n * bytes
+    // the size comes from the program's data: refuse with a catchable error before anything is allocated (SEC-02)
+    if rt_mem_reserve(total + 64) == 0 { return rt_fail("out of memory") }
+    var dst = 0
+    var r = 0
+    var src = 0
+    if t == T_STR {
+        r = rt_str_new(total)
+        dst = r + 8
+        src = s + 8
+        if band(ld(s, 0), 512) != 0 { st(r, 0, bor(ld(r, 0), 512)) }
+    } else {
+        r = rt_list_new(n * len)
+        dst = ld(r, 24)
+        src = ld(s, 24)
+    }
+    memcpy(dst, src, bytes)
+    var done = bytes
+    while done < total {
+        var more = done
+        if more > total - done { more = total - done }
+        memcpy(dst + done, dst, more)
+        done = done + more
+    }
+    if t == T_LIST {
+        rt_share_all(dst, n * len)
+        st(r, 0, bor(ld(r, 0), band(ld(s, 0), 1024)))
+    }
+    return r
+}
+
+fn rt_arith(op, a, b) {
+    if rt_dec_any(a, b) == 1 { return rt_dec_arith(op, a, b) }
+    let ka = rt_nk(a)
+    let kb = rt_nk(b)
+    if op == 3 and (ka == 0 or kb == 0) {
+        let ta = rt_tag(a)
+        let tb = rt_tag(b)
+        if (ta == T_STR or ta == T_LIST) and (kb == 1 or kb == 2) { return rt_seq_repeat(a, b) }
+        if (tb == T_STR or tb == T_LIST) and (ka == 1 or ka == 2) { return rt_seq_repeat(b, a) }
+    }
+    if ka == 0 or kb == 0 {
+        if op == 3 {
+            // a sequence times something that is not an int: the message names the type of the other operand
+            var other = 0
+            let sa = rt_tag(a)
+            let sb = rt_tag(b)
+            if sa == T_STR or sa == T_LIST { other = b }
+            if other == 0 and (sb == T_STR or sb == T_LIST) { other = a }
+            if other != 0 or sa == T_STR or sa == T_LIST or sb == T_STR or sb == T_LIST {
+                return rt_fail(rt_concat("can't multiply sequence by non-int of type ", rt_quote(rt_type_name(other))))
+            }
+        }
+        return rt_op_fail(rt_op_name(op), a, b)
+    }
+    if ka == 3 or kb == 3 {
+        let x = rt_to_fbits(a)
+        let y = rt_to_fbits(b)
+        if op == 1 { return fl_box(fadd(x, y)) }
+        if op == 2 { return fl_box(fsub(x, y)) }
+        if op == 3 { return fl_box(fmul(x, y)) }
+        if band(y, F_ABS) == 0 {
+            if op == 5 { return rt_fail("float division by zero") }
+            return rt_fail("float modulo by zero")
+        }
+        if op == 5 { return fl_box(fdiv(x, y)) }
+        return fl_box(fl_mod(x, y))
+    }
+    let ia = rt_int_word(a)
+    let ib = rt_int_word(b)
+    if op == 5 {
+        if ib == 1 { return rt_fail("division by zero") }
+        return fl_box(fl_int_div(ia, ib))
+    }
+    if band(band(ia, ib), 1) == 1 {
+        let x = sar(ia, 1)
+        let y = sar(ib, 1)
+        if op == 1 { return rt_tagint(x + y) }
+        if op == 2 { return rt_tagint(x - y) }
+        if op == 3 {
+            if x == 0 or y == 0 { return 1 }
+            let p = x * y
+            if wdiv(p, x) != y { return rt_big_mul(ia, ib) }
+            return rt_tagint(p)
+        }
+        if y == 0 { return rt_fail("integer modulo by zero") }
+        var r = wrem(x, y)
+        if r != 0 and bxor(r, y) < 0 { r = r + y }
+        return shl(r, 1) + 1
+    }
+    if op == 1 { return rt_big_add(ia, ib) }
+    if op == 2 { return rt_big_sub(ia, ib) }
+    if op == 3 { return rt_big_mul(ia, ib) }
+    return rt_big_mod(ia, ib)
+}
+
+// user-level `/` (always a float)
+fn rt_div(a, b) {
+    if rt_form(a) == T_FLOAT and rt_form(b) == T_FLOAT { if band(ld(b, 8), F_ABS) != 0 { return fl_box(fdiv(ld(a, 8), ld(b, 8))) } }
+    if band(band(a, b), 1) == 1 and b != 1 { return fl_box(fl_int_div(a, b)) }
+    return rt_arith(5, a, b)
+}
+
+// a / b of two operands that were computed in two places each (ir3.yus split_div): the value, or MISSING and the bits of a float.  The bits of the quotient
+fn rt_split_div(v, bits, w, more) {
+    if v != MISSING and w != MISSING and w != 1 { if band(band(v, w), 1) == 1 { return fl_int_div(v, w) } }
+    return ld(rt_div(rt_whole(v, bits), rt_whole(w, more)), 8)
+}
+
+// math.sqrt of a float whose bits are known
+fn rt_sqrt_word(x) {
+    if x < 0 { return ld(rt_math_sqrt(fl_box(x)), 8) }
+    return fsqrt(x)
+}
+
+fn rt_num_neg(a) {
+    let k = rt_nk(a)
+    if k == 3 { return fl_box(bxor(ld(a, 8), F_SIGN)) }
+    if k == 2 { return rt_big_neg(a) }
+    return rt_tagint(0 - rt_numval(a))
+}
+
+fn rt_num_abs(a) {
+    let k = rt_nk(a)
+    if k == 3 { return fl_box(band(ld(a, 8), F_ABS)) }
+    if k == 2 {
+        if band(ld(a, 0), H_NEG) != 0 { return rt_big_neg(a) }
+        return a
+    }
+    let x = rt_numval(a)
+    if x < 0 { return rt_tagint(0 - x) }
+    return rt_tagint(x)
+}
+
+// ---------------------------------------------------------------------------------------------- builtins
+
+fn rt_float(v) {
+    let k = rt_nk(v)
+    if k == 3 { return v }
+    if k != 0 { return fl_box(rt_to_fbits(v)) }
+    if rt_tag(v) == T_STR {
+        if band(ld(v, 0), 8192) != 0 { return rt_dec_refuse() }
+        return fl_box(rt_float_text(v))
+    }
+    return rt_fail(rt_concat("float() argument must be a string or a real number, not ", rt_quote(rt_type_name(v))))
+}
+
+fn rt_float_hash(k) {
+    let bits = ld(k, 8)
+    if band(bits, F_ABS) >= F_INF { return bits }
+    let v = fl_floor(bits)
+    if fl_frac == 1 { return bits }
+    if band(v, 1) == 1 { return sar(v, 1) }
+    return rt_big_hash(v)
+}
+
+// the key / equality test for numbers that are not both small ints
+fn rt_num_eq(a, b) { return rt_num_cmp(a, b) == 0 }
+
+// ---------------------------------------------------------------------------------------------- literals
+
+fn rt_lit_get(s) {
+    if lit_cache == 0 { return 0 }
+    var i = band(shr(s, 3), 1023)
+    var tries = 0
+    while tries < 1024 {
+        let key = ld(lit_cache, i * 16)
+        if key == s { return ld(lit_cache, i * 16 + 8) }
+        if key == 0 { return 0 }
+        i = band(i + 1, 1023)
+        tries = tries + 1
+    }
+    return 0
+}
+
+fn rt_lit_put(s, v) {
+    if lit_cache == 0 { lit_cache = alloc(16384) }
+    var i = band(shr(s, 3), 1023)
+    var tries = 0
+    while tries < 1024 {
+        if ld(lit_cache, i * 16) == 0 {
+            st(lit_cache, i * 16, s)
+            st(lit_cache, i * 16 + 8, v)
+            return v
+        }
+        i = band(i + 1, 1023)
+        tries = tries + 1
+    }
+    return v
+}
+
+// an int literal beyond the 63-bit range (decimal text, maybe with a leading minus), built once
+fn rt_int_lit(s) {
+    let c = rt_lit_get(s)
+    if c != 0 { return c }
+    return rt_lit_put(s, rt_int(s))
+}
+
+fn rt_float_lit(s) {
+    let c = rt_lit_get(s)
+    if c != 0 { return c }
+    return rt_lit_put(s, fl_box(rt_float_text(s)))
+}
+
+// ---------------------------------------------------------------------------------------------- std.math
+
+// the double of a number argument of std.math.NAME, with the reference's error texts (the reference prefixes "std.math.NAME: ")
+fn rt_math_arg(v, name) {
+    let k = rt_nk(v)
+    if k == 0 { return rt_fail(rt_concat(name, rt_concat("must be real number, not ", rt_type_name(v)))) }
+    if k == 2 {
+        let h = ld(v, 0)
+        let bits = fl_from_mag(v + 8, shr(h, 16), 0)
+        if bits >= F_INF { return rt_fail(rt_concat(name, "int too large to convert to float")) }
+        if band(h, H_NEG) != 0 { return bor(bits, F_SIGN) }
+        return bits
+    }
+    return rt_to_fbits(v)
+}
+
+fn rt_math_sqrt(v) {
+    let x = rt_math_arg(v, "std.math.sqrt: ")
+    if fl_is_nan(x) == 1 { return fl_box(x) }
+    if x < 0 and band(x, F_ABS) != 0 { return rt_fail("std.math.sqrt: math domain error") }
+    if x < 0 { return fl_box(x) }
+    return fl_box(fsqrt(x))
+}
+
+fn rt_math_is_finite(v) {
+    let x = rt_math_arg(v, "std.math.is_finite: ")
+    if band(x, F_ABS) < F_INF { return TRUE }
+    return FALSE
+}
+
+// mode 1 floor, 2 ceil
+fn rt_math_round(v, mode) {
+    var name = "std.math.floor: "
+    if mode == 2 { name = "std.math.ceil: " }
+    let k = rt_nk(v)
+    if k == 0 { return rt_fail(rt_concat(name, rt_concat("must be real number, not ", rt_type_name(v)))) }
+    if k != 3 { return rt_int_word(v) }
+    let bits = ld(v, 8)
+    let a = band(bits, F_ABS)
+    if a > F_INF { return rt_fail(rt_concat(name, "cannot convert float NaN to integer")) }
+    if a == F_INF { return rt_fail(rt_concat(name, "cannot convert float infinity to integer")) }
+    let fl = fl_floor(bits)
+    if mode == 2 and fl_frac == 1 { return rt_arith(1, fl, 3) }
+    return fl
+}
+
+fn rt_math_floor(v) { return rt_math_round(v, 1) }
+
+fn rt_math_ceil(v) { return rt_math_round(v, 2) }
+
+fn rt_math_gcd(a, b) {
+    if rt_nk(a) == 0 or rt_nk(b) == 0 or rt_nk(a) == 3 or rt_nk(b) == 3 {
+        var bad = a
+        if rt_nk(a) != 0 and rt_nk(a) != 3 { bad = b }
+        return rt_fail(rt_concat("std.math.gcd: ", rt_concat(rt_quote(rt_type_name(bad)), " object cannot be interpreted as an integer")))
+    }
+    var x = rt_num_abs(rt_int_word(a))
+    var y = rt_num_abs(rt_int_word(b))
+    while y != 1 {
+        let r = rt_arith(4, x, y)
+        x = y
+        y = r
+    }
+    return x
+}
+
+// ---------------------------------------------------------------------------------------------- std.time
+// unix() = time.time(), monotonic() = time.monotonic(): clock_gettime (syscall 228; CLOCK_REALTIME 0, CLOCK_MONOTONIC 1) in whole
+// nanoseconds, converted to seconds exactly like CPython's _PyTime_AsSecondsDouble: a whole number of seconds is converted as it is,
+// otherwise (double)ns / 1e9.  sleep(seconds) is nanosleep (syscall 35, restarted with the remaining time after EINTR) for an
+// int or float in 0..86400 (a bool, text, nan, a negative or larger number is an error with the reference's text).  The reference
+// stops a sleep early on a cancelled task or a shutdown; a native program has neither.  While green threads exist (rt/coro.yus) a sleep lets the others run.
+
+fn rt_time_read(clock) {
+    let ts = alloc(16)
+    var r = sys(228, clock, ts)
+    if r < 0 { return rt_fail("std.time: clock_gettime failed") }
+    let ns = ld(ts, 0) * 1000000000 + ld(ts, 8)
+    if wrem(ns, 1000000000) == 0 { return fl_box(i2f(wdiv(ns, 1000000000))) }
+    return fl_box(fdiv(i2f(ns), 4741671816366391296))
+}
+
+fn rt_time_unix() { return rt_time_read(0) }
+
+fn rt_time_monotonic() { return rt_time_read(1) }
+
+fn rt_time_sleep(v) {
+    let bad = "std.time.sleep: sleep seconds must be between 0 and 86400"
+    if v == TRUE or v == FALSE { return rt_fail(bad) }
+    let k = rt_nk(v)
+    if k == 0 or k == 2 { return rt_fail(bad) }
+    var sec = 0
+    var nsec = 0
+    if k == 1 {
+        sec = sar(v, 1)
+        if sec < 0 or sec > 86400 { return rt_fail(bad) }
+    } else {
+        let bits = ld(v, 8)
+        if fl_is_nan(bits) == 1 { return rt_fail(bad) }
+        if flt(bits, 0) == 1 { return rt_fail(bad) }
+        if flt(4680673776000565248, bits) == 1 { return rt_fail(bad) }
+        sec = f2i(bits)
+        nsec = f2i(fmul(fsub(bits, i2f(sec)), 4741671816366391296))
+        if nsec < 0 { nsec = 0 }
+        if nsec > 999999999 { nsec = 999999999 }
+    }
+    if co_sleep(sec * 1000000000 + nsec) == 1 { return NULL }
+    let req = alloc(16)
+    let rem = alloc(16)
+    st(req, 0, sec)
+    st(req, 8, nsec)
+    var r = sys(35, req, rem)
+    while r == -4 {
+        rt_attn_stop()
+        st(req, 0, ld(rem, 0))
+        st(req, 8, ld(rem, 8))
+        r = sys(35, req, rem)
+    }
+    return NULL
+}
+
+// ---------------------------------------------------------------------------------------------- std.math.sin / cos / log, exp, round, pow
+// Correctly rounded sin, cos and log (and the exp behind a float `**`): every function computes a double-double (hi + lo, about 104
+// bits, Dekker/Knuth error-free transformations, no FMA needed) and returns the hi part, which is the correctly rounded result unless the
+// true value lies within about 2^-100 relative of a rounding boundary (probability ~2^-47 per call).  glibc's libm (which CPython
+// uses) is not correctly rounded in a few cases per thousand: tests/test_native_math.py measures the difference on a corpus.
+//   log: x = 2^k m, m in [sqrt(1/2), sqrt(2)], log m = 2 atanh((m-1)/(m+1)) by its series, plus k ln2 (dd).
+//   sin, cos: the argument is reduced with 1280 bits of 2/pi (Payne-Hanek with the runtime's big integers) to r in [-pi/4, pi/4] as a
+//   dd and a quadrant; Taylor series in dd.  Constants are the bit patterns of doubles (a raw word holds a double).
+
+let C_ONE = 4607182418800017408
+let C_TWO = 4611686018427387904
+let C_HALF = 4602678819172646912
+let C_SPLIT = 4728779608772575232
+let C_SQRT2 = 4609047870845172685
+let C_2P54 = 4850376798678024192
+let C_2M27 = 4485585228861014016
+let C_PIO2_H = 4609753056924675352
+let C_PIO2_L = 4364452196894661639
+let C_LN2_H = 4604418534313441775
+let C_LN2_L = 4358002977218854975
+let C_INVLN2 = 4609176140021203710
+
+var dd_h = 0
+var dd_l = 0
+var fl_c2pi = 0
+var fl_quad = 0
+
+fn dd_two_sum(a, b) {
+    let s = fadd(a, b)
+    let bb = fsub(s, a)
+    dd_l = fadd(fsub(a, fsub(s, bb)), fsub(b, bb))
+    return s
+}
+
+fn dd_quick(a, b) {
+    let s = fadd(a, b)
+    dd_l = fsub(b, fsub(s, a))
+    dd_h = s
+    return s
+}
+
+fn dd_two_prod(a, b) {
+    let p = fmul(a, b)
+    let ca = fmul(C_SPLIT, a)
+    let ah = fsub(ca, fsub(ca, a))
+    let al = fsub(a, ah)
+    let cb = fmul(C_SPLIT, b)
+    let bh = fsub(cb, fsub(cb, b))
+    let bl = fsub(b, bh)
+    dd_l = fadd(fadd(fadd(fsub(fmul(ah, bh), p), fmul(ah, bl)), fmul(al, bh)), fmul(al, bl))
+    return p
+}
+
+// (dd_h, dd_l) = (ah, al) + (bh, bl)
+fn dd_add(ah, al, bh, bl) {
+    let s1 = dd_two_sum(ah, bh)
+    let s2 = dd_l
+    let t1 = dd_two_sum(al, bl)
+    let t2 = dd_l
+    dd_quick(s1, fadd(s2, t1))
+    let u1 = dd_h
+    let u2 = dd_l
+    return dd_quick(u1, fadd(u2, t2))
+}
+
+fn dd_mul(ah, al, bh, bl) {
+    let p1 = dd_two_prod(ah, bh)
+    let p2 = fadd(dd_l, fadd(fmul(ah, bl), fmul(al, bh)))
+    return dd_quick(p1, p2)
+}
+
+fn dd_mul_d(ah, al, d) {
+    let p1 = dd_two_prod(ah, d)
+    let p2 = fadd(dd_l, fmul(al, d))
+    return dd_quick(p1, p2)
+}
+
+// (ah, al) / d for a double d
+fn dd_div_d(ah, al, d) {
+    let q1 = fdiv(ah, d)
+    let p1 = dd_two_prod(q1, d)
+    let p2 = dd_l
+    let s = dd_two_sum(ah, bxor(p1, F_SIGN))
+    var e = dd_l
+    e = fadd(e, al)
+    e = fsub(e, p2)
+    let q2 = fdiv(fadd(s, e), d)
+    return dd_quick(q1, q2)
+}
+
+// (ah, al) / (bh, bl)
+fn dd_div(ah, al, bh, bl) {
+    let q1 = fdiv(ah, bh)
+    dd_mul_d(bh, bl, q1)
+    dd_add(ah, al, bxor(dd_h, F_SIGN), bxor(dd_l, F_SIGN))
+    let r1h = dd_h
+    let r1l = dd_l
+    let q2 = fdiv(r1h, bh)
+    dd_mul_d(bh, bl, q2)
+    dd_add(r1h, r1l, bxor(dd_h, F_SIGN), bxor(dd_l, F_SIGN))
+    let q3 = fdiv(dd_h, bh)
+    dd_quick(q1, q2)
+    return dd_add(dd_h, dd_l, q3, 0)
+}
+
+// 1 when |t| is below |s| * 2^-110 (both finite, s != 0)
+fn dd_small(t, s) {
+    if band(t, F_ABS) + 495395959010754560 < band(s, F_ABS) { return 1 }
+    return 0
+}
+
+// natural logarithm of the positive finite double x as a dd (dd_h, dd_l)
+fn dd_log(x) {
+    var xb = x
+    var k = 0
+    var ex = shr(xb, 52)
+    if ex == 0 {
+        xb = fmul(xb, C_2P54)
+        ex = shr(xb, 52)
+        k = -54
+    }
+    k = k + ex - 1023
+    var m = bor(band(xb, M52), 4607182418800017408)
+    if m > C_SQRT2 {
+        m = m - B52
+        k = k + 1
+    }
+    let num = fsub(m, C_ONE)
+    var sh = 0
+    var sl = 0
+    var sumh = 0
+    var suml = 0
+    if num != 0 {
+        let dh = dd_two_sum(m, C_ONE)
+        dd_div(num, 0, dh, dd_l)
+        sh = dd_h
+        sl = dd_l
+        dd_mul(sh, sl, sh, sl)
+        let s2h = dd_h
+        let s2l = dd_l
+        var th = sh
+        var tl = sl
+        sumh = sh
+        suml = sl
+        var j = 1
+        while j < 60 {
+            dd_mul(th, tl, s2h, s2l)
+            th = dd_h
+            tl = dd_l
+            dd_div_d(th, tl, i2f(2 * j + 1))
+            let eh = dd_h
+            let el = dd_l
+            dd_add(sumh, suml, eh, el)
+            sumh = dd_h
+            suml = dd_l
+            if dd_small(eh, sumh) == 1 { break }
+            j = j + 1
+        }
+        sumh = fmul(sumh, C_TWO)
+        suml = fmul(suml, C_TWO)
+    }
+    if k == 0 {
+        dd_h = sumh
+        dd_l = suml
+        return sumh
+    }
+    dd_mul_d(C_LN2_H, C_LN2_L, i2f(k))
+    return dd_add(dd_h, dd_l, sumh, suml)
+}
+
+// 2^e as a double bits for -1022 <= e <= 1023
+fn fl_p2(e) { return shl(e + 1023, 52) }
+
+// exp of the dd (zh, zl), |z| < 746, as a dd times 2^k: sets dd_h, dd_l (before scaling) and returns k
+fn dd_exp(zh, zl) {
+    let t = fmul(zh, C_INVLN2)
+    var k = 0
+    if t < 0 { k = f2i(fsub(t, C_HALF)) } else { k = f2i(fadd(t, C_HALF)) }
+    var rh = zh
+    var rl = zl
+    if k != 0 {
+        dd_mul_d(C_LN2_H, C_LN2_L, i2f(k))
+        dd_add(zh, zl, bxor(dd_h, F_SIGN), bxor(dd_l, F_SIGN))
+        rh = dd_h
+        rl = dd_l
+    }
+    var sh = C_ONE
+    var sl = 0
+    var th = C_ONE
+    var tl = 0
+    var n = 1
+    while n < 60 {
+        dd_mul(th, tl, rh, rl)
+        dd_div_d(dd_h, dd_l, i2f(n))
+        th = dd_h
+        tl = dd_l
+        dd_add(sh, sl, th, tl)
+        sh = dd_h
+        sl = dd_l
+        if th == 0 or dd_small(th, sh) == 1 { break }
+        n = n + 1
+    }
+    dd_h = sh
+    dd_l = sl
+    return k
+}
+
+// the double nearest to (dd_h + dd_l) * 2^k; 0 when it underflows, inf when it overflows (subnormal results are rounded twice)
+fn dd_scale(k) {
+    var h = dd_h
+    var l = dd_l
+    var e = k
+    while e > 1023 {
+        h = fmul(h, fl_p2(1023))
+        l = fmul(l, fl_p2(1023))
+        e = e - 1023
+        if band(h, F_ABS) >= F_INF { return F_INF }
+    }
+    while e < -1022 {
+        h = fmul(h, fl_p2(-1022))
+        l = fmul(l, fl_p2(-1022))
+        e = e + 1022
+    }
+    h = fmul(h, fl_p2(e))
+    if band(h, F_ABS) >= F_INF { return F_INF }
+    return fadd(h, fmul(l, fl_p2(e)))
+}
+
+// ---- argument reduction for sin and cos
+
+// 1280 bits of 2/pi: floor(2 / pi * 2^1280)
+fn fl_two_over_pi() {
+    if fl_c2pi == 0 {
+        let s = "13251790849168942109612193564237285510574518571617059678496723384145870806859859435686276441620781402849332694742024761255273538807538682593506644434241105882616071464297529494277474383182443908304918445910366742700125653237641914110187843538649843155020586987044906594964439354304862046326799620084390378707649808410401539323558882109796595731766708511136152951336230699275587719280157"
+        fl_c2pi = rt_big_parse(s + 8, 0, shr(ld(s, 0), 16), 0)
+    }
+    return fl_c2pi
+}
+
+// x = |x| >= 0.78, finite: sets fl_quad (0..3, quadrant of x) and the dd r (dd_h, dd_l), r = x - quad * pi / 2 (+ multiples of 2 pi), |r| <= pi / 4 + eps
+fn fl_reduce(x) {
+    let ex = shr(x, 52)
+    let m = band(x, M52) + B52
+    let e = ex - 1075
+    let s = 1280 - e
+    let n = rt_mul(shl(m, 1) + 1, fl_two_over_pi())
+    var p = rt_mod(n, rt_int_pow(5, s + 2))
+    let pw = rt_int_pow(5, s)
+    var q = 0
+    while rt_int_cmp(p, pw) >= 0 {
+        p = rt_sub(p, pw)
+        q = q + 1
+    }
+    var neg = 0
+    let half = rt_int_pow(5, s - 1)
+    if rt_int_cmp(p, half) >= 0 {
+        neg = 1
+        p = rt_sub(pw, p)
+        q = q + 1
+    }
+    fl_quad = band(q, 3)
+    let t = rt_blk_alloc(32, 0)
+    let lp = bg_load(p, t)
+    let ln = bg_n
+    var fh = 0
+    var fl = 0
+    var i = ln - 1
+    var used = 0
+    while i >= 0 and used < 6 {
+        let limb = ld(lp, i * 8)
+        if limb != 0 or used > 0 {
+            let ee = i * 31 - s
+            // limb * 2^ee, exact: ee >= -1400 can be below the normal range for the lowest limbs, so scale in two steps
+            var v = i2f(limb)
+            var ea = ee
+            while ea < -1000 {
+                v = fmul(v, fl_p2(-1000))
+                ea = ea + 1000
+            }
+            v = fmul(v, fl_p2(ea))
+            dd_add(fh, fl, v, 0)
+            fh = dd_h
+            fl = dd_l
+            used = used + 1
+        }
+        i = i - 1
+    }
+    rt_blk_free(t, 32)
+    dd_mul(fh, fl, C_PIO2_H, C_PIO2_L)
+    if neg == 1 {
+        dd_h = bxor(dd_h, F_SIGN)
+        dd_l = bxor(dd_l, F_SIGN)
+    }
+    return 0
+}
+
+// sin (want_cos 0) or cos (1) of the dd (rh, rl), |r| <= 0.8, as a dd
+fn dd_taylor(rh, rl, want_cos) {
+    dd_mul(rh, rl, rh, rl)
+    let r2h = dd_h
+    let r2l = dd_l
+    var th = rh
+    var tl = rl
+    var j = 1
+    if want_cos == 1 {
+        th = C_ONE
+        tl = 0
+    }
+    var sh = th
+    var sl = tl
+    while j < 40 {
+        var d = 0
+        if want_cos == 1 { d = (2 * j - 1) * (2 * j) } else { d = (2 * j) * (2 * j + 1) }
+        dd_mul(th, tl, r2h, r2l)
+        dd_div_d(dd_h, dd_l, i2f(d))
+        th = bxor(dd_h, F_SIGN)
+        tl = bxor(dd_l, F_SIGN)
+        dd_add(sh, sl, th, tl)
+        sh = dd_h
+        sl = dd_l
+        if th == 0 or dd_small(th, sh) == 1 { break }
+        j = j + 1
+    }
+    dd_h = sh
+    dd_l = sl
+    return sh
+}
+
+// sin (want_cos 0) / cos (1) of a finite double x
+fn fl_sincos(x, want_cos) {
+    let ax = band(x, F_ABS)
+    if ax < C_2M27 {
+        if want_cos == 1 { return C_ONE }
+        return x
+    }
+    var rh = ax
+    var rl = 0
+    var quad = 0
+    if ax >= 4605249457297304856 {
+        fl_reduce(ax)
+        rh = dd_h
+        rl = dd_l
+        quad = fl_quad
+    }
+    // the quadrant of |x|: sin(|x|) / cos(|x|) from sin(r) / cos(r)
+    var use_cos = want_cos
+    var negate = 0
+    if want_cos == 0 {
+        if quad == 1 or quad == 3 { use_cos = 1 }
+        if quad == 2 or quad == 3 { negate = 1 }
+    } else {
+        if quad == 1 or quad == 3 { use_cos = 0 }
+        if quad == 1 or quad == 2 { negate = 1 }
+    }
+    dd_taylor(rh, rl, use_cos)
+    var res = fadd(dd_h, dd_l)
+    if negate == 1 { res = bxor(res, F_SIGN) }
+    if want_cos == 0 and band(x, F_SIGN) != 0 { res = bxor(res, F_SIGN) }
+    return res
+}
+
+fn rt_math_sin(v) {
+    let x = rt_math_arg(v, "std.math.sin: ")
+    if fl_is_nan(x) == 1 { return fl_box(x) }
+    if band(x, F_ABS) == F_INF { return rt_fail("std.math.sin: math domain error") }
+    return fl_box(fl_sincos(x, 0))
+}
+
+fn rt_math_cos(v) {
+    let x = rt_math_arg(v, "std.math.cos: ")
+    if fl_is_nan(x) == 1 { return fl_box(x) }
+    if band(x, F_ABS) == F_INF { return rt_fail("std.math.cos: math domain error") }
+    return fl_box(fl_sincos(x, 1))
+}
+
+// ---- std.math.log (loghelper of CPython's math module)
+
+fn fl_log_double(x) {
+    if x == F_INF { return F_INF }
+    dd_log(x)
+    return fadd(dd_h, dd_l)
+}
+
+// log of a number argument: floats and ints that fit a double go through log(double); a bigint beyond the double range is
+// log(m) + log(2) * e with the mantissa m in [0.5, 1) (CPython's _PyLong_Frexp path)
+fn fl_log_arg(v, name) {
+    let k = rt_nk(v)
+    if k == 0 { return rt_fail(rt_concat(name, rt_concat("must be real number, not ", rt_type_name(v)))) }
+    var x = 0
+    if k == 2 {
+        let h = ld(v, 0)
+        if band(h, H_NEG) != 0 { return rt_fail(rt_concat(name, "math domain error")) }
+        x = fl_from_mag(v + 8, shr(h, 16), 0)
+        if x >= F_INF {
+            let total = bg_bits(v + 8, shr(h, 16))
+            var m = fl_from_mag(v + 8, shr(h, 16), 0 - total)
+            var e = total
+            if m == C_ONE {
+                m = C_HALF
+                e = e + 1
+            }
+            let a = fl_log_double(m)
+            let b = fmul(C_LN2_H, i2f(e))
+            return fadd(a, b)
+        }
+    } else {
+        x = rt_to_fbits(v)
+    }
+    if fl_is_nan(x) == 1 { return x }
+    if x < 0 or band(x, F_ABS) == 0 { return rt_fail(rt_concat(name, "math domain error")) }
+    return fl_log_double(x)
+}
+
+fn rt_math_log(v, base) {
+    let num = fl_log_arg(v, "std.math.log: ")
+    if base == NULL { return fl_box(num) }
+    let den = fl_log_arg(base, "std.math.log: ")
+    if band(den, F_ABS) == 0 { return rt_fail("std.math.log: float division by zero") }
+    return fl_box(fdiv(num, den))
+}
+
+// ---- round(x) and round(x, ndigits)
+
+// floor(a / b) for non-negative int values (b != 0)
+fn rt_big_div(a, b) {
+    let t1 = rt_blk_alloc(32, 0)
+    let t2 = rt_blk_alloc(32, 0)
+    let pa = bg_load(a, t1)
+    let na = bg_n
+    let pb = bg_load(b, t2)
+    let nb = bg_n
+    if na == 0 {
+        rt_blk_free(t1, 32)
+        rt_blk_free(t2, 32)
+        return 1
+    }
+    let q = rt_blk_alloc((na + 1) * 8, 0)
+    let r = rt_blk_alloc((nb + 1) * 8, 0)
+    bg_divrem(pa, na, pb, nb, q, r)
+    let qn = bg_qn
+    rt_blk_free(r, (nb + 1) * 8)
+    rt_blk_free(t1, 32)
+    rt_blk_free(t2, 32)
+    if qn == 0 {
+        rt_blk_free(q, (na + 1) * 8)
+        return 1
+    }
+    return bg_finish(q, na + 1, qn, 0)
+}
+
+// 1 when the int value is odd
+fn rt_int_odd(v) {
+    if band(v, 1) == 1 { return band(sar(v, 1), 1) }
+    return band(ld(v, 8), 1)
+}
+
+fn rt_round_f0(bits) {
+    let a = band(bits, F_ABS)
+    if a > F_INF { return rt_fail("cannot convert float NaN to integer") }
+    if a == F_INF { return rt_fail("cannot convert float infinity to integer") }
+    let t = fl_floor(bits)
+    if fl_frac == 0 { return t }
+    let fl = sar(t, 1)
+    let diff = fsub(bits, i2f(fl))
+    if flt(C_HALF, diff) == 1 { return t + 2 }
+    if diff == C_HALF {
+        if band(fl, 1) == 1 { return t + 2 }
+    }
+    return t
+}
+
+// round(x, n) for a finite double with -308 <= n <= 323: the exact decimal rounding of CPython's double_round (round half to even
+// on the exact binary value, then the correctly rounded double of the decimal result)
+fn rt_round_fd(bits, n) {
+    let sign = band(bits, F_SIGN)
+    let ax = band(bits, F_ABS)
+    if ax == 0 { return fl_box(bits) }
+    let ex = shr(ax, 52)
+    var m = band(ax, M52)
+    var e = -1074
+    if ex != 0 {
+        m = m + B52
+        e = ex - 1075
+    }
+    if e >= 0 and n >= 0 { return fl_box(bits) }
+    var num = shl(m, 1) + 1
+    var den = 3
+    if e > 0 { num = rt_mul(num, rt_int_pow(5, e)) }
+    if e < 0 { den = rt_int_pow(5, 0 - e) }
+    if n > 0 { num = rt_mul(num, rt_int_pow(21, n)) }
+    if n < 0 { den = rt_mul(den, rt_int_pow(21, 0 - n)) }
+    var q = rt_big_div(num, den)
+    let r = rt_big_mod(num, den)
+    let c = rt_int_cmp(rt_add(r, r), den)
+    if c > 0 or (c == 0 and rt_int_odd(q) == 1) { q = rt_add(q, 3) }
+    if q == 1 { return fl_box(sign) }
+    let t1 = rt_blk_alloc(32, 0)
+    var out = 0
+    if n >= 0 {
+        let pw = rt_int_pow(21, n)
+        let t2 = rt_blk_alloc(32, 0)
+        let pq = bg_load(q, t1)
+        let nq = bg_n
+        let pp = bg_load(pw, t2)
+        out = fl_ratio(pq, nq, pp, bg_n, 0)
+        rt_blk_free(t2, 32)
+    } else {
+        let big = rt_mul(q, rt_int_pow(21, 0 - n))
+        let pq = bg_load(big, t1)
+        out = fl_from_mag(pq, bg_n, 0)
+    }
+    rt_blk_free(t1, 32)
+    if out >= F_INF { return rt_fail("rounded value too large to represent") }
+    return fl_box(bor(out, sign))
+}
+
+fn rt_round(v, nd) {
+    let k = rt_nk(v)
+    if k == 0 { return rt_fail(rt_concat("type ", rt_concat(rt_type_name(v), " doesn't define __round__ method"))) }
+    var n = 0
+    if nd != NULL {
+        let kn = rt_nk(nd)
+        if kn == 0 or kn == 3 { return rt_fail(rt_concat(rt_quote(rt_type_name(nd)), " object cannot be interpreted as an integer")) }
+        if kn == 2 {
+            if band(ld(nd, 0), H_NEG) != 0 { n = -1000000000 } else { n = 1000000000 }
+        } else {
+            n = sar(rt_int_word(nd), 1)
+            if n > 1000000000 { n = 1000000000 }
+            if n < -1000000000 { n = -1000000000 }
+        }
+    }
+    if k == 3 {
+        let bits = ld(v, 8)
+        if nd == NULL { return rt_round_f0(bits) }
+        if band(bits, F_ABS) >= F_INF { return v }
+        if n > 323 { return v }
+        if n < -308 { return fl_box(band(bits, F_SIGN)) }
+        return rt_round_fd(bits, n)
+    }
+    let iv = rt_int_word(v)
+    if nd == NULL or n >= 0 { return iv }
+    let p = 0 - n
+    var bits = 64
+    if band(iv, 1) == 1 { bits = bg_bitlen(sar(iv, 1)) } else { bits = bg_bits(iv + 8, shr(ld(iv, 0), 16)) }
+    if band(iv, 1) == 1 and sar(iv, 1) < 0 { bits = bg_bitlen(0 - sar(iv, 1)) }
+    if wdiv(bits * 30103, 100000) + 2 <= p { return 1 }
+    let b = rt_int_pow(21, p)
+    let r = rt_big_mod(iv, b)
+    let base = rt_sub(iv, r)
+    let c = rt_int_cmp(rt_add(r, r), b)
+    if c < 0 { return base }
+    if c > 0 { return rt_add(base, b) }
+    if rt_big_mod(base, rt_add(b, b)) == 1 { return base }
+    return rt_add(base, b)
+}
+
+// a div b (docs/yep/YEP-0017-div.md): the quotient rounded down, so that a == (a div b) * b + a % b
+fn rt_whole_div(a, b) {
+    if band(band(a, b), 1) == 1 and b != 1 {
+        let x = sar(a, 1)
+        let y = sar(b, 1)
+        let q = wdiv(x, y)
+        if q * y != x and bxor(x, y) < 0 { return rt_tagint(q - 1) }
+        return rt_tagint(q)
+    }
+    let ka = rt_nk(a)
+    let kb = rt_nk(b)
+    if ka == 0 or kb == 0 { return rt_op_fail("div", a, b) }
+    if ka == 3 or kb == 3 {
+        let x = rt_to_fbits(a)
+        let y = rt_to_fbits(b)
+        if band(y, F_ABS) == 0 { return rt_fail("float division by zero") }
+        // as Python does it: the exact remainder first
+        let rest = bor(fl_mod(band(x, F_ABS), band(y, F_ABS)), band(x, F_SIGN))
+        var q = fdiv(fsub(x, rest), y)
+        if band(rest, F_ABS) != 0 and bxor(rest, y) < 0 { q = fsub(q, i2f(1)) }
+        if band(q, F_ABS) >= F_INF { return fl_box(q) }
+        if band(q, F_ABS) == 0 { return fl_box(band(bxor(x, y), F_SIGN)) }
+        var down = fsub(q, fl_mod(q, i2f(1)))
+        if flt(4602678819172646912, fsub(q, down)) == 1 { down = fadd(down, i2f(1)) }
+        return fl_box(down)
+    }
+    let ia = rt_int_word(a)
+    let ib = rt_int_word(b)
+    if ib == 1 { return rt_fail("division by zero") }
+    if band(band(ia, ib), 1) == 1 { return rt_whole_div(ia, ib) }
+    return rt_big_exact(rt_sub(ia, rt_mod(ia, ib)), ib)
+}
+
+// ---- sum.  What every addition of floats rounds away is added up beside the sum (Neumaier), and given back at the end: sum([0.1] * 10) is 1.0.  The reference does the same, step by step:
+// whole numbers first, exactly; from the first float on floats, where a whole number is added without the correction; from anything else on, and from a number of more than 64 bits on, by `+`.
+// what the addition `sum` = a + b rounded away
+fn rt_sum_lost(a, b, sum) {
+    if band(a, F_ABS) >= band(b, F_ABS) { return fadd(fsub(a, sum), b) }
+    return fadd(fsub(b, sum), a)
+}
+
+fn rt_sum_end(total, rest) {
+    if band(rest, F_ABS) == 0 or band(rest, F_ABS) >= F_INF { return total }
+    return fadd(total, rest)
+}
+
+// a whole number of at most 64 bits?
+fn rt_sum_short(v) {
+    if band(v, 1) == 1 { return 1 }
+    if v == TRUE or v == FALSE { return 1 }
+    if rt_form(v) != T_BIGINT { return 0 }
+    let n = shr(ld(v, 0), 16)
+    if n < 3 { return 1 }
+    if n > 3 or ld(v, 24) > 2 { return 0 }
+    if ld(v, 24) < 2 { return 1 }
+    return band(ld(v, 0), H_NEG) != 0 and ld(v, 8) == 0 and ld(v, 16) == 0
+}
+
+fn rt_sum(xs) {
+    var i = 0
+    var rest = 0                // the bits of what was rounded away
+    if rt_form(xs) == T_FLOATS {
+        let count = ld(xs, 8)
+        if count == 0 { return 1 }
+        let p = ld(xs, 24) - APART
+        var sum = fadd(0, ld(p, 0))
+        i = 1
+        while i < count {
+            let x = ld(p, i * 8)
+            let next = fadd(sum, x)
+            rest = fadd(rest, rt_sum_lost(sum, x, next))
+            sum = next
+            i = i + 1
+        }
+        return fl_box(rt_sum_end(sum, rest))
+    }
+    let it = rt_iter(xs)
+    let n = ld(it, 8)
+    let d = ld(it, 24)
+    var total = 1
+    var short = 1
+    var quick = 1
+    while i < n and quick == 1 {
+        let v = ld(d, i * 8)
+        let s = total + (v - 1)
+        if band(v, 1) == 0 or band(bxor(total, s), bxor(v - 1, s)) < 0 { quick = 0 } else {
+            total = s
+            i = i + 1
+        }
+    }
+    while i < n and short == 1 {
+        let v = ld(d, i * 8)
+        short = rt_sum_short(v)
+        total = rt_add(total, v)
+        if short == 1 { short = rt_sum_short(total) }
+        i = i + 1
+    }
+    if i > 0 and band(total, 1) == 0 and rt_form(total) == T_FLOAT {
+        var sum = ld(total, 8)
+        var going = 1
+        while i < n and going == 1 {
+            let v = ld(d, i * 8)
+            if band(v, 1) == 1 { sum = fadd(sum, i2f(sar(v, 1))) } else if rt_form(v) == T_FLOAT {
+                let next = fadd(sum, ld(v, 8))
+                rest = fadd(rest, rt_sum_lost(sum, ld(v, 8), next))
+                sum = next
+            } else if rt_sum_short(v) == 1 {
+                sum = fadd(sum, if v == TRUE { i2f(1) } else if v == FALSE { 0 } else { fl_from_int(v) })
+            } else { going = 0 }
+            if going == 1 { i = i + 1 }
+        }
+        total = fl_box(rt_sum_end(sum, rest))
+    }
+    while i < n {
+        total = rt_add(total, ld(d, i * 8))
+        i = i + 1
+    }
+    return total
+}
+
+// ---- A LONG LIST OR MAP WRITTEN IN THE PROGRAM.  Twenty thousand maps as instructions are megabytes of code and seconds of building, so the compiler (ir3.yus, table_text) writes such a literal
+// as one text and it is made here.  A value: [count: items | {count: keys and values | "text and a byte 1 | #number: (a text that was there before) | inumber; | fnumber; | t | u (false) | n.
+// The compiler alone writes this text: nothing in it is checked.
+// `texts` is a builder: the address that is read now (a small whole number for the collector), then the texts that came by.
+fn rt_table_count(texts) {
+    let place = ld(texts, 24)
+    var tab_at = sar(ld(place, 0), 1)
+    var n = 0
+    var c = ldb(tab_at, 0)
+    while c >= 48 and c <= 57 {
+        n = n * 10 + (c - 48)
+        tab_at = tab_at + 1
+        c = ldb(tab_at, 0)
+    }
+    st(place, 0, tab_at * 2 + 3)
+    return n
+}
+
+fn rt_table_value(texts) {
+    let from = sar(ld(ld(texts, 24), 0), 1) + 1
+    let kind = ldb(from, 0 - 1)
+    st(ld(texts, 24), 0, from * 2 + 1)
+    if kind == 91 {
+        let n = rt_table_count(texts)
+        let l = rt_list_new(n)
+        var i = 0
+        while i < n {
+            st(l + 32, i * 8, NULL)
+            i = i + 1
+        }
+        i = 0
+        while i < n {
+            let v = rt_table_value(texts)
+            st(l + 32, i * 8, v)
+            i = i + 1
+        }
+        return l
+    }
+    if kind == 123 {
+        let n = rt_table_count(texts)
+        let m = rt_map_new()
+        var i = 0
+        while i < n {
+            let k = rt_table_value(texts)
+            let v = rt_table_value(texts)
+            rt_map_put(m, k, v)
+            i = i + 1
+        }
+        return m
+    }
+    if kind == 35 { return ld(ld(texts, 24), rt_table_count(texts) * 8 + 8) }
+    if kind == 116 { return TRUE }
+    if kind == 117 { return FALSE }
+    if kind == 110 { return NULL }
+    var tab_at = from
+    let last = if kind == 34 { 1 } else { 59 }
+    while ldb(tab_at, 0) != last { tab_at = tab_at + 1 }
+    let n = tab_at - from
+    st(ld(texts, 24), 0, tab_at * 2 + 3)
+    if kind == 34 {
+        let text = rt_share(rt_str_from(from, n))
+        rt_lb_push(texts, text)
+        return text
+    }
+    if kind == 105 and n < 18 {
+        var i = 0
+        var whole = 0
+        if ldb(from, 0) == 45 { i = 1 }
+        while i < n {
+            whole = whole * 10 + (ldb(from, i) - 48)
+            i = i + 1
+        }
+        if ldb(from, 0) == 45 { whole = 0 - whole }
+        return whole * 2 + 1
+    }
+    let digits = rt_str_from(from, n)
+    return if kind == 105 { rt_int(digits) } else { rt_float(digits) }
+}
+
+fn rt_table(text) {
+    let texts = rt_lb_new()
+    rt_lb_push(texts, (text + 8) * 2 + 1)
+    return rt_table_value(texts)
+}
+
+// std._bits.two(kind, a, b) for std.math (selfhost/std/_more_math.yus): 0 and, 1 or, 2 xor, 3 a shifted to the left, 4 to the right by b places (b is not negative).
+// null when a number or the answer is larger than the runtime keeps in one word: the library does it in steps.
+fn rt_bits_two(kind, a, b) {
+    if band(a, 1) == 0 or band(b, 1) == 0 {
+        // (a large number: every place is behind the last bit of a small one)
+        if kind == 9 and band(a, 1) == 1 { if a < 0 { return 0 - 1 } else { return 1 } }
+        return NULL
+    }
+    if kind == 1 { return band(a, b) }
+    if kind == 3 { return bor(a, b) }
+    if kind == 5 { return bor(bxor(a, b), 1) }
+    let n = sar(b, 1)
+    let v = sar(a, 1)
+    if kind == 9 {
+        if n > 62 { if v < 0 { return 0 - 1 } else { return 1 } }
+        return bor(shl(sar(v, n), 1), 1)
+    }
+    if n > 61 { return NULL }
+    let w = shl(v, n)
+    if sar(w, n) != v or sar(shl(w, 1), 1) != w { return NULL }
+    return bor(shl(w, 1), 1)
+}

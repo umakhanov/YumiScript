@@ -1,0 +1,139 @@
+import "tables.yus" as tables
+import std.database as database
+import std.system as sys
+import std.datetime as datetime
+import std.time as time
+import std.crypto as crypto
+
+# DATABASE_URL=postgresql://... включает PostgreSQL, иначе SQLite-файл YUMI_DB.
+let url = sys.getenv("DATABASE_URL", "")
+var target = sys.getenv("YUMI_DB", "platform.sqlite")
+if url != "" { target = url }
+let db = database.open(target)
+let models = tables.make(db)
+
+fn now() { return datetime.utc(time.unix()) }
+
+# Деньги хранятся целыми числами минимальных единиц (копейки), float для сумм не используется.
+fn money(minor) {
+    let cents = minor % 100
+    var tail = str(cents)
+    if cents < 10 { tail = "0" + tail }
+    return str(int((minor - cents) / 100)) + "." + tail
+}
+
+# Цена для страницы: 499 ₽, без копеек, когда их нет. В платежах остаётся money.
+fn price(minor, currency) {
+    let sum = if minor % 100 == 0 { str(minor div 100) } else { money(minor).replace(".", ",") }
+    return sum + "\u00a0" + (if currency == "RUB" { "₽" } else { currency })
+}
+
+fn audit(actor, action, detail) {
+    database.insert(db, "audit", {"actor": str(actor), "action": action, "detail": detail, "at": now()})
+}
+
+fn bootstrap_admins() {
+    var ids = []
+    for part in sys.getenv("TELEGRAM_ADMIN_IDS", "").split(",") {
+        let clean = part.trim()
+        if clean != "" { ids.add(int(clean)) }
+    }
+    return ids
+}
+
+fn register(user) {
+    let name = str(user.get("first_name", ""))
+    var role = "user"
+    if user["id"] in bootstrap_admins() { role = "admin" }
+    if database.get(db, "users", {"id": user["id"]}) == null {
+        database.insert(db, "users", {"id": user["id"], "name": name, "role": role, "consent": 0, "created_at": now()}, null)
+    } else {
+        if name != "" { database.update(db, "users", {"name": name}, {"id": user["id"]}) }
+        if role == "admin" { database.update(db, "users", {"role": "admin"}, {"id": user["id"]}) }
+    }
+    return database.get(db, "users", {"id": user["id"]})
+}
+
+fn user_by_id(id) { return database.get(db, "users", {"id": id}) }
+
+fn set_consent(id, on) {
+    var flag = 0
+    if on { flag = 1 }
+    database.update(db, "users", {"consent": flag}, {"id": id})
+    audit(id, "consent", str(flag))
+}
+
+fn plans() { return database.find(db, "plans", {"active": 1}, "id", 50) }
+fn plan_by_code(code) { return database.get(db, "plans", {"code": code, "active": 1}) }
+
+# Цена берётся из каталога на сервере, а не из запроса клиента.
+fn create_order(user_id, code) {
+    let plan = plan_by_code(code)
+    if plan == null { return null }
+    let id = database.insert(db, "orders", {"user_id": user_id, "plan_id": plan["id"], "amount_minor": plan["price_minor"], "currency": plan["currency"], "status": "new", "created_at": now()})
+    audit(user_id, "order_created", str(id))
+    return database.get(db, "orders", {"id": id})
+}
+
+fn orders_of(user_id) { return database.find(db, "orders", {"user_id": user_id}, "-id", 100) }
+fn order_of(user_id, id) { return database.get(db, "orders", {"id": id, "user_id": user_id}) }
+fn order_any(id) { return database.get(db, "orders", {"id": id}) }
+fn all_orders() { return database.find(db, "orders", null, "-id", 200) }
+fn users() { return database.find(db, "users", null, "id", 200) }
+fn audit_log() { return database.find(db, "audit", null, "-id", 100) }
+
+fn setting(key, fallback) {
+    let row = database.get(db, "settings", {"key": key})
+    if row == null { return fallback }
+    return row["value"]
+}
+fn set_setting(actor, key, value) {
+    database.save(models["settings"], {"key": key, "value": value})
+    audit(actor, "setting", key)
+}
+
+fn set_role(actor, target, role) {
+    if role != "user" and role != "manager" and role != "admin" { return "bad role" }
+    let user = user_by_id(target)
+    if user == null { return "no such user" }
+    if user["role"] == "admin" and role != "admin" and database.count(db, "users", {"role": "admin"}) < 2 { return "last admin" }
+    database.update(db, "users", {"role": role}, {"id": target})
+    audit(actor, "role", str(target) + "=" + role)
+    return "ok"
+}
+
+fn refund(actor, id) {
+    let moved = database.update(db, "orders", {"status": "refunded"}, {"id": id, "status": "paid"})
+    if moved == 0 { return false }
+    audit(actor, "refund", str(id))
+    return true
+}
+
+fn stats() {
+    var revenue = {}
+    for row in database.query(db, "SELECT currency, SUM(amount_minor) AS total FROM orders WHERE status = 'paid' GROUP BY currency ORDER BY currency", []) {
+        revenue[row["currency"]] = money(row["total"])
+    }
+    var out = {"users": database.count(db, "users"), "orders": database.count(db, "orders"), "paid": database.count(db, "orders", {"status": "paid"})}
+    out["failed"] = database.count(db, "orders", {"status": "failed"})
+    out["revenue"] = revenue
+    out["consent"] = database.count(db, "users", {"consent": 1})
+    return out
+}
+
+# ---- одноразовые коды входа в веб-панель (в базе только хеш, 5 минут, 5 попыток)
+fn issue_login_code(user_id) {
+    let code = crypto.token_hex(4)
+    database.save(models["login_codes"], {"user_id": user_id, "code_hash": crypto.sha256(code), "expires": time.unix() + 300, "tries": 0})
+    return code
+}
+fn check_login_code(user_id, code) {
+    let row = database.get(db, "login_codes", {"user_id": user_id})
+    if row == null or row["expires"] < time.unix() or row["tries"] >= 5 { return false }
+    if not crypto.equal(row["code_hash"], crypto.sha256(code)) {
+        database.update(db, "login_codes", {"tries": row["tries"] + 1}, {"user_id": user_id})
+        return false
+    }
+    database.delete(db, "login_codes", {"user_id": user_id})
+    return true
+}

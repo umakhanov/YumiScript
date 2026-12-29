@@ -1,0 +1,495 @@
+// Dynamic tests of the YumiScript package manager (selfhost/ypm, the tool yumiscript-ypm) and of the signing tool yhp-sign, written in YumiScript (no Python): packages are made, published and
+// installed by the real tool, signatures are made and checked by the real helper, and a registry served over HTTP is a server that THIS program runs on loopback while the tool talks
+// to it (the tool is a child process; this program accepts its connections in an event loop).  Oracles outside the programs under test: RFC 8032 section 7.1 test vectors (public
+// documents), the sha256 of the archive bytes (std.crypto), the file mode on disk, the exit status and the text of the tool, the contents of the lock file.
+// Covers what test_native_ypm_signing.HelperTests / YpmTests check with a Python harness (hashlib, json, http.server are replaced by YumiScript code here): a reproducible static yhp-sign,
+// the RFC 8032 vectors, keygen / sign / verify with every substitution refused, trusted keys, publish that signs, add / install / update that record the signer in yumiscript.lock and
+// refuse an unsigned package, a swapped archive with a matching index, a signature of another key, a corrupted signature, a lock whose signer is not trusted, a missing openssl
+// (exit 3, never a pass), a missing trusted-keys file, and a registry over http on loopback.   A machine without `openssl` gets a SKIP (NOT MEASURED), never a pass.
+// Run: testrun --yus tests/g2_programs
+import "../../selfhost/build/zipwriter.yus" as large
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.json as jsonlib
+import std.net as net
+import std.process as process
+import std.string as string
+import std.system as system
+import std.time as time
+
+var DIR = ""
+var COUNTER = 0
+
+fn dir() {
+    if DIR == "" { DIR = pl.scratch("ypm-dynamic") }
+    return DIR
+}
+
+// a new empty directory for one test
+fn fresh() {
+    COUNTER = COUNTER + 1
+    let d = dir() + "/t" + str(COUNTER)
+    files.mkdir_p(d)
+    return d
+}
+
+fn need_openssl() {
+    if not pl.have_all(["/usr/bin/openssl"]) and not pl.have_all(["/bin/openssl"]) { mt.skip("the system program openssl is not installed: it is the required program of package signatures (NOT MEASURED)") }
+}
+
+fn helper_dir() {
+    let d = dir() + "/helpers"
+    files.mkdir_p(d)
+    pl.build_program(d, "selfhost/helpers/yhp_sign.yus", "yhp-sign")
+    return d
+}
+
+fn sign_bin() { return helper_dir() + "/yhp-sign" }
+fn ypm_bin() { return pl.build_program(dir(), "selfhost/ypm/main.yus", "yumiscript-ypm") }
+
+fn sign(args) {
+    return procs.run([sign_bin()] + args, {"env": {"PATH": "/usr/bin:/bin"}, "timeout_ms": 120000})
+}
+
+fn ypm(args, cwd, extra) {
+    var env = {"PATH": "/usr/bin:/bin", "YUMI_HELPER_DIR": helper_dir(), "TMPDIR": pl.scratch_base()}
+    for k in extra { env[k] = extra[k] }
+    var options = {"env": env, "timeout_ms": 300000}
+    if cwd != null { options["cwd"] = cwd }
+    return procs.run([ypm_bin()] + args, options)
+}
+
+fn sub(xs, from, to) {
+    var out = []
+    var i = from
+    while i < to {
+        out = out + [xs[i]]
+        i = i + 1
+    }
+    return out
+}
+
+fn lines_of(text) {
+    var parts = string.split(text, "\n")
+    if len(parts) > 0 and parts[len(parts) - 1] == "" { parts = sub(parts, 0, len(parts) - 1) }
+    return parts
+}
+
+fn words_of(text) {
+    var out = []
+    for w in string.split(string.trim(text), " ") {
+        if w != "" { out = out + [w] }
+    }
+    return out
+}
+
+fn head(t, n) {
+    if len(t) < n { return t }
+    return string.slice(t, 0, n)
+}
+
+fn flip_last(s) {
+    let last = s[len(s) - 1]
+    var other = "0"
+    if last == "0" { other = "1" }
+    return string.slice(s, 0, len(s) - 1) + other
+}
+
+fn bytes_of_hex_text(text) {
+    // the message of an RFC vector: numbers of bytes
+    if text == "" { return [] }
+    return string.split(text, " ").map(fn(one) => int(one))
+}
+
+// ================================================================== yhp-sign
+let VECTORS = [
+    {"seed": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "pub": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "msg": "",
+     "sig": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"},
+    {"seed": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", "pub": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", "msg": "114",
+     "sig": "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"},
+    {"seed": "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7", "pub": "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", "msg": "175 130",
+     "sig": "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"}
+]
+
+fn test_yhp_sign_builds_reproducibly_and_is_static() {
+    need_openssl()
+    // two builds of the same source give the same bytes; the file is a static ELF
+    let second = dir() + "/second"
+    files.mkdir_p(second)
+    let again = pl.build_program(second, "selfhost/helpers/yhp_sign.yus", "yhp-sign-second")
+    mt.assert_equal(crypto.sha256_file(sign_bin()), crypto.sha256_file(again))
+    pl.assert_static_elf(sign_bin())
+}
+
+fn test_rfc_8032_vectors_and_every_change_is_refused() {
+    need_openssl()
+    let d = fresh()
+    var i = 0
+    while i < len(VECTORS) {
+        let v = VECTORS[i]
+        let other = VECTORS[(i + 1) % len(VECTORS)]
+        let f = d + "/msg"
+        files.write_bytes(f, bytes_of_hex_text(v["msg"]))
+        let s = sign(["rawsign", v["seed"], f])
+        if v["msg"] == "" and s["code"] == 3 {
+            // no program of OpenSSL 3.0 signs an empty file with Ed25519, later ones do.  A package never has an empty message (56 bytes); what cannot be done is said and is no verdict
+            mt.assert_true(string.starts_with(s["err"], "yhp-sign: openssl could not sign: "), s["err"])
+            mt.assert_equal(sign(["rawverify", v["pub"], f, v["sig"]])["code"], 3)
+            i = i + 1
+            continue
+        }
+        mt.assert_equal(words_of(s["out"]), [v["pub"], v["sig"]], s["err"])
+        mt.assert_equal(string.trim(sign(["rawverify", v["pub"], f, v["sig"]])["out"]), "ok")
+        mt.assert_equal(sign(["rawverify", v["pub"], f, flip_last(v["sig"])])["code"], 1)
+        files.write_bytes(f, bytes_of_hex_text(v["msg"]) + [120])
+        mt.assert_equal(sign(["rawverify", v["pub"], f, v["sig"]])["code"], 1)
+        files.write_bytes(f, bytes_of_hex_text(v["msg"]))
+        mt.assert_equal(sign(["rawverify", other["pub"], f, v["sig"]])["code"], 1)
+        i = i + 1
+    }
+    mt.assert_equal(sign(["rawverify", "00", d + "/msg", "00"])["code"], 1)
+}
+
+fn test_keygen_sign_verify_and_every_substitution() {
+    need_openssl()
+    let d = fresh()
+    let fp = string.trim(sign(["keygen", d + "/a.key", d + "/a.pub"])["out"])
+    sign(["keygen", d + "/b.key", d + "/b.pub"])
+    mt.assert_equal(files.stat(d + "/a.key")["mode"], 384, "the private key must be 0600")
+    mt.assert_equal(len(fp), 64)
+    mt.assert_equal(string.trim(sign(["fingerprint", d + "/a.pub"])["out"]), fp)
+    mt.assert_equal(sign(["keygen", d + "/a.key", d + "/a.pub"])["code"], 1, "no overwrite of an existing key")
+    files.write_text(d + "/pkg.ypkg", string.join("", ["{\"package\":1}", "{\"package\":1}", "{\"package\":1}"]))
+    mt.assert_equal(sign(["sign", d + "/a.key", d + "/pkg.ypkg", d + "/pkg.sig"])["code"], 0)
+    let first = files.read_text(d + "/pkg.sig")
+    sign(["sign", d + "/a.key", d + "/pkg.ypkg", d + "/again.sig"])
+    mt.assert_equal(files.read_text(d + "/again.sig"), first, "Ed25519 signatures are deterministic")
+    mt.assert_equal(string.trim(sign(["verify", d + "/a.pub", d + "/pkg.ypkg", d + "/pkg.sig"])["out"]), "ok " + fp)
+    let lines = lines_of(first)
+    mt.assert_equal(lines[0], "yumiscript-sig 1")
+    // the archive is replaced
+    files.write_text(d + "/swapped.ypkg", files.read_text(d + "/pkg.ypkg") + " ")
+    let r = sign(["verify", d + "/a.pub", d + "/swapped.ypkg", d + "/pkg.sig"])
+    mt.assert_equal(r["code"], 1)
+    mt.assert_in("does not match", r["err"])
+    // the signature of another key
+    sign(["sign", d + "/b.key", d + "/pkg.ypkg", d + "/foreign.sig"])
+    let f = sign(["verify", d + "/a.pub", d + "/pkg.ypkg", d + "/foreign.sig"])
+    mt.assert_equal(f["code"], 1)
+    mt.assert_in("another key", f["err"])
+    // every field of the .sig changed, one at a time
+    for index in [1, 2, 3] {
+        var changed = []
+        var k = 0
+        while k < len(lines) {
+            if k == index { changed = changed + [flip_last(lines[k])] } else { changed = changed + [lines[k]] }
+            k = k + 1
+        }
+        files.write_text(d + "/m.sig", string.join("\n", changed) + "\n")
+        mt.assert_equal(sign(["verify", d + "/a.pub", d + "/pkg.ypkg", d + "/m.sig"])["code"], 1, "line " + str(index))
+    }
+    // a foreign signature body under this key's header
+    let foreign = lines_of(files.read_text(d + "/foreign.sig"))
+    files.write_text(d + "/m.sig", string.join("\n", [lines[0], lines[1], lines[2], foreign[3]]) + "\n")
+    mt.assert_equal(sign(["verify", d + "/a.pub", d + "/pkg.ypkg", d + "/m.sig"])["code"], 1)
+    // malformed files
+    let malformed = ["", "garbage", "yumiscript-sig 2\n" + string.join("\n", sub(lines, 1, len(lines))) + "\n", string.join("\n", sub(lines, 0, 3)) + "\n", string.upper(first), first + "extra\n", "yumiscript-sig 1\nkey zz\nsha256 00\nsig 00\n"]
+    for text in malformed {
+        files.write_text(d + "/m.sig", text)
+        mt.assert_equal(sign(["verify", d + "/a.pub", d + "/pkg.ypkg", d + "/m.sig"])["code"], 1, "malformed: " + head(text, 12))
+    }
+    files.write_text(d + "/m.sig", string.slice(first, 0, int(len(first) / 2)))
+    mt.assert_equal(sign(["verify", d + "/a.pub", d + "/pkg.ypkg", d + "/m.sig"])["code"], 1)
+    mt.assert_equal(sign(["verify", d + "/a.pub", d + "/pkg.ypkg", d + "/absent.sig"])["code"], 3)
+    // the trusted keys file
+    files.write_text(d + "/trusted", "# a comment\n" + fp + " " + string.trim(files.read_text(d + "/a.pub")) + " my key\n")
+    mt.assert_equal(string.trim(sign(["verify-any", d + "/trusted", d + "/pkg.ypkg", d + "/pkg.sig"])["out"]), "ok " + fp)
+    let nf = sign(["verify-any", d + "/trusted", d + "/pkg.ypkg", d + "/foreign.sig"])
+    mt.assert_equal(nf["code"], 1)
+    mt.assert_in("not in the trusted keys", nf["err"])
+    files.write_text(d + "/liar", fp + " " + string.trim(files.read_text(d + "/b.pub")) + "\n")
+    let liar = sign(["verify-any", d + "/liar", d + "/pkg.ypkg", d + "/pkg.sig"])
+    mt.assert_equal(liar["code"], 1)
+    mt.assert_in("fingerprint does not match", liar["err"])
+}
+
+// ================================================================== yumiscript-ypm with signatures
+// a project directory with two keys, a trusted file naming key a, and a package pkga
+fn world() {
+    let d = fresh()
+    var fp = {}
+    for n in ["a", "b"] {
+        mt.assert_equal(sign(["keygen", d + "/" + n + ".key", d + "/" + n + ".pub"])["code"], 0)
+        fp[n] = string.trim(sign(["fingerprint", d + "/" + n + ".pub"])["out"])
+    }
+    files.write_text(d + "/trusted", fp["a"] + " " + string.trim(files.read_text(d + "/a.pub")) + "\n")
+    let made = ypm(["init", d + "/pkga", "--name", "pkga"], null, {})
+    mt.assert_equal(made["code"], 0, made["err"])
+    return {"dir": d, "reg": d + "/reg", "pkg": d + "/pkga", "fp": fp}
+}
+
+fn publish(w, key) {
+    var extra = {}
+    if key != null { extra["YUMI_YPM_SIGN_KEY"] = w["dir"] + "/" + key + ".key" }
+    let r = ypm(["publish", "--registry", w["reg"]], w["pkg"], extra)
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+}
+
+fn consumer(w, name) {
+    let p = w["dir"] + "/" + name
+    let made = ypm(["init", p, "--name", name], null, {})
+    mt.assert_equal(made["code"], 0, made["err"])
+    return p
+}
+
+fn trust(w) { return {"YUMI_YPM_TRUSTED_KEYS": w["dir"] + "/trusted"} }
+
+fn lock_of(app) { return jsonlib.parse(files.read_text(app + "/yumiscript.lock")) }
+
+fn test_a_signed_package_is_installed_and_the_signer_is_in_the_lock() {
+    need_openssl()
+    let w = world()
+    publish(w, "a")
+    mt.assert_true(files.exists(w["reg"] + "/pkga/0.1.0.ypkg.sig"))
+    let app = consumer(w, "app")
+    let added = ypm(["add", "pkga", "--registry", w["reg"]], app, trust(w))
+    mt.assert_equal(added["code"], 0, added["out"] + added["err"])
+    mt.assert_equal(lock_of(app)["packages"]["pkga"]["signer"], w["fp"]["a"])
+    // install from the lock again (fresh state, the cache gone): verified again against the registry
+    procs.rmtree(app + "/.yumiscript")
+    let again = ypm(["install", "--registry", w["reg"]], app, trust(w))
+    mt.assert_equal(again["code"], 0, again["out"] + again["err"])
+    let updated = ypm(["update", "--registry", w["reg"]], app, trust(w))
+    mt.assert_equal(updated["code"], 0, updated["out"] + updated["err"])
+    mt.assert_equal(lock_of(app)["packages"]["pkga"]["signer"], w["fp"]["a"])
+}
+
+fn test_without_the_trusted_keys_nothing_changes() {
+    need_openssl()
+    let w = world()
+    publish(w, null)
+    mt.assert_false(files.exists(w["reg"] + "/pkga/0.1.0.ypkg.sig"))
+    let app = consumer(w, "app")
+    mt.assert_equal(ypm(["add", "pkga", "--registry", w["reg"]], app, {})["code"], 0)
+    mt.assert_false(collections.contains(lock_of(app)["packages"]["pkga"], "signer"), "a signer in a lock made without trusted keys")
+    mt.assert_equal(ypm(["install", "--registry", w["reg"]], app, {})["code"], 0)
+}
+
+fn test_an_unsigned_package_is_refused_when_signatures_are_required() {
+    need_openssl()
+    let w = world()
+    publish(w, null)
+    let app = consumer(w, "app")
+    let r = ypm(["add", "pkga", "--registry", w["reg"]], app, trust(w))
+    mt.assert_equal(r["code"], 1)
+    mt.assert_in("is not signed", r["err"])
+    mt.assert_false(files.exists(app + "/yumiscript.lock"), "a lock was written for a refused package")
+}
+
+fn test_a_swapped_archive_with_a_matching_index_is_refused() {
+    need_openssl()
+    let w = world()
+    publish(w, "a")
+    let folder = w["reg"] + "/pkga"
+    // the archive is changed and the index is made to match the new bytes: only the signature can notice
+    files.write_text(folder + "/0.1.0.ypkg", files.read_text(folder + "/0.1.0.ypkg") + " ")
+    files.write_text(folder + "/index.json", "{\"0.1.0\":\"" + crypto.sha256_file(folder + "/0.1.0.ypkg") + "\"}")
+    let r = ypm(["add", "pkga", "--registry", w["reg"]], consumer(w, "app"), trust(w))
+    mt.assert_equal(r["code"], 1, r["out"])
+    mt.assert_in("signature check failed", r["err"])
+    mt.assert_in("does not match the signed digest", r["err"])
+    // without the trusted keys the swap goes through: that is exactly what the signature is for
+    mt.assert_equal(ypm(["add", "pkga", "--registry", w["reg"]], consumer(w, "app2"), {})["code"], 0)
+}
+
+fn test_a_signature_of_another_key_and_a_corrupted_signature_are_refused() {
+    need_openssl()
+    let w = world()
+    publish(w, "b")
+    let app = consumer(w, "app")
+    let r = ypm(["add", "pkga", "--registry", w["reg"]], app, trust(w))
+    mt.assert_equal(r["code"], 1)
+    mt.assert_in("not in the trusted keys", r["err"])
+    let sig = w["reg"] + "/pkga/0.1.0.ypkg.sig"
+    let text = files.read_text(sig)
+    files.write_text(sig, string.slice(text, 0, len(text) - 11) + "0123456789\n")
+    // both keys trusted: the signature is of a trusted key but its bytes are wrong
+    files.write_text(w["dir"] + "/both", files.read_text(w["dir"] + "/trusted") + w["fp"]["b"] + " " + string.trim(files.read_text(w["dir"] + "/b.pub")) + "\n")
+    let bad = ypm(["add", "pkga", "--registry", w["reg"]], app, {"YUMI_YPM_TRUSTED_KEYS": w["dir"] + "/both"})
+    mt.assert_equal(bad["code"], 1)
+    mt.assert_in("invalid signature", bad["err"])
+    files.write_text(sig, "not a signature\n")
+    let junk = ypm(["add", "pkga", "--registry", w["reg"]], app, trust(w))
+    mt.assert_equal(junk["code"], 1)
+    mt.assert_in("malformed", junk["err"])
+}
+
+fn test_a_lock_with_an_untrusted_or_missing_signer_is_refused_on_install() {
+    need_openssl()
+    let w = world()
+    publish(w, "a")
+    let app = consumer(w, "app")
+    mt.assert_equal(ypm(["add", "pkga", "--registry", w["reg"]], app, trust(w))["code"], 0)
+    files.write_text(w["dir"] + "/only_b", w["fp"]["b"] + " " + string.trim(files.read_text(w["dir"] + "/b.pub")) + "\n")
+    let r = ypm(["install", "--registry", w["reg"]], app, {"YUMI_YPM_TRUSTED_KEYS": w["dir"] + "/only_b"})
+    mt.assert_equal(r["code"], 1)
+    mt.assert_in("not signed by a trusted key", r["err"])
+    // a lock written without a signer, then trust switched on
+    let lock = lock_of(app)
+    var pkga = {}
+    for k in lock["packages"]["pkga"] {
+        if k != "signer" { pkga[k] = lock["packages"]["pkga"][k] }
+    }
+    var packages = {}
+    for k in lock["packages"] { packages[k] = lock["packages"][k] }
+    packages["pkga"] = pkga
+    var changed = {}
+    for k in lock { changed[k] = lock[k] }
+    changed["packages"] = packages
+    files.write_text(app + "/yumiscript.lock", jsonlib.encode(changed))
+    let r2 = ypm(["install", "--registry", w["reg"]], app, trust(w))
+    mt.assert_equal(r2["code"], 1)
+    mt.assert_in("not signed by a trusted key", r2["err"])
+}
+
+fn test_a_missing_openssl_is_exit_status_3_and_never_a_pass() {
+    need_openssl()
+    let w = world()
+    publish(w, "a")
+    let app = consumer(w, "app")
+    // the tool alone in a directory without helpers; the program that signatures need is named by YUMI_OPENSSL and is not there
+    let alone = fresh() + "/yumiscript-ypm"
+    mt.assert_true(len(files.read_bytes(ypm_bin())) > 0)
+    large.copy_file(ypm_bin(), alone)
+    files.make_executable(alone)
+    let r = procs.run([alone, "add", "pkga", "--registry", w["reg"]], {"env": {"PATH": "/usr/bin:/bin", "YUMI_OPENSSL": w["dir"] + "/no-openssl", "YUMI_YPM_TRUSTED_KEYS": w["dir"] + "/trusted", "TMPDIR": pl.scratch_base()},
+                                                                   "cwd": app, "timeout_ms": 300000})
+    mt.assert_equal(r["code"], 3, r["out"] + r["err"])
+    mt.assert_in("openssl program not found", r["err"])
+}
+
+fn test_a_missing_trusted_keys_file_is_an_error() {
+    need_openssl()
+    let w = world()
+    publish(w, "a")
+    let r = ypm(["add", "pkga", "--registry", w["reg"]], consumer(w, "app"), {"YUMI_YPM_TRUSTED_KEYS": w["dir"] + "/nope"})
+    mt.assert_equal(r["code"], 1)
+    mt.assert_in("does not exist", r["err"])
+}
+
+fn test_the_command_line_keygen_sign_verify() {
+    need_openssl()
+    let d = fresh()
+    let k = ypm(["keygen", d + "/c.key", d + "/c.pub"], null, {})
+    mt.assert_equal(k["code"], 0, k["err"])
+    files.write_text(d + "/x.ypkg", "hello")
+    mt.assert_equal(ypm(["sign", d + "/c.key", d + "/x.ypkg"], null, {})["code"], 0)
+    let ok = ypm(["verify", d + "/c.pub", d + "/x.ypkg"], null, {})
+    mt.assert_equal(ok["code"], 0)
+    mt.assert_true(string.starts_with(string.trim(ok["out"]), "ok "), ok["out"])
+    files.write_text(d + "/x.ypkg", "hellp")
+    mt.assert_equal(ypm(["verify", d + "/c.pub", d + "/x.ypkg"], null, {})["code"], 1)
+    mt.assert_equal(ypm(["verify", d + "/c.pub"], null, {})["code"], 2)
+}
+
+// ================================================================== a registry over HTTP, served by this program
+fn read_request_path(c) {
+    let first = net.read_line(c)
+    if first == null { return null }
+    var line = first
+    while line != null and string.trim(line) != "" { line = net.read_line(c) }
+    let parts = string.split(first, " ")
+    if len(parts) < 2 { return null }
+    return parts[1]
+}
+
+fn respond(c, status, reason, body) {
+    net.send(c, "HTTP/1.1 " + str(status) + " " + reason + "\r\nContent-Type: application/octet-stream\r\nContent-Length: " + str(len(encoding.utf8(body))) + "\r\nConnection: close\r\n\r\n" + body)
+}
+
+// serve the files of `root` to everyone who asks while the child `h` runs, collecting what it prints on both streams; returns {"served", "code", "out", "err"}
+fn serve_until_done(listener, root, h) {
+    var served = 0
+    var out = []
+    var err = []
+    var out_done = false
+    var err_done = false
+    var ticks = 0
+    while not (out_done and err_done) and ticks < 60000 {
+        var c = net.accept_some(listener)
+        while c != null {
+            net.set_timeout(c, 10000)
+            let path = read_request_path(c)
+            if path == null or string.starts_with(path, "/..") {
+                respond(c, 400, "Bad Request", "")
+            } else if files.exists(root + path) {
+                respond(c, 200, "OK", files.read_text(root + path))
+            } else {
+                respond(c, 404, "Not Found", "")
+            }
+            net.close(c)
+            served = served + 1
+            c = net.accept_some(listener)
+        }
+        net.poll([h], 20)
+        if not out_done {
+            let chunk = process.read_some(h, 4096, 1)
+            if chunk == null { out_done = true } else { out = out + chunk }
+        }
+        if not err_done {
+            let chunk = process.read_some(h, 4096, 2)
+            if chunk == null { err_done = true } else { err = err + chunk }
+        }
+        ticks = ticks + 1
+    }
+    let code = process.wait(h, 30000)
+    return {"served": served, "code": code, "out": encoding.text(out), "err": encoding.text(err)}
+}
+
+fn run_against_registry(w, args, cwd, extra) {
+    let l = net.listen("127.0.0.1", 0)
+    let url = "http://127.0.0.1:" + str(net.local_port(l))
+    var env = {"PATH": "/usr/bin:/bin", "YUMI_HELPER_DIR": helper_dir(), "TMPDIR": pl.scratch_base()}
+    for k in extra { env[k] = extra[k] }
+    var argv = [ypm_bin()]
+    for a in args { argv = argv + [string.replace(a, "URL", url)] }
+    let h = process.spawn(argv, {"env": env, "cwd": cwd, "stdin": "null", "stdout": "pipe", "stderr": "pipe"})
+    let done = serve_until_done(l, w["reg"], h)
+    net.close(l)
+    return done
+}
+
+fn test_a_registry_over_http_on_loopback_works_the_same() {
+    need_openssl()
+    let w = world()
+    publish(w, "a")
+    let app = consumer(w, "app")
+    let r = run_against_registry(w, ["add", "pkga", "--registry", "URL"], app, trust(w))
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+    mt.assert_true(r["served"] >= 3, "the index, the archive and the signature were fetched: " + str(r["served"]))
+    mt.assert_equal(lock_of(app)["packages"]["pkga"]["signer"], w["fp"]["a"])
+    files.remove(w["reg"] + "/pkga/0.1.0.ypkg.sig")
+    let r2 = run_against_registry(w, ["add", "pkga", "--registry", "URL"], consumer(w, "app2"), trust(w))
+    mt.assert_equal(r2["code"], 1, r2["out"] + r2["err"])
+    mt.assert_in("is not signed", r2["err"])
+}
+
+mt.test("test_yhp_sign_builds_reproducibly_and_is_static", test_yhp_sign_builds_reproducibly_and_is_static)
+mt.test("test_rfc_8032_vectors_and_every_change_is_refused", test_rfc_8032_vectors_and_every_change_is_refused)
+mt.test("test_keygen_sign_verify_and_every_substitution", test_keygen_sign_verify_and_every_substitution)
+mt.test("test_a_signed_package_is_installed_and_the_signer_is_in_the_lock", test_a_signed_package_is_installed_and_the_signer_is_in_the_lock)
+mt.test("test_without_the_trusted_keys_nothing_changes", test_without_the_trusted_keys_nothing_changes)
+mt.test("test_an_unsigned_package_is_refused_when_signatures_are_required", test_an_unsigned_package_is_refused_when_signatures_are_required)
+mt.test("test_a_swapped_archive_with_a_matching_index_is_refused", test_a_swapped_archive_with_a_matching_index_is_refused)
+mt.test("test_a_signature_of_another_key_and_a_corrupted_signature_are_refused", test_a_signature_of_another_key_and_a_corrupted_signature_are_refused)
+mt.test("test_a_lock_with_an_untrusted_or_missing_signer_is_refused_on_install", test_a_lock_with_an_untrusted_or_missing_signer_is_refused_on_install)
+mt.test("test_a_missing_openssl_is_exit_status_3_and_never_a_pass", test_a_missing_openssl_is_exit_status_3_and_never_a_pass)
+mt.test("test_a_missing_trusted_keys_file_is_an_error", test_a_missing_trusted_keys_file_is_an_error)
+mt.test("test_the_command_line_keygen_sign_verify", test_the_command_line_keygen_sign_verify)
+mt.test("test_a_registry_over_http_on_loopback_works_the_same", test_a_registry_over_http_on_loopback_works_the_same)
+system.exit(mt.run())

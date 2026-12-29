@@ -1,0 +1,99 @@
+// ecosystem/telegram/webapp.yus: validation of Telegram Mini App (WebApp) initData, bot-token method of https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app
+//   let r = webapp.validate(init_data_text, bot_token, now_unix, max_age_seconds)
+//   r = {"ok": true, "user": map or null, "params": map of the fields, "auth_date": int}   or   {"ok": false, "error": text}
+// Steps (as documented): parse the query string, take "hash" out, sort the other fields by name, join "name=value" lines with LF (data-check-string),
+// secret_key = HMAC_SHA256(key = "WebAppData", message = bot_token), expected = hex(HMAC_SHA256(key = secret_key, message = data-check-string)), compare with hash.
+// Also enforced: no duplicate fields, hash = 64 lower-case hex digits, auth_date present and not older than max_age and not more than 300 s in the future (a signed
+// initData is a bearer credential: freshness limits the replay window).  The third-party (Ed25519 "signature") method is NOT implemented; the "signature" field
+// stays part of the data-check-string, as Telegram's own example code does.  HMAC and the constant-time compare come from the native std.crypto (the secret key is 32 binary bytes, handed over as a byte list).
+import std.string as string
+import std.collections as collections
+import std.json as json
+import "../http/http.yus" as http
+import std.crypto as nc
+import "../codec.yus" as codec
+
+fn bad(message) {
+    return {"ok": false, "error": message}
+}
+
+fn is_int(v) {
+    try {
+        let x: int = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_map(v) {
+    try {
+        let x: map[any, any] = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_hex64(s) {
+    if len(s) != 64 { return false }
+    for c in s {
+        if not ((c >= "0" and c <= "9") or (c >= "a" and c <= "f")) { return false }
+    }
+    return true
+}
+
+// the lower-case hex hash Telegram would send for these fields (hash excluded already)
+fn data_check_hash(params, bot_token) {
+    var names = []
+    for k in params { names = names + [k] }
+    let sorted_names = collections.sorted(names)
+    let lines = collections.list_builder()
+    for k in sorted_names { lines.push(k + "=" + params[k]) }
+    let dcs = string.join("\n", lines.to_list())
+    let secret = codec.from_hex(nc.hmac_sha256("WebAppData", bot_token))
+    return nc.hmac_sha256(secret, dcs)
+}
+
+fn validate(init_data, bot_token, now, max_age) {
+    if len(init_data) == 0 or len(init_data) > 8192 { return bad("initData is empty or too long") }
+    var params = {}
+    for pair in string.split(init_data, "&") {
+        let kv = string.split(pair, "=", 1)
+        if len(kv) != 2 or kv[0] == "" { return bad("malformed initData") }
+        let k = http.percent_decode(kv[0], true)
+        let v = http.percent_decode(kv[1], true)
+        if k == null or v == null { return bad("bad percent-encoding in initData") }
+        if collections.contains(params, k) { return bad("duplicate field " + k) }
+        params[k] = v
+    }
+    if not collections.contains(params, "hash") { return bad("no hash") }
+    let given = params["hash"]
+    if not is_hex64(given) { return bad("malformed hash") }
+    var signed = {}
+    for k in params {
+        if k != "hash" { signed[k] = params[k] }
+    }
+    let expected = data_check_hash(signed, bot_token)
+    if not nc.equal(expected, given) { return bad("hash mismatch") }
+    // from here on the data is authentic: check freshness and shape
+    if not collections.contains(signed, "auth_date") { return bad("no auth_date") }
+    let ad = signed["auth_date"]
+    if len(ad) == 0 or len(ad) > 12 { return bad("bad auth_date") }
+    for c in ad {
+        if c < "0" or c > "9" { return bad("bad auth_date") }
+    }
+    let auth_date = int(ad)
+    if now - auth_date > max_age { return bad("initData expired") }
+    if auth_date - now > 300 { return bad("auth_date is in the future") }
+    var user = null
+    if collections.contains(signed, "user") {
+        try {
+            user = json.parse(signed["user"])
+        } catch e {
+            return bad("user is not valid JSON")
+        }
+        if not is_map(user) or not collections.contains(user, "id") or not is_int(user["id"]) { return bad("user has no integer id") }
+    }
+    return {"ok": true, "user": user, "params": signed, "auth_date": auth_date}
+}

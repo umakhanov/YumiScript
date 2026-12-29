@@ -1,0 +1,242 @@
+// Probe of std.net and the minimal HTTP layer.  argv[0] names the scenario.
+import std.net as net
+import std.cli as cli
+import std.process as process
+import "../http_min.yus" as http
+
+fn op(name, a, b) {
+    if name == "connect" { net.connect(a, b) }
+    if name == "listen" { net.listen(a, b) }
+    if name == "close" { net.close(a) }
+    if name == "send" { net.send(a, "x") }
+    if name == "read" { net.read_line(a) }
+    if name == "exact" { net.read_exact(a, 10) }
+    if name == "accept" { net.accept(a) }
+    if name == "timeout" { net.set_timeout(a, -5) }
+    if name == "bytes0" { net.read_bytes(a, 0) }
+    return "ok"
+}
+
+fn show(label, name, a, b) {
+    try {
+        print(label, op(name, a, b))
+    } catch e {
+        print(label, "ERR", e)
+    }
+}
+
+fn my_pid() {
+    let p = process.spawn(["/bin/sh", "-c", "echo $PPID"], {"stdin": "null"})
+    let line = process.read_line(p)
+    process.wait(p)
+    return line
+}
+
+// The number of open descriptors of the process PID, counted by a child that lists /proc/PID/fd.  The child waits for a line on its stdin before it
+// lists, so we have finished spawning it (every internal descriptor of spawn is closed again) when it looks; the pipe to its stdin and the pipe
+// of its stdout are open in both the "before" and the "after" listing and cancel out.
+fn fd_count(pid) {
+    let p = process.spawn(["/bin/sh", "-c", "read x; ls /proc/" + pid + "/fd"])
+    process.write(p, "go\n")
+    var n = 0
+    while true {
+        let l = process.read_line(p)
+        if l == null { break }
+        n = n + 1
+    }
+    process.wait(p)
+    return n
+}
+
+let argv = cli.args()
+let mode = argv[0]
+
+if mode == "loopback" {
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    print("port-ok", port > 0 and port < 65536)
+    let c = net.connect("127.0.0.1", port)
+    net.send(c, "ping é\nsecond line\n")
+    let s = net.accept(l)
+    print("server got", net.read_line(s))
+    print("server got", net.read_line(s))
+    net.send(s, "pong")
+    net.shutdown_write(s)
+    print("client got bytes", net.read_bytes(c, 100))
+    print("client eof", net.read_bytes(c, 100))
+    print("client eof line", net.read_line(c))
+    net.close(c)
+    print("server after peer close", net.read_line(s))
+    net.close(s)
+    net.close(l)
+    show("closed-handle", "close", l, null)
+} else if mode == "big" {
+    // 3 MiB through a connection while the reader keeps up: the writer (this program) sends in blocks, reading back echo from a cat child
+    let l = net.listen("localhost", 0)
+    let c = net.connect("localhost", net.local_port(l))
+    let s = net.accept(l)
+    var chunk = "0123456789abcdef"
+    var k = 0
+    while k < 10 {
+        chunk = chunk + chunk
+        k = k + 1
+    }
+    // 16 KiB blocks, 48 times (768 KiB): echo each block before the next so neither side can block on a full buffer
+    var i = 0
+    var total = 0
+    while i < 48 {
+        net.send(c, chunk)
+        let got = net.read_exact(s, 16384)
+        net.send(s, got)
+        total = total + len(net.read_exact(c, 16384))
+        i = i + 1
+    }
+    print("echoed", total)
+} else if mode == "http_server" {
+    // argv[1]: how many connections to serve; prints the port, then serves
+    let l = net.listen("127.0.0.1", 0)
+    print("PORT", net.local_port(l))
+    var left = int(argv[1])
+    while left > 0 {
+        let c = net.accept(l)
+        try {
+            let r = http.read_request(c)
+            if r["path"] == "/hello" {
+                http.respond(c, 200, "OK", "hello " + r["method"] + " é")
+            } else if r["path"] == "/echo" {
+                http.respond(c, 200, "OK", r["body"])
+            } else {
+                http.respond(c, 404, "Not Found", "no such path")
+            }
+        } catch e {
+            print("request error", e)
+        }
+        net.close(c)
+        left = left - 1
+    }
+    net.close(l)
+    print("served")
+} else if mode == "http_client" {
+    // argv[1]: port of a server (started by the test)
+    let port = int(argv[1])
+    let r = http.get("127.0.0.1", port, "/hello")
+    print(r["status"], r["body"], r["headers"]["content-type"])
+    let c = net.connect("127.0.0.1", port, 5000)
+    let r2 = http.request(c, "POST", "127.0.0.1", "/echo", "payload é中")
+    net.close(c)
+    print(r2["status"], r2["body"])
+    let r3 = http.get("127.0.0.1", port, "/missing")
+    print(r3["status"], r3["body"])
+} else if mode == "http_self" {
+    // a server and a client in one program: the request waits in the listen backlog until accept
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    let c = net.connect("127.0.0.1", port)
+    net.send(c, "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    let s = net.accept(l)
+    let req = http.read_request(s)
+    http.respond(s, 200, "OK", "self " + req["path"])
+    net.close(s)
+    let status = net.read_line(c)
+    print(status)
+    net.close(c)
+    net.close(l)
+} else if mode == "bench" {
+    // argv[1] requests on one fresh connection each against http_server (port argv[2])
+    let n = int(argv[1])
+    let port = int(argv[2])
+    var i = 0
+    var ok = 0
+    while i < n {
+        let r = http.get("127.0.0.1", port, "/hello")
+        if r["status"] == 200 { ok = ok + 1 }
+        i = i + 1
+    }
+    print("ok", ok)
+} else if mode == "failures" {
+    // argv[1]: a port nobody listens on
+    show("refused", "connect", "127.0.0.1", int(argv[1]))
+    show("name", "connect", "example.com", 80)
+    show("bad-ip", "connect", "256.1.1.1", 80)
+    show("bad-ip2", "connect", "1.2.3", 80)
+    show("bad-ip3", "connect", "1.2.3.4.5", 80)
+    show("bad-ip4", "connect", "", 80)
+    show("bad-port", "connect", "127.0.0.1", 70000)
+    show("bad-port2", "connect", "127.0.0.1", -1)
+    show("bad-host", "connect", 5, 80)
+    show("bad-handle", "send", 999, null)
+    show("bad-handle2", "read", "x", null)
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    show("in-use", "listen", "127.0.0.1", port)
+    net.set_timeout(l, 150)
+    show("accept-timeout", "accept", l, null)
+    let c = net.connect("127.0.0.1", port)
+    let s = net.accept(l)
+    net.set_timeout(c, 150)
+    show("read-timeout", "read", c, null)
+    show("bad-timeout", "timeout", c, null)
+    show("bytes-zero", "bytes0", c, null)
+    net.send(s, "abc")
+    net.close(s)
+    show("short-exact", "exact", c, null)
+    net.close(c)
+    show("use-after-close", "send", c, null)
+    show("wrong-kind", "accept", c, null)
+    show("listener-as-conn", "send", l, null)
+    net.close(l)
+    // a connection whose peer is gone: writes end in an error text, not a signal
+    let l2 = net.listen("127.0.0.1", 0)
+    let c2 = net.connect("127.0.0.1", net.local_port(l2))
+    let s2 = net.accept(l2)
+    net.close(s2)
+    var tries = 0
+    var failed = false
+    while tries < 1000 and not failed {
+        try {
+            net.send(c2, "0123456789012345678901234567890123456789012345678901234567890123")
+        } catch e {
+            failed = true
+            print("send-error-has-errno", e)
+        }
+        tries = tries + 1
+    }
+    print("peer-gone failed", failed)
+} else if mode == "fd_leak" {
+    let pid = my_pid()
+    let before = fd_count(pid)
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    var i = 0
+    while i < 300 {
+        let c = net.connect("127.0.0.1", port)
+        let s = net.accept(l)
+        net.send(c, "x\n")
+        net.read_line(s)
+        net.close(c)
+        net.close(s)
+        i = i + 1
+    }
+    i = 0
+    while i < 50 {
+        try { net.connect("127.0.0.1", 1) } catch e { }
+        i = i + 1
+    }
+    net.close(l)
+    let after = fd_count(pid)
+    print("fds", before, after)
+} else if mode == "not_inherited" {
+    // a spawned child must not inherit our sockets: it lists its own descriptors
+    let l = net.listen("127.0.0.1", 0)
+    let p = process.spawn(["/bin/ls", "/proc/self/fd"], {"stdin": "null"})
+    var names = []
+    while true {
+        let x = process.read_line(p)
+        if x == null { break }
+        names = names + [x]
+    }
+    process.wait(p)
+    print("child fds", len(names))
+} else {
+    print("unknown mode", mode)
+}

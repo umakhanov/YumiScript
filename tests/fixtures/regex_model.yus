@@ -1,0 +1,1803 @@
+// The machine of std.regex as it was written in YumiScript before 2026-12-25, kept as the model that tests/test_regex_machine.py compares the one of the runtime with (rt/regex.yus).
+//
+// std.regex in YumiScript.  Same names, argument checks and error texts as the reference module (yumiscript_core/stdlib.py: regex.*,
+// which binds Python's `re`): matches (re.fullmatch), find (the texts of re.finditer), replace (re.sub), escape (re.escape).
+//
+// PORTED (pure YumiScript, no primitive but std.string.chars/lower/upper and the builders): a backtracking engine with the
+// semantics of Python's `re` for str patterns.
+//   syntax    literals, \d \D \w \W \s \S \b \B \A \Z, \n \t \r \f \v \a \xhh \uhhhh \Uhhhhhhhh \0oo, classes [..] with ranges,
+//             negation and \d \w \s inside, `.`, anchors ^ $, groups ( ) (?: ) (?P<name> ) , alternation, greedy / lazy /
+//             possessive quantifiers * + ? {m,n}, atomic groups (?> ), back-references \1 (?P=name), look-ahead (?= ) (?! ),
+//             fixed-width look-behind (?<= ) (?<! ), comments (?#..), flags i m s as (?ims) at the start, (?i:..) (?-i:..)
+//             and as the `flags` argument of replace.
+//   semantics fullmatch / finditer / sub rules of Python 3.7+ (an empty match next to a non-empty one is found, an empty
+//             match is never found twice at one position), group numbering, "last iteration" captures, \1 and \g<name> in
+//             replacement templates, re.error messages with "at position N" (and "(line L, column C)").
+//
+// Engine: the pattern is compiled to a flat program (Thompson / Cox style instructions with relative jumps) and run by an
+// iterative backtracking machine with an explicit stack, so the nesting of the pattern and the length of the input never
+// deepen the call stack (the Rust VM allows 128 frames).  Counted repeats are expanded (a{2,5} is five copies).
+// A step limit turns catastrophic backtracking into an error instead of a hang: more than 1000000 steps for one start
+// position, or more than 50000000 in one call, raises "std.regex.NAME: backtracking step limit exceeded ...".  The reference
+// has no limit; this is the one deliberate difference in behaviour (an error where Python would run for a long time).
+//
+// Conditional groups (?(1)a|b) and (?(name)a|b) are supported (2026-12-07).
+// Flag a (ASCII, 2026-12-07): (?a) and (?a:..) make \w \W \d \D \s \S and \b \B ASCII-only (\s is [ \t\n\r\f\v]), and ignore-case folding
+// ASCII-only (literals, sets, back-references); (?u:..) turns it off for a scope; the flag errors of the reference are reproduced
+// ("flags 'a', 'u' and 'L' are incompatible", "cannot turn off flags 'a', 'u' and 'L'"), except that a GLOBAL (?a) followed by a global (?u)
+// is accepted here (the reference raises ValueError "ASCII and UNICODE flags are incompatible" at compile time) and the flag is not accepted
+// through the `flags` argument of replace.
+// Flag x (verbose, 2026-12-07): (?x) (?x:..) (?-x:..) and re.VERBOSE (64) in the `flags` argument of replace: white space outside a class and #-comments are skipped like in sre_parse.
+// Not reproduced (a clear "std.regex.NAME: unsupported ..." error, never a wrong answer): the flag
+// L (locale), \N{name}, a callable as the replacement, bytes patterns (YumiScript has no bytes).
+// Known small differences: case-insensitive matching uses the simple lower case of std.string.lower (so "K" Kelvin sign and
+// the long s do not match "k" / "s" the way Python's extra equivalences do); \d for characters above 127 is std.string.is_digit
+// (CPython's \d is str.isdecimal: they differ for characters such as superscript two); a repeat count above 100000 or a
+// program larger than 200000 instructions is refused ("pattern too large").
+import std.string as native
+import std.collections as collections
+
+// ------------------------------------------------------------------------------------------------ type tests (a contract fails on a wrong type; same trick as _py.yus, repeated so this file needs no other module)
+fn _is_bool(v) {
+    try {
+        let x: bool = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn _is_int(v) {
+    try {
+        let x: int = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn _is_float(v) { return v is float }
+
+fn _is_str(v) {
+    try {
+        let x: str = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn _is_list(v) {
+    try {
+        let x: list[any] = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn _is_map(v) {
+    try {
+        let x: map[any, any] = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn _is_tuple(v) {
+    try {
+        let x: tuple[any] = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn _is_set(v) {
+    try {
+        let x: set[any] = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+// Python's name of the type of v
+fn _type_name(v) {
+    if v == null { return "NoneType" }
+    if _is_str(v) { return "str" }
+    if _is_int(v) { return "int" }
+    if _is_bool(v) { return "bool" }
+    if _is_float(v) { return "float" }
+    if _is_list(v) { return "list" }
+    if _is_map(v) { return "dict" }
+    if _is_tuple(v) { return "tuple" }
+    if _is_set(v) { return "frozenset" }
+    return "object"
+}
+
+let _STEP_LIMIT = 1000000
+let _TOTAL_LIMIT = 50000000
+let _INF = 1000000000000
+let _MAX_CODE = 200000
+
+// flags (own bits)
+let _FI = 1
+let _FM = 2
+let _FS = 4
+let _FA = 8
+let _FX = 16
+
+// opcodes
+let _OP_CHAR = 1
+let _OP_ANY = 2
+let _OP_SET = 3
+let _OP_SPLIT = 4
+let _OP_JMP = 5
+let _OP_SAVE = 6
+let _OP_CHARI = 7
+let _OP_ANYALL = 8
+let _OP_BOS = 9
+let _OP_BOLM = 10
+let _OP_EOL = 11
+let _OP_EOLM = 12
+let _OP_EOS = 13
+let _OP_WORDB = 14
+let _OP_NWORDB = 15
+let _OP_BACKREF = 16
+let _OP_LOOPCHK = 17
+let _OP_LA = 18
+let _OP_NLA = 19
+let _OP_LB = 20
+let _OP_NLB = 21
+let _OP_ATOMIC = 22
+let _OP_SUBEND = 23
+let _OP_MATCH = 24
+let _OP_BACKREFI = 25
+let _OP_COND = 26
+let _OP_CHARIA = 27
+let _OP_WORDBA = 28
+let _OP_NWORDBA = 29
+
+let _LOOPBASE = 1000000
+
+// ------------------------------------------------------------------------------------------------ state
+var _where = "matches"
+var _module = "regex"
+var _P = []             // pattern characters
+var _PN = 0
+var _I = 0              // read position in the pattern
+var _condrefs = []       // [group, position] of every number in a conditional group (?(N)..): checked against the group count when the pattern is complete
+var _ngroups = 0        // capture groups opened so far
+var _names = {}         // group name -> index
+var _closed = {}        // group index -> true once its ) was read
+var _sets = []
+var _nloops = 0
+var _FR = {}
+var _FSTACK = []
+var _pattern_text = ""
+
+// the compiled program
+var _OPS = []
+var _A = []
+var _B = []
+var _NGROUPS = 0
+var _NSLOTS = 0
+var _FIRST = -1
+
+// the subject
+var _TXT = []
+var _CH = []
+var _TN = 0
+
+// the machine
+var _STK = []
+var _CAPS = []
+var _steps = 0
+var _total = 0
+var _FULL = false
+var _MUST = false
+var _MUSTPOS = 0
+
+// ------------------------------------------------------------------------------------------------ errors
+fn _throw(detail) {
+    throw "std." + _module + "." + _where + ": " + detail
+}
+
+// CPython's re.error text: "MSG at position POS" and, when the pattern has a line break, " (line L, column C)"
+fn _fail_at(msg, pos) {
+    var text = msg + " at position " + str(pos)
+    var line = 1
+    var last = -1
+    var k = 0
+    while k < pos and k < _PN {
+        if _P[k] == "\n" {
+            line = line + 1
+            last = k
+        }
+        k = k + 1
+    }
+    var has_nl = false
+    k = 0
+    while k < _PN {
+        if _P[k] == "\n" { has_nl = true }
+        k = k + 1
+    }
+    if has_nl { text = text + " (line " + str(line) + ", column " + str(pos - last) + ")" }
+    _throw(text)
+}
+
+// ------------------------------------------------------------------------------------------------ characters
+fn _is_digit_cp(c) {
+    if c < 128 { return c >= 48 and c <= 57 }
+    return native.is_digit(chr(c))
+}
+
+fn _is_word_cp(c) {
+    if c < 128 { return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 }
+    return native.is_alnum(chr(c))
+}
+
+fn _is_space_cp(c) {
+    if c < 128 { return (c >= 9 and c <= 13) or (c >= 28 and c <= 32) }
+    return native.is_space(chr(c))
+}
+
+fn _fold(c) {
+    if c < 128 {
+        if c >= 65 and c <= 90 { return c + 32 }
+        return c
+    }
+    let low = native.chars(native.lower(chr(c)))
+    if len(low) == 1 { return ord(low[0]) }
+    return c
+}
+
+fn _upper_cp(c) {
+    if c < 128 {
+        if c >= 97 and c <= 122 { return c - 32 }
+        return c
+    }
+    let up = native.chars(native.upper(chr(c)))
+    if len(up) == 1 { return ord(up[0]) }
+    return c
+}
+
+// the (?a) forms: only ASCII letters, digits, '_' and the six ASCII blanks count (the reference: re.ASCII)
+fn _class_has_a(code, c) {
+    if code == 1 { return c >= 48 and c <= 57 }
+    if code == 2 { return not (c >= 48 and c <= 57) }
+    if code == 3 { return c < 128 and _is_word_cp(c) }
+    if code == 4 { return not (c < 128 and _is_word_cp(c)) }
+    let blank = (c >= 9 and c <= 13) or c == 32
+    if code == 5 { return blank }
+    return not blank
+}
+
+// ASCII-only case folding (re.ASCII | re.IGNORECASE)
+fn _fold_a(c) {
+    if c >= 65 and c <= 90 { return c + 32 }
+    return c
+}
+
+// class code: 1 \d, 2 \D, 3 \w, 4 \W, 5 \s, 6 \S
+fn _class_has(code, c) {
+    if code == 1 { return _is_digit_cp(c) }
+    if code == 2 { return not _is_digit_cp(c) }
+    if code == 3 { return _is_word_cp(c) }
+    if code == 4 { return not _is_word_cp(c) }
+    if code == 5 { return _is_space_cp(c) }
+    return not _is_space_cp(c)
+}
+
+// the set is [negate, flat ranges, class codes, ignore case, ASCII only]
+fn _set_has_one(s, c) {
+    let ranges = s[1]
+    var i = 0
+    let n = len(ranges)
+    while i < n {
+        if c >= ranges[i] and c <= ranges[i + 1] { return true }
+        i = i + 2
+    }
+    let classes = s[2]
+    var k = 0
+    while k < len(classes) {
+        if s[4] {
+            if _class_has_a(classes[k], c) { return true }
+        } else if _class_has(classes[k], c) {
+            return true
+        }
+        k = k + 1
+    }
+    return false
+}
+
+fn _set_match(si, c) {
+    let s = _sets[si]
+    var hit = _set_has_one(s, c)
+    if not hit and s[3] and not (s[4] and c >= 128) {
+        let lo = _fold(c)
+        let up = _upper_cp(c)
+        if lo != c and _set_has_one(s, lo) { hit = true }
+        if not hit and up != c and _set_has_one(s, up) { hit = true }
+    }
+    if s[0] { return not hit }
+    return hit
+}
+
+// ------------------------------------------------------------------------------------------------ flag sets (sums of _FI, _FM, _FS, _FA)
+fn _has(flags, bit) { return flags % (2 * bit) >= bit }
+
+fn _with(flags, bit) {
+    if bit == 0 or _has(flags, bit) { return flags }
+    return flags + bit
+}
+
+fn _without(flags, bit) {
+    if bit != 0 and _has(flags, bit) { return flags - bit }
+    return flags
+}
+
+fn _with_all(flags, set) {
+    return _with(_with(_with(_with(_with(flags, _FI * _bit(set, _FI)), _FM * _bit(set, _FM)), _FS * _bit(set, _FS)), _FA * _bit(set, _FA)), _FX * _bit(set, _FX))
+}
+
+fn _without_all(flags, set) {
+    return _without(_without(_without(_without(_without(flags, _FI * _bit(set, _FI)), _FM * _bit(set, _FM)), _FS * _bit(set, _FS)), _FA * _bit(set, _FA)), _FX * _bit(set, _FX))
+}
+
+fn _bit(set, bit) {
+    if _has(set, bit) { return 1 }
+    return 0
+}
+
+// ------------------------------------------------------------------------------------------------ list helpers
+fn _slice_list(l, a, b) {
+    let out = collections.list_builder()
+    var i = a
+    while i < b {
+        out.push(l[i])
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+fn _is_hex(c) {
+    return (c >= "0" and c <= "9") or (c >= "a" and c <= "f") or (c >= "A" and c <= "F")
+}
+
+fn _is_ascii_letter(c) {
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z")
+}
+
+fn _is_dig(c) {
+    return c >= "0" and c <= "9"
+}
+
+fn _is_oct(c) {
+    return c >= "0" and c <= "7"
+}
+
+fn _ident(name) {
+    // Python's str.isidentifier for a group name
+    if name == "" { return false }
+    return native.is_identifier(name)
+}
+
+// ------------------------------------------------------------------------------------------------ parser frames
+fn _frame(kind, gidx, flags, pos) {
+    return {"kind": kind, "gidx": gidx, "flags": flags, "pos": pos, "code": [], "alts": [], "ast": 0, "last": 0, "lo": 0, "hi": 0, "plo": 0, "phi": 0, "alo": -1, "ahi": 0}
+}
+
+// kinds: 0 top level, 1 capture, 2 non-capturing, 3 look-ahead, 4 negative look-ahead, 5 look-behind, 6 negative
+// look-behind, 7 atomic, 8 conditional (?(id)yes|no): gidx is the group tested
+
+fn _emit(op, a, b) {
+    _FR["code"] = _FR["code"] + [[op, a, b]]
+}
+
+// begin an atom: remember where it starts and the width before it
+fn _begin_atom() {
+    _FR["ast"] = len(_FR["code"])
+    _FR["plo"] = _FR["lo"]
+    _FR["phi"] = _FR["hi"]
+}
+
+fn _end_atom(wlo, whi) {
+    _FR["lo"] = _FR["lo"] + wlo
+    _FR["hi"] = _FR["hi"] + whi
+    if _FR["hi"] > _INF { _FR["hi"] = _INF }
+    _FR["last"] = 1
+}
+
+fn _emit_char(cp) {
+    _begin_atom()
+    if _has(_FR["flags"], _FI) and _has(_FR["flags"], _FA) {
+        if (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122) { _emit(_OP_CHARIA, _fold_a(cp), 0) } else { _emit(_OP_CHAR, cp, 0) }
+    } else if _has(_FR["flags"], _FI) and (_fold(cp) != cp or _upper_cp(cp) != cp) {
+        _emit(_OP_CHARI, _fold(cp), 0)
+    } else {
+        _emit(_OP_CHAR, cp, 0)
+    }
+    _end_atom(1, 1)
+}
+
+fn _emit_set(neg, ranges, classes) {
+    _begin_atom()
+    _sets = _sets + [[neg, ranges, classes, _has(_FR["flags"], _FI), _has(_FR["flags"], _FA)]]
+    _emit(_OP_SET, len(_sets) - 1, 0)
+    _end_atom(1, 1)
+}
+
+// code that is the alternation of the finished alternatives plus the current one
+fn _alternation(fr) {
+    if len(fr["alts"]) == 0 { return fr["code"] }
+    let alts = fr["alts"] + [fr["code"]]
+    let count = len(alts)
+    var out = []
+    var k = 0
+    while k < count {
+        let alt = alts[k]
+        if k < count - 1 {
+            var rest = 0
+            var j = k + 1
+            while j < count {
+                rest = rest + len(alts[j])
+                if j < count - 1 { rest = rest + 2 }
+                j = j + 1
+            }
+            out = out + [[_OP_SPLIT, 1, len(alt) + 2]] + alt + [[_OP_JMP, rest + 1, 0]]
+        } else {
+            out = out + alt
+        }
+        k = k + 1
+    }
+    return out
+}
+
+// the width range of the whole alternation
+fn _final_lo(fr) {
+    if fr["alo"] < 0 { return fr["lo"] }
+    if fr["lo"] < fr["alo"] { return fr["lo"] }
+    return fr["alo"]
+}
+
+fn _final_hi(fr) {
+    if fr["alo"] < 0 { return fr["hi"] }
+    if fr["hi"] > fr["ahi"] { return fr["hi"] }
+    return fr["ahi"]
+}
+
+// ------------------------------------------------------------------------------------------------ repeats
+fn _star(body, lazy, nullable) {
+    let size = len(body)
+    if not nullable {
+        if lazy {
+            return [[_OP_SPLIT, size + 2, 1]] + body + [[_OP_JMP, -(size + 1), 0]]
+        }
+        return [[_OP_SPLIT, 1, size + 2]] + body + [[_OP_JMP, -(size + 1), 0]]
+    }
+    let slot = _LOOPBASE + _nloops
+    _nloops = _nloops + 1
+    var head = [_OP_SPLIT, 1, size + 3]
+    if lazy { head = [_OP_SPLIT, size + 3, 1] }
+    return [head] + [[_OP_SAVE, slot, 0]] + body + [[_OP_LOOPCHK, slot, size + 2]]
+}
+
+fn _repeat_code(body, mn, mx, lazy, nullable) {
+    let size = len(body)
+    if mn > 0 and size * mn > _MAX_CODE { _throw("pattern too large") }
+    if mx != _INF and size * mx > _MAX_CODE { _throw("pattern too large") }
+    var out = []
+    var i = 0
+    while i < mn {
+        out = out + body
+        i = i + 1
+    }
+    if mx == _INF {
+        return out + _star(body, lazy, nullable)
+    }
+    let opt = mx - mn
+    var j = 0
+    while j < opt {
+        let exit = (opt - j) * (size + 1)
+        if lazy {
+            out = out + [[_OP_SPLIT, exit, 1]] + body
+        } else {
+            out = out + [[_OP_SPLIT, 1, exit]] + body
+        }
+        j = j + 1
+    }
+    return out
+}
+
+// apply a quantifier to the last atom of the frame; qpos is the position of the quantifier in the pattern
+fn _apply_repeat(mn, mx, mode, qpos) {
+    if _FR["last"] == 0 or _FR["last"] == 2 { _fail_at("nothing to repeat", qpos) }
+    if _FR["last"] == 3 { _fail_at("multiple repeat", qpos) }
+    let code = _FR["code"]
+    let ast = _FR["ast"]
+    let body = _slice_list(code, ast, len(code))
+    let head = _slice_list(code, 0, ast)
+    let alo = _FR["lo"] - _FR["plo"]
+    let ahi = _FR["hi"] - _FR["phi"]
+    var made = _repeat_code(body, mn, mx, mode == 1, alo == 0)
+    if mode == 2 {
+        made = [[_OP_ATOMIC, len(made) + 2, 0]] + made + [[_OP_SUBEND, 0, 0]]
+    }
+    _FR["code"] = head + made
+    _FR["lo"] = _FR["plo"] + alo * mn
+    if mx == _INF {
+        if ahi == 0 { _FR["hi"] = _FR["phi"] } else { _FR["hi"] = _INF }
+    } else {
+        _FR["hi"] = _FR["phi"] + ahi * mx
+    }
+    if _FR["hi"] > _INF { _FR["hi"] = _INF }
+    _FR["last"] = 3
+}
+
+// ------------------------------------------------------------------------------------------------ escapes
+// the escape after a backslash that was read at position `at`; the backslash is already consumed.
+// result [kind, value]: 0 literal code point, 1 class code, 2 anchor opcode, 3 group reference
+fn _read_escape(at, in_class) {
+    if _I >= _PN { _fail_at("bad escape (end of pattern)", at) }
+    let c = _P[_I]
+    _I = _I + 1
+    if c == "d" { return [1, 1] }
+    if c == "D" { return [1, 2] }
+    if c == "w" { return [1, 3] }
+    if c == "W" { return [1, 4] }
+    if c == "s" { return [1, 5] }
+    if c == "S" { return [1, 6] }
+    if c == "n" { return [0, 10] }
+    if c == "t" { return [0, 9] }
+    if c == "r" { return [0, 13] }
+    if c == "f" { return [0, 12] }
+    if c == "v" { return [0, 11] }
+    if c == "a" { return [0, 7] }
+    if c == "\\" { return [0, 92] }
+    if c == "x" or c == "u" or c == "U" {
+        var want = 2
+        if c == "u" { want = 4 }
+        if c == "U" { want = 8 }
+        var digits = ""
+        var k = 0
+        while k < want and _I < _PN and _is_hex(_P[_I]) {
+            digits = digits + _P[_I]
+            _I = _I + 1
+            k = k + 1
+        }
+        if k < want { _fail_at("incomplete escape \\" + c + digits, at) }
+        let v = _hex_value(digits)
+        if v > 1114111 { _fail_at("bad escape \\" + c + digits, at) }
+        return [0, v]
+    }
+    if c == "0" {
+        var v = 0
+        var k = 0
+        while k < 2 and _I < _PN and _is_oct(_P[_I]) {
+            v = v * 8 + (ord(_P[_I]) - 48)
+            _I = _I + 1
+            k = k + 1
+        }
+        return [0, v]
+    }
+    if c == "b" {
+        if in_class { return [0, 8] }
+        if _has(_FR["flags"], _FA) { return [2, _OP_WORDBA] }
+        return [2, _OP_WORDB]
+    }
+    if c == "B" {
+        if in_class { _fail_at("bad escape \\B", at) }
+        if _has(_FR["flags"], _FA) { return [2, _OP_NWORDBA] }
+        return [2, _OP_NWORDB]
+    }
+    if c == "A" {
+        if in_class { _fail_at("bad escape \\A", at) }
+        return [2, _OP_BOS]
+    }
+    if c == "Z" {
+        if in_class { _fail_at("bad escape \\Z", at) }
+        return [2, _OP_EOS]
+    }
+    if c == "N" { _fail_at("unsupported escape \\N{name}", at) }
+    if _is_dig(c) {
+        // octal escape of three digits, or a group reference
+        var first = c
+        if _I < _PN and _is_dig(_P[_I]) {
+            let second = _P[_I]
+            if _is_oct(first) and _is_oct(second) and _I + 1 < _PN and _is_oct(_P[_I + 1]) {
+                let v = (ord(first) - 48) * 64 + (ord(second) - 48) * 8 + (ord(_P[_I + 1]) - 48)
+                _I = _I + 2
+                if v > 255 { _fail_at("octal escape value \\" + first + second + _P[_I - 1] + " outside of range 0-0o377", at) }
+                return [0, v]
+            }
+        }
+        if in_class { _fail_at("bad escape \\" + c, at) }
+        var num = c
+        if _I < _PN and _is_dig(_P[_I]) {
+            num = num + _P[_I]
+            _I = _I + 1
+        }
+        let g = int(num)
+        if g < _ngroups + 1 {
+            if not collections.contains(_closed, g) { _fail_at("cannot refer to an open group", at) }
+            return [3, g]
+        }
+        _fail_at("invalid group reference " + str(g), at + 1)
+    }
+    if _is_ascii_letter(c) { _fail_at("bad escape \\" + c, at) }
+    return [0, ord(c)]
+}
+
+fn _hex_value(digits) {
+    var v = 0
+    for d in native.chars(digits) {
+        var k = ord(d)
+        if k >= 97 { k = k - 87 } else if k >= 65 { k = k - 55 } else { k = k - 48 }
+        v = v * 16 + k
+    }
+    return v
+}
+
+// ------------------------------------------------------------------------------------------------ classes
+// the class after "[" (read position just after it); emits one set atom
+fn _read_class(open_at) {
+    var neg = false
+    if _I < _PN and _P[_I] == "^" {
+        neg = true
+        _I = _I + 1
+    }
+    var ranges = []
+    var classes = []
+    var first = true
+    while true {
+        if _I >= _PN { _fail_at("unterminated character set", open_at) }
+        let start = _I
+        let c = _P[_I]
+        _I = _I + 1
+        if c == "]" and not first { break }
+        first = false
+        // one item: [kind, value] with kind 0 literal / 1 class
+        var item = [0, ord(c)]
+        if c == "\\" { item = _read_escape(start, true) }
+        if item[0] == 1 {
+            // a class cannot start a range
+            if _I < _PN and _P[_I] == "-" and _I + 1 < _PN and _P[_I + 1] != "]" {
+                var end_text = _P[_I + 1]
+                if _P[_I + 1] == "\\" and _I + 2 < _PN { end_text = "\\" + _P[_I + 2] }
+                _fail_at("bad character range " + _text_between(start, _I) + "-" + end_text, start)
+            }
+            classes = classes + [item[1]]
+        } else {
+            let lo = item[1]
+            if _I + 1 < _PN and _P[_I] == "-" and _P[_I + 1] != "]" {
+                // a range
+                _I = _I + 1
+                let hstart = _I
+                let hc = _P[_I]
+                _I = _I + 1
+                var hitem = [0, ord(hc)]
+                if hc == "\\" { hitem = _read_escape(hstart, true) }
+                if hitem[0] == 1 {
+                    _fail_at("bad character range " + _text_between(start, hstart - 1) + "-" + _text_between(hstart, _I), start)
+                }
+                if hitem[1] < lo {
+                    _fail_at("bad character range " + _text_between(start, hstart - 1) + "-" + _text_between(hstart, _I), start)
+                }
+                ranges = ranges + [lo, hitem[1]]
+            } else {
+                ranges = ranges + [lo, lo]
+            }
+        }
+    }
+    _emit_set(neg, ranges, classes)
+}
+
+fn _text_between(a, b) {
+    let out = collections.string_builder()
+    var k = a
+    while k < b {
+        out.push(_P[k])
+        k = k + 1
+    }
+    return out.to_string()
+}
+
+// ------------------------------------------------------------------------------------------------ group syntax
+// after "(": returns the new frame to push, or null when the construct was complete (comment, global flags)
+// `open_at` is the position of the "("
+fn _read_group(open_at, at_start) {
+    if _I >= _PN or _P[_I] != "?" {
+        _ngroups = _ngroups + 1
+        return _frame(1, _ngroups, _FR["flags"], open_at)
+    }
+    _I = _I + 1
+    if _I >= _PN { _fail_at("unexpected end of pattern", _I) }
+    let c = _P[_I]
+    _I = _I + 1
+    if c == ":" { return _frame(2, 0, _FR["flags"], open_at) }
+    if c == "P" {
+        if _I >= _PN { _fail_at("unexpected end of pattern", _I) }
+        let d = _P[_I]
+        _I = _I + 1
+        if d == "<" {
+            let name = _read_name(">", "missing >, unterminated name")
+            if not _ident(name) { _fail_at("bad character in group name '" + name + "'", _I - len(native.chars(name)) - 1) }
+            if collections.contains(_names, name) {
+                _fail_at("redefinition of group name '" + name + "' as group " + str(_ngroups + 1) + "; was group " + str(_names[name]), _I - len(native.chars(name)) - 1)
+            }
+            _ngroups = _ngroups + 1
+            _names[name] = _ngroups
+            return _frame(1, _ngroups, _FR["flags"], open_at)
+        }
+        if d == "=" {
+            let name = _read_name(")", "missing ), unterminated name")
+            let npos = _I - len(native.chars(name)) - 1
+            if not _ident(name) { _fail_at("bad character in group name '" + name + "'", npos) }
+            if not collections.contains(_names, name) { _fail_at("unknown group name '" + name + "'", npos) }
+            let g = _names[name]
+            if not collections.contains(_closed, g) { _fail_at("cannot refer to an open group", npos - 4) }
+            _emit_backref(g)
+            return null
+        }
+        _fail_at("unknown extension ?P" + d, open_at + 1)
+    }
+    if c == "#" {
+        while _I < _PN and _P[_I] != ")" { _I = _I + 1 }
+        if _I >= _PN { _fail_at("missing ), unterminated comment", open_at) }
+        _I = _I + 1
+        return null
+    }
+    if c == "=" { return _frame(3, 0, _FR["flags"], open_at) }
+    if c == "!" { return _frame(4, 0, _FR["flags"], open_at) }
+    if c == ">" { return _frame(7, 0, _FR["flags"], open_at) }
+    if c == "<" {
+        if _I >= _PN { _fail_at("unexpected end of pattern", _I) }
+        let d = _P[_I]
+        _I = _I + 1
+        if d == "=" { return _frame(5, 0, _FR["flags"], open_at) }
+        if d == "!" { return _frame(6, 0, _FR["flags"], open_at) }
+        _fail_at("unknown extension ?<" + d, open_at + 1)
+    }
+    if c == "(" {
+        // conditional group (?(id)yes|no): id is a group number or a name defined earlier (the reference checks a number against the group count at the end)
+        let name = _read_name(")", "missing ), unterminated name")
+        let npos = _I - len(native.chars(name)) - 1
+        var g = 0
+        if _ident(name) {
+            if not collections.contains(_names, name) { _fail_at("unknown group name '" + name + "'", npos) }
+            g = _names[name]
+        } else {
+            var digits = true
+            for ch in native.chars(name) {
+                if not (ch >= "0" and ch <= "9") { digits = false }
+            }
+            if not digits { _fail_at("bad character in group name '" + name + "'", npos) }
+            g = int(name)
+            if g == 0 { _fail_at("bad group number", npos) }
+            if g > 1073741823 { _fail_at("invalid group reference " + str(g), npos) }
+            _condrefs = _condrefs + [[g, npos]]
+        }
+        return _frame(8, g, _FR["flags"], open_at)
+    }
+    // flags: (?imsx) global, (?imsx-imsx:...) scoped
+    if c == "-" or c == "a" or c == "i" or c == "L" or c == "m" or c == "s" or c == "u" or c == "x" {
+        _I = _I - 1
+        var add = 0
+        var sub = 0
+        var negative = false
+        var add_a = false
+        var add_u = false
+        while true {
+            if _I >= _PN { _fail_at("missing -, : or )", _I) }
+            let f = _P[_I]
+            if (f == ")" or f == ":" or f == "-") and not negative and add_a and add_u {
+                _fail_at("bad inline flags: flags 'a', 'u' and 'L' are incompatible", _I)
+            }
+            if f == ")" or f == ":" { break }
+            if f == "-" {
+                if negative { _fail_at("missing flag", _I) }
+                negative = true
+                _I = _I + 1
+                if _I >= _PN { _fail_at("missing flag", _I) }
+                if _P[_I] == ":" or _P[_I] == ")" { _fail_at("missing flag", _I) }
+                continue
+            }
+            var bit = 0
+            if f == "i" { bit = _FI }
+            else if f == "m" { bit = _FM }
+            else if f == "s" { bit = _FS }
+            else if f == "a" {
+                bit = _FA
+                if negative { _fail_at("bad inline flags: cannot turn off flags 'a', 'u' and 'L'", _I + 1) }
+                add_a = true
+            } else if f == "u" {
+                bit = 0
+                if negative { _fail_at("bad inline flags: cannot turn off flags 'a', 'u' and 'L'", _I + 1) }
+                add_u = true
+            }
+            else if f == "L" {
+                _fail_at("bad inline flags: cannot use 'L' flag with a str pattern", _I + 1)
+            } else if f == "x" {
+                bit = _FX
+            } else {
+                if _is_ascii_letter(f) { _fail_at("unknown flag", _I) }
+                if negative { _fail_at("missing :", _I) }
+                _fail_at("missing -, : or )", _I)
+            }
+            if negative { sub = _with(sub, bit) } else { add = _with(add, bit) }
+            _I = _I + 1
+        }
+        var flags = _without_all(_with_all(_FR["flags"], add), sub)
+        if add_u { flags = _without(flags, _FA) }
+        if _P[_I] == ")" {
+            _I = _I + 1
+            if negative { _fail_at("missing :", _I - 1) }
+            if not at_start { _fail_at("global flags not at the start of the expression", open_at) }
+            _FR["flags"] = flags
+            return null
+        }
+        _I = _I + 1
+        return _frame(2, 0, flags, open_at)
+    }
+    if c == "\\" {
+        // the reference reads an escape as one token: `(?\4` names "?\4", and a pattern that ends after the backslash is a bad escape
+        if _I >= _PN { _fail_at("bad escape (end of pattern)", _I - 1) }
+        _fail_at("unknown extension ?\\" + _P[_I], open_at + 1)
+    }
+    _fail_at("unknown extension ?" + c, open_at + 1)
+}
+
+// text up to the terminator char (consumed); error text when the pattern ends first
+fn _read_name(terminator, unterminated) {
+    let start = _I
+    while _I < _PN and _P[_I] != terminator { _I = _I + 1 }
+    if _I >= _PN {
+        if start >= _PN { _fail_at("missing group name", start) }
+        _fail_at(unterminated, start)
+    }
+    let name = _text_between(start, _I)
+    _I = _I + 1
+    if name == "" { _fail_at("missing group name", start) }
+    return name
+}
+
+fn _emit_backref(g) {
+    _begin_atom()
+    var icase = 0
+    if _has(_FR["flags"], _FI) {
+        icase = 1
+        if _has(_FR["flags"], _FA) { icase = 2 }
+    }
+    _emit(_OP_BACKREF, g, icase)
+    _end_atom(0, _INF)
+}
+
+// close the frame `child` (its ")" was read at `close_at`) into its parent
+fn _close_frame(child) {
+    let kind = child["kind"]
+    let inner = _alternation(child)
+    let wlo = _final_lo(child)
+    let whi = _final_hi(child)
+    var code = inner
+    var lo = wlo
+    var hi = whi
+    if kind == 1 {
+        code = [[_OP_SAVE, 2 * child["gidx"], 0]] + inner + [[_OP_SAVE, 2 * child["gidx"] + 1, 0]]
+        _closed[child["gidx"]] = true
+    } else if kind == 3 or kind == 4 {
+        var op = _OP_LA
+        if kind == 4 { op = _OP_NLA }
+        code = [[op, len(inner) + 2, 0]] + inner + [[_OP_SUBEND, 0, 0]]
+        lo = 0
+        hi = 0
+    } else if kind == 5 or kind == 6 {
+        if wlo != whi { _throw("look-behind requires fixed-width pattern") }
+        var op = _OP_LB
+        if kind == 6 { op = _OP_NLB }
+        code = [[op, len(inner) + 2, wlo]] + inner + [[_OP_SUBEND, 0, 0]]
+        lo = 0
+        hi = 0
+    } else if kind == 7 {
+        code = [[_OP_ATOMIC, len(inner) + 2, 0]] + inner + [[_OP_SUBEND, 0, 0]]
+    } else if kind == 8 {
+        // COND g, n: group g matched -> the next instruction (yes branch), else n instructions on (no branch, empty without a `|`)
+        var yes = child["code"]
+        var no = []
+        if len(child["alts"]) == 1 {
+            yes = child["alts"][0]
+            no = child["code"]
+        }
+        code = [[_OP_COND, child["gidx"], len(yes) + 2]] + yes + [[_OP_JMP, len(no) + 1, 0]] + no
+        if len(child["alts"]) == 0 { lo = 0 }
+    }
+    _begin_atom()
+    _FR["code"] = _FR["code"] + code
+    _end_atom(lo, hi)
+}
+
+// ------------------------------------------------------------------------------------------------ compile
+fn _compile(pattern, flags) {
+    _P = native.chars(pattern)
+    _PN = len(_P)
+    _I = 0
+    _ngroups = 0
+    _names = {}
+    _closed = {}
+    _condrefs = []
+    _sets = []
+    _nloops = 0
+    _pattern_text = pattern
+    _FSTACK = []
+    _FR = _frame(0, 0, flags, 0)
+    var at_start = true
+    while _I < _PN {
+        let pos = _I
+        let c = _P[_I]
+        _I = _I + 1
+        var was_start = at_start
+        at_start = false
+        // flag x (verbose, re.X): outside a class, white space between tokens is ignored and # starts a comment that ends at the end of the line (a space or # can be
+        // written \\  and \\#, or inside [..]); the quantifier of an atom may follow after white space ("a +" is "a+"), but not inside "{m,n}" or after the group opener "("
+        if _has(_FR["flags"], _FX) {
+            if c == " " or c == "\t" or c == "\n" or c == "\r" or c == "\x0b" or c == "\x0c" {
+                at_start = was_start
+                continue
+            }
+            if c == "#" {
+                // like sre_parse the comment is read token by token: a backslash takes the next character with it (so "\\<newline>" does not end the comment) and a
+                // backslash at the end of the pattern is a bad escape
+                while _I < _PN and _P[_I] != "\n" {
+                    if _P[_I] == "\\" {
+                        if _I + 1 >= _PN { _fail_at("bad escape (end of pattern)", _I) }
+                        _I = _I + 2
+                    } else {
+                        _I = _I + 1
+                    }
+                }
+                if _I < _PN { _I = _I + 1 }
+                at_start = was_start
+                continue
+            }
+        }
+        if c == "(" {
+            let child = _read_group(pos, was_start and len(_FSTACK) == 0 and len(_FR["code"]) == 0 and len(_FR["alts"]) == 0)
+            if child == null {
+                // a complete construct: flags may be followed by another flag group at the start
+                if _P[pos + 1] == "?" and _is_flag_group(pos) { at_start = was_start }
+                continue
+            }
+            _FSTACK = _FSTACK + [_FR]
+            _FR = child
+            _FR["last"] = 0
+            continue
+        }
+        if c == ")" {
+            if len(_FSTACK) == 0 { _fail_at("unbalanced parenthesis", pos) }
+            let parent = _FSTACK[len(_FSTACK) - 1]
+            _FSTACK = _slice_list(_FSTACK, 0, len(_FSTACK) - 1)
+            let child = _FR
+            _FR = parent
+            _close_frame(child)
+            continue
+        }
+        if c == "|" {
+            if _FR["kind"] == 8 and len(_FR["alts"]) >= 1 { _fail_at("conditional backref with more than two branches", pos) }
+            if _FR["alo"] < 0 {
+                _FR["alo"] = _FR["lo"]
+                _FR["ahi"] = _FR["hi"]
+            } else {
+                if _FR["lo"] < _FR["alo"] { _FR["alo"] = _FR["lo"] }
+                if _FR["hi"] > _FR["ahi"] { _FR["ahi"] = _FR["hi"] }
+            }
+            _FR["alts"] = _FR["alts"] + [_FR["code"]]
+            _FR["code"] = []
+            _FR["lo"] = 0
+            _FR["hi"] = 0
+            _FR["last"] = 0
+            _FR["ast"] = 0
+            continue
+        }
+        if c == "*" or c == "+" or c == "?" {
+            var mn = 0
+            var mx = _INF
+            if c == "+" { mn = 1 }
+            if c == "?" { mx = 1 }
+            var mode = 0
+            if _I < _PN and _P[_I] == "?" {
+                mode = 1
+                _I = _I + 1
+            } else if _I < _PN and _P[_I] == "+" {
+                mode = 2
+                _I = _I + 1
+            }
+            _apply_repeat(mn, mx, mode, pos)
+            continue
+        }
+        if c == "{" {
+            // {m,n} is a quantifier only when it has the exact shape; otherwise "{" is a literal
+            let q = _read_braces()
+            if q == null {
+                _emit_char(123)
+                continue
+            }
+            var mode = 0
+            if _I < _PN and _P[_I] == "?" {
+                mode = 1
+                _I = _I + 1
+            } else if _I < _PN and _P[_I] == "+" {
+                mode = 2
+                _I = _I + 1
+            }
+            if q[1] < q[0] { _fail_at("min repeat greater than max repeat", pos + 1) }
+            _apply_repeat(q[0], q[1], mode, pos)
+            continue
+        }
+        if c == "[" {
+            _read_class(pos)
+            continue
+        }
+        if c == "." {
+            _begin_atom()
+            if _has(_FR["flags"], _FS) { _emit(_OP_ANYALL, 0, 0) } else { _emit(_OP_ANY, 0, 0) }
+            _end_atom(1, 1)
+            continue
+        }
+        if c == "^" {
+            if _has(_FR["flags"], _FM) { _emit(_OP_BOLM, 0, 0) } else { _emit(_OP_BOS, 0, 0) }
+            _FR["last"] = 2
+            continue
+        }
+        if c == "$" {
+            if _has(_FR["flags"], _FM) { _emit(_OP_EOLM, 0, 0) } else { _emit(_OP_EOL, 0, 0) }
+            _FR["last"] = 2
+            continue
+        }
+        if c == "\\" {
+            let e = _read_escape(pos, false)
+            if e[0] == 0 {
+                _emit_char(e[1])
+            } else if e[0] == 1 {
+                _emit_set(false, [], [e[1]])
+            } else if e[0] == 2 {
+                _emit(e[1], 0, 0)
+                _FR["last"] = 2
+            } else {
+                _emit_backref(e[1])
+            }
+            continue
+        }
+        _emit_char(ord(c))
+    }
+    if len(_FSTACK) > 0 { _fail_at("missing ), unterminated subpattern", _FR["pos"]) }
+    for ref in _condrefs {
+        if ref[0] > _ngroups { _fail_at("invalid group reference " + str(ref[0]), ref[1]) }
+    }
+    // finish the program
+    var code = _alternation(_FR) + [[_OP_MATCH, 0, 0]]
+    if len(code) > _MAX_CODE { _throw("pattern too large") }
+    let slots = 2 * (_ngroups + 1)
+    let ops = collections.list_builder()
+    let aa = collections.list_builder()
+    let bb = collections.list_builder()
+    var i = 0
+    while i < len(code) {
+        let ins = code[i]
+        var a = ins[1]
+        if (ins[0] == _OP_SAVE or ins[0] == _OP_LOOPCHK) and a >= _LOOPBASE { a = a - _LOOPBASE + slots }
+        ops.push(ins[0])
+        aa.push(a)
+        bb.push(ins[2])
+        i = i + 1
+    }
+    _OPS = ops.to_list()
+    _A = aa.to_list()
+    _B = bb.to_list()
+    _NGROUPS = _ngroups
+    _NSLOTS = slots + _nloops
+    _FIRST = -1
+    if len(_FR["alts"]) == 0 and len(_OPS) > 1 and _OPS[0] == _OP_CHAR { _FIRST = _A[0] }
+}
+
+// is the text at `pos` ("(") a flag group "(?imsx)" (so another may follow at the start)?
+fn _is_flag_group(pos) {
+    var k = pos + 2
+    while k < _PN and _P[k] != ")" and _P[k] != ":" {
+        if not (_P[k] == "a" or _P[k] == "i" or _P[k] == "L" or _P[k] == "m" or _P[k] == "s" or _P[k] == "u" or _P[k] == "x" or _P[k] == "-") { return false }
+        k = k + 1
+    }
+    return k < _PN and _P[k] == ")"
+}
+
+// "{" was read; returns [min, max] when "m,n}" follows with the shape Python accepts, else null (read position restored)
+fn _read_braces() {
+    let here = _I
+    if _I < _PN and _P[_I] == "}" { return null }
+    var lo = ""
+    var hi = ""
+    while _I < _PN and _is_dig(_P[_I]) {
+        lo = lo + _P[_I]
+        _I = _I + 1
+    }
+    if _I < _PN and _P[_I] == "," {
+        _I = _I + 1
+        while _I < _PN and _is_dig(_P[_I]) {
+            hi = hi + _P[_I]
+            _I = _I + 1
+        }
+    } else {
+        hi = lo
+    }
+    if _I >= _PN or _P[_I] != "}" {
+        _I = here
+        return null
+    }
+    _I = _I + 1
+    var mn = 0
+    var mx = _INF
+    if len(lo) > 10 or len(hi) > 10 { _throw("the repetition number is too large") }
+    if lo != "" and int(lo) >= 4294967295 { _throw("the repetition number is too large") }
+    if hi != "" and int(hi) >= 4294967295 { _throw("the repetition number is too large") }
+    if lo != "" {
+        if len(lo) > 6 { _throw("pattern too large: repeat count " + lo) }
+        mn = int(lo)
+        if mn > 100000 { _throw("pattern too large: repeat count " + lo) }
+    }
+    if hi != "" {
+        if len(hi) > 6 { _throw("pattern too large: repeat count " + hi) }
+        mx = int(hi)
+        if mx > 100000 { _throw("pattern too large: repeat count " + hi) }
+    }
+    return [mn, mx]
+}
+
+// ------------------------------------------------------------------------------------------------ machine
+fn _word_at(i) {
+    if i < 0 or i >= _TN { return false }
+    return _is_word_cp(_TXT[i])
+}
+
+fn _word_at_a(i) {
+    if i < 0 or i >= _TN { return false }
+    return _TXT[i] < 128 and _is_word_cp(_TXT[i])
+}
+
+// run the program from pc at text position sp; the end position of the match, or -1
+fn _run(pc0, sp0, base) {
+    var top = base
+    var pc = pc0
+    var sp = sp0
+    while true {
+        _steps = _steps + 1
+        if _steps > _STEP_LIMIT {
+            _throw("backtracking step limit exceeded (" + str(_STEP_LIMIT) + " steps for one start position): the pattern is too expensive for this text")
+        }
+        let op = _OPS[pc]
+        var ok = true
+        if op == 1 {
+            if sp < _TN and _TXT[sp] == _A[pc] {
+                sp = sp + 1
+                pc = pc + 1
+            } else {
+                ok = false
+            }
+        } else if op == 4 {
+            if top + 3 > len(_STK) {
+                _STK = _STK + [0] * len(_STK)
+            }
+            _STK[top] = pc + _B[pc]
+            _STK[top + 1] = sp
+            top = top + 3
+            pc = pc + _A[pc]
+        } else if op == 3 {
+            if sp < _TN and _set_match(_A[pc], _TXT[sp]) {
+                sp = sp + 1
+                pc = pc + 1
+            } else {
+                ok = false
+            }
+        } else if op == 2 {
+            if sp < _TN and _TXT[sp] != 10 {
+                sp = sp + 1
+                pc = pc + 1
+            } else {
+                ok = false
+            }
+        } else if op == 5 {
+            pc = pc + _A[pc]
+        } else if op == 6 {
+            if top + 3 > len(_STK) {
+                _STK = _STK + [0] * len(_STK)
+            }
+            _STK[top] = -1
+            _STK[top + 1] = _CAPS[_A[pc]]
+            _STK[top + 2] = _A[pc]
+            top = top + 3
+            _CAPS[_A[pc]] = sp
+            pc = pc + 1
+        } else if op == 7 {
+            if sp < _TN and _fold(_TXT[sp]) == _A[pc] {
+                sp = sp + 1
+                pc = pc + 1
+            } else {
+                ok = false
+            }
+        } else if op == 8 {
+            if sp < _TN {
+                sp = sp + 1
+                pc = pc + 1
+            } else {
+                ok = false
+            }
+        } else if op == 17 {
+            if _CAPS[_A[pc]] == sp { pc = pc + 1 } else { pc = pc - _B[pc] }
+        } else if op == 24 {
+            if (_FULL and sp != _TN) or (_MUST and sp == _MUSTPOS) {
+                ok = false
+            } else {
+                return sp
+            }
+        } else if op == 23 {
+            return sp
+        } else if op == 9 {
+            if sp == 0 { pc = pc + 1 } else { ok = false }
+        } else if op == 10 {
+            if sp == 0 or _TXT[sp - 1] == 10 { pc = pc + 1 } else { ok = false }
+        } else if op == 11 {
+            if sp == _TN or (sp == _TN - 1 and _TXT[sp] == 10) { pc = pc + 1 } else { ok = false }
+        } else if op == 12 {
+            if sp == _TN or _TXT[sp] == 10 { pc = pc + 1 } else { ok = false }
+        } else if op == 13 {
+            if sp == _TN { pc = pc + 1 } else { ok = false }
+        } else if op == 14 {
+            if _TN > 0 and _word_at(sp - 1) != _word_at(sp) { pc = pc + 1 } else { ok = false }
+        } else if op == 15 {
+            if _TN > 0 and _word_at(sp - 1) == _word_at(sp) { pc = pc + 1 } else { ok = false }
+        } else if op == 16 {
+            let g = _A[pc]
+            let s = _CAPS[2 * g]
+            let e = _CAPS[2 * g + 1]
+            if s < 0 or e < 0 {
+                ok = false
+            } else {
+                let width = e - s
+                if sp + width > _TN {
+                    ok = false
+                } else {
+                    var k = 0
+                    while k < width {
+                        let x = _TXT[s + k]
+                        let y = _TXT[sp + k]
+                        if x != y and not (_B[pc] == 1 and _fold(x) == _fold(y)) and not (_B[pc] == 2 and _fold_a(x) == _fold_a(y)) {
+                            ok = false
+                            break
+                        }
+                        k = k + 1
+                    }
+                    if ok {
+                        sp = sp + width
+                        pc = pc + 1
+                    }
+                }
+            }
+        } else if op == 27 {
+            if sp < _TN and _fold_a(_TXT[sp]) == _A[pc] {
+                sp = sp + 1
+                pc = pc + 1
+            } else {
+                ok = false
+            }
+        } else if op == 28 {
+            if _TN > 0 and _word_at_a(sp - 1) != _word_at_a(sp) { pc = pc + 1 } else { ok = false }
+        } else if op == 29 {
+            if _TN > 0 and _word_at_a(sp - 1) == _word_at_a(sp) { pc = pc + 1 } else { ok = false }
+        } else if op == 26 {
+            if _CAPS[2 * _A[pc]] >= 0 and _CAPS[2 * _A[pc] + 1] >= 0 { pc = pc + 1 } else { pc = pc + _B[pc] }
+        } else {
+            // 18 look-ahead, 19 negative look-ahead, 20 look-behind, 21 negative look-behind, 22 atomic
+            var start = sp
+            var can = true
+            if op == 20 or op == 21 {
+                start = sp - _B[pc]
+                if start < 0 { can = false }
+            }
+            var found = -1
+            let snapshot = _slice_list(_CAPS, 0, len(_CAPS))
+            if can {
+                found = _run(pc + 1, start, top)
+            }
+            if op == 19 or op == 21 {
+                // the assertion holds when the sub-match failed
+                if found >= 0 {
+                    var k = 0
+                    while k < len(_CAPS) {
+                        _CAPS[k] = snapshot[k]
+                        k = k + 1
+                    }
+                    ok = false
+                } else {
+                    pc = pc + _A[pc]
+                }
+            } else if found < 0 {
+                ok = false
+            } else {
+                // keep the captures of the sub-match, and let the outer backtracking undo them
+                var k = 0
+                while k < len(_CAPS) {
+                    if _CAPS[k] != snapshot[k] {
+                        if top + 3 > len(_STK) {
+                            _STK = _STK + [0] * len(_STK)
+                        }
+                        _STK[top] = -1
+                        _STK[top + 1] = snapshot[k]
+                        _STK[top + 2] = k
+                        top = top + 3
+                    }
+                    k = k + 1
+                }
+                if op == 22 { sp = found }
+                pc = pc + _A[pc]
+            }
+        }
+        if not ok {
+            var resumed = false
+            while top > base and not resumed {
+                top = top - 3
+                let tpc = _STK[top]
+                if tpc < 0 {
+                    _CAPS[_STK[top + 2]] = _STK[top + 1]
+                } else {
+                    pc = tpc
+                    sp = _STK[top + 1]
+                    resumed = true
+                }
+            }
+            if not resumed { return -1 }
+        }
+    }
+    return -1
+}
+
+fn _reset_caps() {
+    var k = 0
+    while k < len(_CAPS) {
+        _CAPS[k] = -1
+        k = k + 1
+    }
+}
+
+// search from position pos; sets the captures and returns the end of the match, or -1
+fn _search(pos) {
+    var start = pos
+    while start <= _TN {
+        if _FIRST >= 0 {
+            while start < _TN and _TXT[start] != _FIRST { start = start + 1 }
+            if start >= _TN { return -1 }
+        }
+        _reset_caps()
+        _steps = 0
+        let e = _run(0, start, 0)
+        _total = _total + _steps
+        if _total > _TOTAL_LIMIT {
+            _throw("backtracking step limit exceeded (" + str(_TOTAL_LIMIT) + " steps in one call): the pattern is too expensive for this text")
+        }
+        if e >= 0 {
+            _CAPS[0] = start
+            _CAPS[1] = e
+            return e
+        }
+        start = start + 1
+    }
+    return -1
+}
+
+fn _load_text(text) {
+    _CH = native.chars(text)
+    _TN = len(_CH)
+    let cps = collections.list_builder()
+    var i = 0
+    while i < _TN {
+        cps.push(ord(_CH[i]))
+        i = i + 1
+    }
+    _TXT = cps.to_list()
+    _STK = [0] * 192
+    _CAPS = [-1] * _NSLOTS
+    _steps = 0
+    _total = 0
+    _MUST = false
+    _MUSTPOS = 0
+}
+
+fn _substr(a, b) {
+    let out = collections.string_builder()
+    var i = a
+    while i < b {
+        out.push(_CH[i])
+        i = i + 1
+    }
+    return out.to_string()
+}
+
+// ------------------------------------------------------------------------------------------------ argument checks
+fn _check_pattern(pattern) {
+    if not _is_str(pattern) {
+        if _is_list(pattern) or _is_map(pattern) { _throw("unhashable type: '" + _type_name(pattern) + "'") }
+        _throw("first argument must be string or compiled pattern")
+    }
+}
+
+fn _check_text(text) {
+    if not _is_str(text) { _throw("expected string or bytes-like object, got '" + _type_name(text) + "'") }
+}
+
+fn _flag_bits(flags) {
+    var f = flags
+    if _is_bool(f) { f = int(f) }
+    if not _is_int(f) { _throw("'" + _type_name(flags) + "' object cannot be interpreted as an integer") }
+    var bits = 0
+    // re.I = 2, re.M = 8, re.S = 16, re.U = 32 (accepted, the default for str)
+    var rest = f
+    if rest % 4 >= 2 {
+        bits = bits + _FI
+        rest = rest - 2
+    }
+    if rest % 16 >= 8 {
+        bits = bits + _FM
+        rest = rest - 8
+    }
+    if rest % 32 >= 16 {
+        bits = bits + _FS
+        rest = rest - 16
+    }
+    if rest % 64 >= 32 { rest = rest - 32 }
+    if rest % 128 >= 64 {
+        bits = bits + _FX
+        rest = rest - 64
+    }
+    if rest != 0 { _throw("unsupported flag value " + str(f) + " (only re.IGNORECASE, re.MULTILINE, re.DOTALL, re.UNICODE and re.VERBOSE are supported)") }
+    return bits
+}
+
+// ------------------------------------------------------------------------------------------------ exports
+//   has(pattern, text)     is there a place that fits?            regex.has("[0-9]", "room 7")  -> true
+//   whole(pattern, text)   does the pattern fit the whole text?   regex.whole("[0-9]+", "room 7") -> false
+//   all(pattern, text)     every place that fits, as a list       regex.all("[a-z]+", "ab 1 cd") -> ["ab", "cd"]
+// matches and find are the names of whole and all before 1.0; they go on working.
+fn whole(pattern, text) {
+    _module = "regex"
+    return _whole(pattern, text, "whole")
+}
+
+fn has(pattern, text) {
+    _module = "regex"
+    _where = "has"
+    _check_pattern(pattern)
+    _compile(pattern, 0)
+    _check_text(text)
+    _load_text(text)
+    _FULL = false
+    _MUST = false
+    return _search(0) >= 0
+}
+
+fn all(pattern, text) { return _all(pattern, text, "all") }
+
+fn matches(pattern, text) {
+    _module = "regex"
+    return _whole(pattern, text, "matches")
+}
+
+fn find(pattern, text) { return _all(pattern, text, "find") }
+
+fn _whole(pattern, text, name) {
+    _where = name
+    _check_pattern(pattern)
+    _compile(pattern, 0)
+    _check_text(text)
+    _load_text(text)
+    _FULL = true
+    _FIRST = -1
+    _reset_caps()
+    let e = _run(0, 0, 0)
+    _FULL = false
+    return e >= 0
+}
+
+fn _all(pattern, text, name) {
+    _module = "regex"
+    _where = name
+    _check_pattern(pattern)
+    _compile(pattern, 0)
+    _check_text(text)
+    _load_text(text)
+    _FULL = false
+    let out = collections.list_builder()
+    var pos = 0
+    var must = false
+    while pos <= _TN {
+        _MUST = must
+        _MUSTPOS = pos
+        let e = _search(pos)
+        if e < 0 { break }
+        let caps = _CAPS
+        let s = caps[0]
+        out.push(_substr(s, e))
+        must = e == s
+        pos = e
+    }
+    _MUST = false
+    return out.to_list()
+}
+
+// the groups ( ) of every match: with names (?P<year>...) a map {name: text} for each match, else a list of texts; a group that took no part is null
+fn groups(pattern, text) {
+    _module = "regex"
+    _where = "groups"
+    _check_pattern(pattern)
+    _compile(pattern, 0)
+    if _ngroups == 0 { _throw("the pattern has no group ( )") }
+    _check_text(text)
+    _load_text(text)
+    _FULL = false
+    let out = collections.list_builder()
+    var pos = 0
+    var must = false
+    while pos <= _TN {
+        _MUST = must
+        _MUSTPOS = pos
+        let e = _search(pos)
+        if e < 0 { break }
+        let caps = _CAPS
+        if len(_names) > 0 {
+            var found = {}
+            for name in _names { found[name] = _group_text(caps, _names[name]) }
+            out.push(found)
+        } else {
+            let found = collections.list_builder()
+            for k in range(1, _ngroups + 1) { found.push(_group_text(caps, k)) }
+            out.push(found.to_list())
+        }
+        must = e == caps[0]
+        pos = e
+    }
+    _MUST = false
+    return out.to_list()
+}
+
+fn _group_text(caps, k) {
+    if caps[2 * k] < 0 or caps[2 * k + 1] < 0 { return null }
+    return _substr(caps[2 * k], caps[2 * k + 1])
+}
+
+// the replacement template as a list of texts and group numbers (Python's re._parser.parse_template)
+fn _parse_template(repl) {
+    let rc = native.chars(repl)
+    let n = len(rc)
+    let parts = collections.list_builder()
+    var lit = collections.string_builder()
+    var has_lit = false
+    var i = 0
+    while i < n {
+        let c = rc[i]
+        if c != "\\" {
+            lit.push(c)
+            has_lit = true
+            i = i + 1
+            continue
+        }
+        let at = i
+        i = i + 1
+        if i >= n { _tfail("bad escape (end of pattern)", at, rc) }
+        let d = rc[i]
+        i = i + 1
+        if d == "g" {
+            if i >= n or rc[i] != "<" { _tfail("missing <", i, rc) }
+            i = i + 1
+            let start = i
+            while i < n and rc[i] != ">" { i = i + 1 }
+            if i >= n {
+                if start >= n { _tfail("missing group name", start, rc) }
+                _tfail("missing >, unterminated name", start, rc)
+            }
+            let name = _join_chars(rc, start, i)
+            i = i + 1
+            if name == "" { _tfail("missing group name", start, rc) }
+            var g = -1
+            if _all_digits(name) {
+                g = int(name)
+                if g > _NGROUPS { _tfail("invalid group reference " + str(g), start, rc) }
+            } else {
+                if not _ident(name) { _tfail("bad character in group name '" + name + "'", start, rc) }
+                if not collections.contains(_names, name) { _throw("unknown group name '" + name + "'") }
+                g = _names[name]
+            }
+            if has_lit {
+                parts.push(lit.to_string())
+                lit = collections.string_builder()
+                has_lit = false
+            }
+            parts.push(g)
+            continue
+        }
+        if d == "0" {
+            var v = 0
+            var k = 0
+            while k < 2 and i < n and _is_oct(rc[i]) {
+                v = v * 8 + (ord(rc[i]) - 48)
+                i = i + 1
+                k = k + 1
+            }
+            lit.push(chr(v % 256))
+            has_lit = true
+            continue
+        }
+        if _is_dig(d) {
+            var num = d
+            var octal = false
+            if i < n and _is_dig(rc[i]) {
+                let second = rc[i]
+                num = num + second
+                i = i + 1
+                if _is_oct(d) and _is_oct(second) and i < n and _is_oct(rc[i]) {
+                    num = num + rc[i]
+                    i = i + 1
+                    octal = true
+                    let v = (ord(d) - 48) * 64 + (ord(second) - 48) * 8 + (ord(rc[i - 1]) - 48)
+                    if v > 255 { _tfail("octal escape value \\" + num + " outside of range 0-0o377", at, rc) }
+                    lit.push(chr(v))
+                    has_lit = true
+                }
+            }
+            if not octal {
+                let g = int(num)
+                if g > _NGROUPS { _tfail("invalid group reference " + str(g), at + 1, rc) }
+                if has_lit {
+                    parts.push(lit.to_string())
+                    lit = collections.string_builder()
+                    has_lit = false
+                }
+                parts.push(g)
+            }
+            continue
+        }
+        var mapped = -1
+        if d == "a" { mapped = 7 }
+        else if d == "b" { mapped = 8 }
+        else if d == "f" { mapped = 12 }
+        else if d == "n" { mapped = 10 }
+        else if d == "r" { mapped = 13 }
+        else if d == "t" { mapped = 9 }
+        else if d == "v" { mapped = 11 }
+        else if d == "\\" { mapped = 92 }
+        if mapped >= 0 {
+            lit.push(chr(mapped))
+            has_lit = true
+        } else if _is_ascii_letter(d) {
+            _tfail("bad escape \\" + d, at, rc)
+        } else {
+            lit.push("\\")
+            lit.push(d)
+            has_lit = true
+        }
+    }
+    if has_lit { parts.push(lit.to_string()) }
+    return parts.to_list()
+}
+
+fn _join_chars(cs, a, b) {
+    let out = collections.string_builder()
+    var k = a
+    while k < b {
+        out.push(cs[k])
+        k = k + 1
+    }
+    return out.to_string()
+}
+
+fn _all_digits(text) {
+    let cs = native.chars(text)
+    if len(cs) == 0 { return false }
+    var k = 0
+    while k < len(cs) {
+        if not _is_dig(cs[k]) { return false }
+        k = k + 1
+    }
+    return true
+}
+
+// a template error: CPython's text with the position inside the replacement template
+fn _tfail(msg, pos, rc) {
+    var text = msg + " at position " + str(pos)
+    var has_nl = false
+    var line = 1
+    var last = -1
+    var k = 0
+    while k < len(rc) {
+        if rc[k] == "\n" {
+            has_nl = true
+            if k < pos {
+                line = line + 1
+                last = k
+            }
+        }
+        k = k + 1
+    }
+    if has_nl { text = text + " (line " + str(line) + ", column " + str(pos - last) + ")" }
+    _throw(text)
+}
+
+fn replace(pattern, repl, text, count = 0, flags = 0) {
+    _module = "regex"
+    _where = "replace"
+    _check_pattern(pattern)
+    let bits = _flag_bits(flags)
+    _compile(pattern, bits)
+    if not _is_str(repl) {
+        if _is_int(repl) or _is_bool(repl) or repl == null or _is_float(repl) or _is_list(repl) or _is_map(repl) or _is_tuple(repl) or _is_set(repl) {
+            _throw("decoding to str: need a bytes-like object, " + _type_name(repl) + " found")
+        }
+        _throw("unsupported replacement: a callable is not supported")
+    }
+    let template = _parse_template(repl)
+    _check_text(text)
+    var limit = count
+    if _is_bool(limit) { limit = int(limit) }
+    if not _is_int(limit) { _throw("'" + _type_name(count) + "' object cannot be interpreted as an integer") }
+    _load_text(text)
+    _FULL = false
+    let out = collections.string_builder()
+    var pos = 0
+    var copied = 0
+    var made = 0
+    var must = false
+    if limit >= 0 {
+        while pos <= _TN and (limit == 0 or made < limit) {
+            _MUST = must
+            _MUSTPOS = pos
+            let e = _search(pos)
+            if e < 0 { break }
+            let caps = _CAPS
+            let s = caps[0]
+            if copied < s { out.push(_substr(copied, s)) }
+            var t = 0
+            while t < len(template) {
+                let part = template[t]
+                if _is_int(part) {
+                    let gs = caps[2 * part]
+                    let ge = caps[2 * part + 1]
+                    if gs >= 0 and ge >= 0 { out.push(_substr(gs, ge)) }
+                } else {
+                    out.push(part)
+                }
+                t = t + 1
+            }
+            copied = e
+            made = made + 1
+            must = e == s
+            pos = e
+        }
+    }
+    _MUST = false
+    if copied < _TN { out.push(_substr(copied, _TN)) }
+    return out.to_string()
+}
+
+fn escape(text) {
+    _module = "regex"
+    _where = "escape"
+    if not _is_str(text) { _throw("decoding to str: need a bytes-like object, " + _type_name(text) + " found") }
+    let out = collections.string_builder()
+    for c in native.chars(text) {
+        let k = ord(c)
+        if k < 128 and _is_special(c) { out.push("\\") }
+        out.push(c)
+    }
+    return out.to_string()
+}
+
+fn _is_special(c) {
+    return c == "(" or c == ")" or c == "[" or c == "]" or c == "{" or c == "}" or c == "?" or c == "*" or c == "+" or c == "-" or c == "|" or c == "^" or c == "$" or c == "\\" or c == "." or c == "&" or c == "~" or c == "#" or c == " " or c == "\t" or c == "\n" or c == "\r" or c == "\x0b" or c == "\x0c"
+}

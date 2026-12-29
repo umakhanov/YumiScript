@@ -1,0 +1,179 @@
+// ecosystem/api/schema: the short description of a JSON value ("shape", the language of api.check) as a JSON Schema, and a checker for the JSON Schema subset the clients use.
+//
+//   import "ecosystem/api/schema.yus" as schema
+//   schema.of({"name": "str", "age": "int?", "tags?": ["str"]})   # {"schema": {"type": "object", ...}, "strict": false}
+//   schema.problem(s, value)                                      # null, or text such as "$.age: expected integer, got str"
+//
+// Shape: "str" "int" "float" "number" "bool" "list" "map" "any"; "str?" also allows null; [shape] is a list; [shape, null] the shape or null; {"name": shape, "other?": shape} a map whose "?" fields may be absent.
+// A map whose "type" is "object", "array", "string", "integer", "number" or "boolean" is taken as a finished JSON Schema and returned as it is.
+// strict is true when every field is required and no part is open ("any", "map", "list"): what OpenAI's strict mode accepts.
+import std.string as string
+import std.collections as collections
+import std.json as json
+import "../../selfhost/std/_py.yus" as py
+
+let _NAMES = {"str": "string", "int": "integer", "float": "number", "number": "number", "bool": "boolean", "list": "array", "map": "object"}
+let _TYPES = ["object", "array", "string", "integer", "number", "boolean", "null"]
+
+fn _has(m, k) { return collections.contains(m, k) }
+
+fn _is_schema(v) {
+    if not _has(v, "type") or not py.is_str(v["type"]) { return false }
+    // {"type": "number"} alone could be a shape with one field called type; "number" is the only word both languages have, and a schema is meant
+    for t in _TYPES { if v["type"] == t { return true } }
+    return false
+}
+
+fn of(shape) {
+    if py.is_str(shape) {
+        var name = shape
+        let nullable = len(name) > 1 and name[len(name) - 1] == "?"
+        if nullable { name = string.slice(name, 0, len(name) - 1) }
+        if name == "any" { return {"schema": {}, "strict": false} }
+        if not _has(_NAMES, name) { throw "std.api.schema: unknown type " + shape + " (str, int, float, number, bool, list, map, any)" }
+        let type = _NAMES[name]
+        var made = {"type": type}
+        if nullable { made = {"type": [type, "null"]} }
+        return {"schema": made, "strict": name != "list" and name != "map"}
+    }
+    if py.is_list(shape) {
+        if len(shape) == 2 and shape[1] == null {
+            let part = of(shape[0])
+            return {"schema": {"anyOf": [part["schema"], {"type": "null"}]}, "strict": part["strict"]}
+        }
+        if len(shape) != 1 { throw "std.api.schema: a list shape has exactly one element: [\"str\"]" }
+        let item = of(shape[0])
+        return {"schema": {"type": "array", "items": item["schema"]}, "strict": item["strict"]}
+    }
+    if py.is_map(shape) {
+        if _is_schema(shape) { return {"schema": shape, "strict": false} }
+        var fields = {}
+        var required = []
+        var strict = true
+        for pair in collections.items(shape) {
+            var name = pair[0]
+            if len(name) > 1 and name[len(name) - 1] == "?" {
+                name = string.slice(name, 0, len(name) - 1)
+                strict = false
+            } else {
+                required = required + [name]
+            }
+            let part = of(pair[1])
+            fields[name] = part["schema"]
+            if not part["strict"] { strict = false }
+        }
+        return {"schema": {"type": "object", "properties": fields, "required": required, "additionalProperties": false}, "strict": strict}
+    }
+    throw "std.api.schema: a shape is a type name, a one-element list or a map"
+}
+
+fn _kind(v) {
+    if v == null { return "null" }
+    if py.is_bool(v) { return "bool" }
+    if py.is_int(v) { return "int" }
+    if py.is_float(v) { return "float" }
+    if py.is_str(v) { return "str" }
+    if py.is_list(v) { return "list" }
+    if py.is_map(v) { return "map" }
+    return "other"
+}
+
+fn _is_type(v, name) {
+    let k = _kind(v)
+    if name == "integer" { return k == "int" or (k == "float" and v - v == 0.0 and float(int(v)) == v) }
+    if name == "number" { return k == "int" or k == "float" }
+    if name == "string" { return k == "str" }
+    if name == "boolean" { return k == "bool" }
+    if name == "array" { return k == "list" }
+    if name == "object" { return k == "map" }
+    return k == name
+}
+
+fn _resolve(root, ref) {
+    if not string.starts_with(ref, "#/") { return null }
+    var at = root
+    for piece in string.split(string.slice(ref, 2, len(ref)), "/") {
+        let key = string.replace(string.replace(piece, "~1", "/"), "~0", "~")
+        if not py.is_map(at) or not _has(at, key) { return null }
+        at = at[key]
+    }
+    return at
+}
+
+fn _one(root, s, v, path, depth) {
+    if depth > 200 { return path + ": nested too deeply" }
+    if s == true or not py.is_map(s) { return null }
+    if _has(s, "$ref") {
+        let target = _resolve(root, s["$ref"])
+        if target == null { return path + ": the schema has no " + str(s["$ref"]) }
+        return _one(root, target, v, path, depth + 1)
+    }
+    if _has(s, "type") {
+        var names = s["type"]
+        if py.is_str(names) { names = [names] }
+        var good = v == null and _has(s, "nullable") and s["nullable"] == true
+        for n in names { if _is_type(v, n) { good = true } }
+        if not good { return path + ": expected " + string.join(" or ", names) + ", got " + _kind(v) }
+    }
+    if _has(s, "enum") {
+        var good = false
+        for x in s["enum"] { if _kind(x) == _kind(v) and x == v { good = true } }
+        if not good { return path + ": expected one of " + json.encode(s["enum"]) }
+    }
+    if _has(s, "const") and not (_kind(s["const"]) == _kind(v) and s["const"] == v) { return path + ": expected " + json.encode(s["const"]) }
+    for word in ["anyOf", "oneOf"] {
+        if _has(s, word) {
+            var good = false
+            for option in s[word] { if _one(root, option, v, path, depth + 1) == null { good = true } }
+            if not good { return path + ": fits none of the allowed forms" }
+        }
+    }
+    if _has(s, "allOf") {
+        for option in s["allOf"] {
+            let bad = _one(root, option, v, path, depth + 1)
+            if bad != null { return bad }
+        }
+    }
+    let kind = _kind(v)
+    if kind == "map" {
+        if _has(s, "required") {
+            for name in s["required"] { if not _has(v, name) { return path + "." + name + ": missing" } }
+        }
+        var fields = {}
+        if _has(s, "properties") { fields = s["properties"] }
+        for pair in collections.items(v) {
+            if _has(fields, pair[0]) {
+                let bad = _one(root, fields[pair[0]], pair[1], path + "." + str(pair[0]), depth + 1)
+                if bad != null { return bad }
+            } else if _has(s, "additionalProperties") {
+                if s["additionalProperties"] == false { return path + "." + str(pair[0]) + ": not a known field" }
+                let bad = _one(root, s["additionalProperties"], pair[1], path + "." + str(pair[0]), depth + 1)
+                if bad != null { return bad }
+            }
+        }
+    } else if kind == "list" {
+        if _has(s, "minItems") and len(v) < s["minItems"] { return path + ": needs at least " + str(s["minItems"]) + " items" }
+        if _has(s, "maxItems") and len(v) > s["maxItems"] { return path + ": has more than " + str(s["maxItems"]) + " items" }
+        if _has(s, "items") {
+            var i = 0
+            while i < len(v) {
+                let bad = _one(root, s["items"], v[i], path + "[" + str(i) + "]", depth + 1)
+                if bad != null { return bad }
+                i = i + 1
+            }
+        }
+    } else if kind == "str" {
+        if _has(s, "minLength") and len(v) < s["minLength"] { return path + ": shorter than " + str(s["minLength"]) + " characters" }
+        if _has(s, "maxLength") and len(v) > s["maxLength"] { return path + ": longer than " + str(s["maxLength"]) + " characters" }
+    } else if kind == "int" or kind == "float" {
+        if _has(s, "minimum") and v < s["minimum"] { return path + ": less than " + str(s["minimum"]) }
+        if _has(s, "maximum") and v > s["maximum"] { return path + ": greater than " + str(s["maximum"]) }
+    }
+    return null
+}
+
+// the first way in which value does not fit, or null.  Checked: type, enum, const, required, properties, additionalProperties, items, anyOf / oneOf (at least one fits), allOf, local
+// $ref, the length and range limits.  pattern, format, not and the remaining keywords are not checked.
+fn problem(s, value) {
+    return _one(s, s, value, "$", 0)
+}

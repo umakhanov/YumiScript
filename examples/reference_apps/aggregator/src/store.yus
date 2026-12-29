@@ -1,0 +1,222 @@
+// Everything that the site and the bot do with the database.  Credits are taken together with the message or the job they pay for, in one step: both are there or none.
+import std.database as database
+import std.crypto as crypto
+import std.time as time
+import "tables.yus" as tables
+
+let GIFT = 50
+var db = null
+
+fn open(place) {
+    db = database.open(place)
+    tables.make(db)
+}
+fn now() { return int(time.unix()) }
+fn base() { return db }
+
+// ---- credits.  move() stands inside of a step (atomic); the same kind and ref a second time changes nothing and answers false
+fn move(tx, user, delta, kind, ref) {
+    if database.get(tx, "ledger", {"kind": kind, "ref": ref}) != null { return false }
+    let changed = database.execute(tx, "UPDATE users SET credits = credits + ? WHERE id = ? AND credits + ? >= 0", [delta, user, delta])
+    if changed != 1 { throw "few credits" }
+    let left = database.get(tx, "users", {"id": user})["credits"]
+    database.insert(tx, "ledger", {"user_id": user, "delta": delta, "kind": kind, "ref": ref, "balance": left, "at": now()})
+    return true
+}
+fn ledger(user) { return database.find(db, "ledger", {"user_id": user}, order = "-id", limit = 30) }
+fn give(user, amount, by) { return database.atomic(db, fn(tx) => move(tx, user, amount, "admin", by + ":" + crypto.token_hex(8))) }
+
+// ---- people
+fn user(id) { return database.get(db, "users", {"id": id}) }
+fn by_email(email) { return database.get(db, "users", {"email": email}) }
+fn join(values) {
+    return database.atomic(db, fn(tx) {
+        let id = database.insert(tx, "users", {"name": "Гость", "created_at": now()} + values)
+        move(tx, id, GIFT, "gift", "welcome:" + str(id))
+        return id
+    })
+}
+// the user of a service (google or telegram); a new one is made at the first visit
+fn known(column, mark, name) {
+    let old = database.get(db, "users", {column: mark})
+    if old != null { return old["id"] }
+    return join({column: mark, "name": name})
+}
+// The owner of the site gives the rights himself, on the server: yumiscript run src/main.yus admin CODE.  The code is one that he has just taken in his own account; an address proves nothing,
+// because a stranger can sign up with it first.  Answers whose account it was, or null
+fn make_admin(code) {
+    let who = link_owner(code)
+    if who == null { return null }
+    let id = database.get(db, "links", {"code": code})["user_id"]
+    if database.delete(db, "links", {"code": code}) != 1 { return null }
+    database.update(db, "users", {"admin": 1}, {"id": id})
+    return who
+}
+// a code that ties the Telegram of a person to the account of the site, for ten minutes
+fn link_code(user) {
+    let code = crypto.token_hex(8)
+    database.insert(db, "links", {"code": code, "user_id": user, "at": now()})
+    return code
+}
+// whose account the code belongs to, for the question before; null when there is none (any more).  The address is not shown whole: a link may come from anybody
+fn link_owner(code) {
+    let found = database.get(db, "links", {"code": code})
+    if found == null or found["at"] < now() - 600 { return null }
+    let one = user(found["user_id"])
+    if one["email"] == null { return one["name"] }
+    let parts = one["email"].split("@")
+    return one["name"] + " (" + parts[0][:2] + "…@" + parts[1] + ")"
+}
+fn link(code, telegram) {
+    return database.atomic(db, fn(tx) {
+        let found = database.get(tx, "links", {"code": code})
+        if found == null or found["at"] < now() - 600 { return false }
+        database.delete(tx, "links", {"code": code})
+        if database.get(tx, "users", {"telegram": telegram}) != null { return false }
+        return database.update(tx, "users", {"telegram": telegram}, {"id": found["user_id"]}) == 1
+    })
+}
+
+// for the bot: who answers, and a new chat with the next question
+fn choose(user, model) { database.update(db, "users", {"model": model}, {"id": user}) }
+fn begin_new(user) { database.update(db, "users", {"fresh": 1}, {"id": user}) }
+
+// ---- chats
+fn chats(user) { return database.find(db, "chats", {"user_id": user}, order = "-at", limit = 60) }
+fn chat(user, id) { return database.get(db, "chats", {"id": id, "user_id": user}) }
+fn messages(chat) { return database.find(db, "messages", {"chat_id": chat}, order = "id", limit = 400) }
+fn message(user, id) {
+    let rows = database.query(db, "SELECT m.* FROM messages m JOIN chats c ON c.id = m.chat_id WHERE m.id = ? AND c.user_id = ?", [id, user])
+    return if rows == [] { null } else { rows[0] }
+}
+// the names of the pictures that went with it
+fn forget_chat(user, id) {
+    return database.atomic(db, fn(tx) {
+        let names = database.query(tx, "SELECT u.file FROM uploads u JOIN messages m ON m.id = u.message_id WHERE m.chat_id = ? AND u.user_id = ?", [id, user]).map(fn(one) => one["file"])
+        if database.delete(tx, "chats", {"id": id, "user_id": user}) != 1 { return [] }
+        for name in names { database.delete(tx, "uploads", {"file": name}) }
+        return names
+    })
+}
+// those of the pictures that belong to no message: their lines go, their names come back
+fn unused(user, names) { return names.keep(fn(name) => database.execute(db, "DELETE FROM uploads WHERE file = ? AND user_id = ? AND message_id IS NULL", [name, user]) == 1) }
+
+fn talk(chat) { return messages(chat).map(fn(m) => m + {"files": if m["role"] == "user" { files_of(m["id"]) } else { [] }}) }
+
+// what costs credits: null when there are too few, and then nothing of it has happened
+fn _bought(work) {
+    try { return database.atomic(db, work) } catch problem {
+        if "few credits" in str(problem) { return null }
+        throw problem
+    }
+}
+// a question and the place of its answer; the price is taken now.  {"question", "answer", "chat", "again": it was the same press}
+fn ask(user, chat, body, model, cost, key, files = []) {
+    return _bought(fn(tx) {
+        let old = database.get(tx, "messages", {"key": key})
+        if old != null {
+            let owner = database.get(tx, "chats", {"id": old["chat_id"], "user_id": user})
+            if owner == null { throw "another user's key" }
+            let next = database.query(tx, "SELECT id FROM messages WHERE chat_id = ? AND id > ? ORDER BY id LIMIT 1", [old["chat_id"], old["id"]])
+            return {"question": old["id"], "answer": next[0]["id"], "chat": old["chat_id"], "again": true}
+        }
+        var place = chat
+        if place == 0 { database.update(tx, "users", {"fresh": 0}, {"id": user}) }
+        if place == 0 { place = database.insert(tx, "chats", {"user_id": user, "title": body[:60], "model": model, "at": now()}) } else if database.update(tx, "chats", {"model": model, "at": now()}, {"id": chat, "user_id": user}) != 1 { throw "no such chat" }
+        let question = database.insert(tx, "messages", {"chat_id": place, "role": "user", "body": body, "model": model, "key": key, "at": now()})
+        for file in files { database.update(tx, "uploads", {"message_id": question}, {"file": file, "user_id": user}) }
+        let answer = database.insert(tx, "messages", {"chat_id": place, "role": "assistant", "body": "", "model": model, "state": "wait", "cost": cost, "at": now()})
+        move(tx, user, 0 - cost, "chat", "m" + str(answer))
+        return {"question": question, "answer": answer, "chat": place, "again": false}
+    })
+}
+// the end of an answer, once; what failed is paid back in the same step
+fn answered(id, body, good) {
+    return database.atomic(db, fn(tx) {
+        if database.update(tx, "messages", {"body": body, "state": if good { "done" } else { "failed" }}, {"id": id, "state": "wait"}) != 1 { return false }
+        if not good {
+            let row = database.query(tx, "SELECT m.cost, c.user_id FROM messages m JOIN chats c ON c.id = m.chat_id WHERE m.id = ?", [id])[0]
+            move(tx, row["user_id"], row["cost"], "refund", "m" + str(id))
+        }
+        return true
+    })
+}
+fn files_of(message) { return database.find(db, "uploads", {"message_id": message}, order = "id") }
+fn uploaded(user, file, name) { database.insert(db, "uploads", {"user_id": user, "file": file, "name": name, "at": now()}) }
+fn owns(user, file) { return database.get(db, "uploads", {"file": file, "user_id": user}) != null or database.get(db, "jobs", {"file": file, "user_id": user}) != null }
+
+// ---- pictures and films
+fn order_work(user, kind, prompt, cost, key) {
+    return _bought(fn(tx) {
+        let old = database.get(tx, "jobs", {"key": key})
+        if old != null { return old["id"] }
+        let id = database.insert(tx, "jobs", {"user_id": user, "kind": kind, "prompt": prompt, "cost": cost, "key": key, "at": now()})
+        move(tx, user, 0 - cost, kind, "j" + str(id))
+        return id
+    })
+}
+fn works(user, limit = 60) { return database.find(db, "jobs", {"user_id": user}, order = "-id", limit = limit) }
+fn work(user, id) { return database.get(db, "jobs", {"id": id, "user_id": user}) }
+// the next job for a worker; two workers never get the same one
+fn next_work() {
+    for one in database.find(db, "jobs", {"state": "wait"}, order = "id", limit = 5) { if database.update(db, "jobs", {"state": "work"}, {"id": one["id"], "state": "wait"}) == 1 { return one } }
+    return null
+}
+fn progress(id, percent) { database.update(db, "jobs", {"progress": percent}, {"id": id, "state": "work"}) }
+fn worked(id, file) {
+    return database.atomic(db, fn(tx) {
+        let good = file != ""
+        if database.update(tx, "jobs", {"state": if good { "done" } else { "failed" }, "file": file, "progress": 100}, {"id": id, "state": "work"}) != 1 { return false }
+        if not good {
+            let one = database.get(tx, "jobs", {"id": id})
+            move(tx, one["user_id"], one["cost"], "refund", "j" + str(id))
+        }
+        return true
+    })
+}
+// after a stop in the middle: an unfinished answer is paid back, an unfinished picture is made again
+fn recover() {
+    for one in database.find(db, "messages", {"state": "wait"}, limit = 1000) { answered(one["id"], "Ответ прервался. Кредиты вернулись.", false) }
+    database.update(db, "jobs", {"state": "wait", "progress": 0}, {"state": "work"})
+}
+// for the bot: works of people from Telegram that are ready and not told yet
+fn to_tell() { return database.query(db, "SELECT j.*, u.telegram FROM jobs j JOIN users u ON u.id = j.user_id WHERE j.told = 0 AND u.telegram IS NOT NULL AND j.state IN ('done', 'failed') ORDER BY j.id LIMIT 10") }
+fn told(id) { return database.update(db, "jobs", {"told": 1}, {"id": id, "told": 0}) == 1 }
+
+// ---- payments
+fn order(user, credits, amount, currency) {
+    let code = crypto.token_hex(12)
+    database.insert(db, "orders", {"user_id": user, "code": code, "credits": credits, "amount": amount, "currency": currency, "at": now()})
+    return code
+}
+fn order_of(code) { return database.get(db, "orders", {"code": code}) }
+// "paid": now; "again": it was paid already; "wrong": no such order or another sum.  A service may say it ten times, the credits come once
+fn paid(code, amount, currency, ref) {
+    return database.atomic(db, fn(tx) {
+        let one = database.get(tx, "orders", {"code": code})
+        if one == null or one["amount"] != amount or one["currency"] != currency { return "wrong" }
+        if one["state"] == "paid" { return if one["paid_ref"] == ref { "again" } else { "wrong" } }
+        if database.get(tx, "orders", {"paid_ref": ref}) != null { return "wrong" }
+        if database.update(tx, "orders", {"state": "paid", "paid_ref": ref}, {"code": code, "state": "new"}) != 1 { return "again" }
+        move(tx, one["user_id"], one["credits"], "pay", code)
+        return "paid"
+    })
+}
+
+// Telegram Stars: std.telegram calls these inside of the step that writes the payment down, once for every payment
+fn bought(user, credits, stars, id) {
+    database.insert(db, "orders", {"user_id": user, "code": "stars:" + id, "credits": credits, "amount": stars, "currency": "XTR", "state": "paid", "paid_ref": id, "at": now()})
+    move(db, user, credits, "pay", "stars:" + id)
+}
+// the stars went back: what is left of the credits goes too
+fn taken_back(person, credits, id) {
+    let left = user(person)["credits"]
+    move(db, person, 0 - (if left < credits { left } else { credits }), "refund", "stars:" + id)
+}
+
+// ---- the page of the admin
+fn totals() {
+    return database.query(db, "SELECT (SELECT COUNT(*) FROM users) AS people, (SELECT COUNT(*) FROM messages WHERE role = 'assistant' AND state = 'done') AS answers, (SELECT COUNT(*) FROM jobs WHERE state = 'done') AS works, (SELECT COUNT(*) FROM orders WHERE state = 'paid') AS orders")[0]
+}
+fn people() { return database.find(db, "users", order = "-id", limit = 50) }
+fn orders() { return database.query(db, "SELECT o.*, u.name FROM orders o JOIN users u ON u.id = o.user_id ORDER BY o.id DESC LIMIT 30") }

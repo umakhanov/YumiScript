@@ -1,0 +1,256 @@
+// Writes an installable Android package: ZIP, binary manifest, a DEX file (android_code.yus: a full-screen WebView over assets/index.html) and the v2 signature.  No
+// Android SDK, no Java.  The program itself is the WebAssembly module inside the page, so there is no machine code and one package serves every processor.
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.string as string
+import "../build/zipwriter.yus" as zipwriter
+import "../build/deflate.yus" as deflate
+import "p256.yus" as p256
+import "android_code.yus" as android_code
+
+let MIN_SDK = 24          // Android 7: the first with signature v2
+let TARGET_SDK = 34         // 35 draws the page under the bars of the system
+let ACTIVITY = "app.yumiscript.Main"
+
+fn _u32(n) { return encoding.int_to_bytes(n, 4) }
+fn _u16(n) { return encoding.int_to_bytes(n, 2) }
+
+fn _names(m) {
+    var out = []
+    for k in m { out = out + [k] }
+    return out
+}
+
+fn _index(items, x) {
+    var i = 0
+    for item in items {
+        if item == x { return i }
+        i = i + 1
+    }
+    throw "apk: missing entry " + str(x)
+}
+
+// ---------------------------------------------------------------- the binary manifest
+let ATTRIBUTES = {"theme": 0x01010000, "label": 0x01010001, "icon": 0x01010002, "name": 0x01010003, "exported": 0x01010010, "configChanges": 0x0101001f, "minSdkVersion": 0x0101020c, "versionCode": 0x0101021b, "versionName": 0x0101021c, "windowSoftInputMode": 0x0101022b, "targetSdkVersion": 0x01010270}
+let SPACE = "http://schemas.android.com/apk/res/android"
+
+fn _pool(texts) {
+    var offsets = []
+    var bytes = []
+    for t in texts {
+        offsets = offsets + _u32(len(bytes))
+        let units = _utf16(t)
+        bytes = bytes + _u16(int(len(units) / 2)) + units + [0, 0]
+    }
+    while len(bytes) % 4 != 0 { bytes = bytes + [0] }
+    let strings_at = 28 + len(offsets)
+    return _u16(1) + _u16(28) + _u32(strings_at + len(bytes)) + _u32(len(texts)) + _u32(0) + _u32(0) + _u32(strings_at) + _u32(0) + offsets + bytes
+}
+
+fn _zeros(n) {
+    var out = []
+    for i in range(n) { out = out + [0] }
+    return out
+}
+
+// the resource table with its one entry: 0x7f010000 = drawable/icon = res/icon.png
+fn resources(id) {
+    let kinds = _pool(["drawable"])
+    let keys = _pool(["icon"])
+    let spec = _u16(0x202) + _u16(16) + _u32(20) + [1, 0, 0, 0] + _u32(1) + _u32(0)
+    let kind = _u16(0x201) + _u16(84) + _u32(104) + [1, 0, 0, 0] + _u32(1) + _u32(88) + _u32(64) + _zeros(60) + _u32(0) + _u16(8) + _u16(0) + _u32(0) + _u16(8) + [0, 3] + _u32(0)
+    var name = _utf16(id)
+    if len(name) > 254 { throw "the application id is too long" }
+    name = name + _zeros(256 - len(name))
+    let size = 288 + len(kinds) + len(keys) + len(spec) + len(kind)
+    let package = _u16(0x200) + _u16(288) + _u32(size) + _u32(0x7f) + name + _u32(288) + _u32(1) + _u32(288 + len(kinds)) + _u32(1) + _u32(0) + kinds + keys + spec + kind
+    let values = _pool(["res/icon.png"])
+    return _u16(2) + _u16(12) + _u32(12 + len(values) + len(package)) + _u32(1) + values + package
+}
+
+// ---------------------------------------------------------------- the icon of a program that has no assets/icon.png: a rounded square with a light ring
+fn _chunk(kind, body) {
+    let named = encoding.utf8(kind) + body
+    return encoding.int_to_bytes(len(body), 4, "big") + named + encoding.int_to_bytes(zipwriter.crc32(named), 4, "big")
+}
+
+fn icon() {
+    let side = 144
+    let raw = collections.byte_buffer()
+    for y in range(side) {
+        raw.push(0)
+        for x in range(side) {
+            let dx = x - 71.5
+            let dy = y - 71.5
+            // how far the point is outside a square with round corners
+            var ax = dx
+            var ay = dy
+            if ax < 0 { ax = -ax }
+            if ay < 0 { ay = -ay }
+            ax = ax - 38
+            ay = ay - 38
+            if ax < 0 { ax = 0 }
+            if ay < 0 { ay = 0 }
+            let far = ax * ax + ay * ay
+            let from = dx * dx + dy * dy
+            if far > 1024 { raw.extend([0, 0, 0, 0]) } else if from > 676 and from < 1296 { raw.extend([255, 255, 255, 255]) } else { raw.extend([49 + int(y / 4), 86 + int(y / 5), 217, 255]) }
+        }
+    }
+    let bytes = raw.to_list()
+    var a = 1
+    var b = 0
+    for v in bytes {
+        a = (a + v) % 65521
+        b = (b + a) % 65521
+    }
+    let packed = [0x78, 0x9c] + deflate.deflate(bytes) + encoding.int_to_bytes(b * 65536 + a, 4, "big")
+    return [137, 80, 78, 71, 13, 10, 26, 10] + _chunk("IHDR", [0, 0, 0, side, 0, 0, 0, side, 8, 6, 0, 0, 0]) + _chunk("IDAT", packed) + _chunk("IEND", [])
+}
+
+fn manifest(id, label, code, version) {
+    // text of the pool: the attribute names first, in the order of the resource map
+    let ids = _names(ATTRIBUTES)
+    var pool = ids + ["android", SPACE, "package", id, "manifest", "uses-sdk", "uses-permission", "android.permission.INTERNET", "android.permission.POST_NOTIFICATIONS", "application", "activity", "intent-filter", "action", "category", "android.intent.action.MAIN", "android.intent.category.LAUNCHER", ACTIVITY, label, version]
+    pool = collections.unique(pool)
+    var out = _pool(pool)
+    out = out + _u16(0x180) + _u16(8) + _u32(8 + 4 * len(ids))
+    for a in ids { out = out + _u32(ATTRIBUTES[a]) }
+    let none = _u32(4294967295)
+    let space = _index(pool, "android")
+    let uri = _index(pool, SPACE)
+    let node = fn(kind, body) => _u16(kind) + _u16(16) + _u32(16 + len(body)) + _u32(1) + none + body
+    out = out + node(0x100, _u32(space) + _u32(uri))
+    // [name, value, type]: 3 text, 16 number, 17 flags, 18 true/false, 1 reference; attributes in the order of their numbers
+    let tree = [
+        ["manifest", [["versionCode", code, 16], ["versionName", version, 3], ["package", id, 3]]],
+        ["uses-sdk", [["minSdkVersion", MIN_SDK, 16], ["targetSdkVersion", TARGET_SDK, 16]]], ["", "uses-sdk"],
+        ["uses-permission", [["name", "android.permission.INTERNET", 3]]], ["", "uses-permission"],
+        ["uses-permission", [["name", "android.permission.POST_NOTIFICATIONS", 3]]], ["", "uses-permission"],
+        ["application", [["label", label, 3], ["icon", 0x7f010000, 1]]],
+        ["activity", [["theme", 0x01030006, 1], ["name", ACTIVITY, 3], ["exported", 4294967295, 18], ["configChanges", 0x4b0, 17], ["windowSoftInputMode", 0x10, 17]]],
+        ["intent-filter", []],
+        ["action", [["name", "android.intent.action.MAIN", 3]]], ["", "action"],
+        ["category", [["name", "android.intent.category.LAUNCHER", 3]]], ["", "category"],
+        ["", "intent-filter"], ["", "activity"], ["", "application"], ["", "manifest"]
+    ]
+    for e in tree {
+        if e[0] == "" { out = out + node(0x103, none + _u32(_index(pool, e[1]))) } else {
+            var body = none + _u32(_index(pool, e[0])) + _u16(20) + _u16(20) + _u16(len(e[1])) + _u16(0) + _u16(0) + _u16(0)
+            for a in e[1] {
+                if a[0] == "package" { body = body + none } else { body = body + _u32(uri) }
+                body = body + _u32(_index(pool, a[0]))
+                if a[2] == 3 { body = body + _u32(_index(pool, a[1])) + _u16(8) + [0, 3] + _u32(_index(pool, a[1])) } else { body = body + none + _u16(8) + [0, a[2]] + _u32(a[1]) }
+            }
+            out = out + node(0x102, body)
+        }
+    }
+    out = out + node(0x101, _u32(space) + _u32(uri))
+    return _u16(3) + _u16(8) + _u32(8 + len(out)) + out
+}
+
+fn _utf16(text) {
+    var out = []
+    for c in text {
+        let code = ord(c)
+        if code < 65536 { out = out + _u16(code) } else { out = out + _u16(55296 + int((code - 65536) / 1024)) + _u16(56320 + (code - 65536) % 1024) }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- the package
+// members [name, bytes, stored]: compressed, or stored at an address divisible by 4 (Android maps the resource table); [bytes before the directory, directory, number of members]
+fn _zip(members) {
+    let body = collections.byte_buffer()
+    let directory = collections.byte_buffer()
+    for m in members {
+        let name = encoding.utf8(m[0])
+        let raw = m[1]
+        var packed = raw
+        var method = 0
+        var padding = []
+        if m[2] { padding = _zeros((4 - (body.len() + 30 + len(name)) % 4) % 4) } else {
+            packed = deflate.deflate(raw)
+            method = 8
+        }
+        let size = len(packed)
+        let common = _u16(20) + _u16(0) + _u16(method) + _u16(0) + _u16(23585) + _u32(zipwriter.crc32(raw)) + _u32(size) + _u32(len(raw)) + _u16(len(name))
+        directory.extend([0x50, 0x4b, 1, 2, 20, 0] + common + _u16(0) + _u16(0) + _u16(0) + _u16(0) + _u32(0) + _u32(body.len()) + name)
+        body.extend([0x50, 0x4b, 3, 4] + common + _u16(len(padding)) + name + padding)
+        body.extend(packed)
+    }
+    return [body.to_list(), directory.to_list(), len(members)]
+}
+
+fn _end(count, size, at) { return [0x50, 0x4b, 5, 6, 0, 0, 0, 0] + _u16(count) + _u16(count) + _u32(size) + _u32(at) + [0, 0] }
+fn _long(bytes) { return _u32(len(bytes)) + bytes }
+
+// Android's digest: SHA-256 of the SHA-256 of every piece of 1 MiB
+fn _digest(parts) {
+    var pieces = []
+    var count = 0
+    for part in parts {
+        var at = 0
+        while at < len(part) {
+            var piece = collections.byte_buffer()
+            var i = at
+            while i < len(part) and i < at + 1048576 {
+                piece.push(part[i])
+                i = i + 1
+            }
+            pieces = pieces + p256.sha256([0xa5] + _long(piece.to_list()))
+            count = count + 1
+            at = i
+        }
+    }
+    return p256.sha256([0x5a] + _u32(count) + pieces)
+}
+
+fn sign(zip, key) {
+    let body = zip[0]
+    let directory = zip[1]
+    let digest = _digest([body, directory, _end(zip[2], len(directory), len(body))])
+    let signed = _long(_long(_u32(0x0201) + _long(digest))) + _long(_long(key[2])) + _long([])
+    let signer = _long(signed) + _long(_long(_u32(0x0201) + _long(p256.sign(key[0], signed)))) + _long(key[1])
+    let value = _long(_long(signer))
+    let size = 8 + 4 + len(value) + 24
+    let wide = encoding.int_to_bytes(size, 8)
+    let block = wide + encoding.int_to_bytes(4 + len(value), 8) + _u32(0x7109871a) + value + wide + encoding.utf8("APK Sig Block 42")
+    return body + block + directory + _end(zip[2], len(directory), len(body) + len(block))
+}
+
+fn _hex(n) {
+    let digits = "0123456789abcdef"
+    var out = ""
+    for b in p256.big(n) { out = out + digits[int(b / 16)] + digits[b % 16] }
+    return out
+}
+
+// the key in the file; a new one when there is no file (an update of an application must be signed with the key of its first version)
+fn key_of(file, owner) {
+    if files.exists(file) { return p256.complete(p256.number(p256.unhex(string.trim(files.read_text(file), "\n"))), owner) }
+    let key = p256.create(owner)
+    files.write_text(file, "")
+    files.chmod(file, 384)
+    files.write_text(file, _hex(key[0]) + "\n")
+    return key
+}
+
+fn check_id(id) {
+    let parts = string.split(id, ".")
+    var good = len(parts) > 1
+    for part in parts {
+        if part == "" or string.is_digit(part[0]) or part[0] == "_" { good = false }
+        for c in part { if not (string.is_alnum(c) or c == "_") or ord(c) > 126 { good = false } }
+    }
+    if not good { throw "the application id must look like com.example.app" }
+}
+
+// the bytes of the package; `picture`: a PNG file for the icon, or null
+fn build(id, name, code, version, page, picture, key) {
+    check_id(id)
+    var drawn = picture
+    if drawn == null { drawn = icon() }
+    return sign(_zip([["AndroidManifest.xml", manifest(id, name, code, version), false], ["classes.dex", android_code.build(), false], ["resources.arsc", resources(id), true], ["res/icon.png", drawn, true], ["assets/index.html", encoding.utf8(page), false]]), key)
+}

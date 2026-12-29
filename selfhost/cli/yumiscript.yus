@@ -1,0 +1,2691 @@
+// yumiscript: the unified command line, written in YumiScript and built into one static executable (profile v3).
+//
+//   yumiscript run FILE.yus|FILE.ybc [--max-steps N] [ARGS...]       compile (when needed) and run on the VM written in YumiScript
+//   yumiscript compile FILE.yus [-o OUT.ybc]                         bytecode, byte for byte what the Rust `yumiscript compile` writes
+//   yumiscript check FILE.yus...                                     compile and discard, every file in turn
+//   yumiscript build FILE.yus [-o PROGRAM] [--no-opt] [--profile=P] [--remap-path-prefix=FROM=TO]... [--reproducible]  a native static executable (the Rust
+//                                                                `yumiscript build` makes a bundle); the last two rewrite the source path a contract error names (yumic.yus)
+//   yumiscript ypm resolve DIRECTORY NAME                             the package manager commands ported to YumiScript
+//   yumiscript -c CODE | yumiscript FILE.yus                             run the text / the file (the Python CLI's rules; run also takes --cache, --source-root)
+//   yumiscript api generate SPEC [-o FILE] [-I DIRECTORY] [--strict]  a client for a web API from its OpenAPI description, or for gRPC from a .proto file (yumiscript-edit, openapi.yus, protogen.yus)
+//   yumiscript disasm FILE.yus|FILE.ybc                              the instruction listing of yumiscript_core.bytecode.disassemble (VM: --disasm)
+//   yumiscript repl                                                   the interactive session of yumiscript_core.session (VM: --repl)
+//   yumiscript profile FILE.yus                                      run, then the 20 functions with the most VM steps on standard error (VM: --profile)
+//   yumiscript debug FILE.yus                                        the line debugger (VM: --debug): step, next, out, continue, break, print, locals, bt, quit
+//   yumiscript doctor                                                 the toolchain report
+//   yumiscript version | help
+//
+// It does no compiling or running itself: it starts the other tools through std.process and passes the exit status on.  The tools are looked
+// for in the directory of this executable (or YUMI_HOME, or the variables YUMI_YUMIC, YUMI_VM, YUMI_YPM):
+//   yumic     the native compiler (selfhost/yumic.yus)          compile, build
+//   yumiscript-vm   the VM (selfhost/vm/yumiscript_vm.yus)                   run
+//   yumiscript-ypm  selfhost/ypm/main.yus                                ypm
+// Messages, usage text and exit codes follow the Rust `yumiscript` (native_runtime/src/bin/yumiscript.rs): 0 ok, 1 error ("YumiScript error: ..." on
+// standard error, syntax errors with the source line and a caret), 2 usage.  tests/test_cli_yumiscript.py compares them with the Rust binary.
+// A tool that was stopped by a signal gives 128 + the signal number.
+// build: --no-call-path
+import std.cli as cli
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.time as time
+import std.io as io
+import std.net as net
+import std.path as path
+import std.process as process
+import std.signal as signal
+import std.string as string
+import std.system as system
+import std._run as own
+import "webtarget.yus" as web
+import "playground.yus" as playground
+import "uibuild.yus" as uibuild
+import "../build/zipwriter.yus" as bytes_of
+import "../errtext.yus" as et
+import "../hints.yus" as hints
+import "../host.yus" as host
+import "../openssl.yus" as openssl
+import "help.yus" as help
+import "oldname.yus" as oldname
+import "../analyzer_text.yus" as source_text
+
+let VERSION = "1.0.0"
+var asked = "run"                 // the command of this call
+
+fn err(text) {
+    io.write_err(host.shown_in(text) + "\n")
+}
+
+// the command is written wrongly: how it is written, and where the rest stands
+fn usage() {
+    err(help.usage(asked) + "\n\n" + (if hints.enabled() { hints.spoken("yumiscript help " + asked + " explains it") } else { "yumiscript help " + asked + " explains it" }))
+    leave(2)
+}
+
+fn misused(problem) {
+    err(help.usage(asked) + "\nyumiscript " + asked + ": error: " + problem)
+    leave(2)
+}
+
+fn fail(message) {
+    err("YumiScript error: " + message + hints.about(message))
+    leave(1)
+}
+
+fn all_digits(text) {
+    if len(text) == 0 { return false }
+    for c in string.chars(text) {
+        if not string.is_digit(c) { return false }
+    }
+    return true
+}
+
+// ---- tools --------------------------------------------------------------------------------------------------------------------
+
+fn tool(name, variable) {
+    let given = system.getenv(variable, "")
+    if given != "" { return given }
+    var dir = system.getenv("YUMI_HOME", "")
+    if dir == "" {
+        let me = host.own_path()
+        if me != "" { dir = path.parent(me) }
+        if dir == "" { fail("cannot locate this executable (no /proc and no path in argv[0]): set " + variable + " or YUMI_HOME") }
+    }
+    var candidate = path.join(dir, name)
+    candidate = candidate + host.suffix()
+    if not files.exists(candidate) {
+        fail("cannot find " + name + " (looked in " + dir + "; set " + variable + " or YUMI_HOME)")
+    }
+    return candidate
+}
+
+fn exit_status(code) {
+    if code < 0 { return 128 - code }
+    return code % 256
+}
+
+// A PROGRAM THAT STANDS IN NO FILE: `yumiscript -c CODE`, `yumiscript run /dev/stdin`, `yumiscript run <(...)`.  Its text is kept in a scratch file (stand_in), it counts as a file of the current
+// folder (stand_name: imports are looked for there), and errors call it as the person did: "/dev/stdin:1:9: message", or for -c "1:9: message" (stand_shown "")
+var stand_in = null
+var stand_name = null
+var stand_shown = ""
+
+fn stand(text, shown) {
+    stand_in = temp_path(".yus")
+    files.write_text(stand_in, text)
+    stand_name = path.join(files.realpath("."), ".yumiscript-program.yus")
+    stand_shown = shown
+}
+
+// where the text of this file is, and what its name is for a person
+fn text_of(file) { return if stand_name != null and file == stand_name { stand_in } else { file } }
+fn name_of(file) { return if stand_name != null and (file == stand_name or file == stand_in) { stand_shown } else { file } }
+
+// pass a signal this command was sent on to the tool it runs.  Where Ctrl+C reaches every program of the window by itself (Windows) the tool has it already and ends in
+// its own way (a site closes its connections); the second time it is ended.
+var passed_on = 0
+fn pass_on(handle, received) {
+    passed_on = passed_on + 1
+    if host.shares_console() and passed_on == 1 { return null }
+    var number = 15
+    if received == "INT" { number = 2 }
+    if received == "HUP" { number = 1 }
+    try {
+        process.kill(handle, number)
+    } catch e { }
+    return null
+}
+
+// run a tool with our standard streams; its exit status
+// told: a program that was built from a source writes there, and not to standard error, what stopped it (rt_begin_told in selfhost/native/rt/core.yus); after Ctrl+C it has a second to
+// say where it stood, unless it watches Ctrl+C itself
+// fleeting: the file of the program is taken away before it runs, so that nothing is left whatever ends this command (Linux keeps a running program without its name)
+fn run_inherited(command, extra_env = null, told = null, fleeting = false) {
+    let argv = if fleeting { [without_name(command[0])] + command[1:] } else { command }
+    var give_up = null
+    var ended = false
+    var handle = null
+    // die_with_parent: the kernel kills the tool when this command dies, whatever the signal (SIGKILL included): no orphaned compiler, VM or server
+    var options = {"stdin": "inherit", "stdout": "inherit", "stderr": "inherit", "die_with_parent": true}
+    if extra_env != null { options = {"stdin": "inherit", "stdout": "inherit", "stderr": "inherit", "die_with_parent": true, "env_extra": extra_env} }
+    // SIGTERM (what `yumiscript dev` and process supervisors send), SIGINT and SIGHUP are passed on to the tool, so that this command cleans up its
+    // temporary files and reports the tool's status (143, 130, 129) instead of dying with them left behind; polling stays at 1 ms for twenty rounds and grows to 50 ms.
+    // SIGKILL cannot be caught: the tool is started with die_with_parent (PR_SET_PDEATHSIG), and yumiscript-sim also watches its parent itself (YUMI_FRONT_PID).
+    // The watcher exists before the tool starts (a signal sent as soon as the tool shows life must not find the default action here)
+    let sig = signal.watch(["TERM", "INT", "HUP"])
+    try {
+        handle = process.spawn(argv, options)
+    } catch e {
+        signal.close(sig)
+        // (a temporary directory whose files cannot be started: the virtual machine does it, run_as_built)
+        if fleeting { return null }
+        fail(et.plain(e))
+    }
+    if fleeting and string.starts_with(argv[0], "/proc/") { discard(argv[0]) }
+    sweep_once()
+    var status = process.poll(handle)
+    var delay = 1
+    var rounds = 0
+    while status == null {
+        let ready = net.poll([sig], delay)
+        if len(ready) > 0 {
+            let name = signal.read(sig)
+            pass_on(handle, name)
+            if told != null and name == "INT" {
+                // a second time: it does not wait for the `finally` blocks either
+                if give_up != null and not string.starts_with(told_text(told), "\n") {
+                    ended = true
+                    pass_on(handle, "TERM")
+                }
+                if give_up == null { give_up = time.monotonic() + 1.0 }
+            }
+        }
+        if give_up != null and not ended and time.monotonic() > give_up {
+            ended = true
+            if string.starts_with(told_text(told), "\n") { give_up = null } else { pass_on(handle, "TERM") }
+        }
+        // (a program that ends at once is not waited for longer than it ran)
+        rounds = rounds + 1
+        if delay < 50 and rounds > 20 { delay = delay * 2 }
+        status = process.poll(handle)
+    }
+    signal.close(sig)
+    if ended and give_up != null { return 130 }
+    return exit_status(status)
+}
+
+fn told_text(file) {
+    try { return files.read_text(file) } catch e { return "" }
+}
+
+// nobody has seen the file that the text was put into
+fn without_scratch(text) {
+    if stand_name == null { return text }
+    return string.replace(string.replace(text, stand_name + ":", if stand_shown == "" { "" } else { stand_shown + ":" }), stand_name, stand_shown)
+}
+
+// what stopped a built program, as the virtual machine tells it: the place and the message, the line of the source, who called, the hints
+fn tell(text) {
+    let head = "YumiScript error: "
+    let lines = string.split(string.trim(text, "\n"), "\n")
+    var calls = []
+    var last = len(lines)
+    while last > 1 and regex.has("^  (.+ called at .+:[0-9]+:[0-9]+( \\([0-9]+ times\\))?|\\.\\.\\. .*)$", lines[last - 1]) {
+        last = last - 1
+        calls = [lines[last]] + calls
+    }
+    var message = string.join("\n", lines[0:last])
+    // the stack was full: the place is the last call
+    if message == head + "maximum nesting or recursion depth exceeded" and len(calls) > 0 {
+        message = head + string.split(string.split(calls[0], " called at ", 1)[1], " (")[0] + ": maximum nesting or recursion depth exceeded"
+    }
+    let found = regex.groups("^" + head + "(/[^\n]*?):([0-9]+):([0-9]+): ", message)
+    if len(found) == 0 { return text }
+    let file = found[0][0]
+    let line = int(found[0][1])
+    let col = int(found[0][2])
+    var detail = string.slice(message, len(head + file + str(line) + str(col)) + 4, len(message))
+    // the virtual machine may have said the hint already: it comes once, below the line of the source
+    let said = string.split(detail, "\n  Hint: ", 1)
+    if len(said) == 2 and hint_line(said[0]) != "" { detail = said[0] }
+    var out = head + place(file, line, col) + ": " + detail
+    var source = []
+    try {
+        if files.size(text_of(file)) <= 1048576 and line <= 100000 { source = text_lines(files.read_text(text_of(file))) }
+    } catch e { }
+    if line >= 1 and line <= len(source) { out = out + excerpt(source[line - 1], col) }
+    for call in calls { out = out + "\n" + call }
+    return out + hints.together(hint_line(detail), hints.extra(detail, text_of(file), line, col)) + "\n"
+}
+
+// run a program that was built from its source and is removed afterwards.
+// name: what the person called it, for std.cli.program
+fn run_built(argv, given, name, fleeting = false) {
+    var env = given
+    let told = temp_path(".told")
+    env["YUMI_TOLD"] = told + "\n" + name
+    let code = run_inherited(argv, env, told, fleeting)
+    let text = told_text(told)
+    discard(told)
+    if string.trim(text, "\n") != "" { io.write_err(host.shown_in(without_scratch(tell(string.trim(text, "\n") + "\n")))) }
+    return code
+}
+
+// run a tool with its output captured: {"code", "stdout", "stderr"} (text).  Both pipes are drained with net.poll, so neither can block the other.
+// stoppable: Ctrl+C goes to the tool (a test on the VM), which says where it stood; after a second it is ended
+// fleeting: null when the program cannot be started, and its file goes away as soon as it runs (run_inherited)
+fn run_captured(command, given_env = null, stoppable = false, fleeting = false) {
+    let argv = if fleeting { [without_name(command[0])] + command[1:] } else { command }
+    var extra_env = given_env
+    var sig = null
+    if stoppable {
+        extra_env = {"YUMI_STOPPABLE": "1"}
+        if given_env != null { for name, value in given_env { extra_env[name] = value } }
+        sig = signal.watch(["INT"])
+    }
+    var give_up = null
+    var watched = []
+    if sig != null { watched = [sig] }
+    if guard != null { watched = watched + [guard] }
+    var handle = null
+    var options = {"stdin": "null", "stdout": "pipe", "stderr": "pipe", "die_with_parent": true}
+    if extra_env != null { options = {"stdin": "null", "stdout": "pipe", "stderr": "pipe", "die_with_parent": true, "env_extra": extra_env} }
+    try {
+        handle = process.spawn(argv, options)
+    } catch e {
+        if sig != null { signal.close(sig) }
+        if fleeting { return null }
+        fail(et.plain(e))
+    }
+    if fleeting and string.starts_with(argv[0], "/proc/") { discard(argv[0]) }
+    let out = collections.list_builder()
+    let errs = collections.list_builder()
+    var out_done = false
+    var err_done = false
+    while not (out_done and err_done) {
+        var progress = false
+        if sig != null {
+            if signal.read(sig) != null {
+                pass_on(handle, "INT")
+                if give_up == null { give_up = time.monotonic() + 1.0 }
+            }
+            if give_up != null and time.monotonic() > give_up { pass_on(handle, "TERM") }
+        }
+        let end = is_told_to_end()
+        if end != null {
+            if end == 130 and stoppable {
+                pass_on(handle, "INT")
+                if give_up == null { give_up = time.monotonic() + 1.0 }
+            } else {
+                try { process.kill(handle, 9) } catch e { }
+                process.wait(handle)
+                leave(end)
+            }
+        }
+        if not out_done {
+            let chunk = process.read_some(handle, 65536)
+            if chunk == null {
+                out_done = true
+            } else if len(chunk) > 0 {
+                out.extend(chunk)
+                progress = true
+            }
+        }
+        if not err_done {
+            let chunk = process.read_some(handle, 65536, 2)
+            if chunk == null {
+                err_done = true
+            } else if len(chunk) > 0 {
+                errs.extend(chunk)
+                progress = true
+            }
+        }
+        if not progress and not (out_done and err_done) {
+            // a stream at end of file stays ready for poll: once one of them ended, sleep a little instead
+            if out_done or err_done { net.poll([], 5) } else { net.poll([handle] + watched, if give_up == null { 1000 } else { 50 }) }
+        }
+    }
+    var code = exit_status(process.wait(handle))
+    if sig != null { signal.close(sig) }
+    if give_up != null { code = 130 }
+    return {"code": code, "stdout": encoding.text(out.to_list()), "stderr": encoding.text(errs.to_list())}
+}
+
+// ---- compiling ----------------------------------------------------------------------------------------------------------------
+
+// the reference's texts: `[Errno 2] No such file or directory: 'NAME'` where NAME is the file as given (compile, build, disasm) or its absolute path (run, debug)
+fn check_readable(file, shown = null) {
+    var name = file
+    if shown != null { name = shown }
+    if not files.exists(file) { fail("[Errno 2] No such file or directory: " + py_repr(name)) }
+    let kind = files.stat(file)["kind"]
+    if kind == "dir" { fail("[Errno 21] Is a directory: " + py_repr(name)) }
+    if kind == "file" { try { files.read_chunk(file, 0, 1) } catch e { fail(plain_reason(e) + ": " + py_repr(name)) } }
+    // a source that an editor saved in another way than UTF-8 (Windows: "ANSI")
+    if kind == "file" and string.ends_with(file, ".yus") {
+        try { files.read_text(file) } catch e {
+            if not collections.contains(string.split(e.message, "'"), "utf-8") { throw e }
+            let at = source_text.place_of_codec(files.read_bytes(file), e.message)
+            fail(name + ":" + str(at[0]) + ":" + str(at[1]) + ": this file is not saved as text in UTF-8")
+        }
+    }
+}
+
+// a pipe or a device can be read once: its text is taken now
+fn take_text(source) {
+    if string.ends_with(source, ".ybc") { return null }
+    if files.exists(source) { if files.stat(source)["kind"] == "other" { try { stand(files.read_text(source), source) } catch e { fail(plain_reason(e) + ": " + py_repr(source)) } } }
+}
+
+// Python's repr of a str that holds a file name: single quotes unless the name has a single quote and no double quote
+fn py_repr(text) {
+    var quote = "'"
+    if len(string.split(text, "'")) > 1 and len(string.split(text, "\"")) == 1 { quote = "\"" }
+    var out = ""
+    for c in text {
+        if c == "\\" {
+            out = out + "\\\\"
+        } else if c == quote {
+            out = out + "\\" + quote
+        } else if c == "\n" {
+            out = out + "\\n"
+        } else if c == "\t" {
+            out = out + "\\t"
+        } else {
+            out = out + c
+        }
+    }
+    return quote + out + quote
+}
+
+// Python's Path(file).resolve() for a name that may not exist: the working directory joined, "." and ".." folded (links of the missing part cannot be followed)
+fn absolute_lexical(file) {
+    var base = file
+    if not string.starts_with(file, "/") { base = path.join(files.realpath("."), file) }
+    try {
+        return files.realpath(base)
+    } catch e {
+        return path.normalize(base)
+    }
+}
+
+fn absolute(file) {
+    try {
+        return files.realpath(file)
+    } catch e {
+        return file
+    }
+}
+
+fn spaces(n) {
+    var s = ""
+    var i = 0
+    while i < n {
+        s = s + " "
+        i = i + 1
+    }
+    return s
+}
+
+// "FILE:LINE:COL: E123 message" (yumic) -> the Rust frontend's text: "ABS:LINE:COL: message", the source line and a caret.  Anything else is
+// passed on as it is.
+
+fn place(shown, line, col) {
+    if name_of(shown) == "" { return str(line) + ":" + str(col) }
+    return name_of(shown) + ":" + str(line) + ":" + str(col)
+}
+
+// the regex `expected [)\]}](?:,|$)` of yumiscript_core/diagnostic.py: "expected" and a closing bracket at the end or before a comma
+fn expects_closing(detail) {
+    let needle = "expected "
+    var i = 0
+    let n = len(detail)
+    while i + 10 <= n {
+        if string.slice(detail, i, i + 9) == needle {
+            let c = detail[i + 9]
+            if c == ")" or c == "]" or c == "}" {
+                if i + 10 == n or detail[i + 10] == "," { return true }
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// a note for a person at a terminal is in the own language, a program reads it in English
+fn notice(text) {
+    if hints.enabled() { return hints.note(text) }
+    return "note: " + text
+}
+
+// the hint line that the reference adds to a diagnostic (yumiscript_core/diagnostic.py)
+fn hint_line(detail) {
+    if expects_closing(detail) { return "\n  Hint: check the matching opening and closing brackets." }
+    if string.ends_with(detail, ", incompatible value of type list") and collections.contains(detail, "list[float]") { return "\n  Hint: a list that exists keeps its whole numbers. Write xs.map(float) to give a list of floats." }
+    if string.ends_with(detail, ", incompatible value of type dict") and collections.contains(detail, "map[") and collections.contains(detail, "float]") { return "\n  Hint: a map that exists keeps its whole numbers. Where it is made, write them as 1.0 or float(n)." }
+    if collections.contains(detail, "incompatible value of type") { return "\n  Hint: check the annotation and the value. Convert it explicitly if needed." }
+    if string.starts_with(detail, "unknown standard module") { return "\n  Hint: check the name after std. See STANDARD_LIBRARY.md." }
+    if collections.contains(detail, "No such file or directory") { return "\n  Hint: check the file path. Relative imports start in the importing file's directory." }
+    return ""
+}
+
+// str.isprintable of CPython for the characters a source line can hold (control characters, the C1 range, the separators other than the space, the format
+// characters that sources meet); a character that is not printable is shown as "?" by yumiscript_core/diagnostic.py
+fn printable(c) {
+    let n = ord(c)
+    if n < 32 or (n >= 127 and n <= 160) or n == 173 { return false }
+    if n == 5760 or (n >= 8192 and n <= 8207) or (n >= 8232 and n <= 8239) or (n >= 8287 and n <= 8292) or (n >= 8294 and n <= 8303) { return false }
+    if n == 12288 or n == 65279 or (n >= 55296 and n <= 57343) or (n >= 65529 and n <= 65531) { return false }
+    return true
+}
+
+// str.expandtabs(4)
+fn expand_tabs(text) {
+    var out = []
+    var column = 0
+    for c in string.chars(text) {
+        if c == "\t" {
+            let n = 4 - column % 4
+            out = append(out, spaces(n))
+            column = column + n
+        } else {
+            out = append(out, c)
+            column = column + 1
+        }
+    }
+    return string.join("", out)
+}
+
+// the lines of a text file as Python's text mode reads them (universal newlines, no empty line after a final newline)
+fn text_lines(text) {
+    let unified = string.replace(string.replace(text, "\r\n", "\n", -1), "\r", "\n", -1)
+    if unified == "" { return [] }
+    var lines = string.split(unified, "\n")
+    if string.ends_with(unified, "\n") {
+        var kept = []
+        var i = 0
+        while i < len(lines) - 1 {
+            kept = append(kept, lines[i])
+            i = i + 1
+        }
+        lines = kept
+    }
+    return lines
+}
+
+// the excerpt of yumiscript_core/diagnostic.describe: at most 60 characters before the column and 160 in all, unprintable characters as "?", tabs expanded to 4
+fn excerpt(line, col) {
+    var offset = col - 1
+    if offset < 0 { offset = 0 }
+    if offset > len(line) { offset = len(line) }
+    var start = offset - 60
+    if start < 0 { start = 0 }
+    var stop = start + 160
+    if stop > len(line) { stop = len(line) }
+    let rest = string.slice(line, start, stop)
+    var shown = []
+    for c in string.chars(rest) {
+        if c == "\t" or printable(c) { shown = append(shown, c) } else { shown = append(shown, "?") }
+    }
+    let width = len(expand_tabs(string.slice(rest, 0, offset - start)))
+    return "\n  " + expand_tabs(string.join("", shown)) + "\n  " + spaces(width) + "^"
+}
+
+fn describe(given, shown, text) {
+    let lines = string.split(text, "\n")
+    let first = lines[0]
+    let prefix = given + ":"
+    if not string.starts_with(first, prefix) { return first }
+    var rest = string.slice(first, len(prefix), len(first))
+    let parts = string.split(rest, ":", 2)
+    if len(parts) < 3 or not all_digits(parts[0]) or not all_digits(parts[1]) { return first }
+    let line = int(parts[0])
+    let col = int(parts[1])
+    var message = string.trim(parts[2], " ")
+    // the error code of yumic ("E001 ...") is not part of the Rust frontend's text
+    let words = string.split(message, " ", 1)
+    if len(words) == 2 and len(words[0]) == 4 and string.starts_with(words[0], "E") and all_digits(string.slice(words[0], 1, 4)) { message = words[1] }
+    // an error without a source position (the bytecode checks after compiling): the reference prints the message alone
+    if line == 0 and col == 0 { return message }
+    var out = place(shown, line, col) + ": " + message
+    var source = []
+    try {
+        if (string.ends_with(given, ".yus") or given == stand_in) and files.size(text_of(given)) <= 1048576 and line <= 100000 { source = text_lines(files.read_text(text_of(given))) }
+    } catch e {
+        return out + hints.together(hint_line(message), "")
+    }
+    if line >= 1 and line <= len(source) { out = out + excerpt(source[line - 1], col) }
+    return out + hints.together(hint_line(message), hints.extra(message, text_of(given), line, col))
+}
+
+// a command or option that has no native counterpart: status 3 and the reason
+fn refuse(what, why) {
+    err("yumiscript " + what + ": not available in the YumiScript command line: " + why)
+    leave(3)
+}
+
+// the native backend names a refusal in its own words ("native: unsupported: unknown name cout at 2:7"); a person at a terminal gets the checker's report of the same file, with the line
+fn explain_native_refusal(given) {
+    if not hints.enabled() { return }
+    try {
+        let checked = run_captured([tool("yumiscript-edit", "YUMI_EDIT"), "check", given])
+        let report = string.trim(checked["stdout"], "\n")
+        if report != "" {
+            let first = string.split(report, "\n")[0]
+            err("  " + hints.line_of("`yumiscript check " + given + "` explains it:"))
+            err("        " + first)
+            let parts = string.split(first, ":", 3)
+            if len(parts) >= 4 and all_digits(parts[1]) and all_digits(parts[2]) {
+                var detail = string.trim(parts[3], " ")
+                let words = string.split(detail, " ", 1)
+                if len(words) == 2 and len(words[0]) == 4 and string.starts_with(words[0], "E") { detail = words[1] }
+                let more = hints.extra(detail, given, int(parts[1]), int(parts[2]))
+                if more != "" { err(string.slice(more, 1, len(more))) }
+            }
+        }
+    } catch e {
+        return
+    }
+}
+
+fn report_compile_failure(given, shown, result) {
+    var text = result["stdout"]
+    if string.trim(text, " \n") == "" { text = result["stderr"] }
+    text = missing_import(given, string.trim(text, "\n"))
+    if text == "" { text = "the compiler stopped with status " + str(result["code"]) }
+    let own = regex.groups("^(.+?\\.yus):[0-9]+:[0-9]+: there is no file ", text)
+    if len(own) > 0 and own[0][0] != given { err("YumiScript error: " + told_mistake(1, text, given)) } else { err("YumiScript error: " + describe(given, shown, text)) }
+    if collections.contains(text, ": native: unsupported") { explain_native_refusal(given) }
+    var code = result["code"]
+    if collections.contains(text, ": native: unsupported") { code = 3 }
+    if code != 3 { code = 1 }
+    leave(code)
+}
+
+// compile `source` to the bytecode file `output` with the compiler; exits with the Rust frontend's message when that fails
+// like the reference (write_atomic): the directory of an output file is made when it is missing
+fn ensure_parent(file) {
+    let dir = path.parent(file)
+    if dir != "" { files.mkdir_p(dir) }
+}
+
+fn compile_to(source, output) {
+    check_readable(source)
+    ensure_parent(output)
+    let shown = if source == stand_in { stand_name } else { absolute(source) }
+    let result = run_captured([tool("yumic", "YUMI_YUMIC"), "compile", source, "-o", output, "--name=" + shown])
+    if result["code"] != 0 { report_compile_failure(source, shown, result) }
+}
+
+var TEMP_SWEPT = false
+var TEMP_PID = ""
+
+// the pid of this process for temporary file names ("0" where it is not known: host.pid)
+fn temp_pid() {
+    if TEMP_PID == "" {
+        TEMP_PID = host.pid()
+        if TEMP_PID == "" { TEMP_PID = "0" }
+    }
+    return TEMP_PID
+}
+
+// SCRATCH FILES: the program that `run` builds, its last words, the bytecode for the virtual machine.  They are nobody else's business: a program can hold a key.
+// On Linux they are in memory and have no name in any folder (std._run memory: /proc/PID/fd/N, open to this user alone).  Nothing is left whatever ends this command, nobody can put
+// another program in their place, and a folder that is full or starts no programs does not matter.
+// Elsewhere, or when memory is not to be had, or with YUMI_SCRATCH=files (the tests), they are in a folder that this start makes for its owner alone, yumiscript-PID-RANDOM.run, and that goes with
+// it.  SIGKILL leaves the folder; the next `yumiscript` finds folders and files of pids that no longer exist (and are older than a minute) and removes them, once per process.  Without /proc
+// (macOS, Windows) the owner cannot be asked: there one is old after a day (a program that still runs keeps its file on macOS, and Windows refuses to remove it).
+var in_memory = true
+var own_folder = ""
+var own_count = 0
+var guard = null              // while there is a folder: TERM, INT and HUP wait here until the folder is gone (run_captured, leave)
+
+fn no_place(text) {
+    err("YumiScript error: " + text)
+    leave(1)
+}
+
+// a new folder in the directory for temporary files, for its owner alone
+fn private_folder(suffix) {
+    let dir = host.temp_dir()
+    let other = ": give another directory in TMPDIR"
+    var info = null
+    try { info = files.stat(dir) } catch e { no_place("no place for temporary files, " + dir + " cannot be used" + other) }
+    if info["kind"] != "dir" { no_place("no place for temporary files, " + dir + " is not a directory" + other) }
+    // (2 and 16: everybody or the group may write there, 512: but not touch what belongs to others)
+    if system.platform() != "Windows" and (info["mode"] % 4 >= 2 or info["mode"] div 16 % 2 == 1) and info["mode"] div 512 % 2 == 0 {
+        no_place("others can put another program in the place of yours in " + dir + ": chmod +t " + dir + ", or give another directory in TMPDIR")
+    }
+    sweep_once()
+    while true {
+        let one = path.join(dir, "yumiscript-" + temp_pid() + "-" + crypto.token_hex(8) + suffix)
+        try { if own.folder(one) { return one } } catch e { no_place("no place for temporary files in " + dir + " (" + plain_reason(e) + ")" + other) }
+    }
+}
+
+fn plain_reason(e) {
+    let found = regex.groups("(\\[Errno [0-9]+\\] [^:]*)", e.message)
+    return if len(found) == 0 { e.message } else { found[0][0] }
+}
+
+fn temp_path(suffix) {
+    if in_memory and temp_pid() != "0" and system.getenv("YUMI_SCRATCH", "") != "files" {
+        let number = own.memory()
+        let name = "/proc/" + temp_pid() + "/fd/" + str(number)
+        if number >= 0 { if files.exists(name) { return name } }
+    }
+    in_memory = false
+    if own_folder == "" {
+        guard = signal.watch(["TERM", "INT", "HUP"])
+        own_folder = private_folder(".run")
+    }
+    own_count = own_count + 1
+    return path.join(own_folder, "yumiscript-" + str(own_count) + suffix)
+}
+
+// what killed starts have left; while the program runs, so that nobody waits for it
+fn sweep_once() {
+    if TEMP_SWEPT { return null }
+    TEMP_SWEPT = true
+    sweep_temp(host.temp_dir())
+}
+
+// the program loses its name before it starts, and starts from /proc/PID/fd/N: std.system.executable() in it must not name a file that is about to go
+fn without_name(file) {
+    if temp_pid() == "0" or string.starts_with(file, "/proc/") { return file }
+    let number = own.hold(file)
+    let name = "/proc/" + temp_pid() + "/fd/" + str(number)
+    if number < 0 or not files.exists(name) { return file }
+    discard(file)
+    return name
+}
+
+// a scratch file is not needed any more
+fn discard(file) {
+    if string.starts_with(file, "/proc/") {
+        own.close(int(string.split(file, "/")[-1]))
+        return null
+    }
+    try { if files.exists(file) { files.remove(file) } } catch e { }
+    return null
+}
+
+// the end of this command
+fn leave(code = 0) {
+    if own_folder != "" {
+        let folder = own_folder
+        own_folder = ""
+        workers_remove_dir(folder)
+    }
+    system.exit(code)
+}
+
+// a signal that came while there is a folder: true when this command has to end
+fn is_told_to_end() {
+    if guard == null { return null }
+    let name = signal.read(guard)
+    if name == null { return null }
+    return {"TERM": 143, "INT": 130, "HUP": 129}[name]
+}
+
+fn sweep_temp(dir) {
+    let asks = temp_pid() != "0"
+    var names = []
+    try {
+        names = files.list_dir(dir)
+    } catch e {
+        return null
+    }
+    var age = 60
+    if not asks { age = 86400 }
+    for name in names {
+        if not string.starts_with(name, "yumiscript-") { continue }
+        let parts = string.split(name, "-")
+        if len(parts) != 3 { continue }
+        let pid = parts[1]
+        var numeric = pid != ""
+        for c in pid {
+            if c < "0" or c > "9" { numeric = false }
+        }
+        if not numeric or (asks and files.exists("/proc/" + pid)) { continue }
+        let full = path.join(dir, name)
+        try {
+            let info = files.lstat(full)
+            let old = time.unix() - info["mtime_ns"] / 1000000000 > age
+            if info["kind"] == "file" and old { files.remove(full) }
+            // the private directory of `run --workers` (yumiscript-PID-RANDOM.workers: the shared SQLite file and its WAL files)
+            if asks and info["kind"] == "dir" and old and string.ends_with(name, ".workers") { workers_remove_dir(full) }
+            if info["kind"] == "dir" and old and (string.ends_with(name, ".run") or string.ends_with(name, ".sim")) { workers_remove_dir(full) }
+        } catch e {
+        }
+    }
+    return null
+}
+
+// `yumiscript test` builds the next files while a test runs, AHEAD of them at once
+let AHEAD = 3
+var ahead = []
+var all_tests = []
+var begun_to = 0             // the first of all_tests that is not begun
+fn build_ahead(source) {
+    let elf = temp_program()
+    try {
+        let handle = process.spawn([tool("yumic", "YUMI_YUMIC"), "build", source, "--tests", "-o", elf, "--profile=v3", "--absolute-paths"] + for_this_system(),
+            {"stdin": "null", "stdout": "pipe", "stderr": "stdout", "die_with_parent": true})
+        ahead = ahead + [{"source": source, "file": elf, "handle": handle}]
+    } catch e { discard(elf) }
+}
+
+fn built_ahead(begun) {
+    let out = collections.list_builder()
+    while true {
+        let chunk = process.read_some(begun["handle"], 65536)
+        if chunk == null { break }
+        if len(chunk) == 0 { net.poll([begun["handle"]], 1000) } else { out.extend(chunk) }
+    }
+    let code = exit_status(process.wait(begun["handle"]))
+    if code == 0 and not in_memory { files.chmod(begun["file"], 448) }
+    return {"code": code, "stdout": encoding.text(out.to_list()), "stderr": "", "file": begun["file"]}
+}
+
+// a program for this start: {"file", "code", "text": what the compiler said}
+fn build_scratch(source, options) {
+    while len(ahead.keep(fn(one) => one["source"] == source)) > 0 {
+        let begun = ahead[0]
+        ahead = ahead[1:]
+        let built = built_ahead(begun)
+        if begun["source"] == source and options == ["--tests"] and built["code"] == 0 { return built }
+        discard(begun["file"])
+    }
+    let elf = temp_program()
+    let named = if source == stand_in { ["--name=" + stand_name] } else { [] }
+    var built = run_captured([tool("yumic", "YUMI_YUMIC"), "build", source, "-o", elf, "--profile=v3", "--absolute-paths"] + named + options + for_this_system())
+    if built["code"] != 0 { discard(elf) } else if not in_memory { files.chmod(elf, 448) }
+    built["file"] = elf
+    return built
+}
+
+let NO_START = "a program cannot be started from there: give another directory in TMPDIR"
+
+// it could not be started: once more from a folder when it was in memory; false: that was the folder
+fn may_try_again() {
+    if not in_memory { return false }
+    in_memory = false
+    return true
+}
+
+// a place for a program that is built, run and removed (Windows starts files named .exe only)
+fn temp_program() {
+    if host.suffix() != "" { return temp_path(host.suffix()) }
+    return temp_path(".elf")
+}
+
+// `yumic build` of a program for this system: the options that go before the others
+fn for_this_system() {
+    let target = host.build_target()
+    if target == null { return [] }
+    return [target]
+}
+
+fn without_extension(file, replacement) {
+    let name = path.name(file)
+    let suffix = path.suffix(file)
+    var stem = file
+    if suffix != "" and name != suffix { stem = string.slice(file, 0, len(file) - len(suffix)) }
+    return stem + replacement
+}
+
+// ---- commands -----------------------------------------------------------------------------------------------------------------
+
+// ---- doctor ----------------------------------------------------------------------------------------------------------------------
+// The report of `yumiscript doctor`.  The Python CLI prints its version, the Python version, the platform and the C compiler it could use; this one
+// prints the version, where each tool of the toolchain is (and whether it can be started), the platform and, for the Python line's sake, that no
+// interpreter is involved.  The C compiler line is there only because the Python CLI has it: nothing in this toolchain calls a C compiler.
+fn is_executable_file(file) {
+    var info = null
+    try {
+        info = files.stat(file)
+    } catch e {
+        return false
+    }
+    if info["kind"] != "file" { return false }
+    let mode = info["mode"]
+    return mode % 2 == 1 or int(mode / 8) % 2 == 1 or int(mode / 64) % 2 == 1
+}
+
+fn which(name) {
+    for dir in host.search_path() {
+        if is_executable_file(path.join(dir, name + host.suffix())) { return path.join(dir, name + host.suffix()) }
+    }
+    return null
+}
+
+fn read_line_of(file) {
+    try {
+        return string.trim(files.read_text(file), " \n")
+    } catch e {
+        return ""
+    }
+}
+
+fn cmd_doctor(args) {
+    if len(args) > 0 { misused("unrecognized arguments: " + string.join(" ", args)) }
+    print("YumiScript " + VERSION)
+    var dir = system.getenv("YUMI_HOME", "")
+    if dir == "" {
+        let me = host.own_path()
+        if me != "" { dir = path.parent(me) }
+    }
+    if dir == "" { print("Toolchain directory: unknown") } else { print("Toolchain directory: " + host.shown_in(dir)) }
+    var missing = 0
+    for entry in [["yumic", "YUMI_YUMIC"], ["yumiscript-vm", "YUMI_VM"], ["yumiscript-ypm", "YUMI_YPM"], ["yumiscript-edit", "YUMI_EDIT"], ["yumiscript-sim", "YUMI_SIM"]] {
+        var where = system.getenv(entry[1], "")
+        if where == "" and dir != "" { where = path.join(dir, entry[0] + host.suffix()) }
+        var state = "ok"
+        if not is_executable_file(where) {
+            state = "missing"
+            missing = missing + 1
+        }
+        print("  " + entry[0] + ": " + state + " (" + host.shown_in(where) + ")")
+    }
+    // what the first hour needs besides the tools: the helpers (SQLite, https) and the system programs they drive
+    var helper_dir = ""
+    var helper_places = []
+    if system.getenv("YUMI_HELPER_DIR", "") != "" { helper_places = [system.getenv("YUMI_HELPER_DIR", "")] }
+    if dir != "" { helper_places = helper_places + [path.join(dir, "helpers"), dir] }
+    for place in helper_places {
+        if helper_dir == "" and (files.exists(path.join(place, "yhp-sqlite" + host.suffix())) or files.exists(path.join(place, "yhp-tls" + host.suffix()))) { helper_dir = place }
+    }
+    if helper_dir == "" {
+        print("Helpers: not found (programs that use SQLite or https:// cannot run; `yumiscript dist` builds them next to the tools)")
+    } else {
+        print("Helpers: " + host.shown_in(helper_dir))
+    }
+    let library = sqlite_library(helper_dir)
+    if helper_dir != "" { print("SQLite: " + sqlite_note(helper_dir, library)) }
+    print("System programs: " + system_programs_note(library, helper_dir))
+    let os = read_line_of("/proc/sys/kernel/ostype")
+    var platform = os + " " + read_line_of("/proc/sys/kernel/osrelease")
+    if os == "" or system.platform() != "Linux" { platform = system.platform() + " " + system.architecture() }
+    print("Platform: " + platform)
+    print("Python: not used (static native toolchain)")
+    var compiler = "unavailable"
+    for name in ["cc", "gcc", "clang"] {
+        if compiler == "unavailable" and which(name) != null { compiler = name }
+    }
+    print("C compiler: " + compiler)
+    if missing > 0 {
+        err("YumiScript error: " + str(missing) + " tool(s) of the toolchain missing")
+        leave(1)
+    }
+    leave(0)
+}
+
+// ---- -c CODE ------------------------------------------------------------------------------------------------------------------
+// `yumiscript -c CODE` runs the text: it is written to a scratch file (in the current directory when that can be written, so that relative
+// imports find their files like the Python CLI's, else in TMPDIR), compiled and run on the VM; positions in errors have no file name.
+let INLINE_USAGE = "usage: yumiscript -c [-h] code"
+
+fn looks_like_number_option(arg) {
+    // argparse reads -5 and -.5 as values, not as options, when no option of the parser looks like a number
+    if len(arg) < 2 or not string.starts_with(arg, "-") { return false }
+    var dot = false
+    var digits = 0
+    var first = true
+    for c in string.chars(arg) {
+        if first {
+            first = false
+        } else if c == "." and not dot {
+            dot = true
+        } else if c >= "0" and c <= "9" {
+            digits = digits + 1
+        } else {
+            return false
+        }
+    }
+    return digits > 0
+}
+
+fn cmd_inline(args) {
+    var positional = []
+    var unknown = []
+    var only_values = false
+    for a in args {
+        if only_values {
+            positional = positional + [a]
+        } else if a == "--" {
+            only_values = true
+        } else if a == "-h" or a == "--help" {
+            print(INLINE_USAGE + "\n\npositional arguments:\n  code\n\noptions:\n  -h, --help  show this help message and exit")
+            leave(0)
+        } else if len(a) > 1 and string.starts_with(a, "-") and not looks_like_number_option(a) {
+            unknown = unknown + [a]
+        } else {
+            positional = positional + [a]
+        }
+    }
+    if len(positional) == 0 {
+        err(INLINE_USAGE + "\nyumiscript -c: error: the following arguments are required: code")
+        leave(2)
+    }
+    if len(positional) > 1 or len(unknown) > 0 {
+        var extra = unknown
+        var k = 1
+        while k < len(positional) {
+            extra = extra + [positional[k]]
+            k = k + 1
+        }
+        err(INLINE_USAGE + "\nyumiscript -c: error: unrecognized arguments: " + string.join(" ", extra))
+        leave(2)
+    }
+    let code_text = positional[0]
+    stand(code_text, "")
+    run_stand([], false)
+}
+
+// the program that stands in no file: built, or on the virtual machine
+fn run_stand(program_args, on_machine) {
+    if not on_machine {
+        let built = run_as_built(stand_in, program_args, stand_shown)
+        if built != null { leave(built) }
+    }
+    let bytecode = temp_path(".ybc")
+    compile_to(stand_in, bytecode)
+    say_why_slow()
+    var handle = null
+    try {
+        handle = process.spawn([tool("yumiscript-vm", "YUMI_VM"), "--program=" + stand_shown, bytecode, "--"] + program_args, {"stdin": "inherit", "stdout": "inherit", "stderr": "pipe", "die_with_parent": true, "env_extra": {"YUMI_HINTS": "0"}})
+    } catch e {
+        fail(et.plain(e))
+    }
+    let errs = collections.list_builder()
+    var more = true
+    while more {
+        let chunk = process.read_some(handle, 65536, 2)
+        if chunk == null {
+            more = false
+        } else if len(chunk) > 0 {
+            errs.extend(chunk)
+        } else {
+            net.poll([handle], 1000)
+        }
+    }
+    let code = exit_status(process.wait(handle))
+    // (the machine has no file to show the line from: that is done here)
+    var text = encoding.text(errs.to_list())
+    if string.starts_with(text, "YumiScript error: ") { text = tell(string.trim(text, "\n") + "\n") }
+    text = without_scratch(text)
+    if text != "" { io.write_err(text) }
+    leave(code)
+}
+
+// ---- run / compile / build ---------------------------------------------------------------------------------------------------
+
+// the bytecode cache of `run --cache`: .yumiscript-cache/SHA256(version NUL absolute path NUL source bytes).ybc beside the source
+fn cache_path(source) {
+    let raw = encoding.utf8(files.read_text(source))
+    let identity = encoding.utf8(VERSION + "\u0000" + absolute(source) + "\u0000")
+    let digest = crypto.sha256_bytes(identity + raw)
+    return path.join(path.join(path.parent(absolute(source)), ".yumiscript-cache"), digest + ".ybc")
+}
+
+fn valid_bytecode_file(file) {
+    if not files.exists(file) { return false }
+    try {
+        return string.starts_with(encoding.text(files.read_chunk(file, 0, 10)), "YUMISCBC")
+    } catch e {
+        return false
+    }
+}
+
+// the entry file of the project around the working directory (yumiscript.toml [package] entry), what the Python CLI uses when `run`, `profile`
+// and `disasm` get no file; found by yumiscript-ypm (yumiscript_core.ypm.project_entry), whose message and status are passed on
+fn project_entry_file() {
+    let r = run_captured([tool("yumiscript-ypm", "YUMI_YPM"), "entry"])
+    if r["code"] != 0 {
+        io.write_err(r["stderr"])
+        leave(r["code"])
+    }
+    return string.trim(r["stdout"], "\n")
+}
+
+// the entry file of the selected local release of DIRECTORY (`yumiscript run --release`), verified by yumiscript-ypm like yumiscript_core.releases.release_entry
+fn release_entry_file(directory) {
+    let r = run_captured([tool("yumiscript-ypm", "YUMI_YPM"), "release-entry", directory])
+    if r["code"] != 0 {
+        io.write_err(r["stderr"])
+        leave(r["code"])
+    }
+    return string.trim(r["stdout"], "\n")
+}
+
+// flags added to every VM command line of cmd_run (`yumiscript profile` adds --profile)
+var vm_flags = []
+
+// ---- run --workers ------------------------------------------------------------------------------------------------------------
+// N processes of one program behind one port, as yumiscript_core/workers.py (the reference's supervisor) does it: worker 0 starts first, binds the port (SO_REUSEPORT) and
+// prints http://127.0.0.1:PORT; the others get YUMI_FORCE_PORT and bind the same port; the address is printed once when every worker listens. The sessions, the login
+// guard and the rate limits of std.web live in one SQLite file in a private directory (YUMI_SHARED_DIR). A worker that dies is restarted (stderr: "worker I exited with
+// code C; restarting"); more than 5 restarts in 30 s stop the group. SIGINT / SIGTERM / SIGHUP stop every worker (SIGTERM, then SIGKILL after 15 s) and remove the directory.
+// The workers are executables built natively from the program (the VM path has no std.web), so a source file is needed, not a saved .ybc.
+
+// Python's int() of an argparse value: optional blanks, an optional sign, digits
+fn workers_number(text) {
+    let trimmed = string.trim(text, " \t\n")
+    var digits = trimmed
+    if string.starts_with(trimmed, "-") or string.starts_with(trimmed, "+") { digits = string.slice(trimmed, 1, len(trimmed)) }
+    if not all_digits(digits) {
+        misused("argument --workers: invalid int value: " + py_repr(text))
+    }
+    var value = int(digits)
+    if string.starts_with(trimmed, "-") { value = 0 - value }
+    return value
+}
+
+// YUMI_WORKERS >= 2 in the environment: this process is itself a worker
+fn workers_nested() {
+    let text = system.getenv("YUMI_WORKERS", "")
+    if not all_digits(text) { return false }
+    return int(text) > 1
+}
+
+// the text of some bytes of a child's output: undecodable bytes become "?" (the reference decodes with errors="replace")
+fn workers_text(bytes) {
+    try {
+        return encoding.text(bytes)
+    } catch e {
+        var out = ""
+        for b in bytes {
+            if b < 128 { out = out + encoding.text([b]) } else { out = out + "?" }
+        }
+        return out
+    }
+}
+
+// what the child has written so far: {"lines": complete lines (text), "pending": the bytes of an unfinished line, "eof": the stream ended}
+fn workers_read(handle, pending) {
+    var lines = []
+    var current = collections.list_builder()
+    current.extend(pending)
+    let chunk = process.read_some(handle, 65536)
+    if chunk == null {
+        if len(pending) > 0 { lines = [workers_text(pending)] }
+        return {"lines": lines, "pending": [], "eof": true}
+    }
+    for b in chunk {
+        if b == 10 {
+            lines = lines + [workers_text(current.to_list())]
+            current = collections.list_builder()
+        } else {
+            current.push(b)
+        }
+    }
+    return {"lines": lines, "pending": current.to_list(), "eof": false}
+}
+
+// may_fail: null when the program cannot be started
+fn workers_spawn(elf, index, count, shared, port, may_fail = false) {
+    var extra = {"YUMI_WORKERS": str(count), "YUMI_WORKER_INDEX": str(index), "YUMI_SHARED_DIR": shared}
+    if port != 0 { extra["YUMI_FORCE_PORT"] = str(port) }
+    // SQLite and https: the same helpers as for one process
+    let more = program_env()
+    for name in more { extra[name] = more[name] }
+    try {
+        return process.spawn([elf], {"stdin": "inherit", "stdout": "pipe", "stderr": "inherit", "die_with_parent": true, "env_extra": extra})
+    } catch e {
+        if may_fail { return null }
+        fail(et.plain(e))
+    }
+    return null
+}
+
+fn workers_remove_dir(dir) {
+    try {
+        for name in files.list_dir(dir) { files.remove(path.join(dir, name)) }
+        files.remove_dir(dir)
+    } catch e {
+    }
+    return null
+}
+
+fn run_workers(source, count) {
+    if workers_nested() { fail("--workers cannot be nested") }
+    if system.platform() == "Windows" { fail("--workers is not possible on Windows: several programs cannot share one port there. The site works without it, in one process") }
+    if count < 2 or count > 32 { fail("--workers must be a whole number from 1 to 32") }
+    if string.ends_with(source, ".ybc") { fail("--workers needs a source file: the workers are native executables built from it, not a saved .ybc") }
+    check_readable(source, absolute_lexical(source))
+    var built = build_scratch(source, [])
+    if built["code"] != 0 {
+        var text = string.trim(built["stdout"], "\n")
+        if text == "" { text = string.trim(built["stderr"], "\n") }
+        if text == "" { text = "the compiler stopped with status " + str(built["code"]) }
+        err("YumiScript error: " + describe(source, absolute(source), text))
+        fail("worker 0 did not start serving; see its messages above")
+    }
+    let shared = private_folder(".workers")
+    let sig = signal.watch(["TERM", "INT", "HUP"])
+    var first = workers_spawn(built["file"], 0, count, shared, 0, in_memory)
+    if first == null {
+        in_memory = false
+        built = build_scratch(source, [])
+        first = workers_spawn(built["file"], 0, count, shared, 0)
+    }
+    let elf = built["file"]
+    var handles = [first]
+    var pendings = [[]]
+    var open = [true]
+    var ready = [false]
+    var done = [false]
+    var codes = [0]
+    var port = 0
+    var url = ""
+    var phase = 0
+    var problem = ""
+    var stopping = false
+    var crashes = []
+    let first_deadline = time.monotonic() + 60
+    while not stopping and problem == "" {
+        var watch = [sig]
+        var k = 0
+        while k < len(handles) {
+            if open[k] { watch = watch + [handles[k]] }
+            k = k + 1
+        }
+        net.poll(watch, 100)
+        if len(net.poll([sig], 0)) > 0 {
+            signal.read(sig)
+            stopping = true
+        }
+        // the output of every worker: the address lines are ours, everything else is passed on
+        k = 0
+        while k < len(handles) {
+            if open[k] {
+                let got = workers_read(handles[k], pendings[k])
+                pendings[k] = got["pending"]
+                for line in got["lines"] {
+                    let text = string.trim(line, " \t\r\n")
+                    if string.starts_with(text, "http://127.0.0.1:") {
+                        if k == 0 and port == 0 {
+                            port = int(string.split(text, ":")[2])
+                            url = text
+                        }
+                        ready[k] = true
+                    } else {
+                        print(text)
+                    }
+                }
+                if got["eof"] { open[k] = false }
+            }
+            k = k + 1
+        }
+        if stopping { continue }
+        if phase == 0 {
+            if port != 0 {
+                var index = 1
+                while index < count {
+                    handles = handles + [workers_spawn(elf, index, count, shared, port)]
+                    pendings = pendings + [[]]
+                    open = open + [true]
+                    ready = ready + [false]
+                    done = done + [false]
+                    codes = codes + [0]
+                    index = index + 1
+                }
+                phase = 1
+            } else {
+                if not open[0] and not done[0] {
+                    let status = process.poll(handles[0])
+                    if status != null {
+                        done[0] = true
+                        codes[0] = status
+                    }
+                }
+                if done[0] or time.monotonic() > first_deadline { problem = "worker 0 did not start serving; see its messages above" }
+            }
+        } else if phase == 1 {
+            var all_ready = true
+            var any_gone = false
+            k = 0
+            while k < count {
+                if not ready[k] { all_ready = false }
+                if not open[k] and not done[k] {
+                    let status = process.poll(handles[k])
+                    if status != null {
+                        done[k] = true
+                        codes[k] = status
+                    }
+                }
+                if done[k] { any_gone = true }
+                k = k + 1
+            }
+            if all_ready {
+                print(url)
+                phase = 2
+            } else if any_gone or time.monotonic() > first_deadline + 60 {
+                problem = "a worker did not start serving; see its messages above"
+            }
+        } else {
+            k = 0
+            while k < count and problem == "" {
+                if not open[k] {
+                    var status = null
+                    if done[k] {
+                        status = codes[k]
+                    } else {
+                        status = process.poll(handles[k])
+                    }
+                    if status != null {
+                        let now = time.monotonic()
+                        var recent = []
+                        for t in crashes {
+                            if now - t < 30 { recent = recent + [t] }
+                        }
+                        crashes = recent + [now]
+                        err("worker " + str(k) + " exited with code " + str(status) + "; restarting")
+                        if len(crashes) > 5 {
+                            done[k] = true
+                            problem = "workers keep crashing (more than 5 restarts in 30 s); stopping"
+                        } else {
+                            handles[k] = workers_spawn(elf, k, count, shared, port)
+                            pendings[k] = []
+                            open[k] = true
+                            done[k] = false
+                        }
+                    }
+                }
+                k = k + 1
+            }
+        }
+    }
+    // the watcher stays open until this command ends: a SIGTERM / SIGINT / SIGHUP that arrives while the workers are being stopped is held, like the
+    // reference's handler that stays installed, instead of killing the supervisor with the default action (status -15 seen under load)
+    // stop every worker that is still there: SIGTERM, then SIGKILL after 15 s
+    var j = 0
+    while j < len(handles) {
+        if not done[j] {
+            try {
+                process.kill(handles[j], 15)
+            } catch e { }
+        }
+        j = j + 1
+    }
+    let end = time.monotonic() + 15
+    j = 0
+    while j < len(handles) {
+        if not done[j] {
+            var left = int((end - time.monotonic()) * 1000)
+            if left < 100 { left = 100 }
+            var status = null
+            try {
+                status = process.wait(handles[j], left)
+            } catch e {
+                status = 0
+            }
+            if status == null {
+                try {
+                    process.kill(handles[j], 9)
+                } catch e { }
+                try {
+                    process.wait(handles[j])
+                } catch e { }
+            }
+        }
+        j = j + 1
+    }
+    workers_remove_dir(shared)
+    discard(elf)
+    if problem != "" { fail(problem) }
+    leave(0)
+}
+
+// `yumiscript run` of a source file on the VM: the VM refuses a program that imports a standard library module it does not have (std.web, std.decimal, std.threading...)
+// before it runs anything (its first line of standard error); that line is held, and when it is the refusal and the VM ends with status 3 the caller builds the
+// program natively instead.
+// Everything else (the other streams, later messages, the status) passes through as in run_inherited.  {"code", "refused"}
+var app_files = ""
+
+let VM_REFUSAL = "yumiscript: not supported yet at "
+fn run_vm_or_refused(argv, source) {
+    var handle = null
+    // watched before the VM starts: a signal sent as soon as the program shows life must not find this command still on the default action (it would die and
+    // leave its temporary bytecode behind)
+    let sig = signal.watch(["TERM", "INT", "HUP"])
+    try {
+        // the VM's standard error is a pipe here (a refusal is held back): tell it that this command's standard error is a terminal, so that its hints are written
+        var vm_env = {"YUMI_STOPPABLE": "1"}
+        if app_files != "" { vm_env["YUMI_APP_FILES"] = app_files }
+        if hints.enabled() {
+            vm_env["YUMI_HINTS"] = "1"
+            vm_env["YUMI_SLOW_NOTE"] = hints.note("this took a while; `yumiscript build " + source + "` makes a program that does it faster")
+        }
+        let vm_options = {"stdin": "inherit", "stdout": "inherit", "stderr": "pipe", "die_with_parent": true, "env_extra": vm_env}
+        handle = process.spawn(argv, vm_options)
+    } catch e {
+        fail(et.plain(e))
+    }
+    var held = ""
+    var holding = true
+    var err_done = false
+    var give_up = null
+    var killed = false
+    while not err_done {
+        let ready = net.poll([sig, handle], 50)
+        var from_signal = false
+        for r in ready {
+            if r == sig { from_signal = true }
+        }
+        if from_signal {
+            let name = signal.read(sig)
+            pass_on(handle, name)
+            if name == "INT" and give_up == null { give_up = time.monotonic() + 1.0 }
+        }
+        if give_up != null and not killed and time.monotonic() > give_up {
+            // it waits for a line or works on one long step, and cannot say where
+            killed = true
+            pass_on(handle, "TERM")
+        }
+        let chunk = process.read_some(handle, 65536, 2)
+        if chunk == null {
+            err_done = true
+        } else if len(chunk) > 0 {
+            if holding { held = held + encoding.text(chunk) } else { io.write_err(encoding.text(chunk)) }
+        }
+        // the first line decides: the refusal stays held until the VM ends, anything else is written and the rest streams
+        if holding and len(string.split(held, "\n")) > 1 {
+            let first = string.split(held, "\n")[0]
+            if not first.starts(VM_REFUSAL) {
+                holding = false
+                io.write_err(held)
+                held = ""
+            }
+        }
+    }
+    let code = exit_status(process.wait(handle))
+    signal.close(sig)
+    if code == 3 and held.starts(VM_REFUSAL) {
+        // a module that it does not have: the program is built.  A call that it cannot check is a mistake, as a rule, and the program has begun already: only the compiler is asked about it
+        if held.has("not ported to the Rust runtime yet") { return {"code": code, "refused": true, "held": held} }
+        let built = build_scratch(source, [])
+        if built["code"] == 0 { discard(built["file"]) }
+        let lines = string.split(string.trim(built["stdout"] + built["stderr"], "\n"), "\n")
+        let told = if built["code"] == 0 { "" } else { told_mistake(built["code"], lines[len(lines) - 1], source) }
+        err("YumiScript error: " + if told == "" { plain_refusal(held, if built["code"] == 0 { "" } else { lines[len(lines) - 1] }) } else { told })
+        return {"code": if told == "" { 3 } else { 1 }, "refused": false, "held": ""}
+    }
+    if held != "" { io.write_err(held) }
+    if killed and code != 130 { return {"code": 130, "refused": false, "held": ""} }
+    return {"code": code, "refused": false, "held": ""}
+}
+
+// the VM refused a source file: build it natively (`yumic build`) and run the executable with the program's arguments; if the native build refuses it as well, the VM's refusal is shown
+// a program with an interface: native, with a window.  Its kept values and pictures belong to the source file, not to the temporary executable
+fn run_interface(source, program_args) {
+    while true {
+        let built = build_scratch(source, [])
+        if built["code"] != 0 { report_compile_failure(source, absolute_lexical(source), built) }
+        var env = program_env()
+        if system.getenv("YUMI_UI_NAME", "") == "" { env["YUMI_UI_NAME"] = path.name(without_extension(source, "")) }
+        if system.getenv("YUMI_UI_ASSETS", "") == "" { env["YUMI_UI_ASSETS"] = uibuild.assets_of(absolute(source)) }
+        let code = run_built([built["file"]] + program_args, env, source, true)
+        discard_started(built["file"], code)
+        if code != null { leave(code) }
+        if not may_try_again() { no_place(host.temp_dir() + ": " + NO_START) }
+    }
+}
+
+// (where a running program keeps the name of its file, it is taken away now)
+fn discard_started(elf, code) { if code == null or temp_pid() == "0" { discard(elf) } }
+
+// "PROGRAM: native: cannot read imported file sub/shop.yus at 3:1": which file says so, for the place belongs to that one.  [file, line, column] or null
+fn who_imports(source, wanted, line, col, seen = []) {
+    if source in seen or len(seen) > 500 { return null }
+    let lines = hints.read_lines(source)
+    let folder = string.slice(source, 0, len(source) - len(path.name(source)))
+    if line <= len(lines) and folder + (string.split(lines[line - 1], "\"") + ["", ""])[1] == wanted and string.trim(lines[line - 1]).starts("import") { return [source, line, col] }
+    for text in lines {
+        if not text.starts("import \"") { continue }
+        let found = who_imports(folder + string.split(text, "\"")[1], wanted, line, col, seen + [source])
+        if found != null { return found }
+    }
+    return null
+}
+
+// the text of the compiler about an own file that is not there -> FILE:LINE:COLUMN: message; every other text as it is
+fn missing_import(source, text) {
+    let said = regex.groups("^(?:.+?): native: cannot read imported file (.+) at ([0-9]+):([0-9]+)$", text)
+    if len(said) == 0 { return text }
+    let place = who_imports(source, said[0][0], int(said[0][1]), int(said[0][2]))
+    if place == null { return text }
+    return place[0] + ":" + str(place[1]) + ":" + str(place[2]) + ": there is no file " + said[0][0] + " to import"
+}
+
+// a mistake of the program (with a place in one of its files) is told like every other mistake; what the virtual machine lacks is no news for its author
+fn told_mistake(given_code, given_text, source) {
+    let text = missing_import(source, given_text)
+    let code = if text == given_text { given_code } else { 1 }
+    let at = regex.groups("^(.+?\\.yus):[0-9]+:[0-9]+: ", text)
+    if code != 1 or len(at) == 0 { return "" }
+    let file = absolute_lexical(at[0][0])
+    return describe(file, file, file + text[len(at[0][0]):])
+}
+
+// neither the compiler nor the virtual machine can run it: the word of the compiler, and only when it has none the place where the virtual machine stopped.  How YumiScript is made inside is no
+// news for a person (YUMI_RUN_VM_ONLY=1 shows the text of the virtual machine itself)
+fn plain_refusal(held, compiler) {
+    let word = regex.groups("^.+?: native: (?:unsupported: )?(.+)$", compiler)
+    if len(word) > 0 { return if ": native: unsupported: " in compiler { "not supported yet: " + word[0][0] } else { word[0][0] } }
+    if compiler != "" { return compiler }
+    let at = regex.groups("yumiscript: not supported yet at (.+?:[0-9]+:[0-9]+): (.+)", held)
+    return if len(at) == 0 { "this program cannot be run" } else { at[0][0] + ": " + string.split(string.split(at[0][1], " (not ported")[0], ": argument count or types")[0] + " cannot be used like this" }
+}
+
+// debugged: `yumiscript debug`, a build that can be stopped (selfhost/std/_debug.yus)
+fn run_native_fallback(source, program_args, held, debugged = false) {
+    while true {
+        let built = build_scratch(source, if debugged { ["--debug"] } else { [] })
+        if built["code"] != 0 {
+            let lines = string.split(string.trim(built["stdout"] + built["stderr"], "\n"), "\n")
+            let told = told_mistake(built["code"], lines[len(lines) - 1], source)
+            if told != "" {
+                err("YumiScript error: " + told)
+                return 1
+            }
+            err("YumiScript error: " + plain_refusal(held, lines[len(lines) - 1]))
+            return 3
+        }
+        var env = program_env()
+        if debugged {
+            env["YUMI_DEBUGGED"] = "1"
+            env["YUMI_PROGRAM"] = path.name(source)
+        }
+        let argv = [built["file"]] + program_args
+        let code = if debugged { run_inherited(argv, env, null, true) } else { run_built(argv, env, source, true) }
+        discard_started(built["file"], code)
+        if code != null { return code }
+        if not may_try_again() { no_place(host.temp_dir() + ": " + NO_START) }
+    }
+}
+
+// `yumiscript run`: build and start; null when that is not possible here, and the virtual machine does it (it also tells the mistakes that the compiler finds): what the native compiler
+// refuses, a target without one, a temporary directory whose files cannot be started
+fn run_as_built(source, program_args, name = null) {
+    while true {
+        let built = build_scratch(source, [])
+        if built["code"] != 0 {
+            let lines = string.split(string.trim(built["stdout"] + built["stderr"], "\n"), "\n")
+            let last = lines[len(lines) - 1]
+            if missing_import(source, last) != last {
+                err("YumiScript error: " + told_mistake(1, last, source))
+                return 1
+            }
+            let parts = string.split(last, "native: unsupported: ", 1)
+            // (a mistake in a class is told by the machine: nothing runs slowly there)
+            if len(parts) == 2 { if not string.starts_with(parts[1], "class definition error") { why_slow = string.replace(parts[1], "pkg_import statement", "the import of a package") } }
+            return null
+        }
+        let code = run_built([built["file"]] + program_args, program_env(), if name == null { source } else { name }, true)
+        discard_started(built["file"], code)
+        if code != null { return code }
+        if not may_try_again() { return null }
+    }
+}
+
+// the virtual machine does what the compiler refused: a person who waits should know why it takes long
+var why_slow = ""
+fn say_why_slow() {
+    if why_slow != "" and hints.enabled() { err(hints.note("this program cannot be built yet (" + without_scratch(why_slow) + "), so it runs slowly, step by step")) }
+}
+
+// what a program that is run from its source gets in the environment: the helpers, and the word that its author is there.  std.web then tells of a 404 that a missing key made (YEP-0022):
+// under `yumiscript dev` and when standard error is a terminal
+fn program_env() {
+    var env = toolchain_helper_env()
+    if env == null { env = {} }
+    if app_files != "" { env["YUMI_APP_FILES"] = app_files }
+    if system.getenv("YUMI_DEV_RELOAD") == "1" or hints.is_terminal(2) { env["YUMI_TELL"] = "1" }
+    return env
+}
+
+// The executable built from a program runs from the temporary directory, where the helper discovery of std.sqlite / std.database / std.http
+// (next to the executable) finds nothing: unless YUMI_HELPER_DIR is given, name the helpers of this toolchain, as a native build of the program
+// placed next to the tools would find them: the directory of the compiler (or of this command), or its helpers/ subdirectory.  null: nothing to add.
+fn toolchain_helper_env() {
+    if system.getenv("YUMI_HELPER_DIR", "") != "" { return null }
+    var dirs = []
+    let compiler = tool("yumic", "YUMI_YUMIC")
+    if len(string.split(compiler, "/")) > 1 { dirs = dirs + [path.parent(absolute(compiler))] }
+    let me = host.own_path()
+    if me != "" and not collections.contains(dirs, path.parent(me)) { dirs = dirs + [path.parent(me)] }
+    for d in dirs {
+        for sub in [d, path.join(d, "helpers")] {
+            if files.exists(path.join(sub, "yhp-sqlite" + host.suffix())) or files.exists(path.join(sub, "yhp-tls" + host.suffix())) or files.exists(path.join(sub, "yhp-tlsd" + host.suffix())) { return {"YUMI_HELPER_DIR": sub} }
+        }
+    }
+    return null
+}
+
+fn is_folder(name) {
+    try {
+        files.list_dir(name)
+        return true
+    } catch e { return false }
+}
+
+fn cmd_run(args) {
+    var use_cache = false
+    var on_machine = system.getenv("YUMI_RUN_VM_ONLY") == "1"
+    var source_root = null
+    var steps = []          // without --max-steps a program runs as long as it needs
+    var source = null
+    var release = null
+    var workers = 1
+    var program_args = []
+    var i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "--" {
+            i = i + 1
+            while i < len(args) {
+                program_args = program_args + [args[i]]
+                i = i + 1
+            }
+        } else if a == "--vm" {
+            on_machine = true
+            i = i + 1
+        } else if a == "--release" {
+            if i + 1 >= len(args) {
+                misused("argument --release: expected one argument")
+            }
+            release = args[i + 1]
+            i = i + 2
+        } else if a == "--workers" {
+            if i + 1 >= len(args) {
+                misused("argument --workers: expected one argument")
+            }
+            workers = workers_number(args[i + 1])
+            i = i + 2
+        } else if string.starts_with(a, "--workers=") {
+            workers = workers_number(string.slice(a, 10, len(a)))
+            i = i + 1
+        } else if a == "--cache" {
+            use_cache = true
+            i = i + 1
+        } else if a == "--source-root" {
+            if i + 1 >= len(args) { usage() }
+            source_root = args[i + 1]
+            i = i + 2
+        } else if a == "--max-steps" {
+            if i + 1 >= len(args) or not all_digits(args[i + 1]) { usage() }
+            steps = ["--max-steps", args[i + 1]]
+            i = i + 2
+        } else if source == null {
+            source = a
+            i = i + 1
+        } else {
+            // the first word after the file that is no option of `run`: it and everything behind it belongs to the program (`--` says so from any place)
+            while i < len(args) {
+                program_args = program_args + [args[i]]
+                i = i + 1
+            }
+        }
+    }
+    if release != null {
+        if source != null {
+            misused("choose a file or --release")
+        }
+        source = release_entry_file(release)
+        // DIR/releases/DIGEST/src/main.yus: the folders beside src are looked for there (std.database.migrate, std.web.static and templates)
+        app_files = regex.groups("^(.*/releases/[0-9a-f]{64})/", source)[0][0]
+    }
+    // `yumiscript run .` means the project here; another folder is said by its name
+    let project = source != null and files.exists(path.join(source, "yumiscript.toml")) and is_folder(source)
+    if project and source == "." { source = null } else if project {
+        err("YumiScript error: " + source + " is a folder. Go into it and run the project there:")
+        err("  cd " + source)
+        err("  yumiscript run")
+        leave(1)
+    }
+    if source == null { source = project_entry_file() }
+    take_text(source)
+    if stand_in != null {
+        if workers != 1 or use_cache or len(vm_flags) > 0 or len(steps) > 0 { misused(source + " is no file, only a plain `yumiscript run` takes a program from there") }
+        run_stand(program_args, on_machine)
+    }
+    if workers != 1 { run_workers(source, workers) }
+    var bytecode = source
+    var temporary = false
+    if source_root != null and not string.ends_with(source, ".ybc") { fail("--source-root is for saved .ybc files") }
+    if not string.ends_with(source, ".ybc") {
+        check_readable(source, absolute_lexical(source))
+        for note in hints.slash_notes(source) { err(note) }
+        // a program that must be built is debugged as a build of its own; the profiler belongs to the virtual machine: such a program would run past it without a word
+        if len(vm_flags) > 0 and uibuild.is_interface(files.read_text(source)) { refuse_tool() }
+        var modules = null
+        if vm_flags == ["--debug"] { modules = string.split(string.trim(run_captured([tool("yumiscript-vm", "YUMI_VM"), "--modules"])["stdout"], "\n"), "\n") }
+        if len(vm_flags) > 0 and hints.needs_native(source, [], modules) {
+            if vm_flags[0] != "--debug" { refuse_tool() }
+            leave(run_native_fallback(source, program_args, "", true))
+        }
+        if system.getenv("YUMI_RUN_VM_ONLY") != "1" and uibuild.is_interface(files.read_text(source)) { run_interface(source, program_args) }
+        if system.getenv("YUMI_RUN_VM_ONLY") != "1" and hints.needs_native(source) { leave(run_native_fallback(source, program_args, "")) }
+        // the program is built, a matter of milliseconds, and counts a hundred times faster than on the virtual machine
+        if not on_machine and not use_cache and len(vm_flags) == 0 and len(steps) == 0 {
+            let code = run_as_built(source, program_args)
+            if code != null { leave(code) }
+        }
+        if use_cache {
+            bytecode = cache_path(source)
+            if not valid_bytecode_file(bytecode) {
+                files.mkdir_p(path.parent(bytecode))
+                compile_to(source, bytecode)
+            }
+        } else {
+            bytecode = temp_path(".ybc")
+            temporary = true
+            compile_to(source, bytecode)
+        }
+        say_why_slow()
+    } else {
+        check_readable(source)
+    }
+    var argv = [tool("yumiscript-vm", "YUMI_VM")] + vm_flags + steps + ["--program=" + source]
+    if source_root != null { argv = argv + ["--source-root=" + source_root] }
+    argv = argv + [bytecode, "--"] + program_args
+    // YUMI_RUN_VM_ONLY=1 (set by testrun, which builds and counts VM-refused programs itself): the VM's answer as it is
+    if not string.ends_with(source, ".ybc") and system.getenv("YUMI_RUN_VM_ONLY") != "1" {
+        let ran = run_vm_or_refused(argv, source)
+        if temporary { discard(bytecode) }
+        if ran["refused"] and len(vm_flags) > 0 {
+            if vm_flags[0] != "--debug" { refuse_tool() }
+            leave(run_native_fallback(source, program_args, ran["held"], true))
+        }
+        if ran["refused"] { leave(run_native_fallback(source, program_args, ran["held"])) }
+        leave(ran["code"])
+    }
+    let code = run_inherited(argv)
+    if temporary { discard(bytecode) }
+    leave(code)
+}
+
+// --web and --native of compile / build (the Python CLI's mutually exclusive group)
+fn choose_target(command, current, flag) {
+    if current != "" and "--" + current != flag {
+        misused("argument " + flag + ": not allowed with argument --" + current)
+    }
+    return string.slice(flag, 2, len(flag))
+}
+
+// `compile|build --web|--native [FILE] [-o OUT]`: the output name and the checks of yumiscript.py, then
+//   web      the page of the reference (selfhost/cli/webtarget.yus: the same checked integer / boolean subset, byte for byte the same HTML)
+//   native   the native build of this toolchain (a static x86-64 executable of the whole language: the reference's --native compiles only the
+//            integer / boolean subset, through a C compiler, so the executable is not the same file and takes programs the reference refuses)
+fn emit_target(command, target, input, output, options = []) {
+    var source = input
+    if source == null { source = project_entry_file() }
+    var suffix = ".html"
+    if target == "native" { suffix = ".bin" }
+    var out = output
+    if out == null {
+        out = without_extension(source, suffix)
+        if command == "build" { out = "build/" + path.name(out) }
+    }
+    if absolute(out) == absolute(source) { fail("output would overwrite the source file") }
+    check_readable(source)
+    if target == "web" {
+        var page = ""
+        try {
+            page = web.standalone_html(files.read_text(source))
+        } catch e {
+            fail(web.refusal_text(e))
+        }
+        ensure_parent(out)
+        files.write_text(out, page)
+        print(out)
+        leave(0)
+    }
+    var opts = options
+    var has_profile = false
+    for o in opts {
+        if string.starts_with(o, "--profile=") { has_profile = true }
+    }
+    if not has_profile { opts = opts + ["--profile=v3"] }
+    ensure_parent(out)
+    let result = run_captured([tool("yumic", "YUMI_YUMIC"), "build", source, "-o", out] + opts)
+    if result["code"] != 0 { report_compile_failure(source, absolute(source), result) }
+    print(out)
+    leave(0)
+}
+
+// `build APP.yus --web|--desktop|--android` of a program with an interface (std.ui)
+// a finished program is given away: what it needs for SQLite and https goes into `helpers` beside it, where it looks for them (COMPILER.md)
+let HELPERS_OF = {"database": "yhp-sqlite", "sqlite": "yhp-sqlite", "http": "yhp-tls", "api": "yhp-tls", "ai": "yhp-tls", "telegram": "yhp-tls", "email": "yhp-tls", "grpc": "yhp-tls"}
+// two ways to SQLite: over the library of the system, and over the program sqlite3 where there is no library
+let WITH_THEM = {"yhp-sqlite": ["yhp-sqlite", "yhp-sqlite-lib"], "yhp-tls": ["yhp-tls"]}
+// what yhp-tls needs where the system has no OpenSSL of its own: macOS and Windows (kits/openssl)
+fn with_openssl(options) {
+    if uibuild.suffix(options) == ".exe" { return ["openssl.exe", "openssl-LICENSE.txt", "cacert.pem"] }
+    if collections.contains(options, "--target=aarch64-macos") { return ["openssl", "openssl-LICENSE.txt", "cacert.pem"] }
+    return []
+}
+fn copy_helpers(source, folder, options) {
+    let used = hints.modules_of(source)
+    var names = []
+    for wanted in collections.sorted(collections.unique(HELPERS_OF.keys().keep(fn(module) => module in used).map(fn(module) => HELPERS_OF[module]))) { names = names + WITH_THEM[wanted].map(fn(name) => name + uibuild.suffix(options)) }
+    if len(names) == 0 { return }
+    let dir = (toolchain_helper_env() ?? {}).get("YUMI_HELPER_DIR", system.getenv("YUMI_HELPER_DIR", ""))
+    if "yhp-tls" + uibuild.suffix(options) in names { names = names + with_openssl(options) }
+    for name in names {
+        let from = path.join(dir, name)
+        if options != for_this_system() or dir == "" or not files.exists(from) {
+            // one line for openssl and the files that go with it
+            if name in with_openssl(options) and name != "openssl" + uibuild.suffix(options) { continue }
+            let needed = if name in with_openssl(options) { name + ", helpers/cacert.pem" } else { name }
+            err(notice("the program needs helpers/" + needed + " beside it: it is in the archive of YumiScript for that system"))
+            continue
+        }
+        let to = path.join(folder, "helpers", name)
+        if files.exists(to) and files.realpath(to) == files.realpath(from) { continue }
+        files.mkdir_p(path.join(folder, "helpers"))
+        copy_file(from, to)
+        files.chmod(to, 493)
+        if not ("-lib" in name) and not (name in with_openssl(options)) { err(notice("the program needs helpers/" + name + ": give the folder helpers away together with it")) }
+    }
+}
+
+fn emit_interface(target, input, output, options, about) {
+    var source = input
+    if source == null { source = project_entry_file() }
+    var out = output
+    if out == null { out = "build/" + path.name(without_extension(source, {"web": ".html", "desktop": uibuild.suffix(options), "android": ".apk"}[target])) }
+    if absolute(out) == absolute(source) { fail("output would overwrite the source file") }
+    check_readable(source)
+    ensure_parent(out)
+    let compiler = tool("yumic", "YUMI_YUMIC")
+    if target == "desktop" {
+        out = startable(out, options)
+        let result = run_captured([compiler, "build", source, "-o", out, "--profile=v3"] + options)
+        if result["code"] != 0 { report_compile_failure(source, absolute(source), result) }
+        if uibuild.suffix(options) == ".exe" {
+            uibuild.make_windowed(out)
+            files.chmod(out, 493)
+        }
+        uibuild.copy_assets(source, path.parent(absolute(out)))
+        copy_helpers(source, path.parent(absolute(out)), options)
+        print(out)
+        leave(0)
+    }
+    let module = temp_path(".wasm")
+    let result = run_captured([compiler, "build", source, "-o", module, "--profile=v3", "--target=wasm32"] + options)
+    if result["code"] != 0 { report_compile_failure(source, absolute(source), result) }
+    let bytes = bytes_of.read_whole(module)
+    discard(module)
+    try {
+        if target == "web" { files.write_text(out, uibuild.web_page(bytes, source)) } else {
+            var all = {"id": "app.yumiscript.example", "name": path.name(without_extension(source, "")), "key": path.join(path.parent(absolute(source)), "android.key"), "version": "1.0", "code": 1}
+            for name in about { all[name] = about[name] }
+            if not collections.contains(about, "id") { err(notice("no --id given, the application is app.yumiscript.example; every application on a phone needs an id of its own")) }
+            let fresh = not files.exists(all["key"])
+            files.write_bytes(out, uibuild.android_package(bytes, source, all))
+            if fresh { err(notice("new signing key " + all["key"] + ": keep it safe and secret, an update must be signed with the same key")) }
+        }
+        files.chmod(out, 420)          // others may read it (a web server runs as another user); written files are private otherwise
+    } catch problem { fail(et.plain(problem)) }
+    print(out)
+    leave(0)
+}
+
+fn cmd_compile(args) {
+    var input = null
+    var output = null
+    var target = ""
+    var i = 0
+    while i < len(args) {
+        if args[i] == "-o" or args[i] == "--output" {
+            if i + 1 < len(args) { output = args[i + 1] } else { output = null }
+            i = i + 2
+        } else if args[i] == "--web" or args[i] == "--native" {
+            target = choose_target("compile", target, args[i])
+            i = i + 1
+        } else if input == null {
+            input = args[i]
+            i = i + 1
+        } else {
+            usage()
+        }
+    }
+    if target != "" { emit_target("compile", target, input, output) }
+    if input == null { usage() }
+    if output == null { output = without_extension(input, ".ybc") }
+    if absolute(input) == absolute(output) { fail("refusing to overwrite the source file") }
+    compile_to(input, output)
+    print(output)
+    leave(0)
+}
+
+// yumiscript disasm FILE.yus|FILE.ybc: the instruction listing of yumiscript_core.bytecode.disassemble, written by the VM (--disasm) from the checked bytecode
+fn cmd_disasm(args) {
+    var source = null
+    for a in args {
+        if source == null and not string.starts_with(a, "-") {
+            source = a
+        } else {
+            usage()
+        }
+    }
+    if source == null { source = project_entry_file() }
+    var bytecode = source
+    var temporary = false
+    if string.ends_with(source, ".ybc") {
+        check_readable(source, absolute_lexical(source))
+    } else {
+        bytecode = temp_path(".ybc")
+        temporary = true
+        compile_to(source, bytecode)
+    }
+    let code = run_inherited([tool("yumiscript-vm", "YUMI_VM"), "--disasm", bytecode])
+    if temporary { discard(bytecode) }
+    leave(code)
+}
+
+// yumiscript repl: the interactive session runs inside the VM (yumiscript-vm --repl), which keeps one environment from statement to statement
+fn cmd_repl(args) {
+    if len(args) > 0 {
+        misused("unrecognized arguments: " + string.join(" ", args))
+    }
+    leave(run_inherited([tool("yumiscript-vm", "YUMI_VM"), "--repl"]))
+}
+
+// yumiscript profile [FILE]: run the program and print, on standard error, the 20 functions that used the most VM steps (see the VM's --profile)
+fn refuse_tool() {
+    let name = vm_flags[0][2:]
+    err("YumiScript error: yumiscript " + name + " cannot run this program yet: it uses a part of the standard library that only a built program has, for example " + (if name == "debug" { "std.ui" } else { "std.web, std.database or std.ui" }))
+    let tip = "put the part that you want to look at into a file of its own and " + name + " a small program that imports it."
+    err("  " + (if hints.enabled() { hints.line_of(tip) } else { "Hint: " + tip }))
+    leave(3)
+}
+
+fn cmd_debug_or_profile(args, flag) {
+    var files_given = 0
+    for a in args {
+        if a == "--" { break }
+        if string.starts_with(a, "-") or files_given == 1 {
+            misused("unrecognized arguments: " + a)
+        }
+        files_given = files_given + 1
+    }
+    vm_flags = [flag]
+    cmd_run(args)
+}
+
+fn cmd_profile(args) { cmd_debug_or_profile(args, "--profile") }
+
+// yumiscript debug [FILE]: the line debugger of the VM (--debug); commands on standard input, see the comment at the debugger in selfhost/vm/yumiscript_vm.yus
+// yumiscript debug --dap: the same for an editor (Debug Adapter Protocol on standard input and output)
+fn cmd_debug(args) {
+    if args == ["--dap"] { leave(run_inherited([tool("yumiscript-edit", "YUMI_EDIT"), "dap", host.own_path()])) }
+    cmd_debug_or_profile(args, "--debug")
+}
+
+fn cmd_check(args) {
+    for a in args {
+        if string.ends_with(a, ".yus") {
+            if files.exists(a) { check_readable(a) }
+            for note in hints.slash_notes(a, true) { err(note) }
+        }
+    }
+    // the editor diagnostics of the reference over every file (`PATH:LINE:COL: CODE message`, status 1 when there is one): yumiscript-edit prints exactly those
+    leave(run_inherited([tool("yumiscript-edit", "YUMI_EDIT"), "check"] + args))
+}
+
+// Windows starts only files with an ending: `build first.yus -o first` makes first.exe there
+fn startable(output, options) {
+    if host.suffix() != "" and uibuild.suffix(options) == host.suffix() and path.suffix(output) == "" { return output + host.suffix() }
+    return output
+}
+
+fn cmd_build(args) {
+    var input = null
+    var output = null
+    var target = ""
+    var options = []
+    var about = {}
+    var system_target = ""
+    var i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "-o" or a == "--output" {
+            if i + 1 < len(args) { output = args[i + 1] } else { output = null }
+            i = i + 2
+        } else if a == "--with" {
+            refuse("build --with", "the native build compiles every import into one static executable; there is no bundle of prebuilt .ybc modules")
+        } else if a == "--web" or a == "--native" {
+            target = choose_target("build", target, a)
+            i = i + 1
+        } else if a == "--target=x86_64-linux" or a == "--target=x86_64-windows" or a == "--target=aarch64-macos" or a == "--target=aarch64-linux" {
+            system_target = a
+            i = i + 1
+        } else if a == "--desktop" or a == "--android" {
+            if target != "" and "--" + target != a { fail("choose one of --web, --desktop and --android") }
+            target = string.slice(a, 2, len(a))
+            i = i + 1
+        } else if string.starts_with(a, "--id=") or string.starts_with(a, "--name=") or string.starts_with(a, "--key=") or string.starts_with(a, "--version=") {
+            let pair = string.split(a, "=", 1)
+            about[string.slice(pair[0], 2, len(pair[0]))] = pair[1]
+            i = i + 1
+        } else if string.starts_with(a, "--version-code=") {
+            let digits = string.slice(a, 15, len(a))
+            if not all_digits(digits) or len(digits) > 9 or int(digits) == 0 { fail("--version-code needs a number from 1") }
+            about["code"] = int(digits)
+            i = i + 1
+        } else if a == "--no-opt" or a == "--no-call-path" or a == "--reproducible" or a == "--absolute-paths" or string.starts_with(a, "--profile=") or string.starts_with(a, "--heap-limit=") or string.starts_with(a, "--remap-path-prefix=") {
+            options = options + [a]
+            i = i + 1
+        } else if string.starts_with(a, "--") {
+            usage()
+        } else if input == null {
+            input = a
+            i = i + 1
+        } else {
+            usage()
+        }
+    }
+    if system_target != "" {
+        if target != "" and target != "desktop" { fail("--target= names the system of a program: it goes with --desktop or alone, not with --" + target) }
+        options = options + [system_target]
+    } else if target == "" or target == "desktop" or target == "native" {
+        options = options + for_this_system()
+    }
+    if target == "desktop" or target == "android" { emit_interface(target, input, output, options, about) }
+    if target == "web" {
+        var entry = input
+        if entry == null { entry = project_entry_file() }
+        if files.exists(entry) {
+            if uibuild.is_interface(files.read_text(entry)) { emit_interface(target, entry, output, options, about) }
+        }
+    }
+    if target != "" { emit_target("build", target, input, output, options) }
+    if input == null and find_project_root(".") != null {
+        // the program of the project: build/NAME, as --web does
+        input = project_entry_file()
+        if output == null { output = "build/" + path.name(without_extension(input, uibuild.suffix(options))) }
+    }
+    if input == null { usage() }
+    if string.ends_with(input, ".ybc") { refuse("build FILE.ybc", "the native build compiles source files; it cannot turn bytecode into machine code") }
+    if output == null { output = without_extension(input, uibuild.suffix(options)) }
+    output = startable(output, options)
+    if absolute(input) == absolute(output) { fail("refusing to overwrite the source file") }
+    check_readable(input)
+    for note in hints.slash_notes(input) { err(note) }
+    var has_profile = false
+    for o in options {
+        if string.starts_with(o, "--profile=") { has_profile = true }
+    }
+    if not has_profile { options = options + ["--profile=v3"] }
+    ensure_parent(output)
+    let result = run_captured([tool("yumic", "YUMI_YUMIC"), "build", input, "-o", output] + options)
+    if result["code"] != 0 { report_compile_failure(input, absolute(input), result) }
+    // on a Mac and on Windows nothing of the system does https: without the folder helpers the program works on this computer only
+    let system_of = options.keep(fn(o) => o.starts("--target="))
+    if system_of == ["--target=aarch64-macos"] or system_of == ["--target=x86_64-windows"] { copy_helpers(input, path.parent(absolute(output)), system_of) }
+    print(output)
+    leave(0)
+}
+
+// ---- test -----------------------------------------------------------------------------------------------------------------------
+
+// test_*.yus below `dir`, in the order of Python's sorted(Path.rglob(...)): entries are visited by name, directories in place
+fn collect_tests(dir, found) {
+    var names = []
+    try {
+        names = collections.sorted(files.list_dir(dir))
+    } catch e {
+        return
+    }
+    for name in names {
+        let full = path.join(dir, name)
+        var kind = "missing"
+        try {
+            kind = files.lstat(full)["kind"]
+        } catch e {
+            kind = "missing"
+        }
+        if kind == "dir" {
+            collect_tests(full, found)
+        } else if kind == "file" and string.starts_with(name, "test_") and string.ends_with(name, ".yus") {
+            found.push(full)
+        }
+    }
+}
+
+fn find_project_root(start) {
+    var dir = absolute(start)
+    while true {
+        let manifest = path.join(dir, "yumiscript.toml")
+        var kind = "missing"
+        try {
+            kind = files.stat(manifest)["kind"]
+        } catch e {
+            kind = "missing"
+        }
+        if kind == "file" { return dir }
+        let parent = path.parent(dir)
+        if parent == dir { return null }
+        dir = parent
+    }
+    return null
+}
+
+var test_env = {}      // for the program: the chosen functions
+
+// run one test file the way `yumiscript run` does; {"ok": bool, "stdout", "stderr"}
+fn run_test_file(file) {
+    var bytecode = file
+    var temporary = false
+    var compiled_text = ""
+    var result = null
+    if not string.ends_with(file, ".ybc") {
+        for note in hints.slash_notes(file) { err(note) }
+        if hints.needs_native(file) { return run_test_native(file, {"code": 3, "stdout": "", "stderr": ""}) }
+        // as `yumiscript run` does it: built, and on the virtual machine what cannot be
+        let built = run_test_built(file)
+        if built != null { return built }
+        bytecode = temp_path(".ybc")
+        temporary = true
+        let shown = absolute(file)
+        let compiled = run_captured([tool("yumic", "YUMI_YUMIC"), "compile", file, "--tests", "-o", bytecode, "--name=" + shown])
+        if compiled["code"] != 0 {
+            var text = compiled["stdout"]
+            if string.trim(text, " \n") == "" { text = compiled["stderr"] }
+            discard(bytecode)
+            return {"ok": false, "stdout": "", "stderr": describe(file, shown, string.trim(text, "\n")) + "\n"}
+        }
+        compiled_text = compiled["stdout"]
+    }
+    result = run_captured([tool("yumiscript-vm", "YUMI_VM"), "--program=" + file, bytecode, "--"], test_env, true)
+    let wanted = if temporary { expected_tests(compiled_text) } else { [] }
+    if temporary { discard(bytecode) }
+    if result["code"] != 0 and temporary and (len(string.split(result["stderr"], "not ported to the Rust runtime yet")) > 1 or hints.vm_lacks_member(result["stderr"])) {
+        // the VM does not have a standard library module the program uses (std.web, std.http, std.database...): build it natively and run the executable
+        return run_test_native(file, result)
+    }
+    if result["code"] == 130 {
+        io.write(result["stdout"])
+        io.write_err("STOPPED " + file + "\n" + result["stderr"])
+        leave(130)
+    }
+    return whole_test(result["code"], result["stdout"], result["stderr"], wanted)
+}
+
+// null: not possible here (run_as_built)
+fn run_test_built(file) {
+    while true {
+        let built = build_scratch(file, ["--tests"])
+        if built["code"] != 0 { return null }
+        let ran = run_test_program(built["file"], file, expected_tests(built["stdout"]))
+        if ran != null { return ran }
+        if not may_try_again() { return null }
+    }
+}
+
+fn run_test_program(elf, file, wanted) {
+    // the executable runs from a temporary directory: name the helpers of this toolchain (yhp-sqlite, yhp-tls) as `yumiscript run` does
+    var env = toolchain_helper_env()
+    if env == null { env = {} }
+    for name in test_env { env[name] = test_env[name] }
+    let told = temp_path(".told")
+    env["YUMI_TOLD"] = told + "\n" + file
+    while begun_to < len(all_tests) and len(ahead) < AHEAD {
+        if not string.ends_with(all_tests[begun_to], ".ybc") { build_ahead(all_tests[begun_to]) }
+        begun_to = begun_to + 1
+    }
+    let ran = run_captured([elf], env, true, true)
+    discard_started(elf, if ran == null { null } else { 0 })
+    if ran == null { return null }
+    var said = ran["stderr"]
+    let text = string.trim(told_text(told), "\n")
+    discard(told)
+    if text != "" { said = said + host.shown_in(tell(text + "\n")) }
+    if ran["code"] == 130 {
+        io.write(ran["stdout"])
+        io.write_err("STOPPED " + file + "\n" + said)
+        leave(130)
+    }
+    return whole_test(ran["code"], ran["stdout"], said, wanted)
+}
+
+// the functions test_... that the compiler put behind the program (yumic --tests says them)
+fn expected_tests(said) {
+    for line in string.split(said, "\n") { if string.starts_with(line, "tests: ") { return string.split(string.slice(line, 7, len(line)), " ") } }
+    return []
+}
+
+// A test passes when it was run to its end.  One that ends the program itself (system.exit) has not, whatever status it gives, and those behind it were not run
+fn whole_test(code, out, said, wanted) {
+    let only = collections.get(test_env, "YUMI_TEST_ONLY", "")
+    var told = {}
+    for line in string.split(out, "\n") {
+        if string.starts_with(line, "  ok   ") { told[string.slice(line, 7, len(line))] = true }
+        if string.starts_with(line, "  FAIL ") { told[string.split(string.slice(line, 7, len(line)), ":")[0]] = true }
+    }
+    var missing = []
+    for name in wanted { if not collections.contains(told, name) and (only == "" or ("," + name + ",") in ("," + only + ",")) { missing = missing + [name] } }
+    if len(missing) == 0 or (code == 0 and collections.contains(told, "after_all")) { return {"ok": code == 0, "stdout": out, "stderr": said} }
+    let rest = string.join(", ", missing[1:])
+    var shown = out
+    if shown != "" and not string.ends_with(shown, "\n") { shown = shown + "\n" }
+    if said == "" or code == 0 {
+        // it ended without an error
+        shown = shown + "  FAIL " + missing[0] + ": the program ended here with status " + str(code) + " (system.exit), so this test has not passed\n"
+        if rest != "" { shown = shown + "  not run: " + rest + "\n" }
+        return {"ok": false, "stdout": shown, "stderr": said + str(len(missing)) + " of " + str(len(wanted)) + " test functions did not run to their end"}
+    }
+    shown = shown + "  FAIL " + missing[0] + ": the error below ended the whole program\n"
+    if rest != "" { shown = shown + "  not run: " + rest + "\n" }
+    return {"ok": false, "stdout": shown, "stderr": said}
+}
+
+// the VM path refused the program: `yumic build` it and run the ELF. If the native build refuses it as well, the VM's refusal stays the failure (with the native reason added).
+fn run_test_native(file, refused) {
+    while true {
+        let built = build_scratch(file, ["--tests"])
+        if built["code"] != 0 {
+            let lines = string.split(string.trim(built["stdout"] + built["stderr"], "\n"), "\n")
+            let told = told_mistake(built["code"], lines[len(lines) - 1], file)
+            if told != "" { return {"ok": false, "stdout": "", "stderr": told + "\n"} }
+            return {"ok": false, "stdout": refused["stdout"], "stderr": "YumiScript error: " + plain_refusal(refused["stderr"], lines[len(lines) - 1]) + "\n"}
+        }
+        let ran = run_test_program(built["file"], file, expected_tests(built["stdout"]))
+        if ran != null { return ran }
+        if not may_try_again() { no_place(host.temp_dir() + ": " + NO_START) }
+    }
+}
+
+// does the file have the function at the beginning of a line?
+fn has_function(file, name) {
+    try {
+        for line in string.split(files.read_text(file), "\n") { if string.starts_with(line, "fn " + name + "(") { return true } }
+    } catch e { return true }      // what cannot be read is told by the run
+    return false
+}
+
+fn cmd_test(args) {
+    var target = null
+    var names = []
+    var extra = []
+    var only = false
+    for a in args {
+        if not only and a == "--" {
+            only = true
+        } else if not only and string.starts_with(a, "-") and a != "-" {
+            extra = extra + [a]
+        } else if string.starts_with(a, "test_") and len(string.split(a, "/")) == 1 and len(string.split(a, ".")) == 1 and not files.exists(a) {
+            names = names + [a]
+        } else if target == null and len(names) == 0 {
+            target = a
+        } else {
+            extra = extra + [a]
+        }
+    }
+    if len(extra) > 0 {
+        misused("unrecognized arguments: " + string.join(" ", extra))
+    }
+    if target == null {
+        let root = find_project_root(".")
+        if root == null { target = path.join(absolute("."), "tests") } else { target = path.join(root, "tests") }
+    }
+    if target != "" { target = path.normalize(target) } else { target = "." }
+    let found = collections.list_builder()
+    var kind = "missing"
+    try {
+        kind = files.stat(target)["kind"]
+    } catch e {
+        kind = "missing"
+    }
+    if kind == "file" {
+        found.push(target)
+    } else if kind == "dir" {
+        collect_tests(target, found)
+    }
+    var tests = found.to_list()
+    if len(tests) == 0 { fail("no test_*.yus files under " + target) }
+    if len(names) > 0 {
+        // the files that have one of the chosen functions; every name must be somewhere
+        var chosen = []
+        for name in names {
+            var there = false
+            for file in tests {
+                if has_function(file, name) {
+                    there = true
+                    if not collections.contains(chosen, file) { chosen = chosen + [file] }
+                }
+            }
+            if not there { fail("no function " + name + " in the test files under " + target) }
+        }
+        tests = collections.sorted(chosen)
+        test_env = {"YUMI_TEST_ONLY": string.join(",", names)}
+    }
+    var failures = 0
+    all_tests = tests
+    for i, file in tests {
+        if begun_to <= i { begun_to = i + 1 }
+        let r = run_test_file(file)
+        if len(r["stdout"]) > 0 { io.write(r["stdout"]) }
+        if r["ok"] {
+            if len(r["stderr"]) > 0 { io.write_err(r["stderr"]) }
+            print("PASS " + host.shown_in(file))
+        } else {
+            var why = string.trim(r["stderr"], "\n")
+            // the reference prints the diagnostic itself, without the "YumiScript error: " of a command that failed
+            if string.starts_with(why, "YumiScript error: ") { why = string.slice(why, 18, len(why)) }
+            // the functions test_... were named above, each with its reason
+            let first = string.split(why, "\n", 1)[0]
+            if string.ends_with(first, " test functions failed") or string.ends_with(first, "after_all failed") or string.ends_with(first, ": run the whole file") or string.ends_with(first, " did not run to their end") { why = string.split(first, "uncaught exception: ")[-1] }
+            err("FAIL " + host.shown_in(file) + " " + why)
+            failures = failures + 1
+        }
+    }
+    print(str(len(tests) - failures) + "/" + str(len(tests)) + " passed")
+    if failures > 0 { leave(1) }
+    leave(0)
+}
+
+// ---- dist: assemble the toolchain directory --------------------------------------------------------------------------------------
+
+// the tools of a toolchain directory and their sources below the source tree (the layout is documented in docs/stages/g.md)
+let DIST_HELPERS = [["yhp-sqlite", "selfhost/helpers/yhp_sqlite.yus"], ["yhp-sqlite-lib", "selfhost/helpers/yhp_sqlite_lib.yus"], ["yhp-tls", "selfhost/helpers/yhp_tls.yus"], ["yhp-tlsd", "selfhost/helpers/yhp_tlsd.yus"]]
+let DIST_TOOLS = [["yumic", "selfhost/yumic.yus"], ["yumiscript-vm", "selfhost/vm/yumiscript_vm.yus"], ["yumiscript-ypm", "selfhost/ypm/main.yus"], ["yumiscript-edit", "selfhost/cli/edit.yus"], ["yumiscript-sim", "selfhost/cli/sim.yus"], ["yumiscript", "selfhost/cli/yumiscript.yus"]]
+
+fn copy_file(from, to) { bytes_of.copy_file(from, to) }
+
+fn copy_tree(from, to) {
+    files.mkdir_p(to)
+    for name in files.list_dir(from) {
+        let source = path.join(from, name)
+        let kind = files.lstat(source)["kind"]
+        if kind == "dir" {
+            copy_tree(source, path.join(to, name))
+        } else if kind == "file" {
+            copy_file(source, path.join(to, name))
+        } else {
+            fail("cannot copy " + source + ": it is neither a file nor a directory")
+        }
+    }
+}
+
+// the system programs the helpers drive, with their versions (information for `dist`; a missing one is named, not an error here: programs that do not use SQLite or https do not need it)
+// the version of the SQLite library that programs use here, "" when they need the program sqlite3 (the same choice as in ecosystem/sqlite: library_commands)
+fn sqlite_library(helpers) {
+    let helper = path.join(helpers, "yhp-sqlite-lib" + host.suffix())
+    if helpers == "" or system.getenv("YUMI_SQLITE", "") != "" or not files.exists(helper) { return "" }
+    var ways = [[helper]]
+    for loader in ["/lib/ld-musl-x86_64.so.1", "/lib/ld-musl-aarch64.so.1"] { if files.exists(loader) { ways = ways + [[loader, helper]] } }
+    for way in ways {
+        try {
+            let said = string.split(string.split(process.run(way, 10)["stdout"], "\n")[0], "\t")
+            if len(said) == 4 and string.starts_with(said[3], "sqlite ") { return string.split(said[3], " ")[1] }
+        } catch { }
+    }
+    return ""
+}
+
+// the ways of a program to SQLite: which one it takes here, and what is missing
+fn sqlite_note(helpers, library) {
+    if library != "" { return "the library of the system, " + library }
+    let own = system.getenv("YUMI_SQLITE", "")
+    if own != "" { return "the program " + own + " (YUMI_SQLITE names it)" }
+    var why = "no helpers/yhp-sqlite-lib"
+    if helpers != "" and files.exists(path.join(helpers, "yhp-sqlite-lib" + host.suffix())) {
+        why = {"Windows": "Windows 10 and later bring winsqlite3.dll, it was not found", "Darwin": "/usr/lib/libsqlite3.dylib was not found"}.get(system.platform(), "libsqlite3.so.0 was not found; Debian and Ubuntu: sudo apt install libsqlite3-0, Fedora: sudo dnf install sqlite-libs, Alpine: apk add sqlite-libs")
+    }
+    return "the program sqlite3, several times slower than the library (" + why + ")"
+}
+
+fn system_programs_note(library = "", helpers = "") {
+    var parts = []
+    var use = {"sqlite3": "databases need it; Debian and Ubuntu: sudo apt install sqlite3, Fedora: sudo dnf install sqlite", "openssl": "https:// addresses and bots need it; Debian and Ubuntu: sudo apt install openssl, Fedora: sudo dnf install openssl"}
+    if system.platform() == "Windows" { use = {"sqlite3": "databases need it: winget install SQLite.SQLite, then a new window", "openssl": openssl.absent()} }
+    if system.platform() == "Darwin" { use = {"sqlite3": "databases need it; it is a part of macOS: is /usr/bin in PATH?", "openssl": openssl.absent()} }
+    for spec in [["sqlite3", ["-version"]], ["openssl", ["version"]]] {
+        let lacks = if spec[0] == "sqlite3" and library != "" { "not found (not needed: databases use the library)" } else { "not found (" + use[spec[0]] + ")" }
+        var text = lacks
+        try {
+            var program = spec[0]
+            if system.platform() != "Linux" { program = host.system_program(spec[0]) }
+            if spec[0] == "openssl" and (system.platform() != "Linux" or openssl.ours(openssl.find(helpers), helpers)) { program = openssl.find(helpers) }
+            let r = process.run([program] + spec[1], 10)
+            if r["code"] == 0 { text = string.trim(r["stdout"], "\r\n") }
+            if spec[0] == "openssl" and text != lacks and openssl.ours(program, helpers) { text = text + " (comes with YumiScript)" }
+            // the openssl of macOS
+            if string.starts_with(text, "LibreSSL") { text = text + " (not enough: " + use["openssl"] + ")" }
+        } catch e {
+            text = lacks
+        }
+        let words = string.split(text, " ")
+        if len(words) > 2 and text != lacks and spec[0] == "sqlite3" { text = words[0] }
+        parts = parts + [spec[0] + " " + text]
+    }
+    return string.join("; ", parts)
+}
+
+fn cmd_dist(args) {
+    var tree = null
+    var out = null
+    var helpers = system.getenv("YUMI_HELPER_DIR", "")
+    var system_option = for_this_system()
+    var i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "-o" or a == "--helpers" {
+            if i + 1 >= len(args) { usage() }
+            if a == "-o" { out = args[i + 1] } else { helpers = args[i + 1] }
+            i = i + 2
+        } else if a == "--target=x86_64-linux" or a == "--target=x86_64-windows" or a == "--target=aarch64-macos" {
+            // the tools for another system
+            system_option = [a]
+            i = i + 1
+        } else if string.starts_with(a, "-") {
+            usage()
+        } else if tree == null {
+            tree = a
+            i = i + 1
+        } else {
+            usage()
+        }
+    }
+    if tree == null { tree = "." }
+    if out == null { usage() }
+    for pair in DIST_TOOLS {
+        if not files.exists(path.join(tree, pair[1])) { fail("not a YumiScript source tree: " + path.join(tree, pair[1]) + " is missing") }
+    }
+    files.mkdir_p(out)
+    let ending = uibuild.suffix(system_option)
+    if len(system_option) > 0 and helpers == system.getenv("YUMI_HELPER_DIR", "") { helpers = "" }          // those are programs of this system
+    let compiler = tool("yumic", "YUMI_YUMIC")
+    for pair in DIST_TOOLS {
+        // built under a temporary name and renamed over the target, so that a tool that is running (this one) can be replaced
+        let target = path.join(out, pair[0] + ending)
+        let scratch = path.join(out, "." + pair[0] + ".new" + ending)
+        let result = run_captured([compiler, "build", path.join(tree, pair[1]), "-o", scratch, "--profile=v3", "--reproducible"] + system_option)
+        if result["code"] != 0 {
+            if files.exists(scratch) { files.remove(scratch) }
+            var text = string.trim(result["stdout"] + result["stderr"], "\n")
+            if text == "" { text = "the compiler stopped with status " + str(result["code"]) }
+            fail("building " + pair[0] + " failed: " + text)
+        }
+        files.rename(scratch, target)
+        print("built " + target)
+    }
+    let templates = path.join(tree, "yumiscript_core/templates")
+    if files.exists(templates) {
+        copy_tree(templates, path.join(out, "templates"))
+        print("copied " + path.join(out, "templates"))
+    } else {
+        print("templates: not found in the tree; `init --template` will exit 3 until a `templates` directory is placed next to yumiscript-ypm")
+    }
+    var copied = 0
+    if helpers != "" {
+        // shipping layout of experiments/syslib/helpers/build.sh: yhp-sqlite, yhp-tls, SHA256SUMS (sha256sum -c format), MANIFEST.  When SHA256SUMS is there every
+        // helper that is copied must match its line (otherwise nothing is built into the result); SHA256SUMS and MANIFEST travel along into out/helpers/.
+        let sums_file = path.join(helpers, "SHA256SUMS")
+        var listed = {}
+        if files.exists(sums_file) {
+            for line in string.split(files.read_text(sums_file), "\n") {
+                let l = string.trim(line, "\r ")
+                if len(l) > 66 {
+                    var listed_name = string.slice(l, 65, len(l))
+                    if string.starts_with(listed_name, "*") or string.starts_with(listed_name, " ") { listed_name = string.slice(listed_name, 1, len(listed_name)) }
+                    listed[listed_name] = string.lower(string.slice(l, 0, 64))
+                }
+            }
+        }
+        for name in ["yhp-sqlite", "yhp-sqlite-lib", "yhp-tls", "yhp-tlsd"] {
+            let source = path.join(helpers, name)
+            if files.exists(source) {
+                if collections.contains(listed, name) and not crypto.equal(crypto.sha256_file(source), listed[name]) {
+                    fail("helper " + source + " does not match " + sums_file)
+                }
+                files.mkdir_p(path.join(out, "helpers"))
+                let target = path.join(out, "helpers", name)
+                copy_file(source, target)
+                files.make_executable(target)
+                print("copied " + target)
+                copied = copied + 1
+            }
+        }
+        if copied > 0 {
+            for extra in ["SHA256SUMS", "MANIFEST"] {
+                let source = path.join(helpers, extra)
+                if files.exists(source) {
+                    copy_file(source, path.join(out, "helpers", extra))
+                    print("copied " + path.join(out, "helpers", extra))
+                }
+            }
+            if not files.exists(sums_file) { print("helpers: no SHA256SUMS in " + helpers + " (copied unchecked; YUMI_HELPER_VERIFY=1 will refuse them at run time)") }
+        }
+    }
+    if copied == 0 {
+        // G.7: the helpers are programs written in YumiScript (selfhost/helpers/*.yus) over the system programs sqlite3 and openssl: built here with the compiler, no gcc, no go
+        var made = []
+        for pair in DIST_HELPERS {
+            let source = path.join(tree, pair[1])
+            if not files.exists(source) { continue }
+            files.mkdir_p(path.join(out, "helpers"))
+            let target = path.join(out, "helpers", pair[0] + ending)
+            let result = run_captured([compiler, "build", source, "-o", target, "--profile=v3", "--reproducible"] + system_option)
+            if result["code"] != 0 { fail("building helper " + pair[0] + " failed: " + string.trim(result["stdout"] + result["stderr"], "\n")) }
+            files.make_executable(target)
+            print("built " + target)
+            made = made + [pair[0] + ending]
+        }
+        if len(made) > 0 {
+            var kind = "linux-x86_64"
+            if collections.contains(system_option, "--target=aarch64-macos") { kind = "macos-arm64" }
+            if ending != "" { kind = "windows-x86_64" }
+            var sums = ""
+            for name in made { sums = sums + crypto.sha256_file(path.join(out, "helpers", name)) + "  " + name + "\n" }
+            files.write_text(path.join(out, "helpers", "SHA256SUMS"), sums)
+            files.write_text(path.join(out, "helpers", "MANIFEST"), "yumiscript-helpers-manifest 1\ntarget " + kind + "\nyhp-sqlite.protocol YHP1-TSV\nyhp-sqlite.backend system sqlite3 (>= 3.35)\nyhp-sqlite-lib.protocol YHP1-TSV\nyhp-sqlite-lib.backend system library (libsqlite3, winsqlite3.dll)\nyhp-tls.protocol YHP1-TLS\nyhp-tls.backend system openssl s_client (>= 3.0)\nyhp-tlsd.protocol PROXY1\nyhp-tlsd.backend system openssl s_server (>= 3.0)\n")
+            print("helpers: built from selfhost/helpers (YumiScript); they need the library SQLite or the program sqlite3 (>= 3.35), and openssl (>= 3.0), at run time: " + system_programs_note(sqlite_library(path.join(out, "helpers"))))
+        } else {
+            print("helpers: none built (selfhost/helpers is missing in the tree); give --helpers DIR or YUMI_HELPER_DIR with prebuilt yhp-sqlite, yhp-sqlite-lib, yhp-tls and yhp-tlsd")
+        }
+    }
+    print(out)
+    leave(0)
+}
+
+// ---- editor and package commands: separate tools ------------------------------------------------------------------------------
+
+fn cmd_edit(command, args) {
+    leave(run_inherited([tool("yumiscript-edit", "YUMI_EDIT"), command] + args))
+}
+
+fn cmd_ypm(args) {
+    leave(run_inherited([tool("yumiscript-ypm", "YUMI_YPM")] + args))
+}
+
+// ---- dev: restart `yumiscript run ENTRY` when a source file of the project changes (yumiscript_core.watch) -----------------------------
+
+// the files under BASE/src and BASE/tests that end in .yus / .yumiscript, as lines "name size:mtime_ns" in `found` (the reference also has the inode)
+fn dev_collect(dir, found) {
+    var names = []
+    try {
+        names = files.list_dir(dir)
+    } catch e {
+        return 0
+    }
+    for name in names {
+        let full = path.join(dir, name)
+        var info = null
+        try {
+            info = files.stat(full)
+        } catch e {
+            continue
+        }
+        if info["kind"] == "dir" {
+            dev_collect(full, found)
+        } else if info["kind"] == "file" and string.ends_with(name, ".yus") {
+            found.push(full + " " + str(info["size"]) + ":" + str(info["mtime_ns"]))
+        }
+    }
+    return 0
+}
+
+fn dev_inventory(base) {
+    let found = collections.list_builder()
+    dev_collect(path.join(base, "src"), found)
+    dev_collect(path.join(base, "tests"), found)
+    return string.join("\n", collections.sorted(found.to_list()))
+}
+
+fn dev_start(entry, base) {
+    try {
+        return process.spawn([own_executable(), "run", entry], {"stdin": "inherit", "stdout": "inherit", "stderr": "inherit", "cwd": base, "die_with_parent": true, "env_extra": {"YUMI_DEV_RELOAD": "1"}})
+    } catch e {
+        fail(et.plain(e))
+    }
+    return null
+}
+
+// terminate the child, wait up to 4 s, then kill it
+fn dev_stop(child) {
+    if process.poll(child) != null { return 0 }
+    try {
+        process.kill(child, 15)
+    } catch e { }
+    var waited = 0
+    while waited < 4000 {
+        if process.poll(child) != null { return 0 }
+        net.poll([], 20)
+        waited = waited + 20
+    }
+    try {
+        process.kill(child, 9)
+    } catch e { }
+    process.wait(child)
+    return 0
+}
+
+fn own_executable() {
+    let me = host.own_path()
+    if me == "" { fail("cannot locate this executable (no /proc and no path in argv[0])") }
+    return me
+}
+
+fn cmd_dev(args) {
+    if len(args) > 0 {
+        misused("unrecognized arguments: " + string.join(" ", args))
+    }
+    let r = run_captured([tool("yumiscript-ypm", "YUMI_YPM"), "project"])
+    if r["code"] != 0 {
+        io.write_err(r["stderr"])
+        leave(r["code"])
+    }
+    let lines = string.split(string.trim(r["stdout"], "\n"), "\n")
+    let base = lines[0]
+    let entry = lines[1]
+    var snapshot = dev_inventory(base)
+    let sig = signal.watch(["INT", "TERM"])
+    var child = dev_start(entry, base)
+    while true {
+        let ready = net.poll([sig], 250)
+        if len(ready) > 0 {
+            signal.read(sig)
+            dev_stop(child)
+            leave(130)
+        }
+        let updated = dev_inventory(base)
+        if updated != snapshot {
+            snapshot = updated
+            print("YumiScript dev: restarting")
+            dev_stop(child)
+            child = dev_start(entry, base)
+        }
+    }
+}
+
+fn unknown_command(name) {
+    let said = "`" + name + "` is no command of YumiScript"
+    let tip = hints.command_hint(name, string.join(", ", help.names()))
+    if tip == "" { err("yumiscript: " + said + ", `yumiscript help` lists them") } else { err("yumiscript: " + hints.spoken(said) + "\n" + tip) }
+    leave(2)
+}
+
+fn wants_help(command, rest) {
+    // the parts of ypm have pages of their own
+    if command == "ypm" { return len(rest) > 0 and (rest[0] == "-h" or rest[0] == "--help") }
+    for a in rest {
+        // behind the program's file -h and --help are the program's own
+        if a == "--" or command == "run" and string.ends_with(a, ".yus") { return false }
+        if a == "-h" or a == "--help" { return true }
+    }
+    return false
+}
+
+// the paths of a command on Windows.  What stands behind the program's file belongs to the program and stays as it is, and so does the text of -c
+fn windows_paths(args) {
+    if args[0] == "-c" { return args }
+    let runs = args[0] == "run" or args[0] == "debug" or args[0] == "profile" or string.ends_with(args[0], ".yus") or string.ends_with(args[0], ".ybc")
+    var out = []
+    var own = true
+    for a in args {
+        if own { out = out + [host.path_in(a)] } else { out = out + [a] }
+        if runs and (string.ends_with(a, ".yus") or string.ends_with(a, ".ybc")) { own = false }
+    }
+    return out
+}
+
+fn main() {
+    var args = cli.args()
+    // like the reference, `yumiscript` alone prints the help on standard output and succeeds
+    if len(args) == 0 { args = ["--help"] }
+    if system.platform() == "Windows" { args = windows_paths(args) }
+    let command = args[0]
+    var rest = []
+    var i = 1
+    while i < len(args) {
+        rest = rest + [args[i]]
+        i = i + 1
+    }
+    if help.known(command) { asked = command }
+    if command == "migrate-name" { leave(oldname.migrate(rest)) }
+    if help.known(command) and command != "help" and command != "init" and command != "version" and command != "doctor" and command != "repl" or oldname.is_old(command) {
+        let old = oldname.said(if help.known(command) { rest } else { args })
+        if old != "" { fail(old) }
+    }
+    if help.known(command) and wants_help(command, rest) {
+        print(help.about(command))
+    } else if command == "version" or command == "--version" {
+        print("YumiScript " + VERSION + " (self-hosted: YumiScript command line, compiler and VM)")
+    } else if command == "help" or command == "--help" or command == "-h" {
+        if command != "help" or len(rest) == 0 { print(help.text(VERSION)) } else if help.known(rest[0]) { print(help.about(rest[0])) } else { unknown_command(rest[0]) }
+    } else if command == "-c" {
+        cmd_inline(rest)
+    } else if command == "run" {
+        cmd_run(rest)
+    } else if command == "compile" {
+        cmd_compile(rest)
+    } else if command == "check" {
+        cmd_check(rest)
+    } else if command == "profile" {
+        cmd_profile(rest)
+    } else if command == "debug" {
+        cmd_debug(rest)
+    } else if command == "repl" {
+        cmd_repl(rest)
+    } else if command == "doctor" {
+        cmd_doctor(rest)
+    } else if command == "disasm" {
+        cmd_disasm(rest)
+    } else if command == "build" {
+        cmd_build(rest)
+    } else if command == "test" {
+        cmd_test(rest)
+    } else if command == "fmt" or command == "lint" or command == "doc" or command == "lsp" or command == "api" or command == "fix" {
+        cmd_edit(command, rest)
+    } else if command == "init" or command == "clean" or command == "add" or command == "remove" or command == "install" or command == "update" or command == "publish" {
+        leave(run_inherited([tool("yumiscript-ypm", "YUMI_YPM"), command] + rest))
+    } else if command == "deploy" or command == "rollback" {
+        leave(run_inherited([tool("yumiscript-ypm", "YUMI_YPM"), command] + rest))
+    } else if command == "playground" {
+        if len(rest) > 0 {
+            misused("unrecognized arguments: " + string.join(" ", rest))
+        }
+        playground.serve()
+    } else if command == "dev" {
+        cmd_dev(rest)
+    } else if command == "telegram-sim" {
+        leave(run_inherited([tool("yumiscript-sim", "YUMI_SIM"), "telegram-sim"] + rest, {"YUMI_FRONT_PID": host.pid()}))
+    } else if command == "dist" {
+        cmd_dist(rest)
+    } else if command == "ypm" {
+        cmd_ypm(rest)
+    } else if not string.starts_with(command, "-") and (string.ends_with(command, ".yus") or string.ends_with(command, ".ybc")) {
+        // `yumiscript FILE` is `yumiscript run FILE` (the Python CLI's rule for anything that is not a command name)
+        cmd_run(args)
+    } else { unknown_command(command) }
+    leave(0)
+}
+
+main()

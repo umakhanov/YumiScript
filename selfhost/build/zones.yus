@@ -1,0 +1,331 @@
+// zones: the toolchain boundary of the repository, checked by a YumiScript program.  Every tracked source file in a language that is not YumiScript (Python, Rust, C, C++, Go, shell,
+// JavaScript; also an extension-less file with a `#!` line) must lie in one zone of tests/manifests/toolchain_zones.json, and the zone must allow that language.  The zone says what the
+// file is for: the Python / Rust reference implementations (the oracle), scripts replaced by a YumiScript program, recording-only developer tools, optional legacy helpers, benchmarks in other
+// languages, test fixtures, browser-side JavaScript.  Nothing in the shipped toolchain (the YumiScript programs under selfhost/) may start another language's interpreter or compiler
+// unless the file and the word are listed in the same JSON with the reason (the scan reads quoted names: python3, python, pip, cargo, rustc, gcc, clang, perl, ruby, npm, java).
+//
+//   zones --check              exit 1 when a file is unclassified, a zone does not allow a file's language, a rule matches no file, an interpreter name appears in a toolchain
+//                              source without being listed (or is listed and absent), or docs/TOOLCHAIN_BOUNDARY.md is not what the manifest and the file list say
+//   zones --write              write docs/TOOLCHAIN_BOUNDARY.md
+//   zones --list               print every foreign-language file with its zone
+//   options: --root=DIR (default: the current directory), --files=FILE (file names, one per line, instead of `git ls-files`: a source archive has no .git; the checks that need the whole
+//            tree - unused rules, listed names gone, the generated page - are then skipped), --rules=FILE
+// The only external program is `git ls-files` (when --files is not given).   Exit codes: 0 ok, 1 a check failed, 2 usage.
+// Build: ./bootstrap/yumic-seed build selfhost/build/zones.yus -o zones --profile=v3
+import "procs.yus" as procs
+import "rtbundle_lib.yus" as rt
+import std.files as files
+import std.cli as cli
+import std.system as system
+import std.string as string
+import std.collections as collections
+import std.encoding as encoding
+import std.json as json
+import std.io as io
+import "../errtext.yus" as et
+
+let LANGUAGES = {"py": "python", "rs": "rust", "c": "c", "h": "c", "cpp": "c++", "cc": "c++", "hpp": "c++", "go": "go", "sh": "shell", "js": "javascript", "mjs": "javascript"}
+let SPAWN_WORDS = ["python3", "python", "pip", "pip3", "cargo", "rustc", "gcc", "g++", "clang", "perl", "ruby", "npm", "java"]
+let SCAN_DIRS = ["selfhost/", "ecosystem/", "platform/", "examples/"]
+
+fn fail_list(title, items) {
+    print("FAIL " + title)
+    for i in items { print("  " + i) }
+}
+
+fn keys_of(mapping) {
+    var out = []
+    for pair in collections.items(mapping) { out = out + [pair[0]] }
+    return out
+}
+
+fn has(text, part) { return len(string.split(text, part)) > 1 }
+
+// ---- glob: ** is any text, * is any text without "/", the rest literal (the same rule as scripts/ci_check.py and cicheck.yus)
+fn glob_match(pattern, name, pi, ni) {
+    let pn = len(pattern)
+    let nn = len(name)
+    var p = pi
+    var n = ni
+    while p < pn {
+        if p + 1 < pn and pattern[p] == 42 and pattern[p + 1] == 42 {
+            var k = n
+            while k <= nn {
+                if glob_match(pattern, name, p + 2, k) { return true }
+                k = k + 1
+            }
+            return false
+        }
+        if pattern[p] == 42 {
+            var k = n
+            while true {
+                if glob_match(pattern, name, p + 1, k) { return true }
+                if k >= nn or name[k] == 47 { break }
+                k = k + 1
+            }
+            return false
+        }
+        if n >= nn or name[n] != pattern[p] { return false }
+        p = p + 1
+        n = n + 1
+    }
+    return n == nn
+}
+
+fn matches(pattern, name) { return glob_match(encoding.utf8(pattern), encoding.utf8(name), 0, 0) }
+
+fn extension(name) {
+    let parts = string.split(name, "/")
+    let base = parts[len(parts) - 1]
+    let dots = string.split(base, ".")
+    if len(dots) < 2 or dots[0] == "" and len(dots) == 2 { return "" }
+    return string.lower(dots[len(dots) - 1])
+}
+
+// the language of a tracked file, or null when it is not a source file of a foreign language
+fn language_of(root, name) {
+    let ext = extension(name)
+    if collections.contains(LANGUAGES, ext) { return LANGUAGES[ext] }
+    if ext != "" { return null }
+    let path = root + "/" + name
+    if not files.exists(path) { return null }
+    let kind = files.lstat(path)["kind"]
+    if kind != "file" { return null }
+    var head = ""
+    try {
+        let text = files.read_text(path)
+        var n = len(text)
+        if n > 200 { n = 200 }
+        head = string.slice(text, 0, n)
+    } catch problem {
+        return null
+    }
+    if not string.starts_with(head, "#!") { return null }
+    let line = string.split(head, "\n")[0]
+    if has(line, "python") { return "python" }
+    if has(line, "node") { return "javascript" }
+    if has(line, "sh") { return "shell" }
+    return "other"
+}
+
+fn file_list(root, list_path) {
+    var text = ""
+    if list_path != null {
+        text = files.read_text(list_path)
+    } else {
+        let git = procs.exists_program("git")
+        if git == null { print("zones: git is needed to list the tracked files (or give --files=FILE)"); system.exit(1) }
+        let r = procs.run([git, "ls-files"], {"cwd": root, "env": {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent"}, "timeout_ms": 120000})
+        if r["code"] != 0 { print("zones: git ls-files failed: " + r["err"]); system.exit(1) }
+        text = r["out"]
+    }
+    var out = []
+    for line in string.split(text, "\n") {
+        if line != "" { out = out + [line] }
+    }
+    return collections.sorted(out)
+}
+
+fn is_yus(name) { return extension(name) == "yus" }
+
+fn scan_spawns(root, names) {
+    // [[file, word]] for every quoted interpreter / compiler name in a toolchain source
+    var found = []
+    for name in names {
+        var in_scope = false
+        for dir in SCAN_DIRS {
+            if string.starts_with(name, dir) { in_scope = true }
+        }
+        if in_scope and is_yus(name) {
+            let text = rt.read_universal(root + "/" + name)
+            for word in SPAWN_WORDS {
+                if has(text, "\"" + word + "\"") { found = found + [[name, word]] }
+            }
+        }
+    }
+    return found
+}
+
+fn count_of(counts, key) {
+    if collections.contains(counts, key) { return counts[key] }
+    return 0
+}
+
+fn render(rules_data, names, assigned, spawns) {
+    let zones = rules_data["zones"]
+    var by_zone = {}
+    var by_rule = {}
+    for a in assigned {
+        var z = {}
+        if collections.contains(by_zone, a[2]) { z = by_zone[a[2]] }
+        z[a[1]] = count_of(z, a[1]) + 1
+        by_zone[a[2]] = z
+        by_rule[str(a[3])] = count_of(by_rule, str(a[3])) + 1
+    }
+    var lines = [
+        "# Toolchain boundary: the non-YumiScript sources of the repository",
+        "",
+        "Generated by `selfhost/build/zones.yus` (`--write`) from `tests/manifests/toolchain_zones.json` and the tracked files; `tests/g2_programs/test_zones.yus` checks that this file is current.",
+        "Every tracked source file in a language other than YumiScript lies in exactly one zone below; a new Python, Rust, C, C++, Go, shell or JavaScript file with no zone, or in a zone that",
+        "does not allow its language, fails the check.  The interpreters and compilers of those languages are not needed to build, run, test (with `testrun --yus`) or ship a YumiScript program:",
+        "the zones that need them are the reference implementations (the oracle), recording-only tools, optional helpers and the comparison benchmarks.",
+        "System libraries, the system ABI, machine code and system calls are not foreign languages here; the programs of the operating system that the toolchain uses (`sqlite3`,",
+        "`openssl`, `git`, `/bin/sh` in some tests) are listed in `reports/INDEPENDENCE_2026-12-09.md`.",
+        "",
+        "| zone | what it is | needed to build / run / ship YumiScript | files (by language) |",
+        "|---|---|---|---|"
+    ]
+    for zone in collections.sorted(keys_of(zones)) {
+        let z = zones[zone]
+        var counts = []
+        var per = {}
+        if collections.contains(by_zone, zone) { per = by_zone[zone] }
+        for lang in collections.sorted(keys_of(per)) { counts = counts + [str(per[lang]) + " " + lang] }
+        var shown = "none"
+        if len(counts) > 0 { shown = string.join(", ", counts) }
+        lines = lines + ["| `" + zone + "` | " + z["role"] + " | " + z["needed"] + " | " + shown + " |"]
+    }
+    lines = lines + ["", "## Rules (the first rule that matches a file decides)", "", "| pattern | zone | files | note |", "|---|---|---|---|"]
+    var i = 0
+    for rule in rules_data["rules"] {
+        lines = lines + ["| `" + rule["glob"] + "` | `" + rule["zone"] + "` | " + str(count_of(by_rule, str(i))) + " | " + rule["note"] + " |"]
+        i = i + 1
+    }
+    lines = lines + ["", "## Interpreter and compiler names in the YumiScript sources of the toolchain", "",
+        "A quoted name of another language's program in a YumiScript source under `selfhost/`, `ecosystem/`, `platform/` or `examples/` has to be listed here with the reason; the check also",
+        "fails when a listed name is no longer there.", "", "| file | names | what it is |", "|---|---|---|"]
+    for s in rules_data["spawns"] {
+        lines = lines + ["| `" + s["file"] + "` | " + string.join(", ", s["words"]) + " | " + s["reason"] + " |"]
+    }
+    lines = lines + ["", "Files in a foreign language: " + str(len(assigned)) + " (of " + str(len(names)) + " tracked files).", ""]
+    return string.join("\n", lines)
+}
+
+fn main(argv) {
+    var mode = ""
+    var root = "."
+    var list_path = null
+    var rules_path = null
+    for a in argv {
+        if a == "--check" or a == "--write" or a == "--list" {
+            mode = string.slice(a, 2, len(a))
+        } else if string.starts_with(a, "--root=") {
+            root = string.slice(a, 7, len(a))
+        } else if string.starts_with(a, "--files=") {
+            list_path = string.slice(a, 8, len(a))
+        } else if string.starts_with(a, "--rules=") {
+            rules_path = string.slice(a, 8, len(a))
+        } else {
+            mode = ""
+            break
+        }
+    }
+    if mode == "" {
+        print("usage: zones --check | --write | --list  [--root=DIR] [--files=FILE] [--rules=FILE]")
+        system.exit(2)
+    }
+    root = files.realpath(root)
+    if rules_path == null { rules_path = root + "/tests/manifests/toolchain_zones.json" }
+    var rules_data = null
+    try {
+        rules_data = json.parse(files.read_text(rules_path))
+    } catch problem {
+        print("zones: cannot read " + rules_path + ": " + et.plain(problem))
+        system.exit(1)
+    }
+    let names = file_list(root, list_path)
+    let zones = rules_data["zones"]
+    let rules = rules_data["rules"]
+    var problems = 0
+    // [name, language, zone, rule index]
+    var assigned = []
+    var unclassified = []
+    var wrong_language = []
+    var used = {}
+    for name in names {
+        let lang = language_of(root, name)
+        if lang != null {
+            var rule_index = -1
+            var k = 0
+            while k < len(rules) and rule_index < 0 {
+                if matches(rules[k]["glob"], name) { rule_index = k }
+                k = k + 1
+            }
+            if rule_index < 0 {
+                unclassified = unclassified + [name + " (" + lang + ")"]
+            } else {
+                let zone = rules[rule_index]["zone"]
+                used[str(rule_index)] = true
+                if not collections.contains(zones, zone) {
+                    wrong_language = wrong_language + [name + ": the rule names the zone " + zone + ", which is not defined"]
+                } else if not collections.contains(zones[zone]["languages"], lang) {
+                    wrong_language = wrong_language + [name + ": " + lang + " is not allowed in the zone " + zone]
+                }
+                assigned = assigned + [[name, lang, zone, rule_index]]
+            }
+        }
+    }
+    if mode == "list" {
+        for a in assigned { print(a[0] + "  " + a[1] + "  " + a[2]) }
+        for u in unclassified { print(u + "  UNCLASSIFIED") }
+        return
+    }
+    if len(unclassified) > 0 {
+        fail_list("files in a foreign language without a zone (add a rule to tests/manifests/toolchain_zones.json):", unclassified)
+        problems = problems + 1
+    }
+    if len(wrong_language) > 0 {
+        fail_list("files in a zone that does not allow their language:", wrong_language)
+        problems = problems + 1
+    }
+    var stale = []
+    var k = 0
+    while k < len(rules) {
+        if not collections.contains(used, str(k)) and not collections.contains(rules[k], "optional") and list_path == null { stale = stale + [rules[k]["glob"]] }
+        k = k + 1
+    }
+    if len(stale) > 0 {
+        fail_list("rules that match no file (remove them, or mark them optional):", stale)
+        problems = problems + 1
+    }
+    // interpreter and compiler names in the toolchain sources
+    let found = scan_spawns(root, names)
+    var listed = {}
+    for s in rules_data["spawns"] {
+        for w in s["words"] { listed[s["file"] + "\n" + w] = false }
+    }
+    var unlisted = []
+    for f in found {
+        let key = f[0] + "\n" + f[1]
+        if collections.contains(listed, key) { listed[key] = true } else { unlisted = unlisted + [f[0] + ": \"" + f[1] + "\""] }
+    }
+    var gone = []
+    for pair in collections.items(listed) {
+        if not pair[1] and list_path == null { gone = gone + [string.replace(pair[0], "\n", ": ")] }
+    }
+    if len(unlisted) > 0 {
+        fail_list("a quoted interpreter / compiler name in a toolchain source that is not listed under \"spawns\":", unlisted)
+        problems = problems + 1
+    }
+    if len(gone) > 0 {
+        fail_list("\"spawns\" lists a name that is not in the source any more:", gone)
+        problems = problems + 1
+    }
+    let text = render(rules_data, names, assigned, found)
+    let out_path = root + "/docs/TOOLCHAIN_BOUNDARY.md"
+    if mode == "write" {
+        files.write_text(out_path, text)
+        print("wrote docs/TOOLCHAIN_BOUNDARY.md")
+    } else {
+        var have = ""
+        if files.exists(out_path) { have = rt.read_universal(out_path) }
+        if have != text and list_path == null {
+            print("FAIL docs/TOOLCHAIN_BOUNDARY.md is not what the manifest and the tracked files say: run zones --write")
+            problems = problems + 1
+        }
+    }
+    if problems > 0 { system.exit(1) }
+    if mode == "check" { print("toolchain boundary: " + str(len(assigned)) + " foreign-language files, all in a zone that allows their language") }
+}
+
+main(cli.args())

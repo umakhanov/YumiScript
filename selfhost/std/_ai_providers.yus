@@ -1,0 +1,860 @@
+// The wire formats of the model providers behind std.ai: what a request looks like and how an answer (whole or streamed) is read.  Pure functions and one
+// accumulator class: no network here.  std.ai sends what `*_request` returns and feeds the answers back.
+//
+// Written from the official documentation, read on 2026-12-22 (not from memory):
+//   openai      Chat Completions, Embeddings, Images, Speech, Transcriptions: developers.openai.com/api/reference (pages of 2026-12), error codes guide.
+//               The Speech endpoint (/audio/speech) is announced to shut down at OpenAI on 2027-01-06; models named gpt-audio* answer with sound through Chat Completions
+//               (modalities + audio), and `speak` uses that form for them.
+//   anthropic   Messages API, version header 2026-10-21 (platform.claude.com/docs/en/api/versioning): temperature, top_p and top_k do not exist in it.
+//   gemini      generateContent / streamGenerateContent?alt=sse / batchEmbedContents, v1beta, discovery document revision 20261222 and the generateContent guides of
+//               ai.google.dev (Google calls this interface "legacy, fully supported"; the newer Interactions API is not used).
+//   ollama      docs/api.md of Ollama v0.33.3 and docs.ollama.com/openapi.yaml: /api/chat (NDJSON), /api/embed, /v1/audio/speech, /v1/audio/transcriptions.
+//   llamacpp    tools/server/README.md of llama.cpp (master of 2026-12-22): the OpenAI-shaped /v1 endpoints; response_format carries "schema" itself.
+//   compatible  any other server with the OpenAI Chat Completions shape (max_tokens instead of max_completion_tokens, no stream_options: older servers refuse them).
+//
+// The neutral message is the OpenAI one: {"role", "content": text or parts, "tool_calls"?} and {"role": "tool", "tool_call_id", "name", "content", "is_error"?}.  A message that came
+// from a provider also carries "native": {"provider", "content"}: Anthropic and Gemini require their own blocks (thinking signatures) back unchanged.
+import std.string as string
+import std.collections as collections
+import std.json as json
+import std.system as system
+import "_py.yus" as py
+
+let ANTHROPIC_VERSION = "2026-10-21"
+let DEFAULT_URL = {"openai": "https://api.openai.com/v1", "anthropic": "https://api.anthropic.com/v1", "gemini": "https://generativelanguage.googleapis.com/v1beta", "ollama": "http://127.0.0.1:11434", "llamacpp": "http://127.0.0.1:8080/v1"}
+let KEY_VARIABLE = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY", "ollama": "OLLAMA_API_KEY", "llamacpp": "LLAMA_API_KEY"}
+let NEEDS_KEY = ["openai", "anthropic", "gemini"]
+
+// what a provider does not offer (through the interface used here): feature -> reason
+let _LACKS = ({
+    "openai": {},
+    "compatible": {},
+    "anthropic": {"temperature": "API version 2026-10-21 has no temperature", "json": "it needs a schema: ai.structured(client, messages, schema)", "audio_input": "the Messages API takes no sound", "embeddings": "Anthropic has no embeddings endpoint", "image_output": "Anthropic has no image endpoint", "speech": "Anthropic has no speech endpoint", "transcription": "Anthropic has no transcription endpoint"},
+    "gemini": {"image_url": "an image is sent as data (ai.image_file or ai.image)"},
+    "ollama": {"tool_choice": "/api/chat has no tool_choice", "audio_input": "/api/chat takes no sound", "image_output": "the Ollama API used here creates no images", "image_url": "Ollama takes images as data, not as web addresses"},
+    "llamacpp": {"image_output": "llama.cpp has no image endpoint"}
+})
+
+fn has(m, k) { return collections.contains(m, k) }
+
+fn fail(kind, provider, text) {
+    throw "std.ai: " + kind + " (" + provider + "): " + text
+}
+
+// OpenAI's own client library reads the address from OPENAI_BASE_URL, so does this one
+fn default_url(provider) {
+    let given = system.getenv("OPENAI_BASE_URL", "")
+    if provider == "openai" and given != "" { return given }
+    return DEFAULT_URL[provider]
+}
+
+fn is_provider(name) { return has(_LACKS, name) and name != "compatible" }
+
+fn lacks(provider, feature) {
+    if has(_LACKS[provider], feature) { return _LACKS[provider][feature] }
+    return null
+}
+
+fn need(provider, feature) {
+    let why = lacks(provider, feature)
+    if why != null { fail("unsupported", provider, string.replace(feature, "_", " ") + ": " + why) }
+    return true
+}
+
+fn auth_headers(provider, key) {
+    var out = {}
+    if provider == "anthropic" { out["anthropic-version"] = ANTHROPIC_VERSION }
+    if key != "" {
+        if provider == "gemini" { out["x-goog-api-key"] = key } else { out["Authorization"] = "Bearer " + key }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- small helpers
+fn _drop_keys(m, names) {
+    var out = {}
+    for pair in collections.items(m) {
+        var keep = true
+        for n in names { if pair[0] == n { keep = false } }
+        if keep { out[pair[0]] = pair[1] }
+    }
+    return out
+}
+
+fn _get(m, key, default) {
+    if py.is_map(m) and has(m, key) and m[key] != null { return m[key] }
+    return default
+}
+
+fn _int(m, key) {
+    let v = _get(m, key, 0)
+    if py.is_int(v) { return v }
+    return 0
+}
+
+// "data:image/png;base64,AAAA" -> ["image/png", "AAAA"]; null for a web address
+fn data_url(url) {
+    if not string.starts_with(url, "data:") { return null }
+    let cut = string.split(url, ",", 1)
+    if len(cut) != 2 or not string.ends_with(cut[0], ";base64") { return null }
+    return [string.slice(cut[0], 5, len(cut[0]) - 7), cut[1]]
+}
+
+// the text of a content value (text, null or parts); parts that are not text are left out
+fn text_of(content) {
+    if content == null { return "" }
+    if py.is_str(content) { return content }
+    let out = collections.string_builder()
+    for part in content {
+        if _get(part, "type", "") == "text" { out.push(part["text"]) }
+    }
+    return out.to_string()
+}
+
+fn check_messages(messages) {
+    for m in messages {
+        if not py.is_map(m) or not has(m, "role") { throw "std.ai: invalid: a message is a map with \"role\" and \"content\"" }
+        let role = m["role"]
+        if role != "user" and role != "assistant" and role != "system" and role != "developer" and role != "tool" { throw "std.ai: invalid: unknown role " + str(role) + " (user, assistant, system, developer, tool)" }
+        if role == "tool" and not has(m, "tool_call_id") { throw "std.ai: invalid: a tool message needs \"tool_call_id\"" }
+        let content = _get(m, "content", "")
+        if not py.is_str(content) {
+            if not py.is_list(content) { throw "std.ai: invalid: the content of a message is text or a list of parts" }
+            for part in content {
+                let kind = _get(part, "type", "")
+                if kind != "text" and kind != "image_url" and kind != "input_audio" { throw "std.ai: invalid: unknown content part " + str(kind) + " (use ai.image, ai.audio or {\"type\": \"text\", \"text\": ...})" }
+            }
+        }
+    }
+    return messages
+}
+
+fn _native(m, provider) {
+    let n = _get(m, "native", null)
+    if n != null and n["provider"] == provider { return n["content"] }
+    return null
+}
+
+// the name of the tool a tool message answers: its own "name", else the call with its id in the earlier assistant messages
+fn _tool_name(m, messages) {
+    if has(m, "name") { return m["name"] }
+    for earlier in messages {
+        for call in _get(earlier, "tool_calls", []) {
+            if call["id"] == m["tool_call_id"] { return call["function"]["name"] }
+        }
+    }
+    throw "std.ai: invalid: a tool message without \"name\" answers no earlier tool call"
+}
+
+fn _arguments(text) {
+    if py.is_map(text) { return text }
+    if text == "" { return {} }
+    return json.parse(text)
+}
+
+// ---------------------------------------------------------------- chat requests
+// o: the checked options: "system", "max_tokens", "temperature", "stop" (list), "tools" (list of {"name", "description", "schema"}), "tool_choice", "schema" (JSON Schema), "strict",
+// "json" (true: any JSON object), "extra" (a map merged into the body as it is).  A key that was not given is absent.
+fn chat_request(provider, model, messages, o, streaming) {
+    if has(o, "temperature") { need(provider, "temperature") }
+    if has(o, "tool_choice") { need(provider, "tool_choice") }
+    if has(o, "json") { need(provider, "json") }
+    for m in messages {
+        if py.is_list(_get(m, "content", "")) {
+            for part in m["content"] {
+                if part["type"] == "input_audio" { need(provider, "audio_input") }
+                if part["type"] == "image_url" and data_url(part["image_url"]["url"]) == null { need(provider, "image_url") }
+            }
+        }
+    }
+    var made = null
+    if provider == "anthropic" {
+        made = _anthropic_request(model, messages, o, streaming)
+    } else if provider == "gemini" {
+        made = _gemini_request(model, messages, o, streaming)
+    } else if provider == "ollama" {
+        made = _ollama_request(model, messages, o, streaming)
+    } else {
+        made = _openai_request(provider, model, messages, o, streaming)
+    }
+    if has(o, "extra") {
+        var body = made["body"]
+        for pair in collections.items(o["extra"]) { body[pair[0]] = pair[1] }
+        return {"path": made["path"], "body": body}
+    }
+    return made
+}
+
+fn _openai_tools(tools) {
+    var out = []
+    for t in tools { out = out + [{"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["schema"]}}] }
+    return out
+}
+
+fn _openai_request(provider, model, messages, o, streaming) {
+    var list = []
+    if has(o, "system") { list = [{"role": "system", "content": o["system"]}] }
+    for m in messages {
+        if m["role"] == "tool" { list = list + [_drop_keys(m, ["native", "is_error", "name"])] } else { list = list + [_drop_keys(m, ["native"])] }
+    }
+    var body = {"model": model, "messages": list}
+    if has(o, "max_tokens") {
+        if provider == "openai" { body["max_completion_tokens"] = o["max_tokens"] } else { body["max_tokens"] = o["max_tokens"] }
+    }
+    if has(o, "temperature") { body["temperature"] = o["temperature"] }
+    if has(o, "stop") { body["stop"] = o["stop"] }
+    if has(o, "tools") {
+        if provider == "llamacpp" and (has(o, "schema") or has(o, "json")) { fail("unsupported", provider, "tools together with a schema: the server refuses response_format with tools") }
+        body["tools"] = _openai_tools(o["tools"])
+        if has(o, "tool_choice") {
+            let choice = o["tool_choice"]
+            if choice == "auto" or choice == "none" or choice == "required" { body["tool_choice"] = choice } else { body["tool_choice"] = {"type": "function", "function": {"name": choice}} }
+        }
+    }
+    if has(o, "schema") {
+        if provider == "llamacpp" {
+            body["response_format"] = {"type": "json_schema", "schema": o["schema"]}
+        } else {
+            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "answer", "schema": o["schema"], "strict": o["strict"]}}
+        }
+    } else if has(o, "json") {
+        body["response_format"] = {"type": "json_object"}
+    }
+    if streaming {
+        body["stream"] = true
+        if provider == "openai" or provider == "llamacpp" { body["stream_options"] = {"include_usage": true} }
+    }
+    return {"path": "/chat/completions", "body": body}
+}
+
+fn _join_turns(turns, role, field, blocks) {
+    // consecutive messages of one side become one turn
+    if len(turns) > 0 and turns[len(turns) - 1]["role"] == role {
+        var last = turns[len(turns) - 1]
+        last[field] = last[field] + blocks
+        return _all_but_last(turns) + [last]
+    }
+    return turns + [{"role": role, field: blocks}]
+}
+
+fn _all_but_last(xs) {
+    let out = collections.list_builder()
+    var i = 0
+    while i < len(xs) - 1 {
+        out.push(xs[i])
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+fn _anthropic_blocks(content) {
+    if py.is_str(content) {
+        if content == "" { return [] }
+        return [{"type": "text", "text": content}]
+    }
+    var out = []
+    for part in content {
+        if part["type"] == "text" {
+            out = out + [{"type": "text", "text": part["text"]}]
+        } else {
+            let url = part["image_url"]["url"]
+            let data = data_url(url)
+            if data == null {
+                out = out + [{"type": "image", "source": {"type": "url", "url": url}}]
+            } else {
+                out = out + [{"type": "image", "source": {"type": "base64", "media_type": data[0], "data": data[1]}}]
+            }
+        }
+    }
+    return out
+}
+
+fn _anthropic_request(model, messages, o, streaming) {
+    var system = []
+    if has(o, "system") { system = [o["system"]] }
+    var turns = []
+    for m in messages {
+        let role = m["role"]
+        let content = _get(m, "content", "")
+        if role == "system" or role == "developer" {
+            system = system + [text_of(content)]
+        } else if role == "tool" {
+            var block = {"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": text_of(content)}
+            if _get(m, "is_error", false) { block["is_error"] = true }
+            turns = _join_turns(turns, "user", "content", [block])
+        } else if role == "assistant" {
+            var blocks = _native(m, "anthropic")
+            if blocks == null {
+                blocks = _anthropic_blocks(content)
+                for call in _get(m, "tool_calls", []) {
+                    blocks = blocks + [{"type": "tool_use", "id": call["id"], "name": call["function"]["name"], "input": _arguments(call["function"]["arguments"])}]
+                }
+            }
+            turns = _join_turns(turns, "assistant", "content", blocks)
+        } else {
+            turns = _join_turns(turns, "user", "content", _anthropic_blocks(content))
+        }
+    }
+    var body = {"model": model, "max_tokens": _get(o, "max_tokens", 4096), "messages": turns}
+    if len(system) > 0 { body["system"] = string.join("\n\n", system) }
+    if has(o, "stop") { body["stop_sequences"] = o["stop"] }
+    if has(o, "tools") {
+        var tools = []
+        for t in o["tools"] { tools = tools + [{"name": t["name"], "description": t["description"], "input_schema": t["schema"]}] }
+        body["tools"] = tools
+        if has(o, "tool_choice") {
+            let choice = o["tool_choice"]
+            if choice == "auto" or choice == "none" {
+                body["tool_choice"] = {"type": choice}
+            } else if choice == "required" {
+                body["tool_choice"] = {"type": "any"}
+            } else {
+                body["tool_choice"] = {"type": "tool", "name": choice}
+            }
+        }
+    }
+    if has(o, "schema") { body["output_config"] = {"format": {"type": "json_schema", "schema": o["schema"]}} }
+    if streaming { body["stream"] = true }
+    return {"path": "/messages", "body": body}
+}
+
+fn _gemini_parts(content) {
+    if py.is_str(content) {
+        if content == "" { return [] }
+        return [{"text": content}]
+    }
+    var out = []
+    for part in content {
+        if part["type"] == "text" {
+            out = out + [{"text": part["text"]}]
+        } else if part["type"] == "input_audio" {
+            out = out + [{"inlineData": {"mimeType": "audio/" + part["input_audio"]["format"], "data": part["input_audio"]["data"]}}]
+        } else {
+            let data = data_url(part["image_url"]["url"])
+            out = out + [{"inlineData": {"mimeType": data[0], "data": data[1]}}]
+        }
+    }
+    return out
+}
+
+fn gemini_model(model) {
+    if string.starts_with(model, "models/") { return model }
+    return "models/" + model
+}
+
+fn _gemini_request(model, messages, o, streaming) {
+    var system = []
+    if has(o, "system") { system = [o["system"]] }
+    var turns = []
+    for m in messages {
+        let role = m["role"]
+        let content = _get(m, "content", "")
+        if role == "system" or role == "developer" {
+            system = system + [text_of(content)]
+        } else if role == "tool" {
+            var result = {"result": text_of(content)}
+            if _get(m, "is_error", false) { result = {"error": text_of(content)} }
+            var answer = {"name": _tool_name(m, messages), "response": result}
+            // an id that this library made up (the model sent none) is not sent back
+            if not string.starts_with(m["tool_call_id"], "call_local_") { answer["id"] = m["tool_call_id"] }
+            turns = _join_turns(turns, "user", "parts", [{"functionResponse": answer}])
+        } else if role == "assistant" {
+            var parts = _native(m, "gemini")
+            if parts == null {
+                parts = _gemini_parts(content)
+                for call in _get(m, "tool_calls", []) {
+                    parts = parts + [{"functionCall": {"name": call["function"]["name"], "args": _arguments(call["function"]["arguments"])}}]
+                }
+            }
+            turns = _join_turns(turns, "model", "parts", parts)
+        } else {
+            turns = _join_turns(turns, "user", "parts", _gemini_parts(content))
+        }
+    }
+    var body = {"contents": turns}
+    if len(system) > 0 { body["systemInstruction"] = {"parts": [{"text": string.join("\n\n", system)}]} }
+    var config = {}
+    if has(o, "max_tokens") { config["maxOutputTokens"] = o["max_tokens"] }
+    if has(o, "temperature") { config["temperature"] = o["temperature"] }
+    if has(o, "stop") { config["stopSequences"] = o["stop"] }
+    if has(o, "schema") {
+        config["responseFormat"] = {"text": {"mimeType": "APPLICATION_JSON", "schema": o["schema"]}}
+    } else if has(o, "json") {
+        config["responseFormat"] = {"text": {"mimeType": "APPLICATION_JSON"}}
+    }
+    if len(config) > 0 { body["generationConfig"] = config }
+    if has(o, "tools") {
+        var tools = []
+        for t in o["tools"] { tools = tools + [{"name": t["name"], "description": t["description"], "parametersJsonSchema": t["schema"]}] }
+        body["tools"] = [{"functionDeclarations": tools}]
+        if has(o, "tool_choice") {
+            let choice = o["tool_choice"]
+            var calling = {"mode": "ANY", "allowedFunctionNames": [choice]}
+            if choice == "auto" { calling = {"mode": "AUTO"} }
+            if choice == "none" { calling = {"mode": "NONE"} }
+            if choice == "required" { calling = {"mode": "ANY"} }
+            body["toolConfig"] = {"functionCallingConfig": calling}
+        }
+    }
+    var path = "/" + gemini_model(model) + ":generateContent"
+    if streaming { path = "/" + gemini_model(model) + ":streamGenerateContent?alt=sse" }
+    return {"path": path, "body": body}
+}
+
+fn _ollama_request(model, messages, o, streaming) {
+    var list = []
+    if has(o, "system") { list = [{"role": "system", "content": o["system"]}] }
+    for m in messages {
+        let content = _get(m, "content", "")
+        var role = m["role"]
+        if role == "developer" { role = "system" }
+        var one = {"role": role, "content": text_of(content)}
+        if role == "tool" { one["tool_name"] = _tool_name(m, messages) }
+        if py.is_list(content) {
+            var images = []
+            for part in content {
+                if part["type"] == "image_url" { images = images + [data_url(part["image_url"]["url"])[1]] }
+            }
+            if len(images) > 0 { one["images"] = images }
+        }
+        let native = _native(m, "ollama")
+        if native != null {
+            one = native
+        } else if has(m, "tool_calls") {
+            var calls = []
+            for call in m["tool_calls"] { calls = calls + [{"function": {"name": call["function"]["name"], "arguments": _arguments(call["function"]["arguments"])}}] }
+            one["tool_calls"] = calls
+        }
+        list = list + [one]
+    }
+    var body = {"model": model, "messages": list, "stream": streaming}
+    var settings = {}
+    if has(o, "max_tokens") { settings["num_predict"] = o["max_tokens"] }
+    if has(o, "temperature") { settings["temperature"] = o["temperature"] }
+    if has(o, "stop") { settings["stop"] = o["stop"] }
+    if len(settings) > 0 { body["options"] = settings }
+    if has(o, "tools") { body["tools"] = _openai_tools(o["tools"]) }
+    if has(o, "schema") { body["format"] = o["schema"] } else if has(o, "json") { body["format"] = "json" }
+    return {"path": "/api/chat", "body": body}
+}
+
+// ---------------------------------------------------------------- answers
+// the neutral answer: {"text", "tool_calls": [{"id", "name", "arguments": map}], "stop", "usage": {"input", "output", "total"} or null, "model", "message"}
+// stop: "stop", "length", "tool_calls", "refusal", or the provider's own word for anything else
+fn _reply(provider, text, calls, stop, usage, model, native) {
+    var message = {"role": "assistant", "content": text}
+    if len(calls) > 0 {
+        var list = []
+        for c in calls { list = list + [{"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": json.encode(c["arguments"])}}] }
+        message["tool_calls"] = list
+    }
+    if native != null { message["native"] = {"provider": provider, "content": native} }
+    return {"text": text, "tool_calls": calls, "stop": stop, "usage": usage, "model": model, "message": message}
+}
+
+fn _usage(input, output) { return {"input": input, "output": output, "total": input + output} }
+
+fn _call(provider, id, name, arguments) {
+    var given = null
+    try { given = _arguments(arguments) } catch problem { given = null }
+    if not py.is_map(given) { fail("bad_answer", provider, "the model called the tool " + str(name) + " with arguments that are no JSON object") }
+    return {"id": id, "name": name, "arguments": given}
+}
+
+// one accumulator reads both forms: a whole answer is one event.  feed(value) takes the parsed JSON of one event and returns the new text of the answer ("" when there is none)
+class Gather(provider: str, texts, blocks, model: str = "", stop = null, usage = null, finished: bool = false, refused: bool = false) {
+    fn feed(v) {
+        if not py.is_map(v) { fail("bad_answer", self.provider, "expected a JSON object") }
+        if self.provider == "anthropic" { return self._anthropic(v) }
+        if self.provider == "gemini" { return self._gemini(v) }
+        if self.provider == "ollama" { return self._ollama(v) }
+        return self._openai(v)
+    }
+    fn _add(text) {
+        if text == null { return "" }
+        if not py.is_str(text) { fail("bad_answer", self.provider, "the text of the answer is not text") }
+        self.texts.push(text)
+        return text
+    }
+
+    // ---- OpenAI shape.  blocks: tool calls [id, name, string builder of the arguments]
+    fn _openai(v) {
+        if has(v, "model") and py.is_str(v["model"]) { self.model = v["model"] }
+        let usage = _get(v, "usage", null)
+        if usage != null { self.usage = _usage(_int(usage, "prompt_tokens"), _int(usage, "completion_tokens")) }
+        let choices = _get(v, "choices", null)
+        if not py.is_list(choices) { fail("bad_answer", self.provider, "no \"choices\" in the answer") }
+        if len(choices) == 0 { return "" }
+        let first = choices[0]
+        var part = _get(first, "message", null)
+        if part == null { part = _get(first, "delta", {}) }
+        if not py.is_map(part) { fail("bad_answer", self.provider, "a choice without a message") }
+        for call in _get(part, "tool_calls", []) {
+            let f = _get(call, "function", {})
+            var at = self.blocks.len()
+            if has(call, "index") and has(first, "delta") { at = call["index"] }
+            while self.blocks.len() <= at { self.blocks.push([null, "", collections.string_builder()]) }
+            var slot = self.blocks.get(at)
+            if _get(call, "id", "") != "" { slot[0] = call["id"] }
+            if _get(f, "name", "") != "" { slot[1] = f["name"] }
+            slot[2].push(_get(f, "arguments", ""))
+            self.blocks.set(at, slot)
+        }
+        if _get(part, "refusal", "") != "" {
+            self.refused = true
+            self._add(part["refusal"])
+        }
+        if _get(first, "finish_reason", null) != null { self.stop = first["finish_reason"] }
+        return self._add(_get(part, "content", null))
+    }
+
+    // ---- Anthropic.  blocks: the content blocks of the answer [block, string builder of the streamed part]
+    fn _anthropic(v) {
+        let kind = _get(v, "type", "")
+        if kind == "message" {
+            for b in _get(v, "content", []) {
+                self.blocks.push([b, null])
+                if _get(b, "type", "") == "text" { self._add(b["text"]) }
+            }
+            self._anthropic_head(v)
+            self.finished = true
+            return ""
+        }
+        if kind == "message_start" {
+            self._anthropic_head(_get(v, "message", {}))
+        } else if kind == "content_block_start" {
+            self.blocks.push([v["content_block"], collections.string_builder()])
+            if self.blocks.len() != v["index"] + 1 { fail("bad_answer", "anthropic", "content blocks out of order") }
+            let block = v["content_block"]
+            if _get(block, "type", "") == "text" and _get(block, "text", "") != "" {
+                self.blocks.get(v["index"])[1].push(block["text"])
+                return self._add(block["text"])
+            }
+        } else if kind == "content_block_delta" {
+            if v["index"] >= self.blocks.len() { fail("bad_answer", "anthropic", "a delta for a block that did not start") }
+            var slot = self.blocks.get(v["index"])
+            let delta = v["delta"]
+            let what = _get(delta, "type", "")
+            if what == "text_delta" {
+                slot[1].push(delta["text"])
+                return self._add(delta["text"])
+            } else if what == "input_json_delta" {
+                slot[1].push(delta["partial_json"])
+            } else if what == "thinking_delta" {
+                slot[1].push(delta["thinking"])
+            } else if what == "signature_delta" {
+                var block = slot[0]
+                block["signature"] = delta["signature"]
+                slot[0] = block
+                self.blocks.set(v["index"], slot)
+            }
+        } else if kind == "message_delta" {
+            self._anthropic_head(_get(v, "delta", {}))
+            let usage = _get(v, "usage", null)
+            if usage != null {
+                var input = 0
+                if self.usage != null { input = self.usage["input"] }
+                if has(usage, "input_tokens") { input = _anthropic_input(usage) }
+                self.usage = _usage(input, _int(usage, "output_tokens"))
+            }
+        } else if kind == "message_stop" {
+            self.finished = true
+        }
+        // ping and event types that are not known yet carry nothing for the answer
+        return ""
+    }
+    fn _anthropic_head(m) {
+        if has(m, "model") { self.model = m["model"] }
+        if _get(m, "stop_reason", null) != null { self.stop = m["stop_reason"] }
+        let usage = _get(m, "usage", null)
+        if usage != null { self.usage = _usage(_anthropic_input(usage), _int(usage, "output_tokens")) }
+        return null
+    }
+
+    // ---- Gemini.  blocks: the parts of the answer as they came
+    fn _gemini(v) {
+        if has(v, "modelVersion") { self.model = v["modelVersion"] }
+        let usage = _get(v, "usageMetadata", null)
+        if usage != null { self.usage = _usage(_int(usage, "promptTokenCount") + _int(usage, "toolUsePromptTokenCount"), _int(usage, "candidatesTokenCount") + _int(usage, "thoughtsTokenCount")) }
+        let candidates = _get(v, "candidates", [])
+        if len(candidates) == 0 {
+            let blocked = _get(_get(v, "promptFeedback", {}), "blockReason", null)
+            if blocked != null {
+                self.stop = "SAFETY"
+                self.finished = true
+                return ""
+            }
+            if usage == null { fail("bad_answer", "gemini", "no \"candidates\" in the answer") }
+            return ""
+        }
+        let first = candidates[0]
+        let out = collections.string_builder()
+        for part in _get(_get(first, "content", {}), "parts", []) {
+            self.blocks.push([part, null])
+            if has(part, "text") and not _get(part, "thought", false) { out.push(self._add(part["text"])) }
+        }
+        if _get(first, "finishReason", null) != null {
+            self.stop = first["finishReason"]
+            self.finished = true
+        }
+        return out.to_string()
+    }
+
+    // ---- Ollama.  blocks: the tool calls as they came
+    fn _ollama(v) {
+        if has(v, "model") { self.model = v["model"] }
+        let message = _get(v, "message", {})
+        for call in _get(message, "tool_calls", []) { self.blocks.push([call, null]) }
+        if _get(v, "done", false) {
+            self.finished = true
+            self.stop = _get(v, "done_reason", "stop")
+            self.usage = _usage(_int(v, "prompt_eval_count"), _int(v, "eval_count"))
+        } else if not has(v, "message") {
+            fail("bad_answer", "ollama", "no \"message\" in the answer")
+        }
+        return self._add(_get(message, "content", null))
+    }
+
+    fn reply() {
+        let text = string.join("", self.texts.to_list())
+        var calls = []
+        var native = null
+        var stop = self.stop
+        if self.provider == "anthropic" {
+            var blocks = []
+            for slot in self.blocks.to_list() {
+                var block = slot[0]
+                let kind = _get(block, "type", "")
+                if slot[1] != null {
+                    let streamed = slot[1].to_string()
+                    if kind == "text" { block["text"] = streamed }
+                    if kind == "thinking" { block["thinking"] = streamed }
+                    if kind == "tool_use" { block["input"] = _call("anthropic", block["id"], block["name"], streamed)["arguments"] }
+                }
+                if kind == "tool_use" { calls = calls + [_call("anthropic", block["id"], block["name"], _get(block, "input", {}))] }
+                blocks = blocks + [block]
+            }
+            native = blocks
+            if stop == "end_turn" or stop == "stop_sequence" { stop = "stop" }
+            if stop == "max_tokens" { stop = "length" }
+            if stop == "tool_use" { stop = "tool_calls" }
+        } else if self.provider == "gemini" {
+            var parts = []
+            for slot in self.blocks.to_list() {
+                parts = parts + [slot[0]]
+                if has(slot[0], "functionCall") {
+                    let f = slot[0]["functionCall"]
+                    calls = calls + [_call("gemini", _get(f, "id", "call_local_" + str(len(calls) + 1)), f["name"], _get(f, "args", {}))]
+                }
+            }
+            native = parts
+            if stop == "STOP" { stop = "stop" }
+            if stop == "MAX_TOKENS" { stop = "length" }
+            for word in ["SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "ESCALATION"] {
+                if stop == word { stop = "refusal" }
+            }
+            if len(calls) > 0 and stop == "stop" { stop = "tool_calls" }
+        } else if self.provider == "ollama" {
+            for slot in self.blocks.to_list() {
+                let f = slot[0]["function"]
+                calls = calls + [_call("ollama", _get(slot[0], "id", "call_local_" + str(len(calls) + 1)), f["name"], _get(f, "arguments", {}))]
+            }
+            if len(calls) > 0 and stop == "stop" { stop = "tool_calls" }
+        } else {
+            for slot in self.blocks.to_list() {
+                var id = slot[0]
+                if id == null { id = "call_local_" + str(len(calls) + 1) }
+                calls = calls + [_call(self.provider, id, slot[1], slot[2].to_string())]
+            }
+            if stop == "content_filter" { stop = "refusal" }
+            // some compatible servers end a tool call with "stop"
+            if len(calls) > 0 and stop == "stop" { stop = "tool_calls" }
+        }
+        if self.refused { stop = "refusal" }
+        return _reply(self.provider, text, calls, stop, self.usage, self.model, native)
+    }
+}
+
+fn _anthropic_input(usage) {
+    return _int(usage, "input_tokens") + _int(usage, "cache_creation_input_tokens") + _int(usage, "cache_read_input_tokens")
+}
+
+fn gather(provider) {
+    return Gather(provider, collections.list_builder(), collections.list_builder())
+}
+
+// ---------------------------------------------------------------- errors
+// the kind of an error status, and of the error types that arrive inside a stream after a 200
+fn kind_of_status(status) {
+    if status == 401 or status == 403 { return "auth" }
+    if status == 402 { return "billing" }
+    if status == 404 { return "not_found" }
+    if status == 408 or status == 504 { return "timeout" }
+    if status == 413 { return "too_large" }
+    if status == 429 { return "rate_limit" }
+    if status == 503 or status == 529 { return "overloaded" }
+    if status >= 500 { return "server" }
+    return "invalid"
+}
+
+fn _kind_of_type(name) {
+    let known = {"overloaded_error": "overloaded", "service_unavailable_error": "overloaded", "UNAVAILABLE": "overloaded", "rate_limit_error": "rate_limit", "RESOURCE_EXHAUSTED": "rate_limit", "authentication_error": "auth", "permission_error": "auth", "UNAUTHENTICATED": "auth", "PERMISSION_DENIED": "auth", "billing_error": "billing", "not_found_error": "not_found", "NOT_FOUND": "not_found", "request_too_large": "too_large", "timeout_error": "timeout", "DEADLINE_EXCEEDED": "timeout", "invalid_request_error": "invalid", "INVALID_ARGUMENT": "invalid", "FAILED_PRECONDITION": "invalid"}
+    if py.is_str(name) and has(known, name) { return known[name] }
+    return "server"
+}
+
+// {"message", "kind", "retry_after"} of an error body (all shapes), or null when the value reports no error
+fn error_of(v) {
+    var top = v
+    if py.is_list(v) and len(v) > 0 { top = v[0] }
+    let e = _get(top, "error", null)
+    if e == null { return null }
+    if py.is_str(e) { return {"message": e, "kind": "server", "retry_after": null} }
+    if not py.is_map(e) { return {"message": "", "kind": "server", "retry_after": null} }
+    var retry = null
+    for d in _get(e, "details", []) {
+        // google.rpc.RetryInfo: {"@type": ".../google.rpc.RetryInfo", "retryDelay": "7s"}
+        let delay = _get(d, "retryDelay", "")
+        if string.ends_with(delay, "s") { retry = _whole_seconds(string.slice(delay, 0, len(delay) - 1)) }
+    }
+    return {"message": str(_get(e, "message", "")), "kind": _kind_of_type(_get(e, "status", _get(e, "type", ""))), "retry_after": retry}
+}
+
+// "7", "6.2" -> 7; null for anything else
+fn _whole_seconds(text) {
+    var n = null
+    try { n = float(string.trim(text)) } catch problem { return null }
+    if not (n >= 0.0 and n < 1000000.0) { return null }
+    if float(int(n)) < n { return int(n) + 1 }
+    return int(n)
+}
+
+fn retry_after(milliseconds, seconds) {
+    if milliseconds != null {
+        let n = _whole_seconds(milliseconds)
+        if n != null { return int((n + 999) / 1000) }
+    }
+    if seconds != null { return _whole_seconds(seconds) }
+    return null
+}
+
+// ---------------------------------------------------------------- embeddings, images, sound
+fn embed_request(provider, model, texts, dimensions) {
+    need(provider, "embeddings")
+    if provider == "gemini" {
+        var list = []
+        for t in texts {
+            var one = {"model": gemini_model(model), "content": {"parts": [{"text": t}]}}
+            if dimensions != null { one["embedContentConfig"] = {"outputDimensionality": dimensions} }
+            list = list + [one]
+        }
+        return {"path": "/" + gemini_model(model) + ":batchEmbedContents", "body": {"requests": list}}
+    }
+    var body = {"model": model, "input": texts}
+    if dimensions != null { body["dimensions"] = dimensions }
+    if provider == "ollama" { return {"path": "/api/embed", "body": body} }
+    return {"path": "/embeddings", "body": body}
+}
+
+fn embed_answer(provider, v, count) {
+    var out = []
+    if provider == "gemini" {
+        for e in _get(v, "embeddings", []) { out = out + [_get(e, "values", null)] }
+    } else if provider == "ollama" {
+        out = _get(v, "embeddings", [])
+    } else {
+        // the items carry their position: servers may answer in another order
+        let slots = collections.list_builder()
+        var i = 0
+        while i < count {
+            slots.push(null)
+            i = i + 1
+        }
+        for e in _get(v, "data", []) {
+            let at = _get(e, "index", 0)
+            if at >= 0 and at < count { slots.set(at, _get(e, "embedding", null)) }
+        }
+        out = slots.to_list()
+    }
+    if len(out) != count { fail("bad_answer", provider, "expected " + str(count) + " vectors, got " + str(len(out))) }
+    for vector in out {
+        if not py.is_list(vector) or len(vector) == 0 { fail("bad_answer", provider, "a vector is missing in the answer") }
+    }
+    return out
+}
+
+fn picture_request(provider, model, prompt, extra) {
+    need(provider, "image_output")
+    var body = {"model": model, "prompt": prompt}
+    var path = "/images/generations"
+    if provider == "gemini" {
+        body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
+        path = "/" + gemini_model(model) + ":generateContent"
+    }
+    for pair in collections.items(extra) { body[pair[0]] = pair[1] }
+    return {"path": path, "body": body}
+}
+
+// [mime type, Base64 text] of the first picture (gemini: of the first inline data of any kind)
+fn _inline(v, what) {
+    for part in _get(_get(_get(v, "candidates", [{}])[0], "content", {}), "parts", []) {
+        if has(part, "inlineData") and not _get(part, "thought", false) { return [part["inlineData"]["mimeType"], part["inlineData"]["data"]] }
+    }
+    fail("bad_answer", "gemini", "no " + what + " in the answer")
+}
+
+fn picture_answer(provider, v) {
+    if provider == "gemini" { return _inline(v, "picture") }
+    let data = _get(v, "data", [])
+    if len(data) == 0 or not has(data[0], "b64_json") or data[0]["b64_json"] == null {
+        if len(data) > 0 and has(data[0], "url") { fail("bad_answer", provider, "the server answered with a web address instead of the picture (pass {\"extra\": {\"response_format\": \"b64_json\"}})") }
+        fail("bad_answer", provider, "no picture in the answer")
+    }
+    return ["image/" + _get(v, "output_format", "png"), data[0]["b64_json"]]
+}
+
+// {"path", "body", "form"}: form "bytes" (the sound itself is the body of the answer), "chat" or "gemini" (Base64 inside JSON)
+fn speech_request(provider, model, text, voice, format) {
+    need(provider, "speech")
+    if provider == "gemini" {
+        var name = "Kore"
+        if voice != null { name = voice }
+        var config = {"responseModalities": ["AUDIO"], "speechConfig": {"voiceConfig": {"voice": name}}}
+        if format != null { config["responseFormat"] = {"audio": {"mimeType": "AUDIO_" + string.upper(format)}} }
+        return {"path": "/" + gemini_model(model) + ":generateContent", "body": {"contents": [{"role": "user", "parts": [{"text": text}]}], "generationConfig": config}, "form": "gemini"}
+    }
+    if provider == "openai" and string.starts_with(model, "gpt-audio") {
+        var name = "alloy"
+        var kind = "mp3"
+        if voice != null { name = voice }
+        if format != null { kind = format }
+        let ask = "Read this text aloud word for word and say nothing else:\n\n" + text
+        return {"path": "/chat/completions", "body": {"model": model, "modalities": ["text", "audio"], "audio": {"voice": name, "format": kind}, "messages": [{"role": "user", "content": ask}]}, "form": "chat", "mime": sound_mime(kind)}
+    }
+    var body = {"model": model, "input": text}
+    if voice != null { body["voice"] = voice } else if provider == "openai" { body["voice"] = "alloy" }
+    if format != null { body["response_format"] = format }
+    var path = "/audio/speech"
+    if provider == "ollama" { path = "/v1/audio/speech" }
+    return {"path": path, "body": body, "form": "bytes"}
+}
+
+fn sound_mime(format) {
+    let known = {"mp3": "audio/mpeg", "wav": "audio/wav", "flac": "audio/flac", "opus": "audio/ogg", "ogg": "audio/ogg", "aac": "audio/aac", "m4a": "audio/mp4", "mp4": "audio/mp4", "webm": "audio/webm", "pcm": "audio/pcm", "pcm16": "audio/pcm"}
+    if has(known, format) { return known[format] }
+    return "application/octet-stream"
+}
+
+fn speech_answer(form, v) {
+    if form == "gemini" { return _inline(v, "sound") }
+    let first = _get(v, "choices", [{}])[0]
+    let sound = _get(_get(_get(first, "message", {}), "audio", {}), "data", null)
+    if sound == null { fail("bad_answer", "openai", "no sound in the answer") }
+    return [null, sound]
+}
+
+fn transcription_path(provider) {
+    need(provider, "transcription")
+    if provider == "ollama" { return "/v1/audio/transcriptions" }
+    return "/audio/transcriptions"
+}

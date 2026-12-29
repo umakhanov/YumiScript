@@ -1,0 +1,317 @@
+// Bookmarks API: a JSON REST API on std.web and SQLite, described by OpenAPI (/openapi.json, /docs).
+//
+//   POST /v1/users                 register {username, password}
+//   POST /v1/tokens                sign in {username, password, name?, days?} -> the token, shown ONCE (mbk_ + 64 hex digits)
+//   GET /v1/tokens, DELETE /v1/tokens/:id        list / revoke your tokens
+//   GET /v1/me                     who am I
+//   GET/POST /v1/bookmarks, GET/PATCH/DELETE /v1/bookmarks/:id, GET /v1/tags
+//
+// Security, in the order a request meets it:
+//   * std.web: Host check, body limit, JSON-only bodies, security headers, a rate limit per client address (a stricter one on users and tokens);
+//   * before_request: every /v1 route except the two that create an account or a token needs "Authorization: Bearer mbk_..."; the token is looked up by its SHA-256 (the tokens
+//     table never holds a usable token), expires after `days` (default 30, at most 365), and can be revoked;
+//   * validation: every body, query and path parameter is checked against the schema in the route's doc (the same schema that OpenAPI publishes): 422 with the failing fields;
+//   * ownership: every query that touches a bookmark or a token names its owner; somebody else's id is a 404;
+//   * sign-in (POST /v1/tokens) has a login guard (wrong passwords lock that name+address for a while) and the password check costs the same for unknown names.
+import std.web as web
+import std.database as database
+import std.system as system
+import std.files as files
+import std.crypto as crypto
+import "../../common/webkit.yus" as kit
+import "tables.yus" as tables
+import "../../common/passwords.yus" as passwords
+import "store.yus" as store
+import "rules.yus" as rules
+
+var api = null
+var db = null
+var guard = null
+var max_tokens = 10
+var max_bookmarks = 1000
+
+let ID = {"id": {"type": "int", "min": 1, "max": 1000000000}}
+let TITLE = {"type": "str", "min": 1, "max": 200}
+let URL = {"type": "str", "min": 10, "max": 2000}
+let NOTES = {"type": "str", "required": false, "max": 2000}
+let TAGS = {"type": "list", "required": false, "max": 10, "items": {"type": "str", "min": 1, "max": 30}}
+
+// ---------------------------------------------------------------- errors
+fn code_of(status) {
+    if status == 400 { return "bad_request" }
+    if status == 401 { return "unauthorized" }
+    if status == 403 { return "forbidden" }
+    if status == 404 { return "not_found" }
+    if status == 405 { return "method_not_allowed" }
+    if status == 409 { return "conflict" }
+    if status == 413 { return "payload_too_large" }
+    if status == 415 { return "unsupported_media_type" }
+    if status == 422 { return "validation_failed" }
+    if status == 429 { return "rate_limited" }
+    if status == 502 or status == 503 { return "unavailable" }
+    return "internal_error"
+}
+
+fn message_of(status) {
+    if status == 400 { return "The request could not be understood." }
+    if status == 401 { return "A valid token is needed." }
+    if status == 403 { return "That request was refused." }
+    if status == 404 { return "Not found." }
+    if status == 405 { return "That method is not allowed here." }
+    if status == 413 { return "The body is too large." }
+    if status == 415 { return "Send the body as application/json." }
+    if status == 422 { return "Some fields are not valid." }
+    if status == 429 { return "Too many requests. Please wait." }
+    return "Something went wrong."
+}
+
+// every error has one shape: {"error": {"status", "code", "message", "fields"?, "request_id"?}}
+fn failure(info) {
+    let status = info["status"]
+    var message = message_of(status)
+    if info["message"] != null and info["message"] != "" { message = info["message"] }
+    var body = {"status": status, "code": code_of(status), "message": message}
+    if info["fields"] != null and len(info["fields"]) > 0 { body["fields"] = info["fields"] }
+    if info["request_id"] != null { body["request_id"] = info["request_id"] }
+    let answer = web.json({"error": body}, status)
+    if status == 401 { return web.headers(answer, {"WWW-Authenticate": "Bearer"}) }
+    if status == 429 { return web.headers(answer, {"Retry-After": "60"}) }
+    return answer
+}
+
+fn problem(status, code, message) {
+    return web.json({"error": {"status": status, "code": code, "message": message}}, status)
+}
+
+// ---------------------------------------------------------------- authentication
+fn bearer_of(req) {
+    var header = null
+    if "authorization" in req["headers"] { header = req["headers"]["authorization"] }
+    return rules.bearer_token(header)
+}
+
+fn owner_of(req) {
+    let token = bearer_of(req)
+    if token == "" { return null }
+    return store.token_owner(db, crypto.sha256(token))
+}
+
+fn needs_token(req) {
+    let path = req["path"]
+    if not path.starts("/v1/") and path != "/v1" { return false }
+    if req["method"] == "POST" and (path == "/v1/users" or path == "/v1/tokens") { return false }
+    return true
+}
+
+// std.web turns a one-element array into its element when the schema wants a single value ({"username": ["ann"]} would pass as "ann"); an API should not accept that,
+// so the parsed JSON is checked here before the schema: only "tags" may be an array.  (YumiScript code has no type test; str() of a text is the text itself, str() of an array is not.)
+fn is_array(v) {
+    let t = str(v)
+    return t != v and t.starts("[")
+}
+
+fn is_object(v) {
+    let t = str(v)
+    return t != v and t.starts("{")
+}
+
+fn single_values(req) {
+    let body = req["body"]
+    if req["content_type"] != "application/json" or body == null or not is_object(body) { return null }
+    var errors = {}
+    for key in body {
+        if key != "tags" and (is_array(body[key]) or is_object(body[key])) { errors[key] = "must be a single value" }
+    }
+    if len(errors) > 0 { web.abort(422, "Some fields are not valid.", errors) }
+    return null
+}
+
+fn before_request(req) {
+    let method = req["method"]
+    if needs_token(req) {
+        let owner = owner_of(req)
+        if owner == null { web.abort(401, "Send a valid token: Authorization: Bearer mbk_...") }
+    }
+    if (method == "POST" or method == "PATCH" or method == "PUT") and req["content_type"] != null and req["content_type"] != "" and req["content_type"] != "application/json" { web.abort(415) }
+    single_values(req)
+    return null
+}
+
+// the signed-in user of a request (the token was already checked by before_request; the lookup is repeated so that a handler never depends on it)
+fn who(req) {
+    let owner = owner_of(req)
+    if owner == null { web.abort(401, "Send a valid token: Authorization: Bearer mbk_...") }
+    return owner
+}
+
+// ---------------------------------------------------------------- accounts and tokens
+fn register(req) {
+    let b = req["valid"]["body"]
+    let id = store.create_user(db, b["username"], passwords.hash(b["password"]))
+    if id == null { web.abort(409, "That username is taken.") }
+    return web.json({"id": id, "username": b["username"]}, 201)
+}
+
+fn create_token(req) {
+    let b = req["valid"]["body"]
+    let key = b["username"].lower() + "|" + req["client"]
+    let wait = web.login_blocked(guard, key)
+    if wait > 0 { return web.headers(problem(429, "locked", "Too many wrong passwords. Try again later."), {"Retry-After": str(wait)}) }
+    let user = store.user_by_name(db, b["username"])
+    var record = passwords.fake_record()
+    if user != null { record = user["pass_record"] }
+    let good = passwords.verify(b["password"], record)
+    if user == null or not good {
+        let lock = web.login_failed(guard, key)
+        if lock > 0 { return web.headers(problem(429, "locked", "Too many wrong passwords. Try again later."), {"Retry-After": str(lock)}) }
+        web.abort(401, "Wrong username or password.")
+    }
+    web.login_succeeded(guard, key)
+    if passwords.outdated(user["pass_record"]) { database.execute(db, "UPDATE users SET pass_record = ? WHERE id = ?", [passwords.hash(b["password"]), user["id"]]) }
+    if store.count_tokens(db, user["id"]) >= max_tokens { web.abort(409, "You have " + str(max_tokens) + " tokens already. Revoke one first.") }
+    let raw = "mbk_" + crypto.token_hex(32)
+    var days = 30
+    if "days" in b { days = b["days"] }
+    var name = "default"
+    if "name" in b { name = b["name"] }
+    var made = store.create_token(db, user["id"], name, crypto.sha256(raw), days)
+    made["token"] = raw
+    return web.json(made, 201)
+}
+
+fn tokens(req) {
+    return web.json({"items": store.list_tokens(db, who(req)["id"])})
+}
+
+fn revoke_token(req) {
+    if not store.delete_token(db, who(req)["id"], req["valid"]["params"]["id"]) { web.abort(404) }
+    return web.text("", 204)
+}
+
+fn me(req) {
+    let u = who(req)
+    return web.json({"id": u["id"], "username": u["username"], "bookmarks": store.count_bookmarks(db, u["id"]), "tokens": store.count_tokens(db, u["id"])})
+}
+
+// ---------------------------------------------------------------- bookmarks
+fn invalid(fields) {
+    web.abort(422, "Some fields are not valid.", fields)
+    return null
+}
+
+// the checked and cleaned fields of a bookmark body (only the keys that are present); aborts with 422 when something is wrong
+fn cleaned(b) {
+    var out = {}
+    var errors = {}
+    if "url" in b {
+        let url = b["url"].trim()
+        if rules.valid_url(url) { out["url"] = url } else { errors["url"] = "must be an absolute http or https URL without spaces or a user name" }
+    }
+    if "title" in b {
+        let title = b["title"].trim()
+        if title == "" { errors["title"] = "is required" } else { out["title"] = title }
+    }
+    if "notes" in b { out["notes"] = b["notes"].trim() }
+    if "tags" in b {
+        let t = rules.clean_tags(b["tags"])
+        if t["ok"] { out["tags"] = t["tags"] } else { errors["tags"] = t["message"] }
+    }
+    if len(errors) > 0 { invalid(errors) }
+    return out
+}
+
+fn create_bookmark(req) {
+    let u = who(req)
+    var v = cleaned(req["valid"]["body"])
+    if "notes" not in v { v["notes"] = "" }
+    if "tags" not in v { v["tags"] = [] }
+    if store.count_bookmarks(db, u["id"]) >= max_bookmarks { web.abort(409, "You have saved " + str(max_bookmarks) + " bookmarks, the limit.") }
+    let id = store.create_bookmark(db, u["id"], v)
+    if id == null { web.abort(409, "You already saved this URL.") }
+    return web.headers(web.json(store.get_bookmark(db, u["id"], id), 201), {"Location": "/v1/bookmarks/" + str(id)})
+}
+
+fn list_bookmarks(req) {
+    let u = who(req)
+    let q = req["valid"]["query"]
+    let tag = rules.clean_tag(q["tag"])
+    if q["tag"] != "" and tag == "" { invalid({"tag": "is not a valid tag"}) }
+    let text = q["q"].trim()
+    let total = store.count_matching(db, u["id"], text, tag)
+    let items = store.list_bookmarks(db, u["id"], text, tag, q["limit"], q["offset"])
+    var next = null
+    if q["offset"] + q["limit"] < total { next = q["offset"] + q["limit"] }
+    return web.json({"items": items, "total": total, "limit": q["limit"], "offset": q["offset"], "next_offset": next})
+}
+
+fn get_bookmark(req) {
+    let b = store.get_bookmark(db, who(req)["id"], req["valid"]["params"]["id"])
+    if b == null { web.abort(404) }
+    return web.json(b)
+}
+
+fn patch_bookmark(req) {
+    let u = who(req)
+    let id = req["valid"]["params"]["id"]
+    let body = req["valid"]["body"]
+    if len(body) == 0 { invalid({"_": "send at least one of url, title, notes, tags"}) }
+    let changes = cleaned(body)
+    let result = store.update_bookmark(db, u["id"], id, changes)
+    if result == "missing" { web.abort(404) }
+    if result == "duplicate" { web.abort(409, "You already saved this URL.") }
+    return web.json(store.get_bookmark(db, u["id"], id))
+}
+
+fn delete_bookmark(req) {
+    if not store.delete_bookmark(db, who(req)["id"], req["valid"]["params"]["id"]) { web.abort(404) }
+    return web.text("", 204)
+}
+
+fn list_tags(req) {
+    return web.json({"items": store.tag_counts(db, who(req)["id"])})
+}
+
+fn health(req) {
+    return web.json({"status": "ok"})
+}
+
+fn build() {
+    let data = system.getenv("DATA_DIR", "./data")
+    files.mkdir(data)
+    db = database.open(data + "/api.sqlite")
+    tables.make(db)
+    max_tokens = kit.env_int("MAX_TOKENS", 10, 1, 1000)
+    max_bookmarks = kit.env_int("MAX_BOOKMARKS", 1000, 1, 1000000)
+    api = web.app()
+    guard = web.login_guard(kit.env_int("LOGIN_FAILURES", 5, 1, 1000), 300, kit.env_int("LOGIN_LOCKOUT", 900, 1, 86400))
+    // the generated /docs page uses one inline <style>; nothing else is allowed
+    web.csp(api, "default-src 'none'; style-src 'unsafe-inline'")
+    web.rate_limit(api, kit.env_int("RATE_LIMIT", 1200, 1, 1000000), 60)
+    web.on_error(api, failure)
+    web.before(api, before_request)
+    kit.deployment(api)
+    web.openapi(api, "Bookmarks API", "1.0.0", "Save, tag and search your bookmarks. Create an account (POST /v1/users), get a token (POST /v1/tokens) and send it as Authorization: Bearer TOKEN.")
+    web.route(api, "GET", "/health", health, {"summary": "Is the service up", "tags": ["system"], "responses": {"200": "ok"}})
+    let users = web.group(api, "/v1/users")
+    web.rate_limit(users, kit.env_int("AUTH_LIMIT", 60, 1, 1000000), 60)
+    web.route(users, "POST", "/", register, {"summary": "Create an account", "tags": ["accounts"], "responses": {"201": "Created", "409": "The username is taken"},
+        "body": {"username": {"type": "str", "min": 3, "max": 32, "pattern": rules.USERNAME}, "password": {"type": "str", "min": 8, "max": 128}}})
+    let keys = web.group(api, "/v1/tokens")
+    web.rate_limit(keys, kit.env_int("AUTH_LIMIT", 60, 1, 1000000), 60)
+    web.route(keys, "POST", "/", create_token, {"summary": "Sign in and get a token (shown once)", "tags": ["accounts"], "responses": {"201": "Created: the token is in the answer, and nowhere else", "401": "Wrong username or password", "409": "Too many tokens", "429": "Locked after too many wrong passwords"},
+        "body": {"username": {"type": "str", "min": 1, "max": 64}, "password": {"type": "str", "min": 1, "max": 128}, "name": {"type": "str", "required": false, "min": 1, "max": 40}, "days": {"type": "int", "required": false, "min": 1, "max": 365}}})
+    web.route(keys, "GET", "/", tokens, {"summary": "List your tokens (never their values)", "tags": ["accounts"], "auth": true, "responses": {"200": "OK", "401": "Missing or invalid token"}})
+    web.route(keys, "DELETE", "/:id", revoke_token, {"summary": "Revoke a token", "tags": ["accounts"], "auth": true, "params": ID, "responses": {"204": "Revoked", "404": "No such token of yours"}})
+    web.route(api, "GET", "/v1/me", me, {"summary": "The signed-in user", "tags": ["accounts"], "auth": true, "responses": {"200": "OK", "401": "Missing or invalid token"}})
+    let marks = web.group(api, "/v1/bookmarks")
+    web.route(marks, "POST", "/", create_bookmark, {"summary": "Save a bookmark", "tags": ["bookmarks"], "auth": true, "responses": {"201": "Created", "401": "Missing or invalid token", "409": "You already saved this URL"},
+        "body": {"url": URL, "title": TITLE, "notes": NOTES, "tags": TAGS}})
+    web.route(marks, "GET", "/", list_bookmarks, {"summary": "List and search your bookmarks, newest first", "tags": ["bookmarks"], "auth": true, "responses": {"200": "OK", "401": "Missing or invalid token"},
+        "query": {"q": {"type": "str", "required": false, "default": "", "max": 100}, "tag": {"type": "str", "required": false, "default": "", "max": 30}, "limit": {"type": "int", "required": false, "default": 20, "min": 1, "max": 100}, "offset": {"type": "int", "required": false, "default": 0, "min": 0, "max": 1000000}}})
+    web.route(marks, "GET", "/:id", get_bookmark, {"summary": "One bookmark", "tags": ["bookmarks"], "auth": true, "params": ID, "responses": {"200": "OK", "404": "No such bookmark of yours"}})
+    web.route(marks, "PATCH", "/:id", patch_bookmark, {"summary": "Change some fields of a bookmark", "tags": ["bookmarks"], "auth": true, "params": ID, "responses": {"200": "OK", "404": "No such bookmark of yours", "409": "Another bookmark has that URL"},
+        "body": {"url": {"type": "str", "required": false, "min": 10, "max": 2000}, "title": {"type": "str", "required": false, "min": 1, "max": 200}, "notes": NOTES, "tags": TAGS}})
+    web.route(marks, "DELETE", "/:id", delete_bookmark, {"summary": "Delete a bookmark", "tags": ["bookmarks"], "auth": true, "params": ID, "responses": {"204": "Deleted", "404": "No such bookmark of yours"}})
+    web.route(api, "GET", "/v1/tags", list_tags, {"summary": "Your tags with the number of bookmarks of each", "tags": ["bookmarks"], "auth": true, "responses": {"200": "OK"}})
+    return api
+}

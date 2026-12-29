@@ -1,0 +1,306 @@
+// zipwriter: a ZIP file writer in the v3 subset (no bitwise operators: CRC-32 goes through byte tables), used by release.yus (`release zip`).
+//
+//   crc32(data)                     CRC-32 (the zlib / ZIP one) of a byte list, as an integer 0 .. 2^32 - 1
+//   write(output, entries)          entries: a list of [stored name, source path, unix mode] or [stored name, "", unix mode, bytes] (the bytes of a member that is not a file);
+//                                   writes the ZIP, returns the number of bytes
+//
+// write(output, entries) STORES the members (method 0, not compressed); write_deflated(output, entries) compresses every member with deflate.yus (method 8) and keeps
+// a member STORED when deflating does not make it smaller (an empty or incompressible file).  Both are deterministic.  The deflated bytes are NOT those of zlib
+// (scripts/release.py level 9), so a deflated ZIP differs from the Python one in the compression field and the sizes (and is within about 1 % of zlib's size on
+// the release tree, see docs/BUILD_ON_YUMISCRIPT.md); names, order, bytes of every member, the unix mode (external attributes), "created by" (Unix), time stamp
+// (2026-01-01 00:00:00) and CRC are the same, which tests/test_build_tools_yumiscript.py and tests/test_native_zip_deflate.py compare.
+// The header fields are laid out as Python's zipfile lays out a STORED member written with writestr(ZipInfo(name, (2026, 1, 1, 0, 0, 0)) with create_system 3 and the same
+// external attributes (version made by 2.0 / Unix, version needed 2.0, no extra field, no comment): tests/test_release_repro.py rewrites the reference ZIP that way
+// with Python and compares the two files byte for byte.
+// Names that are not ASCII get the "UTF-8 names" flag (bit 11), as Python does. No ZIP64: 65535 members and 4 GiB per file and in total are the limits (an error beyond).
+import std.files as files
+import std.encoding as encoding
+import std.string as string
+import std.collections as collections
+import "deflate.yus" as df
+
+// 1 January 2026 00:00:00 in MS-DOS time stamps: ((2026 - 1980) << 9) | (1 << 5) | 1, and 0
+let DOS_DATE = 23585
+let DOS_TIME = 0
+let LIMIT = 4294967295
+
+var XT = []
+var T0 = []
+var T1 = []
+var T2 = []
+var T3 = []
+var ready = false
+
+fn init_tables() {
+    if ready { return }
+    let xt = collections.list_builder()
+    for a in range(256) {
+        for b in range(256) {
+            var x = 0
+            var bit = 1
+            var p = a
+            var q = b
+            for k in range(8) {
+                if p % 2 != q % 2 { x = x + bit }
+                p = int(p / 2)
+                q = int(q / 2)
+                bit = bit * 2
+            }
+            xt.push(x)
+        }
+    }
+    XT = xt.to_list()
+    let t0 = collections.list_builder()
+    let t1 = collections.list_builder()
+    let t2 = collections.list_builder()
+    let t3 = collections.list_builder()
+    for n in range(256) {
+        // c = n; 8 times: c = (c >> 1) xor 0xEDB88320 when the low bit is set, else c >> 1; 0xEDB88320 is the bytes 0x20 0x83 0xB8 0xED (low first)
+        var c0 = n
+        var c1 = 0
+        var c2 = 0
+        var c3 = 0
+        for k in range(8) {
+            let low = c0 % 2
+            // shift the four bytes right by one bit
+            let n0 = int(c0 / 2) + (c1 % 2) * 128
+            let n1 = int(c1 / 2) + (c2 % 2) * 128
+            let n2 = int(c2 / 2) + (c3 % 2) * 128
+            let n3 = int(c3 / 2)
+            if low == 1 {
+                c0 = XT[n0 * 256 + 32]
+                c1 = XT[n1 * 256 + 131]
+                c2 = XT[n2 * 256 + 184]
+                c3 = XT[n3 * 256 + 237]
+            } else {
+                c0 = n0
+                c1 = n1
+                c2 = n2
+                c3 = n3
+            }
+        }
+        t0.push(c0)
+        t1.push(c1)
+        t2.push(c2)
+        t3.push(c3)
+    }
+    T0 = t0.to_list()
+    T1 = t1.to_list()
+    T2 = t2.to_list()
+    T3 = t3.to_list()
+    ready = true
+}
+
+// the running CRC state is four bytes s0 (low) .. s3 (high); the result is the state xor 0xFFFFFFFF
+fn crc32(data) { return crc_end(crc_add(crc_begin(), data)) }
+
+// the same piece by piece: crc_end(crc_add(crc_add(crc_begin(), A), B)) is crc32(A + B)
+fn crc_begin() {
+    init_tables()
+    return [255, 255, 255, 255]
+}
+
+fn crc_add(state, data) {
+    var s0 = state[0]
+    var s1 = state[1]
+    var s2 = state[2]
+    var s3 = state[3]
+    for b in data {
+        let i = XT[s0 * 256 + b]
+        s0 = XT[s1 * 256 + T0[i]]
+        s1 = XT[s2 * 256 + T1[i]]
+        s2 = XT[s3 * 256 + T2[i]]
+        s3 = T3[i]
+    }
+    return [s0, s1, s2, s3]
+}
+
+fn crc_end(state) { return (255 - state[0]) + (255 - state[1]) * 256 + (255 - state[2]) * 65536 + (255 - state[3]) * 16777216 }
+
+// little-endian bytes of n in `count` bytes
+fn le(n, count) {
+    var out = []
+    var v = n
+    var i = 0
+    while i < count {
+        out = out + [v % 256]
+        v = int(v / 256)
+        i = i + 1
+    }
+    return out
+}
+
+fn hexval(c) {
+    let code = ord(c)
+    if code >= 48 and code <= 57 { return code - 48 }
+    return code - 87
+}
+
+// RECORD hash: URL-safe base64 without padding of the digest given as hex
+fn b64url_of_hex(hex) {
+    var raw = []
+    var i = 0
+    while i < len(hex) {
+        raw = raw + [hexval(hex[i]) * 16 + hexval(hex[i + 1])]
+        i = i + 2
+    }
+    var text = encoding.base64(raw)
+    text = string.replace(text, "+", "-")
+    text = string.replace(text, "/", "_")
+    return string.replace(text, "=", "")
+}
+
+fn is_ascii(raw) {
+    for b in raw {
+        if b > 127 { return false }
+    }
+    return true
+}
+
+// FILES THAT ARE TOO LARGE FOR ONE LIST.  A list of bytes takes eight times the room of the file, so a larger file goes through in pieces of 1 MiB.
+let LARGE = 8388608
+let PIECE = 1048576
+
+// the bytes of a file of any size (std.files.read_bytes stops at 8 MiB: bigger files are read in 1 MiB pieces)
+fn read_whole(name) {
+    let size = files.size(name)
+    if size <= LARGE { return files.read_bytes(name) }
+    let data = collections.list_builder()
+    var offset = 0
+    while offset < size {
+        let piece = files.read_chunk(name, offset, PIECE)
+        if len(piece) == 0 { break }
+        data.extend(piece)
+        offset = offset + len(piece)
+    }
+    return data.take()
+}
+
+// each(piece, whether it is the last) for a file in pieces; one empty piece for an empty file.  Returns its size
+fn pieces(name, each) {
+    let size = files.size(name)
+    var at = 0
+    while true {
+        let piece = files.read_chunk(name, at, PIECE)
+        at = at + len(piece)
+        if len(piece) == 0 and at < size { throw "the file became shorter while it was read: " + name }
+        each(piece, at >= size)
+        if at >= size { return at }
+    }
+}
+
+// a file made by write(add), where add(bytes) puts bytes at its end: it takes the place of `name` when all of it is there, and nothing is left when that fails
+fn make(name, write) {
+    let part = name + ".part"
+    files.write_bytes(part, [])
+    try {
+        let result = write(fn(bytes) => files.append_bytes(part, bytes))
+        files.rename(part, name)
+        return result
+    } catch problem {
+        files.remove(part)
+        throw problem
+    }
+}
+
+// (the rights of the new file are those of every written file: for the owner alone)
+fn copy_file(from, to) {
+    if files.size(from) <= PIECE {
+        files.write_bytes(to, files.read_bytes(from))
+        return null
+    }
+    make(to, fn(add) => pieces(from, fn(piece, last) => add(piece)))
+    return null
+}
+
+// the file `name` as a raw DEFLATE stream in the file `out`: [its size, the size of the stream, its CRC-32]
+fn deflate_file(name, out) {
+    var crc = crc_begin()
+    var packed = 0
+    let size = make(out, fn(add) {
+        return pieces(name, fn(piece, last) {
+            crc = crc_add(crc, piece)
+            let bytes = df.deflate_part(piece, last)
+            packed = packed + len(bytes)
+            add(bytes)
+        })
+    })
+    return [size, packed, crc_end(crc)]
+}
+
+fn crc32_file(name) {
+    var crc = crc_begin()
+    pieces(name, fn(piece, last) { crc = crc_add(crc, piece) })
+    return crc_end(crc)
+}
+
+fn write(output, entries) {
+    return write_method(output, entries, false)
+}
+
+fn write_deflated(output, entries) {
+    return write_method(output, entries, true)
+}
+
+fn write_method(output, entries, deflated) {
+    if len(entries) > 65535 { throw "zip: more than 65535 members need ZIP64, which is not implemented" }
+    let scratch = output + ".packed"
+    let total = make(output, fn(add) {
+        let directory = collections.list_builder()
+        var offset = 0
+        for entry in entries {
+            let raw = encoding.utf8(entry[0])
+            var data = null
+            var size = 0
+            if len(entry) > 3 { data = entry[3] } else if files.size(entry[1]) <= LARGE { data = files.read_bytes(entry[1]) }
+            if data == null { size = files.size(entry[1]) } else { size = len(data) }
+            if size > LIMIT { throw "zip: " + entry[0] + " is larger than 4 GiB (ZIP64 is not implemented)" }
+            var crc = 0
+            var method = 0
+            var body = data
+            var packed = size
+            var from = ""
+            if data == null {
+                // a large file: packed in pieces, into a file beside the archive
+                from = entry[1]
+                if deflated {
+                    let made = deflate_file(from, scratch)
+                    crc = made[2]
+                    if made[1] < size {
+                        method = 8
+                        packed = made[1]
+                        from = scratch
+                    }
+                } else { crc = crc32_file(from) }
+            } else {
+                crc = crc32(data)
+                if deflated and size > 0 {
+                    let smaller = df.deflate(data)
+                    if len(smaller) < size {
+                        method = 8
+                        body = smaller
+                        packed = len(smaller)
+                    }
+                }
+            }
+            var flags = 0
+            if not is_ascii(raw) { flags = 2048 }
+            if offset > LIMIT { throw "zip: the archive is larger than 4 GiB (ZIP64 is not implemented)" }
+            // local file header
+            add(le(67324752, 4) + le(20, 2) + le(flags, 2) + le(method, 2) + le(DOS_TIME, 2) + le(DOS_DATE, 2) + le(crc, 4) + le(packed, 4) + le(size, 4) + le(len(raw), 2) + le(0, 2) + raw)
+            if data == null { pieces(from, fn(piece, last) => add(piece)) } else { add(body) }
+            if files.exists(scratch) { files.remove(scratch) }
+            // central directory entry: made by Unix (3), version 2.0; version needed 2.0 (as Python writes it for a stored member); mode in the high 16 bits of the external attributes
+            directory.extend(le(33639248, 4) + le(788, 2) + le(20, 2) + le(flags, 2) + le(method, 2) + le(DOS_TIME, 2) + le(DOS_DATE, 2) + le(crc, 4) + le(packed, 4) + le(size, 4) + le(len(raw), 2))
+            directory.extend(le(0, 2) + le(0, 2) + le(0, 2) + le(0, 2) + le(entry[2] * 65536, 4) + le(offset, 4) + raw)
+            offset = offset + 30 + len(raw) + packed
+        }
+        let size = directory.len()
+        if offset + size > LIMIT { throw "zip: the archive is larger than 4 GiB (ZIP64 is not implemented)" }
+        add(directory.take())
+        // end of central directory
+        add(le(101010256, 4) + le(0, 2) + le(0, 2) + le(len(entries), 2) + le(len(entries), 2) + le(size, 4) + le(offset, 4) + le(0, 2))
+        return offset + size + 22
+    })
+    return total
+}

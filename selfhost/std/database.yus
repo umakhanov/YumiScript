@@ -1,0 +1,3302 @@
+// std.database in YumiScript for native programs: SQLite (a file or sqlite:///path) and PostgreSQL (postgresql:// or postgres:// URLs), the whole set of the reference
+// (yumiscript_core/db.py): open, close, kind, query, execute, transaction, atomic, find, get, count, insert, update, delete, blob, model, save, load, all, remove, migrate,
+// rollback, schema_version, migration_status, backup, restore.  Same names, argument checks, SQL built by the query helpers, return values and error texts as the reference.
+// Written over the SQLite helper process of the syslib mechanism (docs/SYSLIB_MECHANISM.md): the client ecosystem/sqlite/sqlite.yus travels in the bundle as
+// "_sqlite_client.yus".  Unlike std.sqlite, a handle keeps ONE helper process (and so one connection) from `open` to `close`.
+//
+// Provided natively, over SQLite: open, close, kind, query, execute, transaction, atomic, find, get, count, insert, update, delete, blob, the simple ORM (model, save,
+// load, all, remove), migrations (migrate, rollback, schema_version, migration_status) and backup / restore.  PostgreSQL URLs: see the section "PostgreSQL".
+// Native only (the reference has no such functions; precedent: web.cpu_limit): PostgreSQL LISTEN / NOTIFY: notify, listen, next_notification, unlisten, close_listener,
+// and COPY as text: copy_from, copy_to (sections "LISTEN / NOTIFY" and "COPY" at the end of this file).
+//
+// Differences from the reference (explicit, none silent):
+//   * SQLite: one connection (one helper process) per handle, not a pool: a plain call outside `atomic` runs as one statement (autocommit), the reference wraps it in
+//     BEGIN IMMEDIATE ... COMMIT; PostgreSQL has a real pool (section "PostgreSQL pool");
+//   * SQLite: a helper process that has ended is replaced before the next statement when no transaction is open (the new connection has `open`'s settings but not the
+//     PRAGMAs, temp tables and ATTACHes of the old one); a transaction in progress is reported as lost with a clear error; opening a new file retries `PRAGMA journal_mode=WAL`
+//     for up to 10 s when another program switches the same file at that moment (SQLite does not wait for that lock itself);
+//   * statements are not refused by an authorizer (neither does the reference: BEGIN / COMMIT inside a call reach SQLite in both);
+//   * error texts of SQLite carry the name of the extended result code as Python's sqlite_errorname gives it ("database error SQLITE_CONSTRAINT_NOTNULL: ...");
+//     a code outside the table of this file is shown without a name;
+//   * extra arguments after the parameters of `query` are not accepted (the reference ignores them); the helper binds at most 61 parameters;
+//   * named parameters: the same errors as sqlite3 (missing name, nameless "?" with a map); `$name` with the TCL tails "::" and "(...)" is read as a plain name;
+//   * blob(list) returns a value of a native class: it can be bound as a parameter and nothing else (the reference's bytes object can also be printed); a BLOB column
+//     is read back as a list of ints in both;
+//   * model / save / load: a "json" column is written with the reference's json.dumps layout (", " and ": " separators) and read with std.json.parse: a value that
+//     json.dumps cannot write, or text that is not JSON, fails with the message of std.json instead of the Python exception text;
+//   * migrations from a directory: names are matched with ASCII digits only; a file larger than 1 MiB is refused ("migration file is too large") by its size in bytes from stat,
+//     as the reference does; line ends of a file are normalised to "\n" before the checksum, as Path.read_text does;
+//   * backup: the copy is made with VACUUM INTO (a consistent logical copy, not the page-for-page image of the online backup API) by a second connection, so
+//     uncommitted work of the handle is not in it, as in the reference; a missing directory is the "[Errno 2] ..." text of the reference;
+//   * restore: the backup is verified (PRAGMA integrity_check) and copied with VACUUM INTO into a temporary file next to the target, then renamed over it; a
+//     handle is reconnected; inside `atomic` it is refused ("restore cannot run inside atomic"); a transaction as the target is refused (the reference needs the
+//     PostgreSQL client tools for it); the reference copies the bytes of the file, so the restored file is a defragmented but logically identical image.
+import std.string as string
+import std.files as files
+import std.json as jsonlib
+import std.crypto as crypto
+import std.encoding as encoding
+import std.time as time
+import std.collections as collections
+import std.coro as coro
+import std.process as process
+import std.net as net
+import std.system as system
+import "_py.yus" as py
+import std._dec as dec
+import "../../ecosystem/postgres/postgres.yus" as pg
+import "../../ecosystem/helpers/helpers.yus" as helpers
+import "_sqlite_client.yus" as client
+import "_sqlscan.yus" as sqlscan
+import "sqlite.yus" as legacy
+
+let _MAX_ROWS = 100000
+// how a condition says something else than "is this value".  An object and not a list: JSON can bring lists, maps and texts, but never one of these, so what a visitor
+// sends is always only a value (SEC-54)
+class _Condition(sign, value) {}
+let _WITH_A_LIST = ["IN", "NOT IN"]
+
+let _CODE_NAMES = {"1": "SQLITE_ERROR", "2": "SQLITE_INTERNAL", "3": "SQLITE_PERM", "4": "SQLITE_ABORT", "5": "SQLITE_BUSY", "6": "SQLITE_LOCKED", "7": "SQLITE_NOMEM", "8": "SQLITE_READONLY", "9": "SQLITE_INTERRUPT", "10": "SQLITE_IOERR", "11": "SQLITE_CORRUPT", "12": "SQLITE_NOTFOUND", "13": "SQLITE_FULL", "14": "SQLITE_CANTOPEN", "15": "SQLITE_PROTOCOL", "16": "SQLITE_EMPTY", "17": "SQLITE_SCHEMA", "18": "SQLITE_TOOBIG", "19": "SQLITE_CONSTRAINT", "20": "SQLITE_MISMATCH", "21": "SQLITE_MISUSE", "22": "SQLITE_NOLFS", "23": "SQLITE_AUTH", "24": "SQLITE_FORMAT", "25": "SQLITE_RANGE", "26": "SQLITE_NOTADB", "27": "SQLITE_NOTICE", "28": "SQLITE_WARNING", "100": "SQLITE_ROW", "101": "SQLITE_DONE", "261": "SQLITE_BUSY_RECOVERY", "262": "SQLITE_LOCKED_SHAREDCACHE", "264": "SQLITE_READONLY_RECOVERY", "266": "SQLITE_IOERR_READ", "267": "SQLITE_CORRUPT_VTAB", "270": "SQLITE_CANTOPEN_NOTEMPDIR", "275": "SQLITE_CONSTRAINT_CHECK", "283": "SQLITE_NOTICE_RECOVER_WAL", "513": "SQLITE_ERROR_MISSING_COLLSEQ", "516": "SQLITE_ABORT_ROLLBACK", "517": "SQLITE_BUSY_SNAPSHOT", "518": "SQLITE_LOCKED_VTAB", "520": "SQLITE_READONLY_CANTLOCK", "522": "SQLITE_IOERR_SHORT_READ", "526": "SQLITE_CANTOPEN_ISDIR", "531": "SQLITE_CONSTRAINT_COMMITHOOK", "769": "SQLITE_ERROR_RETRY", "773": "SQLITE_BUSY_TIMEOUT", "776": "SQLITE_READONLY_ROLLBACK", "778": "SQLITE_IOERR_WRITE", "782": "SQLITE_CANTOPEN_FULLPATH", "787": "SQLITE_CONSTRAINT_FOREIGNKEY", "1032": "SQLITE_READONLY_DBMOVED", "1034": "SQLITE_IOERR_FSYNC", "1038": "SQLITE_CANTOPEN_CONVPATH", "1043": "SQLITE_CONSTRAINT_FUNCTION", "1288": "SQLITE_READONLY_CANTINIT", "1294": "SQLITE_CANTOPEN_DIRTYWAL", "1299": "SQLITE_CONSTRAINT_NOTNULL", "1544": "SQLITE_READONLY_DIRECTORY", "1550": "SQLITE_CANTOPEN_SYMLINK", "1555": "SQLITE_CONSTRAINT_PRIMARYKEY", "1811": "SQLITE_CONSTRAINT_TRIGGER", "2067": "SQLITE_CONSTRAINT_UNIQUE", "2323": "SQLITE_CONSTRAINT_VTAB", "2579": "SQLITE_CONSTRAINT_ROWID", "2835": "SQLITE_CONSTRAINT_PINNED", "3091": "SQLITE_CONSTRAINT_DATATYPE"}
+
+// ---------------------------------------------------------------- handles (objects with identity: the open flag and the transaction depth change)
+class _Database(path, conn, closed = false, depth = 0, savepoints = 0, backend = "sqlite", url = "", owner = -2, held = 0, pool = null) {
+    fn db_kind() { return "database" }
+    // for std.telegram, which writes payments into the database of the program without bringing this module into bots that have none
+    fn db_execute(sql, params) { return execute(self, sql, params) }
+    fn db_query(sql, params) { return query(self, sql, params) }
+    fn db_atomic(work) { return atomic(self, work) }
+    fn set_pool(p) { self.pool = p }
+    fn set_owner(o) { self.owner = o }
+    fn set_held(h) { self.held = h }
+    fn mark_closed() { self.closed = true }
+    fn set_depth(d) { self.depth = d }
+    fn set_conn(c) { self.conn = c }
+    fn next_savepoint() {
+        self.savepoints = self.savepoints + 1
+        return self.savepoints
+    }
+}
+
+class _Tx(parent, closed = false, slot = null) {
+    fn db_kind() { return "tx" }
+    fn finish() { self.closed = true }
+    fn set_slot(s) { self.slot = s }
+}
+
+// PostgreSQL: one connection of the pool (see the section "PostgreSQL pool").  owner / held: the green thread that has it checked out (-2: nobody) and how many nested
+// calls of that thread; depth / sp: the transaction depth and the savepoint counter OF THIS CONNECTION; conn is null while the connection is being opened
+class _PgSlot(id, conn, owner = -2, held = 0, depth = 0, sp = 0) {
+    fn set_conn(c) { self.conn = c }
+    fn set_owner(o) { self.owner = o }
+    fn set_held(h) { self.held = h }
+    fn set_depth(d) { self.depth = d }
+    fn next_savepoint() {
+        self.sp = self.sp + 1
+        return self.sp
+    }
+}
+
+// the pool of a PostgreSQL handle: at most `limit` connections (slots, opened when needed), the listeners made from the handle
+class _PgPool(limit, slots, listeners, next_id = 1) {
+    fn set_slots(l) { self.slots = l }
+    fn set_listeners(l) { self.listeners = l }
+    fn take_id() {
+        self.next_id = self.next_id + 1
+        return self.next_id - 1
+    }
+}
+
+// what database.listen returns: a connection of its own (never from the pool) that has issued LISTEN for `channels`
+class _Listener(conn, parent, channels, closed = false) {
+    fn db_kind() { return "listener" }
+    fn mark_closed() { self.closed = true }
+    fn set_channels(c) { self.channels = c }
+}
+
+// what database.blob returns: bytes that can be bound as a parameter
+class _Blob(values) {
+    fn db_kind() { return "blob" }
+}
+
+// what database.model returns: the handle or transaction it was made on, the table and the column types as given
+// key: the names of the columns that tell one row from another; loose: columns that have to have a value, but the table was made when they did not
+class _Model(target, table, columns, key = ["id"], loose = []) {
+    fn db_kind() { return "model" }
+}
+
+fn _kind(target) {
+    try { return target.db_kind() } catch problem { return "" }
+}
+
+// the public function being run: the reference's errors are "std.database.NAME: DETAIL" with the name of the function the program called
+var _current = "database"
+
+fn _fail(detail) {
+    py.fail("database." + _current, detail)
+}
+
+fn _callable(v) {
+    if v == null { return false }
+    return not (py.is_str(v) or py.is_int(v) or py.is_float(v) or py.is_bool(v) or py.is_list(v) or py.is_map(v) or py.is_tuple(v) or py.is_set(v))
+}
+
+fn _truthy(v) {
+    if v == null { return false }
+    if py.is_bool(v) { return v }
+    if py.is_int(v) { return v != 0 }
+    if py.is_float(v) { return v != 0.0 }
+    if py.is_str(v) or py.is_list(v) or py.is_map(v) { return len(v) > 0 }
+    return true
+}
+
+// ---------------------------------------------------------------- driver errors -> safe messages (db.safe_message)
+fn _wrap(text) {
+    var first = text
+    let lines = string.split(text, "\n")
+    if len(lines) > 0 { first = lines[0] }
+    if len(first) > 300 { first = string.slice(first, 0, 300) }
+    return first
+}
+
+fn _safe(problem) {
+    let text = str(problem)
+    if py.is_str(problem) and string.starts_with(text, "sqlite error ") {
+        let rest = string.slice(text, 13, len(text))
+        let at = string.split(rest, ": ", 1)
+        if len(at) == 2 {
+            if py.has(_CODE_NAMES, at[0]) { return "database error " + _CODE_NAMES[at[0]] + ": " + _wrap(at[1]) }
+            return "database error: " + _wrap(at[1])
+        }
+    }
+    if py.is_str(problem) and string.starts_with(text, "sqlite: ") { return "database error: " + _wrap(string.slice(text, 8, len(text))) }
+    return "database error: " + _wrap(text)
+}
+
+fn _driver(problem) {
+    _fail(_safe(problem))
+}
+
+// ---------------------------------------------------------------- open and close
+fn _valid_scheme(text) {
+    if len(text) == 0 { return false }
+    var first = true
+    for c in text {
+        let o = ord(c)
+        let letter = (o >= 97 and o <= 122) or (o >= 65 and o <= 90)
+        let more = (o >= 48 and o <= 57) or c == "+" or c == "-" or c == "."
+        if first and not letter { return false }
+        if not first and not letter and not more { return false }
+        first = false
+    }
+    return true
+}
+
+fn _parent_of(path) {
+    let at = string.split(path, "/")
+    if len(at) < 2 { return "" }
+    var parent = ""
+    var i = 0
+    while i < len(at) - 1 {
+        if i > 0 { parent = parent + "/" }
+        parent = parent + at[i]
+        i = i + 1
+    }
+    return parent
+}
+
+fn open(url, pool = 8) {
+    _current = "open"
+    if not py.is_str(url) or url == "" { _fail("database.open needs a file path or a postgresql:// URL") }
+    if not py.is_int(pool) or pool < 1 or pool > 64 { _fail("pool size must be 1..64") }
+    var scheme = ""
+    if len(string.split(url, "://")) > 1 {
+        let head = string.split(url, ":", 1)[0]
+        if _valid_scheme(head) { scheme = string.lower(head) }
+    }
+    if scheme == "postgres" or scheme == "postgresql" {
+        let db = _Database("", null, false, 0, 0, "postgres", url)
+        db.set_pool(_PgPool(pool, collections.list_builder(), collections.list_builder()))
+        // the first connection now: a wrong URL, user or password fails in open, as in the reference
+        _pg_first(db)
+        return db
+    }
+    var path = url
+    if scheme == "sqlite" {
+        if not string.starts_with(url, "sqlite:///") { _fail("use sqlite:///path") }
+        path = string.slice(url, 10, len(url))
+    } else if scheme != "" {
+        _fail("unsupported database URL scheme")
+    } else if url == ":memory:" {
+        _fail("in-memory databases are not supported (every call opens its own connection); use a file")
+    }
+    let parent = _parent_of(path)
+    if parent != "" {
+        try { files.mkdir_p(parent) } catch problem { _driver(problem) }
+    }
+    return _Database(path, _connect(path))
+}
+
+// is the sqlite error of the client (text "sqlite error CODE: message") a lock conflict (BUSY / LOCKED and their extended codes)?
+fn _lock_conflict(problem) {
+    let text = str(problem)
+    if not string.starts_with(text, "sqlite error ") { return false }
+    let code = string.split(string.slice(text, 13, len(text)), ":", 1)[0]
+    return code == "5" or code == "6" or code == "261" or code == "517" or code == "773" or code == "262" or code == "518"
+}
+
+// PRAGMA journal_mode=WAL.  Switching a file to WAL needs a lock that the busy timeout does NOT wait for when another connection is switching it at the same moment (SQLite
+// answers SQLITE_BUSY at once, measured with the sqlite3 shell: 8 programs opening the same new file, most of them fail): the statement is repeated for up to 10 seconds
+// (it is idempotent: once one program has switched the file, the others only read the mode).  Any other error is raised at once.
+fn _wal_on(conn) {
+    let deadline = time.monotonic() + 10.0
+    var tries = 0
+    var done = false
+    while not done {
+        try {
+            client.query(conn, "PRAGMA journal_mode=WAL", [])
+            done = true
+        } catch problem {
+            if not _lock_conflict(problem) or time.monotonic() >= deadline { throw problem }
+            tries = tries + 1
+            time.sleep(0.005 + float(tries % 9) * 0.004)
+        }
+    }
+    return null
+}
+
+// one helper process = one connection, with the settings the reference gives every connection
+fn _connect(path) {
+    var conn = null
+    try {
+        conn = client.open(path)
+        // busy_timeout FIRST, as the reference does (sqlite3.connect(timeout=10)): the shell's own timeout is 0
+        client.query(conn, "PRAGMA busy_timeout=10000", [])
+        _wal_on(conn)
+        client.exec(conn, "PRAGMA foreign_keys=ON", [])
+    } catch problem {
+        _driver(problem)
+    }
+    return conn
+}
+
+fn close(db) {
+    _current = "close"
+    if _kind(db) == "database" and not db.closed {
+        db.mark_closed()
+        if db.backend == "postgres" {
+            _pg_close_all(db)
+            return null
+        }
+        try { client.close(db.conn) } catch problem { return null }
+    }
+    return null
+}
+
+fn kind(target) {
+    _current = "kind"
+    return _resolve(target).backend
+}
+
+// ---------------------------------------------------------------- the calls
+fn _resolve(target) {
+    let what = _kind(target)
+    if what == "tx" {
+        if target.closed { _fail("transaction is finished") }
+        // another green thread would run its statement on another connection of the pool, outside the transaction: refused
+        if target.slot != null and target.slot.held > 0 and target.slot.owner != coro.self() { _fail("a transaction can only be used by the green thread that started it") }
+        return target.parent
+    }
+    if what == "database" {
+        if target.closed { _fail("database is closed") }
+        return target
+    }
+    _fail("expected a database handle or transaction")
+}
+
+// the value as the helper takes it, or the error sqlite3 raises for it (i: the 1-based index of the parameter)
+fn _bindable(p, i) {
+    if p == null or py.is_str(p) or py.is_float(p) or py.is_bool(p) { return p }
+    // a decimal value: its exact text (yumiscript_core/db.py param_value: TEXT in SQLite)
+    if dec.is(p) { return str(p) }
+    if py.is_int(p) {
+        if p > 9223372036854775807 or p < -9223372036854775808 { _fail("database error: Python int too large to convert to SQLite INTEGER") }
+        return p
+    }
+    if _kind(p) == "blob" { return p.values }
+    var what = py.type_name(p)
+    if what == "object" { what = "Function" }
+    _fail("database error: Error binding parameter " + str(i) + ": type '" + what + "' is not supported")
+}
+
+// what the sqlite3 module checks when it prepares and binds a statement; returns the values in the order of the statement's parameter indexes
+// (a list is taken as it is, a map is looked up by the name of each parameter: db.clean_params, then execute)
+fn _prepare(sql, given) {
+    var by_name = false
+    var list = []
+    if given != null {
+        if py.is_map(given) {
+            by_name = true
+        } else if py.is_list(given) or py.is_tuple(given) {
+            for p in given { list = list + [p] }
+        } else {
+            _fail("SQL parameters must be a list or a map")
+        }
+    }
+    let shape = sqlscan.scan(sql)
+    if shape["extra"] { _fail("database error: You can only execute one statement at a time.") }
+    var out = []
+    if by_name {
+        var lookup = {}
+        for k in given { lookup[str(k)] = given[k] }
+        var i = 0
+        while i < shape["vars"] {
+            let name = shape["names"][i]
+            if name == null { _fail("database error: Binding " + str(i + 1) + " has no name, but you supplied a dictionary (which has only names).") }
+            if not py.has(lookup, name) { _fail("database error: You did not supply a value for binding parameter :" + name + ".") }
+            out = out + [_bindable(lookup[name], i + 1)]
+            i = i + 1
+        }
+        return out
+    }
+    if shape["vars"] != len(list) {
+        _fail("database error: Incorrect number of bindings supplied. The current statement uses " + str(shape["vars"]) + ", and there are " + str(len(list)) + " supplied.")
+    }
+    var i = 1
+    for p in list {
+        out = out + [_bindable(p, i)]
+        i = i + 1
+    }
+    return out
+}
+
+// a path instead of a handle: the legacy std.sqlite call, with its errors named like the reference names them ("std.database.NAME: ...", yumiscript_core/stdlib.py _export)
+fn _legacy(name, work) {
+    try {
+        return work()
+    } catch problem {
+        let text = str(problem)
+        let prefix = "std.sqlite." + name + ": "
+        if string.starts_with(text, prefix) { throw "std.database." + name + ": " + string.slice(text, len(prefix), len(text)) }
+        throw problem
+    }
+}
+
+// run one statement on the handle: {"changes", "rowid"}
+// one connection, several green threads (std.web answers each request on its own): a statement holds the connection until its answer is read (the helper's
+// answers would otherwise interleave), a transaction holds it from BEGIN to COMMIT / ROLLBACK; the others wait (coro.yield), as the reference's threads wait
+// for SQLite's lock.  Without green threads nothing ever waits.
+fn _acquire(db) {
+    if db.backend == "postgres" { return _pg_acquire(db) }
+    let me = coro.self()
+    if db.held > 0 and db.owner == me {
+        db.set_held(db.held + 1)
+        return null
+    }
+    while db.held > 0 { coro.yield() }
+    db.set_owner(me)
+    db.set_held(1)
+    return null
+}
+
+// the transaction depth and the savepoint counter belong to the connection that the calling green thread holds (PostgreSQL) or to the handle (SQLite: one connection)
+fn _depth(db) {
+    if db.backend == "postgres" {
+        let slot = _pg_slot_for(db)
+        if slot == null { return 0 }
+        return slot.depth
+    }
+    return db.depth
+}
+
+fn _set_depth(db, d) {
+    if db.backend == "postgres" {
+        let slot = _pg_slot_for(db)
+        if slot != null { slot.set_depth(d) }
+        return null
+    }
+    db.set_depth(d)
+}
+
+fn _next_savepoint(db) {
+    if db.backend == "postgres" { return _pg_slot_for(db).next_savepoint() }
+    return db.next_savepoint()
+}
+
+// a transaction handle remembers the connection of its transaction (PostgreSQL)
+fn _new_tx(db) {
+    let t = _Tx(db)
+    if db.backend == "postgres" { t.set_slot(_pg_slot_for(db)) }
+    return t
+}
+
+fn _release(db) {
+    if db.backend == "postgres" { return _pg_release(db) }
+    if db.held > 0 { db.set_held(db.held - 1) }
+    if db.held == 0 { db.set_owner(-2) }
+    return null
+}
+
+fn _run(db, sql, given) {
+    _acquire(db)
+    var out = null
+    try {
+        out = _run_held(db, sql, given)
+    } catch problem {
+        _release(db)
+        throw problem
+    }
+    _release(db)
+    return out
+}
+
+let _LOST = "database error: the SQLite helper process ended during the transaction; the transaction is lost"
+
+// the SQLite helper process of a handle is checked before a statement is sent (a poll of the child, no I/O).  A helper that has ended (killed, out of memory ...) is
+// replaced by a new one for the next statement, transparently, when no transaction was open; nothing that a helper took is ever sent twice: one that dies while a statement
+// runs is an error of that call, as before.  One that is gone and does not look so yet refuses the first byte: then the statement goes to a new one, once (_sqlite_ask).  The new connection has the settings of `open`, but not what the program did to the old one (PRAGMAs, temp tables, ATTACH).
+// Inside a transaction the lost work is reported by a clear error instead.
+fn _sqlite_ready(db) {
+    var running = true
+    try { running = client.alive(db.conn) } catch problem { running = false }
+    if running { return null }
+    if db.depth > 0 { _fail(_LOST) }
+    db.set_conn(_connect(db.path))
+    return null
+}
+
+fn _sqlite_ask(db, ask, sql, params) {
+    _sqlite_ready(db)
+    try { return ask(db.conn, sql, params) } catch problem { if str(problem) != client.NOT_TAKEN { _driver(problem) } }
+    if db.depth > 0 { _fail(_LOST) }
+    db.set_conn(_connect(db.path))
+    try { return ask(db.conn, sql, params) } catch problem { _driver(problem) }
+}
+
+fn _run_held(db, sql, given) {
+    if db.backend == "postgres" { return _pg_run(db, sql, given) }
+    return _sqlite_ask(db, client.exec, sql, _prepare(sql, given))
+}
+
+fn _rows(db, sql, given) {
+    _acquire(db)
+    var out = null
+    try {
+        out = _rows_held(db, sql, given)
+    } catch problem {
+        _release(db)
+        throw problem
+    }
+    _release(db)
+    return out
+}
+
+fn _rows_held(db, sql, given) {
+    if db.backend == "postgres" { return _pg_rows(db, sql, given) }
+    let params = _prepare(sql, given)
+    let result = _sqlite_ask(db, client.query, sql, params)
+    let names = result["columns"]
+    var seen = {}
+    for n in names {
+        if py.has(seen, n) { _fail("duplicate SQL column names; use aliases") }
+        seen[n] = true
+    }
+    // a list_builder, not `out = out + [item]`: that copies the whole list for every row (quadratic: 100000 rows took a minute)
+    let out = collections.list_builder()
+    for row in result["rows"] {
+        var item = {}
+        var i = 0
+        while i < len(names) {
+            item[names[i]] = row[i]
+            i = i + 1
+        }
+        out.push(item)
+        if out.len() > _MAX_ROWS { _fail("query returned too many rows; add LIMIT") }
+    }
+    return out.to_list()
+}
+
+fn _count_of(db, sql, done) {
+    if db.backend == "postgres" { return done["changes"] }
+    if sqlscan.is_dml(sql) { return done["changes"] }
+    return -1
+}
+
+fn query(target, sql, params = null) {
+    _current = "query"
+    if py.is_str(target) { return _legacy("query", fn() => legacy.query(target, sql, params)) }
+    let db = _resolve(target)
+    if not py.is_str(sql) { _fail("expected SQL text") }
+    return _rows(db, sql, params)
+}
+
+fn _execute(db, sql, params) {
+    if not py.is_str(sql) { _fail("expected SQL text") }
+    return _count_of(db, sql, _run(db, sql, params))
+}
+
+fn execute(target, sql, params = null) {
+    _current = "execute"
+    if py.is_str(target) { return _legacy("execute", fn() => legacy.execute(target, sql, params)) }
+    return _execute(_resolve(target), sql, params)
+}
+
+// BEGIN IMMEDIATE ... COMMIT around work(db), ROLLBACK when it fails (db.run_atomic); inside atomic() the work simply joins the transaction
+fn _begin_sql(db) {
+    if db.backend == "postgres" { return "BEGIN" }
+    return "BEGIN IMMEDIATE"
+}
+
+fn _atomically(db, work) {
+    _acquire(db)
+    var out = null
+    try {
+        out = _atomically_body(db, work)
+    } catch problem {
+        _release(db)
+        throw problem
+    }
+    _release(db)
+    return out
+}
+
+fn _atomically_body(db, work) {
+    if _depth(db) > 0 { return work() }
+    _run(db, _begin_sql(db), null)
+    _set_depth(db, 1)
+    var result = null
+    try {
+        result = work()
+        _run(db, "COMMIT", null)
+    } catch problem {
+        try { _run(db, "ROLLBACK", null) } catch ignored { }
+        _set_depth(db, 0)
+        throw problem
+    }
+    _set_depth(db, 0)
+    return result
+}
+
+fn transaction(target, statements) {
+    _current = "transaction"
+    if py.is_str(target) { return _legacy("transaction", fn() => legacy.transaction(target, statements)) }
+    let db = _resolve(target)
+    if not py.is_list(statements) { _fail("expected [[SQL, parameters], ...]") }
+    fn batch() {
+        var counts = []
+        for statement in statements {
+            if not py.is_list(statement) or len(statement) != 2 or not py.is_str(statement[0]) { _fail("expected [SQL, parameters]") }
+            counts = counts + [_count_of(db, statement[0], _run(db, statement[0], statement[1]))]
+        }
+        return counts
+    }
+    return _atomically(db, batch)
+}
+
+// fn(tx) in a transaction: commit when it returns, roll back when it throws; nested calls are savepoints.  `name` is the public function the program
+// called (a callback may call others: the error names are set back to it)
+fn _atomic_run(db, work, name) {
+    // the connection first: another green thread's open transaction is not a nesting level of this one
+    _acquire(db)
+    var out = null
+    try {
+        out = _atomic_body(db, work, name)
+    } catch problem {
+        _release(db)
+        throw problem
+    }
+    _release(db)
+    return out
+}
+
+fn _atomic_body(db, work, name) {
+    if _depth(db) > 0 {
+        let sp = "yumiscript_sp_" + str(_next_savepoint(db))
+        _run(db, "SAVEPOINT " + sp, null)
+        var inner = null
+        try {
+            inner = work(_new_tx(db))
+        } catch problem {
+            _current = name
+            _run(db, "ROLLBACK TO SAVEPOINT " + sp, null)
+            throw problem
+        }
+        _current = name
+        _run(db, "RELEASE SAVEPOINT " + sp, null)
+        return inner
+    }
+    _acquire(db)
+    try {
+        _run(db, _begin_sql(db), null)
+    } catch problem {
+        _release(db)
+        throw problem
+    }
+    _set_depth(db, 1)
+    let handle = _new_tx(db)
+    var result = null
+    try {
+        result = work(handle)
+        _current = name
+        _run(db, "COMMIT", null)
+    } catch problem {
+        _current = name
+        try { _run(db, "ROLLBACK", null) } catch ignored { }
+        _set_depth(db, 0)
+        handle.finish()
+        _release(db)
+        throw problem
+    }
+    _set_depth(db, 0)
+    handle.finish()
+    _release(db)
+    return result
+}
+
+fn atomic(target, work) {
+    _current = "atomic"
+    if not _callable(work) { _fail("expected a function") }
+    return _atomic_run(_resolve(target), work, "atomic")
+}
+
+// ---------------------------------------------------------------- the query helpers (db.where_sql and friends)
+fn _ident_part(part) {
+    let n = len(part)
+    if n < 1 or n > 63 { return false }
+    var i = 0
+    for c in part {
+        let o = ord(c)
+        let letter = (o >= 97 and o <= 122) or (o >= 65 and o <= 90) or o == 95
+        let digit = o >= 48 and o <= 57
+        if i == 0 and not letter { return false }
+        if not letter and not digit { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn _ident(name) {
+    var ok = py.is_str(name)
+    var pieces = []
+    if ok {
+        pieces = string.split(name, ".")
+        if len(pieces) > 2 { ok = false }
+        for part in pieces {
+            if not _ident_part(part) { ok = false }
+        }
+    }
+    if not ok { _fail("invalid SQL identifier " + py.repr(name)) }
+    var out = ""
+    var first = true
+    for part in pieces {
+        if not first { out = out + "." }
+        out = out + "\"" + part + "\""
+        first = false
+    }
+    return out
+}
+
+// A column used in an EXPRESSION (WHERE, ORDER BY, the SELECT list) of a statement for SQLite: SQLite reads a double-quoted name that is not a column as a STRING LITERAL
+// (the "DQS misfeature": WHERE "zzz" = 1 is 'zzz' = 1, so a mistyped column silently selected nothing, and the SELECT list gave the text "zzz" for every row), while a name in
+// grave accents (an identifier quoted the MySQL way) is only ever an identifier: an unknown column is the error "no such column: zzz", as for an unquoted name and as PostgreSQL
+// reports it.  _ident has checked that the name has only letters, digits, "_" and ".", so the replacement cannot change what the text means.  PostgreSQL keeps the double quotes.
+fn _expr(quoted, backend) {
+    if backend == "sqlite" { return string.replace(quoted, "\"", "`") }
+    return quoted
+}
+
+// a value to compare with; a list or a map is none
+fn _plain(value, column) {
+    if py.is_list(value) or py.is_map(value) or value is _Condition {
+        _fail("the condition of " + column + " is " + (if py.is_list(value) { "a list" } else if py.is_map(value) { "a map" } else { "a condition inside of another one" }) + ", expected one value, or database.is_not(\"\"), database.more(5), database.any_of([1, 2]) and the like")
+    }
+}
+
+fn _condition(name, sign, value) {
+    _current = name
+    if value == null { _fail("expected a value, not null") }
+    _plain(value, "database." + name)
+    return _Condition(sign, value)
+}
+
+fn _of_list(name, sign, values) {
+    _current = name
+    if not py.is_list(values) or len(values) == 0 or len(values) > 1000 { _fail("expected a list of 1 to 1000 values") }
+    for one in values { _plain(one, "database." + name) }
+    return _Condition(sign, values)
+}
+
+// Conditions: database.find(db, "goods", {"price": database.more(100), "kind": database.any_of(["tea", "cup"])})
+fn is_not(value) {
+    if value == null { return _Condition("<>", null) }
+    return _condition("is_not", "<>", value)
+}
+fn more(value) { return _condition("more", ">", value) }
+fn less(value) { return _condition("less", "<", value) }
+fn at_least(value) { return _condition("at_least", ">=", value) }
+fn at_most(value) { return _condition("at_most", "<=", value) }
+fn any_of(values) { return _of_list("any_of", "IN", values) }
+fn none_of(values) { return _of_list("none_of", "NOT IN", values) }
+// % stands for any letters, _ for one
+fn like(pattern) { return _condition("like", "LIKE", pattern) }
+fn ilike(pattern) { return _condition("ilike", "ILIKE", pattern) }
+
+// [clause, params]
+fn _where(where, backend) {
+    if where == null or (py.is_map(where) and len(where) == 0) { return ["", []] }
+    if not py.is_map(where) { _fail("where must be a map of column conditions") }
+    var clauses = []
+    var params = []
+    for column in where {
+        let col = _expr(_ident(column), backend)
+        let cond = where[column]
+        if cond == null {
+            clauses = clauses + [col + " IS NULL"]
+        } else if cond is _Condition {
+            let sign = cond.sign
+            let value = cond.value
+            if sign == "ILIKE" and backend != "postgres" { _fail("ilike is for PostgreSQL. In SQLite like() makes no difference between a and A already") }
+            if value == null { clauses = clauses + [col + " IS NOT NULL"] } else if sign in _WITH_A_LIST {
+                clauses = clauses + [col + " " + sign + " (" + string.join(", ", value.map(fn(one) => "?")) + ")"]
+                params = params + value
+            } else {
+                clauses = clauses + [col + " " + sign + " ?"]
+                params = params + [value]
+            }
+        } else {
+            _plain(cond, str(column))
+            clauses = clauses + [col + " = ?"]
+            params = params + [cond]
+        }
+    }
+    return [" WHERE " + string.join(" AND ", clauses), params]
+}
+
+fn _order(order, backend) {
+    if order == null { return "" }
+    var items = [order]
+    if py.is_list(order) { items = order }
+    var parts = []
+    for item in items {
+        if not py.is_str(item) { _fail("order must be a column name, optionally prefixed by -") }
+        var k = 0
+        while k < len(item) and item[k] == "-" { k = k + 1 }
+        var part = _expr(_ident(string.slice(item, k, len(item))), backend)
+        if string.starts_with(item, "-") { part = part + " DESC" }
+        parts = parts + [part]
+    }
+    return " ORDER BY " + string.join(", ", parts)
+}
+
+fn _limit(limit, offset) {
+    var sql = ""
+    if limit != null {
+        if not py.is_int(limit) or limit < 0 or limit > _MAX_ROWS { _fail("limit must be 0.." + str(_MAX_ROWS)) }
+        sql = sql + " LIMIT " + str(limit)
+    }
+    if _truthy(offset) {
+        if not py.is_int(offset) or offset < 0 or limit == null { _fail("offset needs a non-negative integer and a limit") }
+        sql = sql + " OFFSET " + str(offset)
+    }
+    return sql
+}
+
+fn find(target, table, where = null, order = null, limit = null, offset = 0, columns = null) {
+    _current = "find"
+    return _find(target, table, where, order, limit, offset, columns)
+}
+
+fn _find(target, table, where, order, limit, offset, columns) {
+    var cols = "*"
+    if columns != null {
+        var names = []
+        for c in columns { names = names + [_ident(c)] }
+        cols = string.join(", ", names)
+    }
+    let db = _resolve(target)
+    let clause = _where(where, db.backend)
+    if columns != null { cols = _expr(cols, db.backend) }
+    let sql = "SELECT " + cols + " FROM " + _ident(table) + clause[0] + _order(order, db.backend) + _limit(limit, offset)
+    return _rows(db, sql, clause[1])
+}
+
+fn get(target, table, where) {
+    _current = "get"
+    let rows = _find(target, table, where, null, 1, 0, null)
+    if len(rows) > 0 { return rows[0] }
+    return null
+}
+
+fn count(target, table, where = null) {
+    _current = "count"
+    let db = _resolve(target)
+    let clause = _where(where, db.backend)
+    let rows = _rows(db, "SELECT COUNT(*) AS n FROM " + _ident(table) + clause[0], clause[1])
+    return rows[0]["n"]
+}
+
+fn insert(target, table, values, returning = "id") {
+    _current = "insert"
+    return _insert(target, table, values, returning)
+}
+
+// a list of maps with the same names: all rows or none, in one transaction; the answer is how many
+let _ROWS_AT_ONCE = 500
+let _TEXT_AT_ONCE = 200000
+
+fn _insert_all(target, table, rows) {
+    let db = _resolve(target)
+    if len(rows) == 0 { return 0 }
+    var names = []
+    let lists = collections.list_builder()
+    for i, row in rows {
+        if not py.is_map(row) or len(row) == 0 { _fail("insert needs a nonempty map of values for every row, row " + str(i) + " is none") }
+        if i == 0 { for c in row { names = names + [c] } }
+        let values = collections.list_builder()
+        var same = len(row) == len(names)
+        for k, name in names {
+            if not collections.contains(row, name) {
+                same = false
+                break
+            }
+            let value = _bindable(row[name], k + 1)
+            // bytes stay the program's own value, for _run to bind
+            values.push(if py.is_list(value) { row[name] } else { value })
+        }
+        if not same { _fail("insert: row " + str(i) + " has other names than row 0") }
+        lists.push(values.take())
+    }
+    var quoted = []
+    for name in names { quoted = quoted + [_ident(name)] }
+    let into = "INSERT INTO " + _ident(table) + " (" + string.join(", ", quoted) + ") "
+    let all = lists.take()
+    fn work() {
+        if db.backend == "postgres" { return _insert_marks(db, into, all, len(names)) }
+        return _insert_json(db, into, all, len(names))
+    }
+    _atomically(db, work)
+    return len(rows)
+}
+
+// many rows of ? in one statement
+fn _insert_marks(db, into, all, wide) {
+    let one = "(" + string.join(", ", ["?"] * wide) + ")"
+    let most = max(1, min(_ROWS_AT_ONCE, int(30000 / wide)))
+    var from = 0
+    while from < len(all) {
+        let part = all[from:from + most]
+        var params = []
+        for row in part { params = params + row }
+        _run(db, into + "VALUES " + string.join(", ", [one] * len(part)), params)
+        from = from + most
+    }
+}
+
+// SQLite: the rows travel as ONE parameter, a JSON text that the database takes apart itself.  What JSON cannot carry (bytes, the character 0, numbers that are not finite) goes row by row
+fn _insert_json(db, into, all, wide) {
+    var cells = []
+    for k in range(wide) { cells = cells + ["json_extract(value, '$[" + str(k) + "]')"] }
+    let sql = into + "SELECT " + string.join(", ", cells) + " FROM json_each(?) ORDER BY key"
+    let single = into + "VALUES (" + string.join(", ", ["?"] * wide) + ")"
+    let able = _knows_json(db)
+    var waiting = []
+    var size = 0
+    fn send() {
+        if len(waiting) > 0 { _run(db, sql, [jsonlib.encode(waiting)]) }
+        waiting = []
+        size = 0
+    }
+    for row in all {
+        var fits = able
+        var here = []
+        for v in row {
+            if py.is_bool(v) { here = here + [if v { 1 } else { 0 }] } else {
+                here = here + [v]
+                if py.is_str(v) {
+                    size = size + len(v)
+                    if "\u0000" in v { fits = false }
+                } else if py.is_float(v) {
+                    if not (v - v == 0) { fits = false }
+                } else if v != null and not py.is_int(v) { fits = false }
+            }
+        }
+        if fits {
+            waiting = waiting + [here]
+            if len(waiting) >= _ROWS_AT_ONCE or size > _TEXT_AT_ONCE { send() }
+        } else {
+            send()
+            _run(db, single, row)
+        }
+    }
+    send()
+}
+
+// the functions for JSON belong to every SQLite from 3.38 on; before it they were a choice of the build
+fn _knows_json(db) {
+    let words = string.split(string.replace(db.conn["version"], "sqlite ", ""), ".")
+    try { return int(words[0]) > 3 or int(words[0]) == 3 and int(words[1]) >= 38 } catch { return false }
+}
+
+fn _insert(target, table, values, returning) {
+    if py.is_list(values) and not py.is_tuple(values) { return _insert_all(target, table, values) }
+    if not py.is_map(values) or len(values) == 0 { _fail("insert needs a nonempty map of values") }
+    var names = []
+    var marks = []
+    var params = []
+    for c in values {
+        names = names + [_ident(c)]
+        marks = marks + ["?"]
+        params = params + [values[c]]
+    }
+    let sql = "INSERT INTO " + _ident(table) + " (" + string.join(", ", names) + ") VALUES (" + string.join(", ", marks) + ")"
+    let db = _resolve(target)
+    if returning == null { return _count_of(db, sql, _run(db, sql, params)) }
+    if db.backend == "postgres" {
+        let full = sql + " RETURNING " + _ident(returning)
+        fn fetch() { return _rows(db, full, params)[0][returning] }
+        return _atomically(db, fetch)
+    }
+    fn work() { return _run(db, sql, params)["rowid"] }
+    return _atomically(db, work)
+}
+
+fn update(target, table, values, where) {
+    _current = "update"
+    return _update(target, table, values, where)
+}
+
+fn _update(target, table, values, where) {
+    if not py.is_map(values) or len(values) == 0 { _fail("update needs a nonempty map of values") }
+    if not _truthy(where) { _fail("update needs a where condition (use database.execute for a whole-table update)") }
+    let db = _resolve(target)
+    let clause = _where(where, db.backend)
+    var sets = []
+    var params = []
+    for c in values {
+        sets = sets + [_ident(c) + " = ?"]
+        params = params + [values[c]]
+    }
+    for p in clause[1] { params = params + [p] }
+    return _execute(db, "UPDATE " + _ident(table) + " SET " + string.join(", ", sets) + clause[0], params)
+}
+
+fn delete(target, table, where) {
+    _current = "delete"
+    return _delete(target, table, where)
+}
+
+fn _delete(target, table, where) {
+    if not _truthy(where) { _fail("delete needs a where condition (use database.execute for a whole-table delete)") }
+    let db = _resolve(target)
+    let clause = _where(where, db.backend)
+    return _execute(db, "DELETE FROM " + _ident(table) + clause[0], clause[1])
+}
+
+// ---------------------------------------------------------------- blob
+fn blob(values) {
+    _current = "blob"
+    var ok = py.is_list(values)
+    if ok {
+        for x in values {
+            if not py.is_int(x) or x < 0 or x > 255 { ok = false }
+        }
+    }
+    if not ok { _fail("blob expects a list of bytes 0..255") }
+    return _Blob(values)
+}
+
+// ---------------------------------------------------------------- the simple ORM (model, save, load, all, remove)
+let _TYPES = {"text": "TEXT", "int": "BIGINT", "float": "DOUBLE PRECISION", "bool": "BOOLEAN", "json": "JSONB", "time": "TIMESTAMP"}
+let _SQLITE_TYPES = {"BIGINT": "INTEGER", "BOOLEAN": "INTEGER", "JSONB": "TEXT", "TIMESTAMP": "TEXT", "DOUBLE PRECISION": "REAL"}
+
+// the text without the "?" characters at its end (str.rstrip("?"))
+fn _rstrip_question(text) {
+    var end = len(text)
+    while end > 0 and text[end - 1] == "?" { end = end - 1 }
+    return string.slice(text, 0, end)
+}
+
+let _SPEC_HELP = "after the type may stand: unique, nocase, -> table, in a|b|c, > 0, 1..6, and last = value"
+
+// what a program says about a column, "int -> users delete", "text in new|paid = new": {"type", "sql", "optional", "default" (SQL or null), "unique", "nocase", "to", "delete", "rule" (SQL or null), "says"}
+fn _spec(db, table, name, spec) {
+    var optional = false
+    var base = spec
+    var words = []
+    if py.is_str(spec) {
+        words = string.split(string.trim(spec), " ")
+        optional = string.ends_with(words[0], "?")
+        base = _rstrip_question(words[0])
+    }
+    if not py.is_str(base) or not py.has(_TYPES, base) or name == "id" {
+        _fail("column " + py.repr(name) + ": type must be one of text, int, float, bool, json, time (id is added automatically)")
+    }
+    let quoted = _ident(name)
+    let of = table + "." + name
+    var out = {"type": base, "sql": _sql_type(db, base), "optional": optional, "default": null, "unique": false, "nocase": false, "to": null, "delete": false, "rule": null, "says": ""}
+    fn rule(text, says) {
+        if out["rule"] != null { _fail("column " + py.repr(name) + ": one rule is enough, in or a comparison") }
+        out["rule"] = text
+        out["says"] = of + " " + says
+    }
+    var i = 1
+    while i < len(words) {
+        let word = words[i]
+        let next = if i + 1 < len(words) { words[i + 1] } else { "" }
+        i = i + 1
+        if word == "" { continue }
+        if word == "=" {
+            // the rest of the text as it stands: a value may have spaces
+            let at = string.split(string.trim(spec), " =", 1)[1]
+            out["default"] = _literal(db, base, name, if string.starts_with(at, " ") { string.slice(at, 1, len(at)) } else { at })
+            i = len(words)
+        } else if word == "unique" { out["unique"] = true } else if word == "nocase" and base == "text" { out["nocase"] = true } else if word == "->" and next != "" {
+            _ident(next)
+            out["to"] = next
+            i = i + 1
+            if i < len(words) and words[i] == "delete" {
+                out["delete"] = true
+                i = i + 1
+            }
+        } else if word == "in" and next != "" {
+            i = i + 1
+            // the choices end where a word of this small language begins; they may have spaces: in "to do|done"
+            var choices = next
+            while i < len(words) and not (words[i] in ["=", "->", "unique", "nocase"]) {
+                choices = choices + " " + words[i]
+                i = i + 1
+            }
+            var texts = []
+            for one in string.split(choices, "|") { texts = texts + [_literal(db, base, name, one)] }
+            rule(quoted + " IN (" + string.join(", ", texts) + ")", "must be one of " + string.replace(choices, "|", ", "))
+        } else if word in [">", ">=", "<", "<=", "!="] and next != "" and base in ["int", "float"] {
+            i = i + 1
+            rule(quoted + " " + (if word == "!=" { "<>" } else { word }) + " " + _literal(db, base, name, next), "must be " + word + " " + next)
+        } else if collections.contains(word, "..") and base in ["int", "float"] {
+            let ends = string.split(word, "..", 1)
+            rule(quoted + " BETWEEN " + _literal(db, base, name, ends[0]) + " AND " + _literal(db, base, name, ends[1]), "must be from " + ends[0] + " to " + ends[1])
+        } else { _fail("column " + py.repr(name) + ": " + py.repr(word) + " is not understood; " + _SPEC_HELP) }
+    }
+    return out
+}
+
+fn _sql_type(db, base) {
+    let kind = _TYPES[base]
+    if db.backend == "sqlite" and py.has(_SQLITE_TYPES, kind) { return _SQLITE_TYPES[kind] }
+    return kind
+}
+
+// a value that stands in the text of a column as SQL
+fn _literal(db, base, name, text) {
+    try {
+        if base == "int" { return str(int(string.trim(text))) }
+        if base == "float" {
+            let v = float(string.trim(text))
+            if v - v == 0 { return str(v) }
+        }
+        if base == "bool" and string.trim(text) in ["true", "false"] {
+            let yes = string.trim(text) == "true"
+            if db.backend == "sqlite" { return if yes { "1" } else { "0" } }
+            return if yes { "TRUE" } else { "FALSE" }
+        }
+        if base == "json" { jsonlib.parse(text) }
+        if base in ["text", "json", "time"] and not ("\u0000" in text) { return "'" + string.replace(text, "'", "''") + "'" }
+    } catch problem { }
+    _fail("column " + py.repr(name) + ": " + py.repr(text) + " is no value of the type " + base)
+}
+
+// the column in CREATE TABLE and ALTER TABLE; `unique` and the rules stand beside the table, where they can be changed later
+fn _column_sql(name, spec) {
+    var out = _ident(name) + " " + spec["sql"]
+    if spec["nocase"] { out = out + (if spec["sql"] == "TEXT" and spec["pg"] { " COLLATE yumiscript_nocase" } else { " COLLATE NOCASE" }) }
+    if not spec["optional"] { out = out + " NOT NULL" }
+    if spec["default"] != null { out = out + " DEFAULT " + spec["default"] }
+    if spec["to"] != null { out = out + " REFERENCES " + _ident(spec["to"]) + " (\"id\")" + (if spec["delete"] { " ON DELETE CASCADE" } else { "" }) }
+    return out
+}
+
+// int, text, float, bool, json, time or "" (a type that this module does not use) of a column that is there
+fn _family(kind) {
+    let k = string.lower(kind)
+    if k == "boolean" { return "bool" }
+    if string.starts_with(k, "json") { return "json" }
+    if string.starts_with(k, "timestamp") or k == "date" { return "time" }
+    if collections.contains(k, "int") and k != "interval" and k != "point" { return "int" }
+    if collections.contains(k, "char") or collections.contains(k, "text") or collections.contains(k, "clob") { return "text" }
+    if collections.contains(k, "real") or collections.contains(k, "floa") or collections.contains(k, "doub") { return "float" }
+    return ""
+}
+
+fn _fits(db, wanted, there) {
+    if there == "" or wanted == there { return true }
+    if db.backend == "sqlite" { return wanted == "bool" and there == "int" or wanted in ["json", "time"] and there == "text" or wanted == "float" and there == "int" }
+    return wanted in ["json", "time"] and there == "text"
+}
+
+// the columns of a table that is there: {name: {"family", "must" (NOT NULL), "default": it has one}}; empty when there is no such table
+fn _table_columns(db, table) {
+    var out = {}
+    if db.backend == "sqlite" {
+        for row in _rows(db, "SELECT name, type, \"notnull\" AS must, dflt_value AS given, pk FROM pragma_table_info(?)", [table]) {
+            out[row["name"]] = {"family": _family(row["type"]), "must": row["must"] == 1 or row["pk"] > 0, "default": row["given"] != null}
+        }
+        return out
+    }
+    for row in _rows(db, "SELECT column_name AS name, data_type AS type, is_nullable AS empty, column_default AS given FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? ORDER BY ordinal_position", [table]) {
+        out[row["name"]] = {"family": _family(row["type"]), "must": row["empty"] == "NO", "default": row["given"] != null}
+    }
+    return out
+}
+
+fn _index_exists(db, name) {
+    if db.backend == "sqlite" { return len(_rows(db, "SELECT 1 AS x FROM sqlite_master WHERE type = 'index' AND name = ?", [name])) > 0 }
+    return len(_rows(db, "SELECT 1 AS x FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?", [name])) > 0
+}
+
+// names of our own beside a table; PostgreSQL cuts a name after 63 letters, so a long one ends with a sum
+fn _own_name(parts) {
+    let name = "yumiscript_" + string.join("_", parts)
+    if len(name) <= 60 { return name }
+    return string.slice(name, 0, 43) + "_" + string.slice(_checksum(name), 0, 16)
+}
+
+fn _name_lists(given, columns, what) {
+    if given == null { return [] }
+    var lists = given
+    if py.is_str(given) { lists = [given] }
+    var out = []
+    for one in lists {
+        let names = if py.is_str(one) { [one] } else { one }
+        if not py.is_list(names) or len(names) == 0 { _fail(what + " needs names of columns, one index in every inner list") }
+        for name in names { if name != "id" and not py.has(columns, name) { _fail(what + ": there is no column " + py.repr(name)) } }
+        out = out + [names]
+    }
+    return out
+}
+
+// The table of a kind of things.  It is made when it is not there; a column, an index or a rule that the program has and the table has not is added, when nothing can be lost by it.
+// Everything else is said, with the line that does it (rename, drop, change).
+fn model(target, table, columns, index = null, unique = null, key = null) {
+    _current = "model"
+    if not py.is_map(columns) or len(columns) == 0 { _fail("model needs a map of column types") }
+    let db = _resolve(target)
+    let place = _ident(table)
+    var specs = {}
+    for name in columns {
+        var spec = _spec(db, str(table), name, columns[name])
+        spec["pg"] = db.backend == "postgres"
+        specs[name] = spec
+    }
+    let keys = if key == null { ["id"] } else if py.is_str(key) { [key] } else { key }
+    if key != null { for name in keys { if not py.has(columns, name) { _fail("key: there is no column " + py.repr(name)) } } }
+    let indexes = _name_lists(index, columns, "index")
+    var uniques = _name_lists(unique, columns, "unique")
+    for name in specs { if specs[name]["unique"] { uniques = uniques + [[name]] } }
+    var copy = {}
+    for name in columns { copy[name] = columns[name] }
+    if collections.contains(table, ".") {
+        if len(indexes) + len(uniques) > 0 { _fail("a table of another schema has no index and unique here") }
+        _execute(db, _create_table(db, place, specs, key != null, keys), null)
+        return _Model(target, table, copy, keys)
+    }
+    if len(_differences(db, table, specs, indexes, uniques, key != null, keys, false)) > 0 {
+        // several programs may start at once: the first one does it, the others look again
+        fn bring(tx) {
+            _pg_lock(db)
+            _differences(db, table, specs, indexes, uniques, key != null, keys, true)
+            return null
+        }
+        _atomic_run(db, bring, "model")
+    }
+    let there = _table_columns(db, table)
+    var loose = []
+    for name in specs { if not specs[name]["optional"] and specs[name]["default"] == null and (not there[name]["must"] or there[name]["default"]) { loose = loose + [name] } }
+    return _Model(target, table, copy, keys, loose)
+}
+
+fn _create_table(db, place, specs, own_key, keys) {
+    var parts = []
+    if not own_key { parts = ["\"id\" " + (if db.backend == "postgres" { "BIGSERIAL PRIMARY KEY" } else { "INTEGER PRIMARY KEY AUTOINCREMENT" })] }
+    for name in specs {
+        var one = specs[name]
+        if own_key and name in keys { one["optional"] = false }
+        parts = parts + [_column_sql(name, one)]
+    }
+    if own_key {
+        var names = []
+        for name in keys { names = names + [_ident(name)] }
+        parts = parts + ["PRIMARY KEY (" + string.join(", ", names) + ")"]
+    }
+    return "CREATE TABLE IF NOT EXISTS " + place + " (" + string.join(", ", parts) + ")"
+}
+
+fn _rows_there(db, place, where) { return _rows(db, "SELECT COUNT(*) AS n FROM " + place + where, null)[0]["n"] }
+
+// what the table lacks, as words; with `now` it is done in the same order
+fn _differences(db, table, specs, indexes, uniques, own_key, keys, now) {
+    let place = _ident(table)
+    var found = []
+    fn need(sql) {
+        found = found + [sql]
+        if now { _execute(db, sql, null) }
+    }
+    let there = _table_columns(db, table)
+    for name in specs {
+        if specs[name]["nocase"] and db.backend == "postgres" and (len(there) == 0 or not py.has(there, name)) and len(_rows(db, "SELECT 1 AS x FROM pg_collation WHERE collname = 'yumiscript_nocase' AND collnamespace = current_schema()::regnamespace", null)) == 0 {
+            need("CREATE COLLATION yumiscript_nocase (provider = icu, locale = 'und-u-ks-level2', deterministic = false)")
+            break
+        }
+    }
+    if len(there) == 0 { need(_create_table(db, place, specs, own_key, keys)) } else {
+        if not own_key and not py.has(there, "id") { _fail("the table " + table + " has no column id; name the columns that tell its rows apart: key = \"...\"") }
+        for name in specs {
+            let spec = specs[name]
+            let of = table + "." + name
+            if not py.has(there, name) {
+                if name in keys { _fail("the table " + table + " is there without its key " + name) }
+                if not spec["optional"] and spec["default"] == null {
+                    let rows = _rows_there(db, place, "")
+                    if rows > 0 { _fail(of + " is new, and " + str(rows) + " rows are there without it. Say what they get, \"" + spec["type"] + " = ...\", or that it may be empty, \"" + spec["type"] + "?\"") }
+                }
+                _add_column(db, place, name, spec, need)
+            } else {
+                let old = there[name]
+                if not _fits(db, spec["type"], old["family"]) {
+                    _fail(of + " is " + old["family"] + " in the database and " + spec["type"] + " in the program. To change what is there: database.change(db, \"" + of + "\", \"" + spec["type"] + "\", fn(old) => ...)")
+                }
+                if spec["optional"] and old["must"] and not (name in keys) {
+                    _fail(of + " may be empty in the program and not in the database. To allow it: database.change(db, \"" + of + "\", \"" + spec["type"] + "?\")")
+                }
+            }
+        }
+    }
+    for names in uniques { _add_index(db, table, names, true, need) }
+    for names in indexes { _add_index(db, table, names, false, need) }
+    for name in specs { if specs[name]["rule"] != null { _add_rule(db, table, name, specs[name], need) } }
+    return found
+}
+
+fn _add_column(db, place, name, spec, need) {
+    if db.backend == "sqlite" and spec["default"] == null and not spec["optional"] {
+        // SQLite wants a value for the rows that are there also when there are none
+        var free = spec
+        free["default"] = if spec["to"] != null { null } else if spec["sql"] == "TEXT" { "''" } else { "0" }
+        if spec["to"] != null { free["optional"] = true }
+        need("ALTER TABLE " + place + " ADD COLUMN " + _column_sql(name, free))
+        return null
+    }
+    if db.backend == "sqlite" and spec["to"] != null and spec["default"] != null { _fail("column " + py.repr(name) + ": a new column that points to another table is empty first: write \"" + spec["type"] + "? -> " + spec["to"] + "\"") }
+    need("ALTER TABLE " + place + " ADD COLUMN " + _column_sql(name, spec))
+}
+
+fn _add_index(db, table, names, unique, need) {
+    let own = _own_name([table] + names + (if unique { ["key"] } else { [] }))
+    if _index_exists(db, own) { return null }
+    var quoted = []
+    for name in names { quoted = quoted + [_ident(name)] }
+    let listed = string.join(", ", quoted)
+    if unique and len(_table_columns(db, table)) > 0 {
+        var full = []
+        for name in quoted { full = full + [name + " IS NOT NULL"] }
+        if len(_rows(db, "SELECT COUNT(*) AS n FROM " + _ident(table) + " WHERE " + string.join(" AND ", full) + " GROUP BY " + listed + " HAVING COUNT(*) > 1 LIMIT 1", null)) > 0 {
+            _fail(table + ": " + string.join(" and ", names) + " shall be unique, but some rows have the same. Change or delete them first")
+        }
+    }
+    need("CREATE " + (if unique { "UNIQUE " } else { "" }) + "INDEX IF NOT EXISTS " + _ident(own) + " ON " + _ident(table) + " (" + listed + ")")
+}
+
+// A rule of a column stands beside the table (SQLite: two triggers, PostgreSQL: a constraint with a name), so a program that allows one more word changes it by itself
+fn _add_rule(db, table, name, spec, need) {
+    let own = _own_name([table, name, "rule"])
+    let place = _ident(table)
+    let known = len(_table_columns(db, table)) > 0 and py.has(_table_columns(db, table), name)
+    fn old_rows() {
+        if not known { return null }
+        let bad = _rows_there(db, place, " WHERE NOT (" + spec["rule"] + ")")
+        if bad > 0 { _fail(spec["says"] + ", but " + str(bad) + " rows are different. Change or delete them first") }
+    }
+    if db.backend == "postgres" {
+        let mark = _checksum(spec["rule"])
+        let found = _rows(db, "SELECT obj_description(oid, 'pg_constraint') AS mark FROM pg_constraint WHERE conname = ? AND conrelid = to_regclass(?)", [own, "\"" + table + "\""])
+        if len(found) > 0 and found[0]["mark"] == mark { return null }
+        old_rows()
+        if len(found) > 0 { need("ALTER TABLE " + place + " DROP CONSTRAINT " + _ident(own)) }
+        need("ALTER TABLE " + place + " ADD CONSTRAINT " + _ident(own) + " CHECK (" + spec["rule"] + ")")
+        need("COMMENT ON CONSTRAINT " + _ident(own) + " ON " + place + " IS '" + mark + "'")
+        return null
+    }
+    // NEW."status" IN (...): the name stands first in every rule
+    let test = "NEW." + spec["rule"]
+    let raise = "BEGIN SELECT RAISE(ABORT, '" + string.replace(spec["says"], "'", "''") + "'); END"
+    for way in [["_in", "INSERT"], ["_up", "UPDATE OF " + _ident(name)]] {
+        let sql = "CREATE TRIGGER " + _ident(own + way[0]) + " BEFORE " + way[1] + " ON " + place + " WHEN NOT (" + test + ") " + raise
+        let found = _rows(db, "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?", [own + way[0]])
+        if len(found) > 0 and found[0]["sql"] == sql { continue }
+        if way[0] == "_in" { old_rows() }
+        if len(found) > 0 { need("DROP TRIGGER " + _ident(own + way[0])) }
+        need(sql)
+    }
+}
+
+// ---- steps that a program has to name, because something could be lost.  Each looks first whether there is something to do: the line may stand above `model` for ever
+fn _named_place(place) {
+    if not py.is_str(place) { _fail("expected \"table\" or \"table.column\"") }
+    _ident(place)
+    let parts = string.split(place, ".")
+    return [parts[0], if len(parts) == 2 { parts[1] } else { null }]
+}
+
+// "people.fullname", "name": the column; "people", "persons": the table.  False when there is nothing (any more) to rename
+fn rename(target, place, to) {
+    _current = "rename"
+    let db = _resolve(target)
+    let at = _named_place(place)
+    if not py.is_str(to) or collections.contains(to, ".") { _fail("the new name is a plain name, without the table") }
+    _ident(to)
+    fn work(tx) {
+        _pg_lock(db)
+        let there = _table_columns(db, at[0])
+        if len(there) == 0 { return false }
+        if at[1] == null {
+            if len(_table_columns(db, to)) > 0 { _fail("there is a table " + to + " already") }
+            _forget_rules(db, at[0], null)
+            let indexes = _take_indexes(db, at[0])
+            _execute(db, "ALTER TABLE " + _ident(at[0]) + " RENAME TO " + _ident(to), null)
+            for one in indexes { _put_index(db, to, one[0], one[1]) }
+            return true
+        }
+        if not py.has(there, at[1]) { return false }
+        if py.has(there, to) { _fail("the table " + at[0] + " has a column " + to + " already") }
+        _forget_rules(db, at[0], at[1])
+        let indexes = _take_indexes(db, at[0])
+        _execute(db, "ALTER TABLE " + _ident(at[0]) + " RENAME COLUMN " + _ident(at[1]) + " TO " + _ident(to), null)
+        for one in indexes { _put_index(db, at[0], one[0].map(fn(name) => if name == at[1] { to } else { name }), one[1]) }
+        return true
+    }
+    return _atomic_run(db, work, "rename")
+}
+
+// the indexes that `model` made for this table, as [columns, unique]; they go, because their names tell what they are for, and _put_index makes them again
+fn _take_indexes(db, table) {
+    var rows = []
+    if db.backend == "sqlite" {
+        rows = _rows(db, "SELECT i.name AS name, i.\"unique\" AS one, c.name AS part FROM pragma_index_list(?) i, pragma_index_info(i.name) c ORDER BY i.name, c.seqno", [table])
+    } else {
+        rows = _rows(db, "SELECT c.relname AS name, CASE WHEN i.indisunique THEN 1 ELSE 0 END AS one, a.attname AS part FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(n, at) JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.n WHERE i.indrelid = to_regclass(?) ORDER BY c.relname, k.at", ["\"" + table + "\""])
+    }
+    var found = {}
+    for row in rows {
+        if not string.starts_with(row["name"], "yumiscript_") { continue }
+        if not py.has(found, row["name"]) { found[row["name"]] = [[], row["one"] == 1] }
+        found[row["name"]] = [found[row["name"]][0] + [row["part"]], row["one"] == 1]
+    }
+    var out = []
+    for name in found {
+        _execute(db, "DROP INDEX " + _ident(name), null)
+        out = out + [found[name]]
+    }
+    return out
+}
+
+fn _put_index(db, table, names, unique) { _add_index(db, table, names, unique, fn(sql) { _execute(db, sql, null) }) }
+
+// our rules of a column (null: of every column) go; `model` makes them again
+fn _forget_rules(db, table, name) {
+    for one in _table_columns(db, table) {
+        if name != null and one != name { continue }
+        let own = _own_name([table, one, "rule"])
+        if db.backend == "postgres" { _execute(db, "ALTER TABLE " + _ident(table) + " DROP CONSTRAINT IF EXISTS " + _ident(own), null) } else {
+            for way in ["_in", "_up"] { _execute(db, "DROP TRIGGER IF EXISTS " + _ident(own + way), null) }
+        }
+    }
+}
+
+// the indexes of a table that have this column, as [name, SQL]; SQLite only (PostgreSQL takes them away with the column)
+fn _indexes_with(db, table, name) {
+    if db.backend == "postgres" { return _pg_indexes_with(db, table, name) }
+    var out = []
+    for row in _rows(db, "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ?", [table]) {
+        for part in _rows(db, "SELECT name FROM pragma_index_info(?)", [row["name"]]) {
+            if part["name"] == name {
+                if row["sql"] == null { _fail(table + "." + name + " is a part of the CREATE TABLE that made the table (UNIQUE or PRIMARY KEY there); it cannot be taken out of it") }
+                out = out + [[row["name"], row["sql"]]]
+                break
+            }
+        }
+    }
+    return out
+}
+
+fn _pg_indexes_with(db, table, name) {
+    var out = []
+    for row in _rows(db, "SELECT c.relname AS name, pg_get_indexdef(i.indexrelid) AS sql FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey) WHERE i.indrelid = to_regclass(?) AND a.attname = ?", ["\"" + table + "\"", name]) {
+        out = out + [[row["name"], row["sql"]]]
+    }
+    return out
+}
+
+fn _drop_column(db, table, name) {
+    if db.backend == "sqlite" {
+        for one in _indexes_with(db, table, name) { _execute(db, "DROP INDEX " + _ident(one[0]), null) }
+    }
+    _execute(db, "ALTER TABLE " + _ident(table) + " DROP COLUMN " + _ident(name), null)
+}
+
+// "people.age": the column with everything in it; "people": the table.  False when it is not there (any more)
+fn drop(target, place) {
+    _current = "drop"
+    let db = _resolve(target)
+    let at = _named_place(place)
+    fn work(tx) {
+        _pg_lock(db)
+        let there = _table_columns(db, at[0])
+        if len(there) == 0 { return false }
+        if at[1] != null {
+            if not py.has(there, at[1]) { return false }
+            _forget_rules(db, at[0], at[1])
+            _drop_column(db, at[0], at[1])
+            return true
+        }
+        if db.backend == "sqlite" {
+            // SQLite would delete the rows that point here together with the table
+            for row in _rows(db, "SELECT m.name AS other, f.\"from\" AS name FROM sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = 'table' AND f.\"table\" = ? AND m.name <> ?", [at[0], at[0]]) {
+                _fail(row["other"] + "." + row["name"] + " points to " + at[0] + ": drop that first")
+            }
+        }
+        _execute(db, "DROP TABLE " + _ident(at[0]), null)
+        return true
+    }
+    return _atomic_run(db, work, "drop")
+}
+
+// another type for a column that is there: `make` gets the old value and gives the new one.  False when the column has the type already, or is not there
+fn change(target, place, spec, make = null) {
+    _current = "change"
+    let db = _resolve(target)
+    let at = _named_place(place)
+    if at[1] == null { _fail("expected \"table.column\"") }
+    if make != null and not _callable(make) { _fail("expected a function from the old value to the new one") }
+    var wanted = _spec(db, at[0], at[1], spec)
+    wanted["pg"] = db.backend == "postgres"
+    fn work(tx) {
+        _pg_lock(db)
+        let there = _table_columns(db, at[0])
+        if not py.has(there, at[1]) { return false }
+        let old = there[at[1]]
+        let same = _fits(db, wanted["type"], old["family"])
+        let own_unique = _own_name([at[0], at[1], "key"])
+        if same and old["must"] == not wanted["optional"] and _index_exists(db, own_unique) == wanted["unique"] { return false }
+        if not same and make == null and wanted["type"] != "text" { _fail(place + " is " + old["family"] + ": say how it becomes " + wanted["type"] + ", with a function as the last argument: fn(old) => ...") }
+        _change_column(db, at[0], at[1], wanted, old, same, make, own_unique)
+        return true
+    }
+    return _atomic_run(db, work, "change")
+}
+
+fn _change_column(db, table, name, wanted, old, same, make, own_unique) {
+    let place = _ident(table)
+    let column = _ident(name)
+    let fresh = "yumiscript_new_" + string.slice(_checksum(name), 0, 8)
+    _forget_rules(db, table, name)
+    let kept = _indexes_with(db, table, name)
+    if not wanted["optional"] and wanted["default"] == null {
+        let empty = _rows_there(db, place, " WHERE " + column + " IS NULL")
+        if empty > 0 { _fail(table + "." + name + " is empty in " + str(empty) + " rows: say what they get, \"" + wanted["type"] + " = ...\"") }
+    }
+    var made = wanted
+    // empty while it is filled; what must have a value gets that at the end (PostgreSQL) or from the beginning (SQLite)
+    made["optional"] = true
+    if db.backend == "sqlite" and not wanted["optional"] and wanted["to"] == null {
+        made["optional"] = false
+        if wanted["default"] == null { made["default"] = if wanted["sql"] == "TEXT" { "''" } else { "0" } }
+    }
+    _execute(db, "ALTER TABLE " + place + " ADD COLUMN " + _column_sql(fresh, made), null)
+    if make == null {
+        let value = if same { column } else { "CAST(" + column + " AS " + wanted["sql"] + ")" }
+        _execute(db, "UPDATE " + place + " SET " + _ident(fresh) + " = " + (if not wanted["optional"] and wanted["default"] != null { "COALESCE(" + value + ", " + wanted["default"] + ")" } else { value }), null)
+    } else { _fill(db, table, name, fresh, wanted, make) }
+    for one in kept { _execute(db, "DROP INDEX " + _ident(one[0]), null) }
+    _execute(db, "ALTER TABLE " + place + " DROP COLUMN " + column, null)
+    _execute(db, "ALTER TABLE " + place + " RENAME COLUMN " + _ident(fresh) + " TO " + column, null)
+    if db.backend == "postgres" and not wanted["optional"] { _execute(db, "ALTER TABLE " + place + " ALTER COLUMN " + column + " SET NOT NULL", null) }
+    for one in kept { if one[0] != own_unique { _execute(db, one[1], null) } }
+    if wanted["unique"] { _add_index(db, table, [name], true, fn(sql) { _execute(db, sql, null) }) }
+}
+
+// the new column row by row, 500 at once
+fn _fill(db, table, name, fresh, wanted, make) {
+    let place = _ident(table)
+    let postgres = db.backend == "postgres"
+    var last = null
+    let mark = "yumiscript_done"
+    if postgres { _execute(db, "ALTER TABLE " + place + " ADD COLUMN " + mark + " BOOLEAN", null) }
+    while true {
+        var rows = []
+        if postgres { rows = _rows(db, "SELECT ctid::text AS place, " + _ident(name) + " AS old FROM " + place + " WHERE " + mark + " IS NULL LIMIT 500", null) } else {
+            rows = _rows(db, "SELECT rowid AS place, " + _ident(name) + " AS old FROM " + place + (if last == null { "" } else { " WHERE rowid > " + str(last) }) + " ORDER BY rowid LIMIT 500", null)
+        }
+        if len(rows) == 0 { break }
+        for row in rows {
+            // what is empty stays empty, or has the value of the new column already
+            var value = if row["old"] == null { null } else { make(row["old"]) }
+            _current = "change"
+            if row["old"] != null and value == null and not wanted["optional"] { _fail(table + "." + name + ": the function gave null for " + py.repr(row["old"]) + ", and the column must have a value") }
+            if wanted["type"] == "json" and value != null { value = _dumps(value) }
+            if row["old"] == null and not wanted["optional"] {
+                if postgres { _execute(db, "UPDATE " + place + " SET " + mark + " = TRUE WHERE ctid = ?::tid", [row["place"]]) }
+                last = row["place"]
+            } else if postgres { _execute(db, "UPDATE " + place + " SET " + _ident(fresh) + " = ?, " + mark + " = TRUE WHERE ctid = ?::tid", [value, row["place"]]) } else {
+                _execute(db, "UPDATE " + place + " SET " + _ident(fresh) + " = ? WHERE rowid = ?", [value, row["place"]])
+                last = row["place"]
+            }
+        }
+    }
+    if postgres { _execute(db, "ALTER TABLE " + place + " DROP COLUMN " + mark, null) }
+}
+
+// A step that runs once in the life of a database: step(db, 1, "names in two parts", fn(tx) { ... }).  All of it happens or nothing.  True when it ran now.
+// The numbers are those of `migrate`: a program that had .sql files goes on with the next number
+fn step(target, number, name, work) {
+    _current = "step"
+    let db = _resolve(target)
+    if not py.is_int(number) or number < 1 { _fail("the number of a step is 1, 2, 3, ...") }
+    if not py.is_str(name) or name == "" { _fail("a step needs a name, a few words about what it does") }
+    if not _callable(work) { _fail("expected a function") }
+    fn known() {
+        var newest = 0
+        for row in _applied(db, "step") {
+            if row["version"] == number { return true }
+            if row["version"] > newest { newest = row["version"] }
+        }
+        if number < newest { _fail("step " + str(number) + " (" + name + ") is older than step " + str(newest) + ", which has run already; give it the number " + str(newest + 1)) }
+        return false
+    }
+    if known() { return false }
+    fn once(tx) {
+        _pg_lock(db)
+        if known() { return false }
+        work(tx)
+        _current = "step"
+        _execute(db, "INSERT INTO yumiscript_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)", [number, name, "step", _iso_now()])
+        return true
+    }
+    return _atomic_run(db, once, "step")
+}
+
+fn _need_model(m) {
+    if _kind(m) != "model" { _fail("expected a model from database.model") }
+}
+
+// the compact JSON of std.json with the separators of Python's json.dumps (", " and ": ")
+fn _dumps(value) {
+    let compact = jsonlib.encode(value)
+    let out = collections.string_builder()
+    var inside = false
+    var escaped = false
+    for c in compact {
+        out.push(c)
+        if inside {
+            if escaped {
+                escaped = false
+            } else if c == "\\" {
+                escaped = true
+            } else if c == "\"" {
+                inside = false
+            }
+        } else if c == "\"" {
+            inside = true
+        } else if c == "," or c == ":" {
+            out.push(" ")
+        }
+    }
+    return out.to_string()
+}
+
+fn _column_type(m, name) {
+    return _rstrip_question(string.split(string.trim(str(m.columns[name])), " ")[0])
+}
+
+fn save(m, record) {
+    _current = "save"
+    _need_model(m)
+    if not py.is_map(record) { _fail("save expects a map") }
+    var values = {}
+    for k in record {
+        if py.has(m.columns, k) { values[k] = record[k] }
+    }
+    for name in m.columns {
+        if _column_type(m, name) == "json" and py.has(values, name) and values[name] != null { values[name] = _dumps(values[name]) }
+    }
+    if m.key != ["id"] { return _save_keyed(m, values) }
+    let id = py.lookup(record, "id", null)
+    if id == null {
+        for name in m.loose { if py.lookup(values, name, null) == null { _fail(m.table + "." + name + " must have a value") } }
+        try { return _insert(m.target, m.table, values, "id") } catch problem {
+            // a column that the program does not name any more
+            let left = _word_after(str(problem), "NOT NULL constraint failed: " + m.table + ".")
+            if left != "" and not py.has(m.columns, left) { _fail(m.table + "." + left + " is in the table and not in the program any more. With everything in it, it goes with database.drop(db, \"" + m.table + "." + left + "\")") }
+            throw problem
+        }
+    }
+    if len(values) == 0 { _fail("nothing to save") }
+    _update(m.target, m.table, values, {"id": id})
+    return id
+}
+
+// the word that stands behind `mark` in a text, "" when it does not
+fn _word_after(text, mark) {
+    let parts = string.split(text, mark, 1)
+    if len(parts) < 2 { return "" }
+    var out = ""
+    for c in parts[1] {
+        if not _ident_part(out + c) { break }
+        out = out + c
+    }
+    return out
+}
+
+// a table with a key of its own: the row of this key is made or changed
+fn _save_keyed(m, values) {
+    var names = []
+    var params = []
+    var sets = []
+    for name in values {
+        names = names + [_ident(name)]
+        params = params + [values[name]]
+        if not (name in m.key) { sets = sets + [_ident(name) + " = excluded." + _ident(name)] }
+    }
+    var keys = []
+    for name in m.key {
+        if py.lookup(values, name, null) == null { _fail(m.table + "." + name + " is the key and must have a value") }
+        keys = keys + [_ident(name)]
+    }
+    let db = _resolve(m.target)
+    _execute(db, "INSERT INTO " + _ident(m.table) + " (" + string.join(", ", names) + ") VALUES (" + string.join(", ", ["?"] * len(names)) + ") ON CONFLICT (" + string.join(", ", keys) + ") DO "
+             + (if len(sets) == 0 { "NOTHING" } else { "UPDATE SET " + string.join(", ", sets) }), params)
+    if len(m.key) == 1 { return values[m.key[0]] }
+    var out = {}
+    for name in m.key { out[name] = values[name] }
+    return out
+}
+
+// the row of an id, or of the key: a value, or a map for a key of several columns
+fn _which_row(m, id) {
+    if len(m.key) == 1 and not py.is_map(id) {
+        var out = {}
+        out[m.key[0]] = id
+        return out
+    }
+    if not py.is_map(id) or len(id) != len(m.key) { _fail("the key of " + m.table + " is a map of " + string.join(", ", m.key)) }
+    for name in m.key { if not py.has(id, name) { _fail("the key of " + m.table + " is a map of " + string.join(", ", m.key)) } }
+    return id
+}
+
+fn _decode_row(m, given) {
+    if given == null { return null }
+    var row = given
+    for name in m.columns {
+        let kind = _column_type(m, name)
+        let v = py.lookup(row, name, null)
+        if kind == "json" and py.is_str(v) { row[name] = jsonlib.parse(v) }
+        if kind == "bool" and (py.is_int(v) or py.is_float(v)) and (v == 0 or v == 1) { row[name] = v == 1 }
+    }
+    return row
+}
+
+fn load(m, id) {
+    _current = "load"
+    _need_model(m)
+    let rows = _find(m.target, m.table, _which_row(m, id), null, 1, 0, null)
+    if len(rows) == 0 { return null }
+    return _decode_row(m, rows[0])
+}
+
+fn all(m, where = null, order = null, limit = 100, offset = 0) {
+    _current = "all"
+    _need_model(m)
+    var by = order
+    if not _truthy(order) { by = m.key }
+    let found = collections.list_builder()
+    for row in _find(m.target, m.table, where, by, limit, offset, null) { found.push(_decode_row(m, row)) }
+    return found.to_list()
+}
+
+fn remove(m, id) {
+    _current = "remove"
+    _need_model(m)
+    return _delete(m.target, m.table, _which_row(m, id))
+}
+
+// ---------------------------------------------------------------- migrations
+fn _is_digit(c) { return ord(c) >= 48 and ord(c) <= 57 }
+
+fn _is_name_char(c) {
+    let o = ord(c)
+    return (o >= 97 and o <= 122) or (o >= 65 and o <= 90) or (o >= 48 and o <= 57) or o == 95 or o == 45
+}
+
+// NNN_name.sql / NNN_name.down.sql (MIGRATION_FILE): [version, name, is_down], or null when the file name does not match
+fn _migration_file(file) {
+    if not string.ends_with(file, ".sql") { return null }
+    var stem = string.slice(file, 0, len(file) - 4)
+    var down = false
+    if string.ends_with(stem, ".down") {
+        down = true
+        stem = string.slice(stem, 0, len(stem) - 5)
+    }
+    var i = 0
+    while i < len(stem) and _is_digit(stem[i]) { i = i + 1 }
+    if i < 1 or i > 6 or i >= len(stem) or stem[i] != "_" { return null }
+    let name = string.slice(stem, i + 1, len(stem))
+    if len(name) < 1 or len(name) > 60 { return null }
+    for c in name {
+        if not _is_name_char(c) { return null }
+    }
+    return [int(string.slice(stem, 0, i)), name, down]
+}
+
+fn _is_dir(path) {
+    try { return files.stat(path)["kind"] == "dir" } catch problem { return false }
+}
+
+fn _is_file(path) {
+    try { return files.stat(path)["kind"] == "file" } catch problem { return false }
+}
+
+// Path.read_text reads in text mode: "\r\n" and "\r" become "\n"
+fn _universal(text) {
+    if len(string.split(text, "\r", 1)) < 2 { return text }
+    return string.replace(string.replace(text, "\r\n", "\n"), "\r", "\n")
+}
+
+// the entry as a text for the name field: str(value) of the reference
+fn _name_text(v) {
+    if py.is_str(v) { return v }
+    return py.repr(v)
+}
+
+fn _checksum(sql) {
+    return crypto.sha256_bytes(encoding.utf8(sql))
+}
+
+// [{"version", "name", "sql", "down", "checksum"}, ...] sorted by version
+// a folder of the project (migrations, public): beside the program that runs, else in the snapshot that `yumiscript run --release` started
+fn _of_project(folder) {
+    if string.starts_with(folder, "/") or files.exists(folder) { return folder }
+    let snapshot = system.getenv("YUMI_APP_FILES", "")
+    if snapshot != "" and files.exists(snapshot + "/" + folder) { return snapshot + "/" + folder }
+    return folder
+}
+
+fn _load_migrations(given) {
+    let source = if py.is_str(given) { _of_project(given) } else { given }
+    var items = {}
+    var order = []
+    if py.is_str(source) {
+        if not _is_dir(source) { _fail("migrations directory does not exist") }
+        var folder = source
+        if not string.ends_with(folder, "/") { folder = folder + "/" }
+        for file in files.list(source) {
+            let parsed = _migration_file(file)
+            if parsed == null { continue }
+            if files.size(folder + file) > 1048576 { _fail("migration file is too large") }
+            let version = parsed[0]
+            let key = str(version)
+            if not py.has(items, key) {
+                items[key] = {"version": version, "name": parsed[1]}
+                order = order + [key]
+            }
+            var entry = items[key]
+            if entry["name"] != parsed[1] { _fail("two migrations share version " + str(version)) }
+            var text = _universal(files.read_text(folder + file))
+            // a map that grows may move: put it back
+            if parsed[2] { entry["down"] = text } else { entry["sql"] = text }
+            items[key] = entry
+        }
+    } else if py.is_list(source) {
+        for entry in source {
+            if not py.is_map(entry) or not py.is_int(py.lookup(entry, "version", null)) or not py.is_str(py.lookup(entry, "sql", null)) {
+                _fail("each migration needs {\"version\": int, \"name\": text, \"sql\": text}")
+            }
+            let key = str(entry["version"])
+            if py.has(items, key) { _fail("duplicate migration version " + key) }
+            var name = "migration"
+            if py.has(entry, "name") { name = _name_text(entry["name"]) }
+            items[key] = {"version": entry["version"], "name": name, "sql": entry["sql"], "down": py.lookup(entry, "down", null)}
+            order = order + [key]
+        }
+    } else {
+        _fail("migrations must be a directory path or a list")
+    }
+    for key in order {
+        if not py.has(items[key], "sql") { _fail("migration " + key + " has only a .down.sql file") }
+        var done = items[key]
+        done["checksum"] = _checksum(done["sql"])
+        items[key] = done
+    }
+    var versions = []
+    for key in order { versions = versions + [items[key]["version"]] }
+    var out = []
+    for v in collections.sorted(versions) { out = out + [items[str(v)]] }
+    return out
+}
+
+// the statements of a migration script (SQLite cannot run several at once): quotes keep their text, "--" comments are dropped, ";" ends a statement
+fn _same_at(script, i, c) {
+    return i < len(script) and script[i] == c
+}
+
+fn _dollar_tag(script, i) {
+    // the "$tag$" that starts at i (PostgreSQL dollar quoting), or ""
+    var j = i + 1
+    while j < len(script) and (script[j] == "_" or (ord(script[j]) >= 65 and ord(script[j]) <= 90) or (ord(script[j]) >= 97 and ord(script[j]) <= 122)) { j = j + 1 }
+    if j < len(script) and script[j] == "$" { return string.slice(script, i, j + 1) }
+    return ""
+}
+
+fn _index_of(text, needle, from) {
+    let n = len(text)
+    let m = len(needle)
+    var i = from
+    while i + m <= n {
+        if string.slice(text, i, i + m) == needle { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn _split_statements(script, postgres) {
+    var statements = []
+    var out = collections.string_builder()
+    let n = len(script)
+    var i = 0
+    var run = 0
+    while i < n {
+        let c = script[i]
+        if c == "'" or c == "\"" {
+            var j = i + 1
+            while j < n and not (script[j] == c and not _same_at(script, j + 1, c)) {
+                if script[j] == c { j = j + 2 } else { j = j + 1 }
+            }
+            i = j + 1
+        } else if c == "-" and _same_at(script, i + 1, "-") {
+            out.push(string.slice(script, run, i))
+            var j = _index_of(script, "\n", i)
+            if j < 0 { j = n }
+            i = j
+            run = i
+        } else if c == "$" and postgres and _dollar_tag(script, i) != "" {
+            let tag = _dollar_tag(script, i)
+            var j = _index_of(script, tag, i + len(tag))
+            if j < 0 { j = n } else { j = j + len(tag) }
+            i = j
+        } else if c == ";" {
+            out.push(string.slice(script, run, i))
+            let text = string.trim(out.to_string())
+            if text != "" { statements = statements + [text] }
+            out = collections.string_builder()
+            i = i + 1
+            run = i
+        } else {
+            i = i + 1
+        }
+    }
+    if run < n { out.push(string.slice(script, run, n)) }
+    let tail = string.trim(out.to_string())
+    if tail != "" { statements = statements + [tail] }
+    return statements
+}
+
+fn _pad(n, width) {
+    var s = str(n)
+    while len(s) < width { s = "0" + s }
+    return s
+}
+
+// datetime.now(timezone.utc).isoformat()
+fn _iso_now() {
+    let t = time.unix()
+    let whole = int(t)
+    var micro = int((t - whole) * 1000000)
+    if micro < 0 { micro = 0 }
+    if micro > 999999 { micro = 999999 }
+    let days = int(whole / 86400)
+    let secs = whole - days * 86400
+    let z = days + 719468
+    let era = int(z / 146097)
+    let doe = z - era * 146097
+    let yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)
+    var year = yoe + era * 400
+    let doy = doe - (365 * yoe + int(yoe / 4) - int(yoe / 100))
+    let mp = int((5 * doy + 2) / 153)
+    let day = doy - int((153 * mp + 2) / 5) + 1
+    var month = mp + 3
+    if mp >= 10 { month = mp - 9 }
+    if month <= 2 { year = year + 1 }
+    var text = _pad(year, 4) + "-" + _pad(month, 2) + "-" + _pad(day, 2) + "T" + _pad(int(secs / 3600), 2) + ":" + _pad(int((secs % 3600) / 60), 2) + ":" + _pad(secs % 60, 2)
+    if micro != 0 { text = text + "." + _pad(micro, 6) }
+    return text + "+00:00"
+}
+
+fn _ensure_migrations_table(db, name) {
+    let statement = "CREATE TABLE IF NOT EXISTS yumiscript_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL)"
+    if db.backend != "postgres" {
+        _execute(db, statement, null)
+        return null
+    }
+    // several sessions running CREATE TABLE IF NOT EXISTS at the same moment can raise a unique violation on pg_type: the migrations' advisory lock serialises them
+    fn create(tx) {
+        _pg_lock(db)
+        _execute(db, statement, null)
+        return null
+    }
+    _atomic_run(db, create, name)
+    return null
+}
+
+// the applied migrations, ascending: [{"version", "name", "checksum", "applied_at"}, ...]
+fn _applied(db, name) {
+    _ensure_migrations_table(db, name)
+    return _rows(db, "SELECT version, name, checksum, applied_at FROM yumiscript_migrations ORDER BY version", null)
+}
+
+fn _applied_row(done, version) {
+    for row in done {
+        if row["version"] == version { return row }
+    }
+    return null
+}
+
+fn migrate(target, source, to = null) {
+    _current = "migrate"
+    let db = _resolve(target)
+    let wanted = _load_migrations(source)
+    let done = _applied(db, "migrate")
+    for entry in wanted {
+        let old = _applied_row(done, entry["version"])
+        if old != null and old["checksum"] != entry["checksum"] {
+            _fail("migration " + str(entry["version"]) + " (" + entry["name"] + ") was changed after it was applied")
+        }
+    }
+    var newest = 0
+    for row in done {
+        if row["version"] > newest { newest = row["version"] }
+    }
+    var pending = []
+    for entry in wanted {
+        if _applied_row(done, entry["version"]) == null and (to == null or entry["version"] <= to) { pending = pending + [entry] }
+    }
+    for entry in pending {
+        if entry["version"] < newest {
+            _fail("migration " + str(entry["version"]) + " is older than applied version " + str(newest) + "; renumber it")
+        }
+    }
+    var ran = []
+    for entry in pending {
+        fn apply(tx) {
+            _pg_lock(db)
+            if len(_rows(db, "SELECT 1 AS x FROM yumiscript_migrations WHERE version = ?", [entry["version"]])) > 0 { return false }
+            for statement in _split_statements(entry["sql"], db.backend == "postgres") { _execute(db, statement, null) }
+            _execute(db, "INSERT INTO yumiscript_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)",
+                     [entry["version"], entry["name"], entry["checksum"], _iso_now()])
+            return true
+        }
+        if _atomic_run(db, apply, "migrate") { ran = ran + [entry["version"]] }
+    }
+    return ran
+}
+
+fn rollback(target, source, steps = 1) {
+    _current = "rollback"
+    let db = _resolve(target)
+    if not py.is_int(steps) or steps < 1 { _fail("steps must be a positive integer") }
+    let wanted = _load_migrations(source)
+    let done = _applied(db, "rollback")
+    var versions = []
+    for row in done { versions = versions + [row["version"]] }
+    versions = collections.sorted(versions)
+    var newest_first = []
+    var i = len(versions) - 1
+    while i >= 0 {
+        newest_first = newest_first + [versions[i]]
+        i = i - 1
+    }
+    var undone = []
+    var taken = 0
+    for version in newest_first {
+        if taken >= steps { break }
+        taken = taken + 1
+        var entry = null
+        for m in wanted {
+            if m["version"] == version { entry = m }
+        }
+        if entry == null or not _truthy(py.lookup(entry, "down", null)) { _fail("migration " + str(version) + " has no down script") }
+        fn revert(tx) {
+            _pg_lock(db)
+            for statement in _split_statements(entry["down"], db.backend == "postgres") { _execute(db, statement, null) }
+            _execute(db, "DELETE FROM yumiscript_migrations WHERE version = ?", [entry["version"]])
+            return null
+        }
+        _atomic_run(db, revert, "rollback")
+        undone = undone + [version]
+    }
+    return undone
+}
+
+fn schema_version(target) {
+    _current = "schema_version"
+    let done = _applied(_resolve(target), "schema_version")
+    var newest = 0
+    for row in done {
+        if row["version"] > newest { newest = row["version"] }
+    }
+    return newest
+}
+
+fn migration_status(target, source) {
+    _current = "migration_status"
+    let done = _applied(_resolve(target), "migration_status")
+    var out = []
+    for m in _load_migrations(source) {
+        let old = _applied_row(done, m["version"])
+        out = out + [{"version": m["version"], "name": m["name"], "applied": old != null, "changed": old != null and old["checksum"] != m["checksum"]}]
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- backup and restore (SQLite)
+// the message of a driver or file-system failure without the wrappers of the native clients (the reference shows the exception text of sqlite3 / os as it is)
+fn _raw_text(problem) {
+    let text = str(problem)
+    if string.starts_with(text, "std.files.") {
+        let at = string.split(text, ": ", 1)
+        if len(at) == 2 { return at[1] }
+    }
+    if string.starts_with(text, "sqlite error ") {
+        let at = string.split(string.slice(text, 13, len(text)), ": ", 1)
+        if len(at) == 2 { return _wrap(at[1]) }
+    }
+    if string.starts_with(text, "sqlite: ") { return _wrap(string.slice(text, 8, len(text))) }
+    return text
+}
+
+// Path(value): only text (or a path object) is a path
+fn _path_arg(v) {
+    if not py.is_str(v) { _fail("argument should be a str or an os.PathLike object where __fspath__ returns a str, not '" + py.type_name(v) + "'") }
+    return v
+}
+
+// the directory part of a path ("" for a name without one)
+fn _dir_of(path) {
+    var at = len(path) - 1
+    while at >= 0 and path[at] != "/" { at = at - 1 }
+    if at < 0 { return "" }
+    if at == 0 { return "/" }
+    return string.slice(path, 0, at)
+}
+
+fn _sibling(path, name) {
+    let dir = _dir_of(path)
+    if dir == "" { return name }
+    if dir == "/" { return "/" + name }
+    return dir + "/" + name
+}
+
+fn _quiet_close(conn) {
+    if conn != null {
+        try { client.close(conn) } catch ignored { }
+    }
+}
+
+fn _quiet_remove(path) {
+    try { files.remove(path) } catch ignored { }
+}
+
+// os.open / tempfile fail like this when the directory is missing
+fn _need_directory(file) {
+    let dir = _dir_of(file)
+    if dir != "" and not _is_dir(dir) { _fail("[Errno 2] No such file or directory: " + py.repr(file)) }
+}
+
+// a consistent copy of the database file `source` at `destination` (which must not exist), made by its own read connection
+fn _copy_database(source, destination) {
+    var conn = null
+    try {
+        conn = client.open(source)
+        client.private_file(destination)
+        client.exec(conn, "VACUUM INTO ?", [destination])
+        files.chmod(destination, 384)
+        client.close(conn)
+    } catch problem {
+        _quiet_close(conn)
+        _quiet_remove(destination)
+        _fail(_raw_text(problem))
+    }
+}
+
+fn backup(target, destination) {
+    _current = "backup"
+    var source = target
+    if not py.is_str(target) {
+        let db = _resolve(target)
+        if db.backend == "postgres" { return _pg_backup(db, destination) }
+        source = db.path
+    }
+    _path_arg(destination)
+    if files.exists(destination) { _fail("backup target already exists") }
+    if not files.exists(source) { _fail("unable to open database file") }
+    _need_directory(destination)
+    _copy_database(source, destination)
+    return null
+}
+
+fn restore(target, source, replace = false) {
+    _current = "restore"
+    _path_arg(source)
+    if not _is_file(source) { _fail("backup file does not exist") }
+    var path = target
+    var db = null
+    if not py.is_str(target) {
+        let what = _kind(target)
+        if what == "tx" { _fail("restore needs a database handle or a path, not a transaction") }
+        if what != "database" { _fail("expected a database handle or transaction") }
+        if target.backend == "postgres" {
+            if target.closed { _fail("database is closed") }
+            return _pg_restore(target, source, replace)
+        }
+        path = target.path
+        if not target.closed {
+            if target.depth > 0 { _fail("restore cannot run inside atomic") }
+            db = target
+        }
+    }
+    var probe = null
+    var checked = ""
+    try {
+        probe = client.open(source)
+        let result = client.query(probe, "PRAGMA integrity_check", [])
+        checked = str(result["rows"][0][0])
+    } catch problem {
+        _quiet_close(probe)
+        _fail(_raw_text(problem))
+    }
+    _quiet_close(probe)
+    if checked != "ok" { _fail("backup failed the integrity check") }
+    if files.exists(path) and not _truthy(replace) { _fail("target exists; pass replace=true to overwrite it") }
+    let staged = _sibling(path, ".restore-" + crypto.token_hex(4))
+    _need_directory(staged)
+    _copy_database(source, staged)
+    if db != null {
+        _quiet_close(db.conn)
+    }
+    try {
+        _quiet_remove(path + "-wal")
+        _quiet_remove(path + "-shm")
+        files.rename(staged, path)
+    } catch problem {
+        _quiet_remove(staged)
+        if db != null { db.set_conn(_connect(path)) }
+        _fail(_raw_text(problem))
+    }
+    if db != null { db.set_conn(_connect(path)) }
+    return null
+}
+
+// ---------------------------------------------------------------- PostgreSQL
+// postgresql://user:password@host:port/dbname?sslmode=...&sslrootcert=...&connect_timeout=...  over ecosystem/postgres (frontend/backend protocol 3.0 on std.net,
+// SCRAM-SHA-256 / md5 / cleartext / trust, simple protocol for statements without parameters and extended protocol with typed parameters otherwise).
+// TLS goes through the yhp-tls helper (--starttls postgres): the certificate and the host name are ALWAYS verified.  Not as in the reference (libpq / psycopg):
+//   * sslmode: disable and allow connect without TLS; prefer (the default) uses TLS when the server offers it and the helper is found, connects without TLS when
+//     the server says it has none, and FAILS when the server offers TLS but the helper is missing (never a silent downgrade); require, verify-ca and verify-full all verify
+//     the certificate and the host name (a self-signed server needs sslrootcert=FILE); other URL parameters are refused; the host is required (no unix sockets, one host);
+//   * the pool: `open(url, pool)` keeps up to `pool` connections (opened when needed, the first one at once); see the section "PostgreSQL pool" below for how they are
+//     checked out, checked before use and discarded, and for LISTEN / NOTIFY (native only: notify, listen, next_notification, unlisten, close_listener);
+//   * results: json / jsonb are parsed, timestamp(tz), time(tz) and interval as the reference's isoformat / seconds, one-dimensional and nested arrays of bool, int,
+//     float and text types as lists; every other type (numeric, date, uuid, arrays of other types, ranges ...) is the server's text, as the reference gives
+//     numeric, date and uuid; arrays of numeric / timestamp / uuid and so on are text here and lists there; a duplicate column name keeps the last value (as the reference);
+//   * parameters: list values become arrays (int / float / bool / text elements), a map is refused like psycopg refuses it; an exception text of psycopg that has no SQLSTATE
+//     ("connection failed: connection to server at ...") is imitated in its shape, not word for word;
+//   * backup / restore run pg_dump / pg_restore found on PATH (the reference does the same); the native process.run allows 120 seconds, the reference 600.
+
+fn _unquote(text) {
+    if len(string.split(text, "%", 1)) < 2 { return text }
+    var bytes = []
+    var i = 0
+    let n = len(text)
+    while i < n {
+        let c = text[i]
+        if c == "%" and i + 2 < n and _is_hex(text[i + 1]) and _is_hex(text[i + 2]) {
+            bytes = bytes + [_hex_value(text[i + 1]) * 16 + _hex_value(text[i + 2])]
+            i = i + 3
+        } else {
+            bytes = bytes + encoding.utf8(c)
+            i = i + 1
+        }
+    }
+    return encoding.text(bytes)
+}
+
+fn _is_hex(c) {
+    let o = ord(c)
+    return (o >= 48 and o <= 57) or (o >= 65 and o <= 70) or (o >= 97 and o <= 102)
+}
+
+fn _hex_value(c) {
+    let o = ord(c)
+    if o <= 57 { return o - 48 }
+    if o <= 70 { return o - 55 }
+    return o - 87
+}
+
+// the parts of a postgresql:// URL (libpq's URI form): {"host", "port", "user", "password", "dbname", "sslmode", "sslrootcert", "connect_timeout"}
+fn _pg_parse_url(url) {
+    let at = string.split(url, "://", 1)
+    var rest = at[1]
+    var query = ""
+    let q = string.split(rest, "?", 1)
+    if len(q) == 2 {
+        rest = q[0]
+        query = q[1]
+    }
+    var path = ""
+    let slash = string.split(rest, "/", 1)
+    var authority = slash[0]
+    if len(slash) == 2 { path = slash[1] }
+    var user = ""
+    var password = ""
+    let userinfo = string.split(authority, "@")
+    if len(userinfo) > 1 {
+        authority = userinfo[len(userinfo) - 1]
+        var login = ""
+        var k = 0
+        while k < len(userinfo) - 1 {
+            if k > 0 { login = login + "@" }
+            login = login + userinfo[k]
+            k = k + 1
+        }
+        let pair = string.split(login, ":", 1)
+        user = _unquote(pair[0])
+        if len(pair) == 2 { password = _unquote(pair[1]) }
+    }
+    var host = authority
+    var port = 5432
+    if string.starts_with(authority, "[") {
+        let close = string.split(authority, "]", 1)
+        host = string.slice(close[0], 1, len(close[0]))
+        if len(close) == 2 and string.starts_with(close[1], ":") and len(close[1]) > 1 { port = _pg_port(string.slice(close[1], 1, len(close[1]))) }
+    } else {
+        let hp = string.split(authority, ":", 1)
+        host = _unquote(hp[0])
+        if len(hp) == 2 and hp[1] != "" { port = _pg_port(hp[1]) }
+    }
+    if len(string.split(host, ",", 1)) > 1 { _fail("database error: several hosts in a URL are not supported by the native std.database") }
+    if host == "" { _fail("database error: the URL needs a host (unix sockets are not supported by the native std.database)") }
+    var dbname = _unquote(path)
+    if dbname == "" { dbname = user }
+    var out = {"host": host, "port": port, "user": user, "password": password, "dbname": dbname, "sslmode": "prefer", "sslrootcert": null, "connect_timeout": 5}
+    if query != "" {
+        for pair in string.split(query, "&") {
+            if pair == "" { continue }
+            let kv = string.split(pair, "=", 1)
+            let key = _unquote(kv[0])
+            var value = ""
+            if len(kv) == 2 { value = _unquote(kv[1]) }
+            if key == "sslmode" {
+                if not (value == "disable" or value == "allow" or value == "prefer" or value == "require" or value == "verify-ca" or value == "verify-full") {
+                    _fail("database error: connection is bad: invalid sslmode value: \"" + value + "\"")
+                }
+                out["sslmode"] = value
+            } else if key == "sslrootcert" {
+                if value != "system" { out["sslrootcert"] = value }
+            } else if key == "connect_timeout" {
+                if value == "" or not _all_digits(value) or int(value) < 1 { _fail("database error: invalid connect_timeout value: \"" + value + "\"") }
+                out["connect_timeout"] = int(value)
+            } else {
+                _fail("database error: unsupported connection parameter \"" + key + "\" in the URL")
+            }
+        }
+    }
+    return out
+}
+
+fn _all_digits(text) {
+    for c in text {
+        if ord(c) < 48 or ord(c) > 57 { return false }
+    }
+    return true
+}
+
+fn _pg_port(text) {
+    if text == "" or not _all_digits(text) or len(text) > 5 or int(text) < 1 or int(text) > 65535 { _fail("database error: connection is bad: invalid integer value \"" + text + "\" for connection option \"port\"") }
+    return int(text)
+}
+
+// at most 300 characters (the slice of std.string does not clamp)
+fn _clip(text) {
+    if len(text) > 300 { return string.slice(text, 0, 300) }
+    return text
+}
+
+// the part of an error text that must not reach a log (db.safe_message)
+fn _redact(text) {
+    var out = text
+    let parts = string.split(out, "://")
+    if len(parts) > 1 {
+        var rebuilt = parts[0]
+        var i = 1
+        while i < len(parts) {
+            let cut = _first_space(parts[i])
+            var tail = ""
+            if cut >= 0 { tail = string.slice(parts[i], cut, len(parts[i])) }
+            var scheme_end = len(rebuilt)
+            // only postgres:// and postgresql:// are replaced
+            if string.ends_with(rebuilt, "postgresql") or string.ends_with(rebuilt, "postgres") {
+                rebuilt = rebuilt + "://***" + tail
+            } else {
+                rebuilt = rebuilt + "://" + parts[i]
+            }
+            i = i + 1
+        }
+        out = rebuilt
+    }
+    for key in ["password", "passwd", "pwd"] {
+        let pieces = string.split(out, key + "=")
+        if len(pieces) > 1 {
+            var rebuilt = pieces[0]
+            var i = 1
+            while i < len(pieces) {
+                let cut = _first_space(pieces[i])
+                var tail = ""
+                if cut >= 0 { tail = string.slice(pieces[i], cut, len(pieces[i])) }
+                rebuilt = rebuilt + key + "=***" + tail
+                i = i + 1
+            }
+            out = rebuilt
+        }
+    }
+    return out
+}
+
+fn _first_space(text) {
+    var i = 0
+    while i < len(text) {
+        if sqlscan.is_space(text[i]) { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+// "postgres error SQLSTATE: message" (ecosystem/postgres) -> "database error SQLSTATE: message" (db.safe_message); other failures have no SQLSTATE
+fn _pg_safe(problem) {
+    let text = str(problem)
+    if py.is_str(problem) and string.starts_with(text, "postgres error ") {
+        let rest = string.slice(text, 15, len(text))
+        let at = string.split(rest, ": ", 1)
+        if len(at) == 2 { return "database error " + at[0] + ": " + _clip(_redact(string.trim(at[1]))) }
+    }
+    var detail = text
+    if py.is_str(problem) and string.starts_with(text, "postgres: ") { detail = string.slice(text, 10, len(text)) }
+    return "database error: " + _clip(_redact(_wrap(detail)))
+}
+
+fn _pg_driver(problem) {
+    _fail(_pg_safe(problem))
+}
+
+fn _pg_tls_helper() {
+    return helpers.find_or_null("yhp-tls")
+}
+
+// does the server at host:port offer TLS?  (the SSLRequest on a plain connection; an 'N' leaves that connection useless, it is closed)
+fn _pg_offers_tls(host, port, timeout_ms) {
+    var h = null
+    try {
+        h = net.connect(host, port, timeout_ms)
+        net.set_timeout(h, timeout_ms)
+        net.send(h, [0, 0, 0, 8, 4, 210, 22, 47])
+        let answer = net.read_bytes(h, 1)
+        net.close(h)
+        return len(answer) == 1 and answer[0] == 83
+    } catch problem {
+        if h != null { try { net.close(h) } catch ignored { } }
+        throw problem
+    }
+}
+
+fn _pg_connect(url, read_timeout = 600000, notes_max = 1000) {
+    let u = _pg_parse_url(url)
+    if u["user"] == "" { _fail("database error: the URL needs a user name") }
+    let mode = u["sslmode"]
+    let timeout_ms = u["connect_timeout"] * 1000
+    var opts = {"typed_params": true, "oids": true, "timeout_ms": timeout_ms, "read_timeout_ms": read_timeout, "notes_max": notes_max}
+    let helper = _pg_tls_helper()
+    var tls = null
+    if mode == "require" or mode == "verify-ca" or mode == "verify-full" {
+        if helper == null { _fail("database error: sslmode=" + mode + " needs the yhp-tls helper next to the program (see docs/SYSLIB_MECHANISM.md)") }
+        tls = {"helper": helper, "ca": u["sslrootcert"], "sni": null}
+    } else if mode == "prefer" {
+        if helper != null {
+            tls = {"helper": helper, "ca": u["sslrootcert"], "sni": null}
+        } else {
+            var offered = false
+            try { offered = _pg_offers_tls(u["host"], u["port"], timeout_ms) } catch problem { _fail(_pg_connection_error(u, problem)) }
+            if offered { _fail("database error: the server offers TLS but the yhp-tls helper was not found; put it next to the program or use sslmode=disable to connect without encryption") }
+        }
+    }
+    var conn = null
+    if tls != null {
+        opts["tls"] = tls
+        try {
+            conn = pg.connect(u["host"], u["port"], u["user"], u["password"], u["dbname"], opts)
+        } catch problem {
+            let text = str(problem)
+            if mode == "prefer" and string.ends_with(text, "server does not support TLS") {
+                conn = _pg_plain(u, opts)
+            } else {
+                _fail(_pg_connection_error(u, problem))
+            }
+        }
+        return conn
+    }
+    return _pg_plain(u, opts)
+}
+
+fn _pg_plain(u, given) {
+    var opts = {"typed_params": given["typed_params"], "oids": true, "timeout_ms": given["timeout_ms"], "read_timeout_ms": given["read_timeout_ms"], "notes_max": given["notes_max"]}
+    try {
+        return pg.connect(u["host"], u["port"], u["user"], u["password"], u["dbname"], opts)
+    } catch problem {
+        _fail(_pg_connection_error(u, problem))
+    }
+}
+
+// libpq's "connection failed: connection to server at "HOST", port N failed: REASON" (psycopg.OperationalError), as far as it can be told from here
+fn _pg_connection_error(u, problem) {
+    let text = str(problem)
+    var reason = text
+    if string.starts_with(text, "postgres error ") {
+        let at = string.split(string.slice(text, 15, len(text)), ": ", 1)
+        if len(at) == 2 { reason = "FATAL:  " + at[1] }
+    } else if len(string.split(text, "refused", 1)) > 1 or len(string.split(text, "(111)", 1)) > 1 {
+        reason = "Connection refused"
+    } else if string.starts_with(text, "postgres: ") {
+        reason = string.slice(text, 10, len(text))
+    }
+    return "database error: connection failed: connection to server at \"" + u["host"] + "\", port " + str(u["port"]) + " failed: " + _clip(_redact(_wrap(reason)))
+}
+
+// ---- placeholders: `?` and `:name` -> $n (db.to_postgres); returns {"sql", "count", "names"}
+fn _dollar_end(sql, i) {
+    // the end (exclusive) of the dollar-quoted text that starts at i, or -1 when none starts there
+    let tag = _dollar_tag(sql, i)
+    if tag == "" { return -1 }
+    let close = _index_of(sql, tag, i + len(tag))
+    if close < 0 { return len(sql) }
+    return close + len(tag)
+}
+
+fn _to_postgres(sql, named) {
+    let n = len(sql)
+    var out = collections.string_builder()
+    var names = []
+    var count = 0
+    var i = 0
+    var run = 0
+    while i < n {
+        let c = sql[i]
+        var skip_to = -1
+        if c == "'" or c == "\"" {
+            var j = i + 1
+            while j < n {
+                if sql[j] == c {
+                    if j + 1 < n and sql[j + 1] == c {
+                        j = j + 2
+                        continue
+                    }
+                    break
+                }
+                j = j + 1
+            }
+            skip_to = j + 1
+        } else if c == "-" and _same_at(sql, i + 1, "-") {
+            var j = _index_of(sql, "\n", i)
+            if j < 0 { j = n }
+            skip_to = j
+        } else if c == "/" and _same_at(sql, i + 1, "*") {
+            var j = _index_of(sql, "*/", i + 2)
+            if j < 0 { j = n } else { j = j + 2 }
+            skip_to = j
+        } else if c == "$" and _dollar_end(sql, i) >= 0 {
+            skip_to = _dollar_end(sql, i)
+        }
+        if skip_to >= 0 {
+            i = skip_to
+        } else if c == "?" and not named {
+            out.push(string.slice(sql, run, i))
+            if _same_at(sql, i + 1, "?") {
+                out.push("?")
+                i = i + 2
+            } else {
+                count = count + 1
+                out.push("$" + str(count))
+                i = i + 1
+            }
+            run = i
+        } else if c == ":" and named and i + 1 < n and (_sql_letter(sql[i + 1]) or sql[i + 1] == "_") and not (i > 0 and sql[i - 1] == ":") {
+            out.push(string.slice(sql, run, i))
+            var j = i + 1
+            while j < n and sqlscan.is_var_char(sql[j]) and sql[j] != "$" { j = j + 1 }
+            let name = string.slice(sql, i + 1, j)
+            var at = -1
+            var k = 0
+            while k < len(names) {
+                if names[k] == name { at = k }
+                k = k + 1
+            }
+            if at < 0 {
+                names = names + [name]
+                at = len(names) - 1
+            }
+            out.push("$" + str(at + 1))
+            i = j
+            run = i
+        } else {
+            i = i + 1
+        }
+    }
+    if run < n { out.push(string.slice(sql, run, n)) }
+    if named { count = len(names) }
+    return {"sql": out.to_string(), "count": count, "names": names}
+}
+
+fn _sql_letter(c) {
+    let o = ord(c)
+    return (o >= 97 and o <= 122) or (o >= 65 and o <= 90) or o >= 128
+}
+
+// ---- parameters
+fn _pg_array_text(values) {
+    var parts = []
+    for v in values {
+        if v == null {
+            parts = parts + ["NULL"]
+        } else if py.is_list(v) {
+            parts = parts + [_pg_array_text(v)]
+        } else if py.is_bool(v) {
+            if v { parts = parts + ["t"] } else { parts = parts + ["f"] }
+        } else if py.is_int(v) or py.is_float(v) {
+            parts = parts + [str(v)]
+        } else if py.is_str(v) {
+            parts = parts + ["\"" + string.replace(string.replace(v, "\\", "\\\\"), "\"", "\\\"") + "\""]
+        } else {
+            _fail("database error: cannot adapt type '" + py.type_name(v) + "' using placeholder '%s' (format: AUTO)")
+        }
+    }
+    return "{" + string.join(",", parts) + "}"
+}
+
+// the leaves of a (nested) list, flattened
+fn _pg_leaves(values) {
+    var out = []
+    for v in values {
+        if py.is_list(v) {
+            out = out + _pg_leaves(v)
+        } else if v != null {
+            out = out + [v]
+        }
+    }
+    return out
+}
+
+// the declared array type for a list of values (psycopg picks the element type from the values; text elements stay undeclared, the server's text)
+fn _pg_array_oid(values) {
+    let leaves = _pg_leaves(values)
+    if len(leaves) == 0 { return 0 }
+    var big = 0
+    var kind = ""
+    for v in leaves {
+        if py.is_bool(v) {
+            if kind == "" { kind = "bool" }
+        } else if py.is_int(v) {
+            if kind == "" or kind == "bool" { kind = "int" }
+            let a = v
+            if a < 0 { big = _max_int(big, 0 - a) } else { big = _max_int(big, a) }
+        } else if py.is_float(v) {
+            if kind != "text" { kind = "float" }
+        } else {
+            kind = "text"
+        }
+    }
+    if kind == "bool" { return 1000 }
+    if kind == "float" { return 1022 }
+    if kind == "text" { return 0 }
+    if big < 32768 { return 1005 }
+    if big < 2147483648 { return 1007 }
+    if big < 9223372036854775808 { return 1016 }
+    return 1231
+}
+
+fn _max_int(a, b) {
+    if a > b { return a }
+    return b
+}
+
+fn _pg_param(v) {
+    if v == null or py.is_str(v) or py.is_bool(v) or py.is_int(v) or py.is_float(v) { return v }
+    // a decimal value: its exact text, which PostgreSQL reads into NUMERIC (yumiscript_core/db.py param_value)
+    if dec.is(v) { return str(v) }
+    if _kind(v) == "blob" { return v.values }
+    if py.is_list(v) or py.is_tuple(v) {
+        var items = []
+        for x in v { items = items + [x] }
+        return {"text": _pg_array_text(items), "oid": _pg_array_oid(items)}
+    }
+    var what = py.type_name(v)
+    if what == "object" { what = "function" }
+    _fail("database error: cannot adapt type '" + what + "' using placeholder '%s' (format: AUTO)")
+}
+
+// {"sql", "params"} ready for ecosystem/postgres: placeholders translated, values checked (db.run: to_postgres, clean_params, then psycopg's own checks)
+fn _pg_prepare(sql, given) {
+    var by_name = false
+    var list = []
+    if given != null {
+        if py.is_map(given) {
+            by_name = true
+        } else if py.is_list(given) or py.is_tuple(given) {
+            for p in given { list = list + [p] }
+        } else {
+            _fail("SQL parameters must be a list or a map")
+        }
+    }
+    let shape = _to_postgres(sql, by_name)
+    var params = []
+    if by_name {
+        var lookup = {}
+        for k in given { lookup[str(k)] = given[k] }
+        for name in shape["names"] {
+            if not py.has(lookup, name) { _fail("database error: query parameter missing: " + name) }
+            params = params + [_pg_param(lookup[name])]
+        }
+    } else {
+        if shape["count"] != len(list) {
+            _fail("database error: the query has " + str(shape["count"]) + " placeholders but " + str(len(list)) + " parameters were passed")
+        }
+        for p in list { params = params + [_pg_param(p)] }
+    }
+    return {"sql": shape["sql"], "params": params}
+}
+
+// ---- running
+// the first result set of the statement(s): {"columns", "rows", "tag", "oids"}
+fn _pg_exchange(db, sql, given) {
+    let p = _pg_prepare(sql, given)
+    let conn = _pg_slot_for(db).conn
+    try {
+        if len(p["params"]) == 0 {
+            let all_results = pg.simple(conn, p["sql"])
+            if len(all_results) == 0 { return {"columns": [], "rows": [], "tag": "", "oids": []} }
+            return all_results[0]
+        }
+        return pg.query(conn, p["sql"], p["params"])
+    } catch problem {
+        _pg_driver(problem)
+    }
+}
+
+// cursor.rowcount: the number of rows of SELECT / INSERT / UPDATE / DELETE / MERGE / FETCH / MOVE / COPY, -1 for anything else
+fn _pg_rowcount(tag) {
+    let parts = string.split(tag, " ")
+    if len(parts) < 2 { return -1 }
+    let word = parts[0]
+    if not (word == "SELECT" or word == "INSERT" or word == "UPDATE" or word == "DELETE" or word == "MERGE" or word == "FETCH" or word == "MOVE" or word == "COPY") { return -1 }
+    let last = parts[len(parts) - 1]
+    if not _all_digits(last) or last == "" { return -1 }
+    return int(last)
+}
+
+fn _pg_run(db, sql, given) {
+    let result = _pg_exchange(db, sql, given)
+    return {"changes": _pg_rowcount(result["tag"]), "rowid": 0}
+}
+
+fn _pg_rows(db, sql, given) {
+    let result = _pg_exchange(db, sql, given)
+    let names = result["columns"]
+    let oids = result["oids"]
+    let out = collections.list_builder()
+    for row in result["rows"] {
+        var item = {}
+        var i = 0
+        while i < len(names) {
+            item[names[i]] = _pg_value(oids[i], row[i])
+            i = i + 1
+        }
+        out.push(item)
+        if out.len() > _MAX_ROWS { _fail("query returned too many rows; add LIMIT") }
+    }
+    return out.to_list()
+}
+
+// ---- result values (db.clean_value for what psycopg returns)
+fn _pg_pad_fraction(text) {
+    // "13:58:21.5" -> "13:58:21.500000" (datetime.isoformat prints microseconds when there are any, always six digits)
+    let at = string.split(text, ".", 1)
+    if len(at) < 2 { return text }
+    var digits = ""
+    var k = 0
+    while k < len(at[1]) and _is_digit(at[1][k]) {
+        digits = digits + at[1][k]
+        k = k + 1
+    }
+    let tail = string.slice(at[1], k, len(at[1]))
+    while len(digits) < 6 { digits = digits + "0" }
+    return at[0] + "." + digits + tail
+}
+
+// a trailing UTC offset "+03" / "-05:30" / "+05:30:15" as isoformat prints it ("+03:00")
+fn _pg_offset(text) {
+    var at = -1
+    var k = len(text) - 1
+    while k >= 0 {
+        if text[k] == "+" or text[k] == "-" {
+            at = k
+            break
+        }
+        k = k - 1
+    }
+    if at <= 0 { return text }
+    let zone = string.slice(text, at + 1, len(text))
+    for ch in zone {
+        if not (_is_digit(ch) or ch == ":") { return text }
+    }
+    let pieces = string.split(zone, ":")
+    var hh = pieces[0]
+    var mm = "00"
+    if len(pieces) > 1 { mm = pieces[1] }
+    var fixed = string.slice(text, 0, at + 1) + hh + ":" + mm
+    if len(pieces) > 2 { fixed = fixed + ":" + pieces[2] }
+    return fixed
+}
+
+fn _pg_interval(text) {
+    // "1 year 2 mons 3 days 04:05:06.5" -> seconds as a float (psycopg: a year is 365 days, a month 30 days)
+    var seconds = 0.0
+    let words = string.split(text, " ")
+    var i = 0
+    while i < len(words) {
+        let w = words[i]
+        if len(string.split(w, ":", 1)) > 1 {
+            var sign = 1.0
+            var body = w
+            if string.starts_with(body, "-") {
+                sign = -1.0
+                body = string.slice(body, 1, len(body))
+            } else if string.starts_with(body, "+") {
+                body = string.slice(body, 1, len(body))
+            }
+            let hms = string.split(body, ":")
+            seconds = seconds + sign * (float(hms[0]) * 3600.0 + float(hms[1]) * 60.0 + float(hms[2]))
+        } else if w != "" and i + 1 < len(words) {
+            let unit = words[i + 1]
+            var factor = 0.0
+            if string.starts_with(unit, "year") { factor = 365.0 * 86400.0 }
+            if string.starts_with(unit, "mon") { factor = 30.0 * 86400.0 }
+            if string.starts_with(unit, "day") { factor = 86400.0 }
+            seconds = seconds + float(w) * factor
+            i = i + 1
+        }
+        i = i + 1
+    }
+    return seconds
+}
+
+// one array literal of the server ("{1,2,NULL}", "{{a,b},{c,d}}", "{\"a b\",c}") as a nested list of texts (null for NULL)
+fn _pg_parse_array(text) {
+    var stack = []
+    var current = []
+    var pos = 1
+    let n = len(text)
+    if n < 2 or text[0] != "{" { return null }
+    while pos < n {
+        let c = text[pos]
+        if c == "{" {
+            stack = stack + [current]
+            current = []
+            pos = pos + 1
+        } else if c == "}" {
+            if len(stack) == 0 { return current }
+            let inner = current
+            current = stack[len(stack) - 1]
+            var shorter = []
+            var k = 0
+            while k < len(stack) - 1 {
+                shorter = shorter + [stack[k]]
+                k = k + 1
+            }
+            stack = shorter
+            current = current + [inner]
+            pos = pos + 1
+        } else if c == "," {
+            pos = pos + 1
+        } else if c == "\"" {
+            var value = collections.string_builder()
+            pos = pos + 1
+            while pos < n and text[pos] != "\"" {
+                if text[pos] == "\\" and pos + 1 < n { pos = pos + 1 }
+                value.push(text[pos])
+                pos = pos + 1
+            }
+            pos = pos + 1
+            current = current + [value.to_string()]
+        } else {
+            var start = pos
+            while pos < n and text[pos] != "," and text[pos] != "}" { pos = pos + 1 }
+            let word = string.slice(text, start, pos)
+            if word == "NULL" { current = current + [null] } else { current = current + [word] }
+        }
+    }
+    return current
+}
+
+fn _pg_array_map(kind, items) {
+    let out = collections.list_builder()
+    for v in items {
+        if v == null {
+            out.push(null)
+        } else if py.is_list(v) {
+            out.push(_pg_array_map(kind, v))
+        } else if kind == "int" {
+            out.push(int(v))
+        } else if kind == "float" {
+            out.push(float(v))
+        } else if kind == "bool" {
+            out.push(v == "t")
+        } else {
+            out.push(v)
+        }
+    }
+    return out.to_list()
+}
+
+// the kind of the elements of an array type that is read as a list, or ""
+fn _pg_array_kind(oid) {
+    if oid == 1000 { return "bool" }
+    if oid == 1005 or oid == 1007 or oid == 1016 or oid == 1028 { return "int" }
+    if oid == 1021 or oid == 1022 { return "float" }
+    if oid == 1009 or oid == 1015 or oid == 1014 or oid == 1002 { return "text" }
+    // arrays whose elements stay the server's text here (the reference loads them as Decimal, date, datetime, UUID ... objects)
+    if oid == 1231 or oid == 1182 or oid == 1183 or oid == 1115 or oid == 1185 or oid == 2951 or oid == 3807 or oid == 199 or oid == 1270 or oid == 1187 { return "text" }
+    return ""
+}
+
+// int4range / int8range / numrange / daterange as psycopg's Range prints them ("[1, 5)"): the comma gets a blank; other range types stay the server's text
+fn _pg_range(oid, v) {
+    if not (oid == 3904 or oid == 3926 or oid == 3906 or oid == 3912) { return v }
+    let at = string.split(v, ",", 1)
+    if len(at) != 2 { return v }
+    var upper = at[1]
+    if string.starts_with(upper, ")") or string.starts_with(upper, "]") { upper = "None" + upper }
+    var lower = at[0]
+    if string.ends_with(lower, "[") or string.ends_with(lower, "(") { lower = lower + "None" }
+    return lower + ", " + upper
+}
+
+fn _pg_value(oid, v) {
+    if v == null or not py.is_str(v) { return v }
+    if oid == 114 or oid == 3802 { return jsonlib.parse(v) }
+    if oid == 1114 { return _pg_pad_fraction(string.replace(v, " ", "T")) }
+    if oid == 1184 { return _pg_offset(_pg_pad_fraction(string.replace(v, " ", "T"))) }
+    if oid == 1083 { return _pg_pad_fraction(v) }
+    if oid == 1266 { return _pg_offset(_pg_pad_fraction(v)) }
+    if oid == 1186 { return _pg_interval(v) }
+    if oid == 3904 or oid == 3926 or oid == 3906 or oid == 3912 { return _pg_range(oid, v) }
+    let kind = _pg_array_kind(oid)
+    if kind != "" {
+        let parsed = _pg_parse_array(v)
+        if parsed == null { return v }
+        return _pg_array_map(kind, parsed)
+    }
+    return v
+}
+
+// ---- PostgreSQL parts of the simple ORM and of the migrations
+fn _pg_lock(db) {
+    if db.backend == "postgres" { _rows(db, "SELECT pg_advisory_xact_lock(727274)", null) }
+}
+
+// ---- backup / restore: pg_dump and pg_restore found on PATH (shutil.which)
+fn _which(name) {
+    // on Windows process.run knows the drives in PATH and leaves the current folder out
+    if system.platform() == "Windows" {
+        try {
+            process.run([name, "--version"], 10)
+            return name
+        } catch problem { return null }
+    }
+    let path = system.getenv("PATH", "")
+    for dir in string.split(path, ":") {
+        var d = dir
+        if d == "" { d = "." }
+        let candidate = d + "/" + name
+        if files.exists(candidate) and _is_file(candidate) { return candidate }
+    }
+    return null
+}
+
+fn _pg_tool_failed(what, run) {
+    _fail(what + " failed: " + _clip(_redact(_clip(run["stderr"]))))
+}
+
+fn _pg_backup(db, destination) {
+    let dump = _which("pg_dump")
+    if dump == null { _fail("pg_dump is not installed (install the PostgreSQL client tools)") }
+    _path_arg(destination)
+    if files.exists(destination) { _fail("backup target already exists") }
+    _need_directory(destination)
+    try { files.write_bytes(destination, []) } catch problem { _fail(_raw_text(problem)) }
+    try { files.chmod(destination, 384) } catch problem { _quiet_remove(destination) }
+    var run = null
+    try {
+        run = process.run([dump, "--format=custom", "--no-owner", "--file", destination, "--dbname", db.url], 120)
+    } catch problem {
+        _quiet_remove(destination)
+        throw problem
+    }
+    if run["code"] != 0 {
+        _quiet_remove(destination)
+        _pg_tool_failed("pg_dump", run)
+    }
+    return null
+}
+
+fn _pg_restore(db, source, replace) {
+    let tool = _which("pg_restore")
+    if tool == null { _fail("pg_restore is not installed (install the PostgreSQL client tools)") }
+    if not _truthy(replace) { _fail("restoring into PostgreSQL drops existing objects; pass replace=true") }
+    let run = process.run([tool, "--clean", "--if-exists", "--no-owner", "--dbname", db.url, source], 120)
+    if run["code"] != 0 { _pg_tool_failed("pg_restore", run) }
+    return null
+}
+
+// ---------------------------------------------------------------- PostgreSQL pool (H2)
+// The pool of a handle opened with `open(url, pool)`: up to `pool` connections, the first opened by `open`, the others when a call finds none idle and the limit allows.
+//   * A call (query, execute, ...) checks a connection out for its duration; `atomic` and `transaction` keep ONE connection from BEGIN to COMMIT / ROLLBACK, nested calls of
+//     the same green thread (also with the handle instead of tx) join it; other green threads take other connections (they used to wait for the one connection).
+//   * When no connection is idle and the limit is reached the call waits (other green threads run), 10 seconds like the reference's pool, then fails with
+//     "database error: couldn't get a connection after 10.00 sec".
+//   * Before an idle connection is used again it is CHECKED, without sending anything: whatever the server has already said is read (ecosystem/postgres: pg.alive); a
+//     FATAL answer (administrator shutdown, idle session timeout, a server restart), the end of the stream or a read error discards it and the call opens a new connection
+//     instead, transparently.  A statement is never sent again: when a connection dies while a statement is running or its answer is being read, that call fails (the
+//     statement may have run); only the next call uses a new connection.
+//   * A connection goes back to the pool only when it is clean: not dead and idle after the call.  A connection left in a transaction (BEGIN through `execute`, a failed
+//     transaction) is rolled back first, as psycopg_pool does; when that fails it is closed.
+//   * A transaction handle (`tx`) can only be used by the green thread that started the transaction (another thread would run on another connection, outside it).
+//   * `close(db)` closes every connection, also the checked-out ones, and every listener made from the handle.
+// Not done: connections that are idle for a long time are not closed or refreshed (a half-open TCP connection is found when it is used; the reference's pool closes
+// connections after 10 minutes idle / one hour of life), and a pool never shrinks below what it had to open.
+fn _pg_slot_for(db) {
+    let me = coro.self()
+    let all = db.pool.slots.to_list()
+    for s in all {
+        if s.held > 0 and s.owner == me { return s }
+    }
+    return null
+}
+
+fn _pg_close_conn(conn) {
+    if conn == null { return null }
+    try {
+        if pg.is_dead(conn) { pg.drop(conn) } else { pg.close(conn) }
+    } catch problem { }
+    return null
+}
+
+// takes the slot out of the pool and closes its connection
+fn _pg_drop_slot(pool, slot) {
+    let keep = collections.list_builder()
+    for s in pool.slots.to_list() {
+        if s.id != slot.id { keep.push(s) }
+    }
+    pool.set_slots(keep)
+    _pg_close_conn(slot.conn)
+    return null
+}
+
+fn _pg_first(db) {
+    let pool = db.pool
+    let slot = _PgSlot(pool.take_id(), _pg_connect(db.url))
+    pool.slots.push(slot)
+    return null
+}
+
+// an idle slot whose connection is alive, claimed for `me`; dead ones met on the way are dropped; null when there is none
+fn _pg_take_idle(pool, me) {
+    for s in pool.slots.to_list() {
+        if s.held == 0 and s.conn != null {
+            // claimed before the check: the check may let other green threads run
+            s.set_owner(me)
+            s.set_held(1)
+            if pg.alive(s.conn) { return s }
+            _pg_drop_slot(pool, s)
+            return _pg_take_idle(pool, me)
+        }
+    }
+    return null
+}
+
+fn _pg_acquire(db) {
+    let me = coro.self()
+    let mine = _pg_slot_for(db)
+    if mine != null {
+        mine.set_held(mine.held + 1)
+        return null
+    }
+    let pool = db.pool
+    let started = time.monotonic()
+    var slot = null
+    while slot == null {
+        if db.closed { _fail("database is closed") }
+        slot = _pg_take_idle(pool, me)
+        if slot == null and pool.slots.len() < pool.limit {
+            // the place is taken before the (blocking) connect, so the limit holds while other green threads run
+            let fresh = _PgSlot(pool.take_id(), null, me, 1)
+            pool.slots.push(fresh)
+            try {
+                fresh.set_conn(_pg_connect(db.url))
+            } catch problem {
+                _pg_drop_slot(pool, fresh)
+                throw problem
+            }
+            slot = fresh
+        }
+        if slot == null {
+            if time.monotonic() - started >= 10.0 { _fail("database error: couldn't get a connection after 10.00 sec") }
+            time.sleep(0.0005)
+        }
+    }
+    return null
+}
+
+fn _pg_release(db) {
+    let slot = _pg_slot_for(db)
+    if slot == null { return null }
+    if slot.held > 1 {
+        slot.set_held(slot.held - 1)
+        return null
+    }
+    var keep = not db.closed and not pg.is_dead(slot.conn)
+    if keep and pg.status(slot.conn) != "I" {
+        try { pg.simple(slot.conn, "ROLLBACK") } catch problem { keep = false }
+        if keep and (pg.is_dead(slot.conn) or pg.status(slot.conn) != "I") { keep = false }
+    }
+    slot.set_depth(0)
+    if keep {
+        slot.set_owner(-2)
+        slot.set_held(0)
+    } else {
+        _pg_drop_slot(db.pool, slot)
+    }
+    return null
+}
+
+fn _pg_close_all(db) {
+    let pool = db.pool
+    for l in pool.listeners.to_list() {
+        if not l.closed { _listener_close(l) }
+    }
+    for s in pool.slots.to_list() { _pg_close_conn(s.conn) }
+    pool.set_slots(collections.list_builder())
+    return null
+}
+
+// ---------------------------------------------------------------- LISTEN / NOTIFY (native only: the reference has none of these functions)
+// channel names are quoted identifiers: any text of 1..63 bytes without NUL (more is refused by the server's pg_notify; LISTEN would cut it silently)
+fn _channel_name(name) {
+    if not py.is_str(name) { _fail("the channel name must be text") }
+    let n = len(encoding.utf8(name))
+    if n < 1 or n > 63 { _fail("the channel name must be 1..63 bytes") }
+    for ch in name {
+        if ch == "\u0000" { _fail("NUL in a channel name") }
+    }
+    return name
+}
+
+fn _channel_sql(name) {
+    return "\"" + string.replace(name, "\"", "\"\"") + "\""
+}
+
+fn _pg_database(target, what) {
+    let db = _resolve(target)
+    if db.backend != "postgres" { _fail(what + " needs a PostgreSQL database") }
+    return db
+}
+
+// notify(db or tx, channel, payload = null): pg_notify(channel, payload) over the pool (or the transaction: then the notification is delivered when it commits)
+fn notify(target, channel, payload = null) {
+    _current = "notify"
+    let db = _pg_database(target, "notify")
+    _channel_name(channel)
+    var text = ""
+    if payload != null {
+        if not py.is_str(payload) { _fail("the payload must be text or null") }
+        text = payload
+    }
+    _rows(db, "SELECT pg_notify(?, ?)", [channel, text])
+    return null
+}
+
+fn _need_listener(l) {
+    if _kind(l) != "listener" { _fail("expected a listener (database.listen)") }
+    if l.closed { _fail("the listener is closed") }
+    return l
+}
+
+fn _listener_text(problem) {
+    let text = _pg_safe(problem)
+    var rest = string.slice(text, 14, len(text))
+    if string.starts_with(rest, ":") { rest = string.slice(rest, 1, len(rest)) }
+    return string.trim(rest)
+}
+
+fn _listener_lost(problem) {
+    _fail("database error: the listener's connection was lost (" + _listener_text(problem) + "); open a new listener with database.listen")
+}
+
+fn _listener_close(l) {
+    l.mark_closed()
+    _pg_close_conn(l.conn)
+    return null
+}
+
+// listen(db, channels): a listener on a connection of its own (not from the pool; same URL, TLS and verification); channels: a name or a list of names
+fn listen(target, channels) {
+    _current = "listen"
+    let db = _pg_database(target, "listen")
+    var names = []
+    if py.is_str(channels) {
+        names = [channels]
+    } else if py.is_list(channels) {
+        for n in channels {
+            var seen = false
+            for m in names {
+                if m == n { seen = true }
+            }
+            if not seen { names = names + [n] }
+        }
+    } else {
+        _fail("channels must be a name or a list of names")
+    }
+    if len(names) == 0 { _fail("listen needs at least one channel") }
+    for n in names { _channel_name(n) }
+    let conn = _pg_connect(db.url, 60000, -1)
+    try {
+        for n in names { pg.simple(conn, "LISTEN " + _channel_sql(n)) }
+    } catch problem {
+        _pg_close_conn(conn)
+        _pg_driver(problem)
+    }
+    let l = _Listener(conn, db, names)
+    let live = collections.list_builder()
+    for old in db.pool.listeners.to_list() {
+        if not old.closed { live.push(old) }
+    }
+    live.push(l)
+    db.pool.set_listeners(live)
+    return l
+}
+
+// next_notification(listener, timeout = null) -> {"channel", "payload", "pid"}, or null when `timeout` seconds pass without one (0: only what has arrived; null: wait for ever)
+fn next_notification(listener, timeout = null) {
+    _current = "next_notification"
+    let l = _need_listener(listener)
+    var ms = null
+    if timeout != null {
+        if py.is_bool(timeout) or not (py.is_int(timeout) or py.is_float(timeout)) or timeout < 0 or timeout > 31536000 { _fail("timeout must be 0..31536000 seconds or null") }
+        ms = int(timeout * 1000)
+    }
+    try {
+        return pg.next_notification(l.conn, ms)
+    } catch problem {
+        _listener_lost(problem)
+    }
+}
+
+fn unlisten(listener, channel) {
+    _current = "unlisten"
+    let l = _need_listener(listener)
+    _channel_name(channel)
+    try {
+        pg.simple(l.conn, "UNLISTEN " + _channel_sql(channel))
+    } catch problem {
+        _listener_lost(problem)
+    }
+    var rest = []
+    for n in l.channels {
+        if n != channel { rest = rest + [n] }
+    }
+    l.set_channels(rest)
+    return null
+}
+
+fn close_listener(listener) {
+    _current = "close_listener"
+    if _kind(listener) != "listener" { _fail("expected a listener (database.listen)") }
+    if not listener.closed { _listener_close(listener) }
+    return null
+}
+
+// ---------------------------------------------------------------- COPY (native only, PostgreSQL, text and CSV formats)
+// one COPY statement, nothing else (no second statement, no parameters)
+fn _copy_statement(sql, what, direction) {
+    if not py.is_str(sql) { _fail("expected SQL text") }
+    let parts = _split_statements(sql, true)
+    if len(parts) != 1 { _fail(what + " takes exactly one COPY statement") }
+    if not string.starts_with(string.lower(parts[0]), "copy") { _fail(what + " takes a COPY " + direction + " statement") }
+    return sql
+}
+
+// copy_from(db or tx, "COPY t (a, b) FROM STDIN", text) -> the number of rows copied.  `text` is what the statement's format expects (tab separated lines, or CSV with
+// `WITH (FORMAT csv)`); it travels in CopyData messages of 64 KiB.  Inside `atomic` the rows belong to the transaction.  A bad row is a server error (22P02 ...) and nothing is copied.
+fn copy_from(target, sql, data) {
+    _current = "copy_from"
+    let db = _pg_database(target, "copy_from")
+    _copy_statement(sql, "copy_from", "... FROM STDIN")
+    if not py.is_str(data) { _fail("the data must be text") }
+    _acquire(db)
+    var out = null
+    try {
+        let conn = _pg_slot_for(db).conn
+        try {
+            out = pg.copy_in(conn, sql, data)
+        } catch problem {
+            _pg_driver(problem)
+        }
+    } catch problem {
+        _release(db)
+        throw problem
+    }
+    _release(db)
+    return out["affected"]
+}
+
+// copy_to(db or tx, "COPY t TO STDOUT" or "COPY (SELECT ...) TO STDOUT") -> the text the server sends (at most 64 MiB)
+fn copy_to(target, sql) {
+    _current = "copy_to"
+    let db = _pg_database(target, "copy_to")
+    _copy_statement(sql, "copy_to", "... TO STDOUT")
+    _acquire(db)
+    var out = null
+    try {
+        let conn = _pg_slot_for(db).conn
+        try {
+            out = pg.copy_out(conn, sql)
+        } catch problem {
+            _pg_driver(problem)
+        }
+    } catch problem {
+        _release(db)
+        throw problem
+    }
+    _release(db)
+    return out["data"]
+}

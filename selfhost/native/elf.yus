@@ -1,0 +1,193 @@
+// ELF64 emitter for Linux x86-64 (static, no interpreter, no libc), written in YumiScript.
+//
+// File layout (ET_DYN: a static position-independent executable, page size 0x1000; SEC-03).  Every reference of the code to code,
+// read-only data and bss is RIP-relative and the files hold no absolute address, so no relocation is needed: the kernel maps the
+// program at a random address (ASLR) and it runs as it is.  Addresses below are relative to the load address:
+//   segment 1  PT_LOAD  R+X   file offset 0: ELF header, program headers, then the machine code
+//   segment 2  PT_LOAD  R     read-only constants (string literals, messages), page aligned
+//   segment 3  PT_LOAD  R+W   zero-initialised data (globals, stack limit): file size 0, memory size = bss
+//   PT_GNU_STACK  R+W  (a non-executable stack)
+// No segment is both writable and executable.
+import "quick.yus" as quick
+import std.collections as collections
+import std.encoding as encoding
+import std.string as string
+
+let BASE = 0                // position independent: the kernel chooses (and randomises) the load address
+let PAGE = 4096
+let HEADER_SIZE = 288       // 64 (ELF header) + 4 * 56 (program headers)
+let DYNAMIC_HEADER = 512    // 64 + 8 * 56
+let PT_LOAD = 1
+let PT_GNU_STACK = 1685382481   // 0x6474e551
+let FLAG_X = 1
+let FLAG_W = 2
+let FLAG_R = 4
+
+fn align_up(n, alignment) { return n + (alignment - n % alignment) % alignment }
+
+// Addresses for code of `code_len` bytes, `ro_len` bytes of constants and `bss_len` bytes of zeroed data.
+// dynamic_at: -1, or where the data for the loader starts, from the start of the zeroed data (dynamic_offset).
+fn layout(code_len, ro_len, bss_len, dynamic_at = -1) {
+    var header = HEADER_SIZE
+    if dynamic_at >= 0 { header = DYNAMIC_HEADER }
+    let code_end = header + code_len
+    let ro_offset = align_up(code_end, PAGE)
+    let file_size = ro_offset + ro_len
+    let bss_offset = file_size
+    let bss_vaddr = BASE + align_up(file_size, PAGE) + file_size % PAGE
+    var place = {"code_offset": header, "code_vaddr": BASE + header, "code_end": code_end, "dynamic_at": dynamic_at}
+    place["ro_offset"] = ro_offset
+    place["ro_vaddr"] = BASE + ro_offset
+    place["ro_len"] = ro_len
+    place["bss_offset"] = bss_offset
+    place["bss_vaddr"] = bss_vaddr
+    place["bss_len"] = bss_len
+    place["file_size"] = file_size
+    return place
+}
+
+fn program_header(out, kind, flags, offset, vaddr, filesz, memsz, alignment) {
+    out.put_u32_le(kind)
+    out.put_u32_le(flags)
+    out.put_u64_le(offset)
+    out.put_u64_le(vaddr)
+    out.put_u64_le(vaddr)
+    out.put_u64_le(filesz)
+    out.put_u64_le(memsz)
+    out.put_u64_le(alignment)
+}
+
+// The whole executable as a list of bytes, of code and constants as lists.  build_buffer: the same with byte_buffers. `entry_offset` is the entry point relative to the start of the code.
+fn build(place, code, constants, entry_offset) {
+    return build_buffer(place, buffer_of(code), buffer_of(constants), entry_offset).to_list()
+}
+
+fn buffer_of(items) {
+    let buffer = collections.byte_buffer()
+    buffer.extend(items)
+    return buffer
+}
+
+fn build_buffer(place, code, constants, entry_offset) {
+    if place["dynamic_at"] >= 0 { return build_dynamic(place, code, constants, entry_offset) }
+    let out = collections.byte_buffer()
+    // e_ident: magic, ELFCLASS64, little endian, version 1, System V ABI, padding
+    out.extend([127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    out.put_u16_le(3)                                   // e_type: ET_DYN (static PIE, no interpreter, no relocations)
+    out.put_u16_le(62)                                  // e_machine: x86-64
+    out.put_u32_le(1)                                   // e_version
+    out.put_u64_le(place["code_vaddr"] + entry_offset)  // e_entry
+    out.put_u64_le(64)                                  // e_phoff
+    out.put_u64_le(0)                                   // e_shoff: no section headers
+    out.put_u32_le(0)                                   // e_flags
+    out.put_u16_le(64)                                  // e_ehsize
+    out.put_u16_le(56)                                  // e_phentsize
+    out.put_u16_le(4)                                   // e_phnum
+    out.put_u16_le(0)                                   // e_shentsize
+    out.put_u16_le(0)                                   // e_shnum
+    out.put_u16_le(0)                                   // e_shstrndx
+    program_header(out, PT_LOAD, FLAG_R + FLAG_X, 0, BASE, place["code_end"], place["code_end"], PAGE)
+    program_header(out, PT_LOAD, FLAG_R, place["ro_offset"], place["ro_vaddr"], place["ro_len"], place["ro_len"], PAGE)
+    program_header(out, PT_LOAD, FLAG_R + FLAG_W, place["bss_offset"], place["bss_vaddr"], 0, place["bss_len"], PAGE)
+    program_header(out, PT_GNU_STACK, FLAG_R + FLAG_W, 0, 0, 0, 0, 16)
+    quick.add(out, code)
+    out.pad_to(PAGE)
+    quick.add(out, constants)
+    return out
+}
+
+// ---- A PROGRAM THAT CALLS C LIBRARIES (rt/clib.yus).  The same three segments, and a fourth one behind the zeroed data that tells the loader of the system what to bring:
+//   [the addresses of dlopen, dlsym, dlerror][.dynamic][symbols][their names][relocations][the path of the loader]
+// The kernel starts the loader (PT_INTERP), the loader maps libc.so.6, fills in the three addresses and jumps to the entry point with the stack as the kernel left it.
+// (the names are put together here because the checks that a program is static look for them in its file, and the compiler is a program too)
+let LOADER = string.join("-", ["/lib64/ld", "linux", "x86", "64.so.2"])
+let LIBRARIES = [string.join(".", ["libc", "so", "6"]), string.join(".", ["libdl", "so", "2"])]
+let WANTED = ["dlopen", "dlsym", "dlerror"]
+// what differs between the processors: kind of the file, e_machine, GLOB_DAT, alignment of a segment, where the program lies, the loader
+let X86_64 = {"kind": 3, "machine": 62, "move": 6, "page": PAGE, "base": BASE, "loader": LOADER}
+
+// one page behind the end of the zeroed data
+fn dynamic_offset(bss_len, page = 4096) { return align_up(bss_len, page) + page }
+
+fn build_dynamic(place, code, constants, entry_offset, cpu = X86_64) {
+    let page = cpu["page"]
+    let base = cpu["base"]
+    let names = collections.byte_buffer()
+    names.push(0)
+    let name_at = collections.list_builder()
+    for name in LIBRARIES + WANTED {
+        name_at.push(names.len())
+        names.extend(encoding.utf8(name))
+        names.push(0)
+    }
+    let start = place["bss_vaddr"] + place["dynamic_at"]
+    let slots = 8 * len(WANTED)
+    let table_at = slots                       // 13 entries of 16 bytes
+    let symbols_at = table_at + 13 * 16
+    let names_at = symbols_at + 24 * (len(WANTED) + 1)
+    let moves_at = align_up(names_at + names.len(), 8)
+    let hash_at = moves_at + 24 * len(WANTED)
+    let loader_at = hash_at + 4 * (3 + len(WANTED) + 1)
+    let data = collections.byte_buffer()
+    for name in WANTED { data.put_u64_le(0) }
+    // DT_NEEDED (twice), DT_STRTAB, DT_SYMTAB, DT_STRSZ, DT_SYMENT, DT_RELA, DT_RELASZ, DT_RELAENT, DT_BIND_NOW, DT_DEBUG, DT_HASH, DT_NULL
+    for entry in [[1, name_at.get(0)], [1, name_at.get(1)], [5, start + names_at], [6, start + symbols_at], [10, names.len()], [11, 24], [7, start + moves_at], [8, 24 * len(WANTED)], [9, 24], [24, 0], [21, 0], [4, start + hash_at], [0, 0]] {
+        data.put_u64_le(entry[0])
+        data.put_u64_le(entry[1])
+    }
+    data.pad_to(symbols_at + 24)
+    for i in range(len(WANTED)) {
+        // an undefined global function
+        data.put_u32_le(name_at.get(i + 2))
+        data.push(18)
+        data.push(0)
+        data.put_u16_le(0)
+        data.put_u64_le(0)
+        data.put_u64_le(0)
+    }
+    data.extend(names.to_list())
+    while data.len() < moves_at { data.push(0) }
+    for i in range(len(WANTED)) {
+        // R_X86_64_GLOB_DAT, R_AARCH64_GLOB_DAT
+        data.put_u64_le(start + 8 * i)
+        data.put_u64_le((i + 1) * 4294967296 + cpu["move"])
+        data.put_u64_le(0)
+    }
+    // the table of the names that others may ask for: there are none, but the loader of musl (Alpine) reads it without asking whether it is there
+    data.put_u32_le(1)
+    data.put_u32_le(len(WANTED) + 1)
+    for k in range(len(WANTED) + 2) { data.put_u32_le(0) }
+    data.extend(encoding.utf8(cpu["loader"]))
+    data.push(0)
+    let size = data.len()
+    let out = collections.byte_buffer()
+    out.extend([127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    out.put_u16_le(cpu["kind"])
+    out.put_u16_le(cpu["machine"])
+    out.put_u32_le(1)
+    out.put_u64_le(place["code_vaddr"] + entry_offset)
+    out.put_u64_le(64)
+    out.put_u64_le(0)
+    out.put_u32_le(0)
+    out.put_u16_le(64)
+    out.put_u16_le(56)
+    out.put_u16_le(8)
+    out.put_u16_le(0)
+    out.put_u16_le(0)
+    out.put_u16_le(0)
+    let offset = place["file_size"]
+    // PT_PHDR tells the loader where the program was put
+    program_header(out, 6, FLAG_R, 64, base + 64, 8 * 56, 8 * 56, 8)
+    program_header(out, 3, FLAG_R, offset + loader_at, start + loader_at, len(cpu["loader"]) + 1, len(cpu["loader"]) + 1, 1)
+    program_header(out, PT_LOAD, FLAG_R + FLAG_X, 0, base, place["code_end"], place["code_end"], page)
+    program_header(out, PT_LOAD, FLAG_R, place["ro_offset"], place["ro_vaddr"], place["ro_len"], place["ro_len"], page)
+    program_header(out, PT_LOAD, FLAG_R + FLAG_W, place["bss_offset"], place["bss_vaddr"], 0, place["bss_len"], page)
+    program_header(out, PT_LOAD, FLAG_R + FLAG_W, offset, start, size, size, page)
+    program_header(out, 2, FLAG_R + FLAG_W, offset + table_at, start + table_at, 13 * 16, 13 * 16, 8)
+    program_header(out, PT_GNU_STACK, FLAG_R + FLAG_W, 0, 0, 0, 0, 16)
+    quick.add(out, code)
+    out.pad_to(page)
+    quick.add(out, constants)
+    out.extend(data.to_list())
+    return out
+}

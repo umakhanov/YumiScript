@@ -1,0 +1,372 @@
+// Replay of the runs recorded by devtools/record_programs.py (not a test: the name does not start with test_).  A run is a call of a YumiScript program that a Python test made:
+//   seed   the seed compiler with the same arguments
+//   build  the native backend driver (selfhost/native/native_main.yus SRC OUT FLAGS): here the driver built natively by the seed; the bytes of OUT are compared
+//   tool   an executable the seed built from a source of this tree: built here again from that source, then run
+//   exe    an executable an earlier run of the same method built: the one the replay of that run built here (a recorded binary is never run)
+//   cli    the Python CLI with a command other than `run`: the native `yumiscript`
+//   vm     (--rust-native) the Rust `yumiscript-rt FILE.ybc`: the native `yumiscript-vm` with the same arguments; the FIRST line of standard error is compared (err_first)
+//   rcli   (--rust-native) the Rust `yumiscript ARGS`: the native `yumiscript` with the same arguments; an executable it made is compared as "an ELF file is there" ("elf:SHA")
+// The directory the run used is written again first; the answer must be the recorded one: exit status, sha-256 of both outputs, sha-256 of every file of the directory afterwards.
+import "../../selfhost/build/zipwriter.yus" as large
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "cliruns_lib.yus" as cl
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.json as json
+import std.regex as regex
+import std.string as string
+
+var DIR = ""
+var COUNTER = 0
+var BUILT = {}
+var PRODUCED = {}
+var PUT = {}
+var VERBATIM = {}
+
+fn scratch() {
+    if DIR == "" { DIR = files.realpath(pl.scratch("progruns")) }
+    return DIR
+}
+
+fn sub(text, pairs) {
+    var t = text
+    for pair in pairs { t = string.replace(t, pair[0], pair[1], -1) }
+    return t
+}
+
+// an executable built from a source of the tree by the seed, or by such a tool ("by"), once per source, flags and builder
+// the programs of the toolchain find each other next to themselves: one of them is taken from the directory where all of them are built (cliruns_lib)
+let TOOLKIT = {"selfhost/cli/yumiscript.yus": "yumiscript", "selfhost/yumic.yus": "yumic", "selfhost/vm/yumiscript_vm.yus": "yumiscript-vm", "selfhost/ypm/main.yus": "yumiscript-ypm", "selfhost/cli/edit.yus": "yumiscript-edit", "selfhost/cli/sim.yus": "yumiscript-sim", "selfhost/helpers/yhp_sqlite.yus": "yhp-sqlite", "selfhost/helpers/yhp_tls.yus": "yhp-tls"}
+
+fn tool(info) {
+    if collections.contains(TOOLKIT, info["src"]) and info["flags"] == ["--profile=v3"] { return cl.tools() + "/" + TOOLKIT[info["src"]] }
+    var builder = pl.compiler()
+    var key = info["src"] + " " + string.join(" ", info["flags"])
+    if collections.contains(info, "by") {
+        builder = tool(info["by"])
+        key = key + " by " + builder
+    }
+    if not collections.contains(BUILT, key) {
+        COUNTER = COUNTER + 1
+        let out = scratch() + "/tool" + str(COUNTER)
+        let done = procs.run([builder, "build", pl.root() + "/" + info["src"], "-o", out] + info["flags"], {"timeout_ms": 900000})
+        mt.assert_equal(done["code"], 0, "cannot build " + info["src"] + ": " + cl.head(done["out"] + done["err"], 400))
+        var more = BUILT
+        more[key] = out
+        BUILT = more
+    }
+    return BUILT[key]
+}
+
+// a copied executable: the recording says "kept" when the run left it as it was; here: the sha-256 of the bytes that were put there
+fn kept(rel, path) {
+    var more = PUT
+    more[rel] = crypto.sha256_file(path)
+    PUT = more
+}
+
+fn is_elf(path) {
+    if not files.exists(path) { return false }
+    let data = large.read_whole(path)
+    return len(data) > 4 and data[0] == 127 and data[1] == 69 and data[2] == 76 and data[3] == 70
+}
+
+// an executable a mapped Rust run made ("elf:SHA"): what this run made at the same path when it is an ELF file
+fn expected(after, got, temp) {
+    var out = {}
+    for pair in collections.items(after) {
+        if pair[1] == "kept" and collections.contains(PUT, pair[0]) {
+            out[pair[0]] = PUT[pair[0]]
+        } else if string.starts_with(pair[1], "elf:") and collections.contains(got, pair[0]) and is_elf(temp + "/" + pair[0]) {
+            out[pair[0]] = got[pair[0]]
+        } else {
+            out[pair[0]] = pair[1]
+        }
+    }
+    return out
+}
+
+fn put_files(work, entries, tokens) {
+    PUT = {}
+    VERBATIM = {}
+    for e in entries {
+        let p = work + "/" + e["p"]
+        if collections.contains(e, "d") {
+            files.mkdir_p(p)
+        } else if collections.contains(e, "link") {
+            // a symbolic link of the saved directory (the target as recorded, a dangling one or a loop too): made by the system's ln, std.files makes no links
+            files.mkdir_p(cl.dir_of(p))
+            // std.files makes no symbolic link: the recorded link of the fixture is made by the system ln(1)
+            let ln = procs.exists_program("ln")
+            if ln == null { mt.skip("needs ln(1) to make the recorded symbolic link of the fixture (std.files has no symlink), which this root file system does not have: NOT MEASURED") }
+            let made = procs.run([ln, "-s", sub(e["link"], tokens), p], {"env": {}, "timeout_ms": 60000})
+            mt.assert_equal(made["code"], 0, "ln -s " + e["link"] + " " + p + ": " + cl.head(shown(made["err"]), 200))
+        } else if collections.contains(e, "seed") {
+            files.mkdir_p(cl.dir_of(p))
+            large.copy_file(pl.compiler(), p)
+            files.chmod(p, e["m"])
+            kept(e["p"], p)
+        } else if collections.contains(e, "tool") {
+            files.mkdir_p(cl.dir_of(p))
+            large.copy_file(tool(e["tool"]), p)
+            files.chmod(p, e["m"])
+            kept(e["p"], p)
+        } else if collections.contains(e, "ref") {
+            if not collections.contains(PRODUCED, e["ref"]) { mt.fail("the executable " + e["p"] + " was not built by an earlier run of the replay") }
+            files.mkdir_p(cl.dir_of(p))
+            large.copy_file(PRODUCED[e["ref"]], p)
+            files.chmod(p, e["m"])
+            kept(e["p"], p)
+        } else {
+            files.mkdir_p(cl.dir_of(p))
+            var data = encoding.unbase64(e["b64"])
+            if collections.contains(e, "x") {
+                data = encoding.utf8(sub(encoding.text(data), tokens))
+            } else {
+                var more = VERBATIM
+                more[e["p"]] = data
+                VERBATIM = more
+            }
+            files.write_bytes(p, data)
+            files.chmod(p, e["m"])
+        }
+    }
+}
+
+fn shown(text) {
+    if text == null { return "(not UTF-8)" }
+    return text
+}
+
+// the sha-256 of an output with the directories masked; an output that is not UTF-8 as it is (as the recorder did)
+fn output_sha(text, raw, paths) {
+    if text == null { return crypto.sha256_bytes(raw) }
+    return crypto.sha256(cl.masked(text, paths))
+}
+
+// the path of `target` relative to the directory `from` (both absolute, normalised): what os.path.relpath gives
+fn relative_to(target, from) {
+    let a = string.split(target, "/")
+    let b = string.split(from, "/")
+    var i = 0
+    while i < len(a) and i < len(b) and a[i] == b[i] { i = i + 1 }
+    var parts = []
+    var k = i
+    while k < len(b) {
+        if b[k] != "" { parts = parts + [".."] }
+        k = k + 1
+    }
+    k = i
+    while k < len(a) {
+        if a[k] != "" { parts = parts + [a[k]] }
+        k = k + 1
+    }
+    if len(parts) == 0 { return "." }
+    return string.join("/", parts)
+}
+
+fn name_char(c) { return (c >= "a" and c <= "z") or (c >= "0" and c <= "9") or c == "_" }
+
+// the recorder's re.sub("tmp[a-z0-9_]{8}(?![a-z0-9_])", "tmpXXXXXXXX", text): the random temporary names a program made (field mask_tmp)
+fn mask_random(text) {
+    if not collections.contains(text, "tmp") { return text }
+    let cs = string.chars(text)
+    let n = len(cs)
+    let out = collections.list_builder()
+    var i = 0
+    while i < n {
+        var hit = false
+        if i + 11 <= n and cs[i] == "t" and cs[i + 1] == "m" and cs[i + 2] == "p" {
+            hit = true
+            var k = 3
+            while k < 11 and hit {
+                if not name_char(cs[i + k]) { hit = false }
+                k = k + 1
+            }
+            if hit and i + 11 < n and name_char(cs[i + 11]) { hit = false }
+        }
+        if hit {
+            out.push("tmpXXXXXXXX")
+            i = i + 11
+        } else {
+            out.push(cs[i])
+            i = i + 1
+        }
+    }
+    return string.join("", out.to_list())
+}
+
+fn first_word(text) {
+    let words = regex.find("[^ \\t\\n\\r]+", text)
+    if len(words) == 0 { return "" }
+    return words[0]
+}
+
+// how deep a runaway recursion comes depends on the length of the environment and of the paths: a count of a thousand and more is masked
+fn mask_depth(text) {
+    if not (" times)" in text) { return text }
+    return regex.replace("\\([0-9]{4,} times\\)", "(MANY times)", text)
+}
+
+fn output_sha_row(row, text, raw, paths) {
+    // a stat of a host device file (devtools/record_programs.py host_device_stat): only the first word, the kind, is the product's answer
+    if text != null and collections.contains(row, "out_word0") { return crypto.sha256(first_word(text)) }
+    if text == null { return output_sha(text, raw, paths) }
+    var shown_text = mask_depth(text)
+    // the older ways (W50x), the class of a decimal (W40x) and arguments of the library (E22x) are told by the native tool alone: tests/test_fix.py, test_checker.py; the reference is
+    // compared without them, as tests/test_ypm_commands.py does
+    if row["prog"]["kind"] == "cli" and len(row["args"]) > 0 and row["args"][0] in ["check", "lint"] {
+        shown_text = string.join("\n", string.split(shown_text, "\n").keep(fn(line) => not regex.has(": (E22[0-9]|W40[0-9]|W50[0-9]) ", line)))
+    }
+    if not collections.contains(row, "mask_tmp") { return output_sha(shown_text, raw, paths) }
+    return crypto.sha256(mask_random(cl.masked(shown_text, paths)))
+}
+
+fn remember_outputs(dir, rel, state) {
+    for pair in collections.items(state) {
+        if pair[1] != "dir" and pair[1] != "link" and pair[1] != "database" {
+            var more = PRODUCED
+            more[pair[1]] = dir + "/" + pair[0]
+            PRODUCED = more
+        }
+    }
+}
+
+fn run_one(method, row, number) {
+    let root = pl.root()
+    var temp = ""
+    var tool_tokens = []
+    if collections.contains(row["prog"], "tools") {
+        for t in row["prog"]["tools"] { tool_tokens = tool_tokens + [[t["token"], tool(t)]] }
+    }
+    var tokens = tool_tokens + [["{REPO}", root]]
+    var paths = [[root, "{REPO}"]]
+    if row["tmp"] {
+        COUNTER = COUNTER + 1
+        temp = scratch() + "/w" + str(COUNTER)
+        files.mkdir_p(temp)
+        tokens = tool_tokens + [["{TMP}", temp], ["{RELREPO}", relative_to(root, temp)], ["{REPO}", root]]
+        paths = [[temp, "{TMP}"], [root, "{REPO}"]]
+        if collections.contains(row, "relrepo") { paths = [[temp, "{TMP}"], [relative_to(root, temp), "{RELREPO}"], [root, "{REPO}"]] }
+        put_files(temp, row["files"], tokens)
+    }
+    let kind = row["prog"]["kind"]
+    var args = []
+    for a in row["args"] { args = args + [sub(a, tokens)] }
+    // Append after substitution. The right side is a literal path token.
+    if collections.contains(row["prog"], "path_map") {
+        // devtools/record_programs.py: "tmp", "repo" or "tmp+repo" (the prefixes the reference build named, each remapped to its token)
+        let modes = string.split(row["prog"]["path_map"], "+")
+        for m in modes {
+            if m == "tmp" {
+                args = args + ["--remap-path-prefix=" + temp + "={TMP}"]
+            } else {
+                mt.assert_equal(m, "repo")
+                args = args + ["--remap-path-prefix=" + root + "={REPO}"]
+            }
+        }
+    }
+    var argv = []
+    if kind == "seed" {
+        argv = [pl.compiler()] + args
+    } else if kind == "build" {
+        // the same driver (selfhost/native/native_main.yus) that the test ran on the reference host, here as a native executable built by the seed
+        argv = [tool({"src": "selfhost/native/native_main.yus", "flags": ["--profile=v3"]})] + args
+    } else if kind == "tool" {
+        argv = [tool(row["prog"])] + args
+    } else if kind == "exe" {
+        argv = [sub(row["prog"]["path"], tokens)] + args
+    } else if kind == "system" {
+        argv = [row["prog"]["name"]] + args
+    } else if kind == "cli" or kind == "rcli" {
+        argv = [cl.tools() + "/yumiscript"] + args
+    } else if kind == "vm" {
+        argv = [cl.tools() + "/yumiscript-vm"] + args
+    } else {
+        mt.fail("unknown kind " + kind)
+    }
+    var env = {"PATH": "/usr/bin:/bin", "HOME": scratch()}
+    if row["env"] != null {
+        if not collections.contains(row, "env_base") { env = {} }
+        for pair in collections.items(row["env"]) { env[pair[0]] = sub(pair[1], tokens) }
+    }
+    if kind == "cli" or kind == "rcli" {
+        env["YUMI_TEMPLATES"] = root + "/yumiscript_core/templates"
+        env["YUMI_HELPER_DIR"] = cl.tools()
+        env["YUMI_HOME"] = cl.tools()
+    }
+    let cwd = sub(row["cwd"], tokens)
+    var options = {"env": env, "cwd": cwd, "timeout_ms": 900000, "raw": true}
+    if row["stdin"] != null { options["stdin"] = row["stdin"] }
+    if row["merge"] { options["merge"] = true }
+    let got = procs.run(argv, options)
+    let label = method + " run " + str(number) + " " + kind + " [" + cl.head(string.join(" ", row["args"]), 80) + "]"
+    if got["timed_out"] { mt.fail(label + ": timed out") }
+    let out_text = shown(got["out"])
+    let err_text = shown(got["err"])
+    mt.assert_equal(got["code"], row["code"], label + ": exit status; stderr: " + cl.head(err_text, 300) + " stdout: " + cl.head(out_text, 300))
+    mt.assert_equal(output_sha_row(row, got["out"], got["out_bytes"], paths), row["out_sha"], label + ": standard output: " + cl.head(out_text, 400))
+    if collections.contains(row, "err_exc") {
+        // a driver run that the Python host framed (devtools/record_programs.py, HOST_UNCAUGHT): the exception text of the first line is compared
+        var first = ""
+        if got["err"] != null {
+            first = string.split(cl.masked(got["err"], paths), "\n")[0]
+            if collections.contains(row, "mask_tmp") { first = mask_random(first) }
+        }
+        // the frame of devtools/record_programs.py HOST_UNCAUGHT: "YumiScript error: " [the throw's "FILE:LINE:COL: "] "uncaught exception: " MSG (the reference's frame carries the
+        // position of the throw since the uncaught-throw positions; the recording keeps MSG)
+        var marker = "YumiScript error: uncaught exception: "
+        let framed = regex.find("^YumiScript error: [^\\s:]+:[0-9]+:[0-9]+: uncaught exception: ", first)
+        if len(framed) > 0 { marker = framed[0] }
+        mt.assert_true(string.starts_with(first, marker), label + ": standard error is not an uncaught exception: " + cl.head(err_text, 400))
+        mt.assert_equal(crypto.sha256(string.slice(first, len(marker), len(first))), row["err_exc"], label + ": the uncaught exception: " + cl.head(err_text, 400))
+    } else if collections.contains(row, "err_first") {
+        var first = ""
+        if got["err"] != null {
+            first = string.split(cl.masked(got["err"], paths), "\n")[0]
+            if collections.contains(row, "mask_tmp") { first = mask_random(first) }
+        }
+        mt.assert_equal(crypto.sha256(first), row["err_first"], label + ": first line of standard error: " + cl.head(err_text, 400))
+    } else {
+        mt.assert_equal(output_sha_row(row, got["err"], got["err_bytes"], paths), row["err_sha"], label + ": standard error: " + cl.head(err_text, 400))
+    }
+    if row["tmp"] {
+        var after = cl.state_of(temp, "", paths)
+        // an input written verbatim (devtools/record_programs.py masked nothing in it: no "x") that the run left as it was is recorded as the sha-256 of its bytes;
+        // masking the tree's directory in it here would change text that only looks like that directory (the tree is /src in the second root of the
+        // independence run, and a source of the tree may mention "/src")
+        for pair in collections.items(VERBATIM) {
+            let p = temp + "/" + pair[0]
+            if collections.contains(after, pair[0]) and not collections.contains(["dir", "link", "database"], after[pair[0]]) and large.read_whole(p) == pair[1] { after[pair[0]] = crypto.sha256_bytes(pair[1]) }
+        }
+        let diff = cl.differences(expected(row["after"], after, temp), after)
+        mt.assert_equal(len(diff), 0, label + ": files " + cl.head(json.encode(diff), 300))
+        remember_outputs(temp, "", after)
+        for pair in collections.items(row["after"]) {
+            if string.starts_with(pair[1], "elf:") {
+                var more = PRODUCED
+                more[string.slice(pair[1], 4, len(pair[1]))] = temp + "/" + pair[0]
+                PRODUCED = more
+            }
+        }
+    }
+}
+
+// one Python method: every recorded run of it, in order
+fn replay(dir, method) {
+    if pl.compiler() == null { mt.skip("no compiler (NOT MEASURED)") }
+    // the runs were recorded on a host with /proc, /dev and the usual system programs; a root without /proc (the empty chroot of the independence check) is not that host
+    if not files.exists("/proc/self/fd") { mt.skip("no /proc in this root: the recorded runs need the host they were recorded on (NOT MEASURED)") }
+    PRODUCED = {}
+    let rows = cl.manifest(dir, method)["runs"]
+    mt.assert_true(len(rows) > 0, method)
+    var number = 0
+    for row in rows {
+        number = number + 1
+        run_one(method, row, number)
+    }
+}

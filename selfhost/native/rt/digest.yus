@@ -1,0 +1,525 @@
+// Profile v3 runtime, part 14: SHA-1, MD5 (std.crypto) and base64 / base64url (std.encoding).  Written for the applications of stage H
+// (WebSocket handshake, PostgreSQL md5 authentication, signed cookies); the oracle is Python's hashlib / base64 (tests/test_native_digest.py).
+//
+//   crypto.sha1(text)  crypto.md5(text)            -> hex digest of the UTF-8 bytes (like crypto.sha256)
+//   crypto.sha1_bytes(list)  crypto.md5_bytes(list) -> hex digest of a list of bytes (like crypto.sha256_bytes)
+//   encoding.base64(list) -> standard alphabet with "=" padding         encoding.unbase64(text) -> list of bytes (base64.b64decode(validate=True))
+//   encoding.base64url(list) -> URL-safe alphabet WITHOUT padding        encoding.unbase64url(text) -> list of bytes; "=" padding is optional
+// Errors are the reference's: "std.crypto.sha1: 'int' object has no attribute 'encode'", "std.crypto.md5_bytes: expected list of bytes (integers in 0..255)",
+// and for decoding the messages of CPython 3.13's binascii ("Only base64 data is allowed", "Incorrect padding", "Excess data after padding", ...).
+// SHA-1 and MD5 are not constant-time and not meant for passwords or signatures: only for protocols that require them.
+
+var dg_p = 0
+var dg_n = 0
+var dg_tmp = 0
+var dg_pad = 0
+var dg_total = 0
+
+// the bytes of a text (nothing is copied)
+fn rt_dg_text(name, v) {
+    dg_tmp = 0
+    if rt_tag(v) != T_STR {
+        return rt_fail(rt_concat(rt_concat(rt_concat(name, ": '"), rt_type_name(v)), "' object has no attribute 'encode'"))
+    }
+    dg_p = v + 8
+    dg_n = shr(ld(v, 0), 16)
+    return 0
+}
+
+// the bytes of a list of ints 0..255, copied into a temporary block that rt_dg_done releases
+fn rt_dg_list(name, v) {
+    dg_tmp = 0
+    if rt_tag(v) != T_LIST or rt_type_name(v) != "list" { return rt_fail(rt_concat(name, ": expected list of bytes (integers in 0..255)")) }
+    let n = ld(v, 8)
+    let d = ld(v, 24)
+    let blk = rt_blk_alloc_raw(n + 8, 0)
+    var i = 0
+    while i < n {
+        let x = ld(d, i * 8)
+        if band(x, 1) == 0 or x < 1 or x > 511 {
+            rt_blk_free(blk, n + 8)
+            return rt_fail(rt_concat(name, ": expected list of bytes (integers in 0..255)"))
+        }
+        stb(blk, i, sar(x, 1))
+        i = i + 1
+    }
+    dg_p = blk
+    dg_n = n
+    dg_tmp = blk
+    return 0
+}
+
+// (the address in dg_p would keep the text alive, or whatever comes to the place of the freed block)
+fn rt_dg_done() {
+    if dg_tmp != 0 { rt_blk_free(dg_tmp, dg_n + 8) }
+    dg_tmp = 0
+    dg_p = 0
+    return 0
+}
+
+// the message dg_p / dg_n with the Merkle-Damgard padding in a new block (dg_pad, dg_total bytes); big = 1 writes the bit length big-endian
+fn rt_dg_padded(big) {
+    let total = (shr(dg_n + 8, 6) + 1) * 64
+    let blk = rt_blk_alloc_raw(total, 1)
+    memcpy(blk, dg_p, dg_n)
+    stb(blk, dg_n, 128)
+    let bits = dg_n * 8
+    var i = 0
+    while i < 8 {
+        let byte = band(shr(bits, i * 8), 255)
+        if big == 1 { stb(blk, total - 1 - i, byte) } else { stb(blk, total - 8 + i, byte) }
+        i = i + 1
+    }
+    dg_pad = blk
+    dg_total = total
+    return 0
+}
+
+// n / 3 for n < 2^32 (the runtime subset has no division)
+fn rt_dg_div3(n) { return shr(n * 2863311531, 33) }
+
+fn rt_dg_rotl(x, n) { return band(bor(shl(x, n), shr(x, 32 - n)), 4294967295) }
+
+// ---------------------------------------------------------------------------------------------- SHA-1
+
+fn rt_dg_be32(p, off) {
+    return shl(ldb(p, off), 24) + shl(ldb(p, off + 1), 16) + shl(ldb(p, off + 2), 8) + ldb(p, off + 3)
+}
+
+// the 20 digest bytes of the padded message, in a new block
+fn rt_dg_sha1_run() {
+    let h = rt_blk_alloc_raw(40, 0)
+    st(h, 0, 1732584193)
+    st(h, 8, 4023233417)
+    st(h, 16, 2562383102)
+    st(h, 24, 271733878)
+    st(h, 32, 3285377520)
+    let w = rt_blk_alloc_raw(640, 0)
+    var off = 0
+    while off < dg_total {
+        var t = 0
+        while t < 16 {
+            st(w, t * 8, rt_dg_be32(dg_pad, off + t * 4))
+            t = t + 1
+        }
+        while t < 80 {
+            st(w, t * 8, rt_dg_rotl(bxor(bxor(ld(w, (t - 3) * 8), ld(w, (t - 8) * 8)), bxor(ld(w, (t - 14) * 8), ld(w, (t - 16) * 8))), 1))
+            t = t + 1
+        }
+        var a = ld(h, 0)
+        var b = ld(h, 8)
+        var c = ld(h, 16)
+        var d = ld(h, 24)
+        var e = ld(h, 32)
+        t = 0
+        while t < 80 {
+            var f = 0
+            var k = 0
+            if t < 20 {
+                f = bor(band(b, c), band(bxor(b, 4294967295), d))
+                k = 1518500249
+            } else if t < 40 {
+                f = bxor(bxor(b, c), d)
+                k = 1859775393
+            } else if t < 60 {
+                f = bor(bor(band(b, c), band(b, d)), band(c, d))
+                k = 2400959708
+            } else {
+                f = bxor(bxor(b, c), d)
+                k = 3395469782
+            }
+            let temp = band(rt_dg_rotl(a, 5) + f + e + k + ld(w, t * 8), 4294967295)
+            e = d
+            d = c
+            c = rt_dg_rotl(b, 30)
+            b = a
+            a = temp
+            t = t + 1
+        }
+        st(h, 0, band(ld(h, 0) + a, 4294967295))
+        st(h, 8, band(ld(h, 8) + b, 4294967295))
+        st(h, 16, band(ld(h, 16) + c, 4294967295))
+        st(h, 24, band(ld(h, 24) + d, 4294967295))
+        st(h, 32, band(ld(h, 32) + e, 4294967295))
+        off = off + 64
+    }
+    rt_blk_free(w, 640)
+    let out = rt_blk_alloc_raw(24, 0)
+    var i = 0
+    while i < 5 {
+        let x = ld(h, i * 8)
+        stb(out, i * 4, shr(x, 24))
+        stb(out, i * 4 + 1, band(shr(x, 16), 255))
+        stb(out, i * 4 + 2, band(shr(x, 8), 255))
+        stb(out, i * 4 + 3, band(x, 255))
+        i = i + 1
+    }
+    rt_blk_free(h, 40)
+    return out
+}
+
+fn rt_dg_sha1_finish() {
+    rt_dg_padded(1)
+    let out = rt_dg_sha1_run()
+    rt_blk_free(dg_pad, dg_total)
+    dg_pad = 0
+    rt_dg_done()
+    let hex = rt_hash_hex(out, 20)
+    rt_blk_free(out, 24)
+    return hex
+}
+
+fn rt_sha1(text) {
+    rt_dg_text("std.crypto.sha1", text)
+    return rt_dg_sha1_finish()
+}
+
+fn rt_sha1_bytes(values) {
+    rt_dg_list("std.crypto.sha1_bytes", values)
+    return rt_dg_sha1_finish()
+}
+
+// ---------------------------------------------------------------------------------------------- MD5
+
+fn rt_dg_md5_k() { return "d76aa478e8c7b756242070dbc1bdceeef57c0faf4787c62aa8304613fd469501698098d88b44f7afffff5bb1895cd7be6b901122fd987193a679438e49b40821f61e2562c040b340265e5a51e9b6c7aad62f105d02441453d8a1e681e7d3fbc821e1cde6c33707d6f4d50d87455a14eda9e3e905fcefa3f8676f02d98d2a4c8afffa39428771f6816d9d6122fde5380ca4beea444bdecfa9f6bb4b60bebfbc70289b7ec6eaa127fad4ef308504881d05d9d4d039e6db99e51fa27cf8c4ac5665f4292244432aff97ab9423a7fc93a039655b59c38f0ccc92ffeff47d85845dd16fa87e4ffe2ce6e0a30143144e0811a1f7537e82bd3af2352ad7d2bbeb86d391" }
+
+fn rt_dg_md5_shift(i) {
+    let r = shr(i, 4)
+    let j = band(i, 3)
+    if r == 0 {
+        if j == 0 { return 7 }
+        if j == 1 { return 12 }
+        if j == 2 { return 17 }
+        return 22
+    }
+    if r == 1 {
+        if j == 0 { return 5 }
+        if j == 1 { return 9 }
+        if j == 2 { return 14 }
+        return 20
+    }
+    if r == 2 {
+        if j == 0 { return 4 }
+        if j == 1 { return 11 }
+        if j == 2 { return 16 }
+        return 23
+    }
+    if j == 0 { return 6 }
+    if j == 1 { return 10 }
+    if j == 2 { return 15 }
+    return 21
+}
+
+fn rt_dg_le32(p, off) {
+    return shl(ldb(p, off + 3), 24) + shl(ldb(p, off + 2), 16) + shl(ldb(p, off + 1), 8) + ldb(p, off)
+}
+
+fn rt_dg_md5_run() {
+    let k = rt_blk_alloc_raw(512, 0)
+    var i = 0
+    while i < 64 {
+        st(k, i * 8, rt_sha_const(rt_dg_md5_k(), i))
+        i = i + 1
+    }
+    var a0 = 1732584193
+    var b0 = 4023233417
+    var c0 = 2562383102
+    var d0 = 271733878
+    var off = 0
+    while off < dg_total {
+        var a = a0
+        var b = b0
+        var c = c0
+        var d = d0
+        i = 0
+        while i < 64 {
+            var f = 0
+            var g = 0
+            if i < 16 {
+                f = bor(band(b, c), band(bxor(b, 4294967295), d))
+                g = i
+            } else if i < 32 {
+                f = bor(band(d, b), band(bxor(d, 4294967295), c))
+                g = band(5 * i + 1, 15)
+            } else if i < 48 {
+                f = bxor(bxor(b, c), d)
+                g = band(3 * i + 5, 15)
+            } else {
+                f = bxor(c, bor(b, bxor(d, 4294967295)))
+                g = band(7 * i, 15)
+            }
+            let sum = band(a + f + ld(k, i * 8) + rt_dg_le32(dg_pad, off + g * 4), 4294967295)
+            a = d
+            d = c
+            c = b
+            b = band(b + rt_dg_rotl(sum, rt_dg_md5_shift(i)), 4294967295)
+            i = i + 1
+        }
+        a0 = band(a0 + a, 4294967295)
+        b0 = band(b0 + b, 4294967295)
+        c0 = band(c0 + c, 4294967295)
+        d0 = band(d0 + d, 4294967295)
+        off = off + 64
+    }
+    rt_blk_free(k, 512)
+    let out = rt_blk_alloc_raw(24, 0)
+    var j = 0
+    while j < 4 {
+        var x = a0
+        if j == 1 { x = b0 }
+        if j == 2 { x = c0 }
+        if j == 3 { x = d0 }
+        stb(out, j * 4, band(x, 255))
+        stb(out, j * 4 + 1, band(shr(x, 8), 255))
+        stb(out, j * 4 + 2, band(shr(x, 16), 255))
+        stb(out, j * 4 + 3, band(shr(x, 24), 255))
+        j = j + 1
+    }
+    return out
+}
+
+fn rt_dg_md5_finish() {
+    rt_dg_padded(0)
+    let out = rt_dg_md5_run()
+    rt_blk_free(dg_pad, dg_total)
+    dg_pad = 0
+    rt_dg_done()
+    let hex = rt_hash_hex(out, 16)
+    rt_blk_free(out, 24)
+    return hex
+}
+
+fn rt_md5(text) {
+    rt_dg_text("std.crypto.md5", text)
+    return rt_dg_md5_finish()
+}
+
+fn rt_md5_bytes(values) {
+    rt_dg_list("std.crypto.md5_bytes", values)
+    return rt_dg_md5_finish()
+}
+
+// ---------------------------------------------------------------------------------------------- base64
+
+fn rt_b64_char(v, url) {
+    if v < 26 { return 65 + v }
+    if v < 52 { return 71 + v }
+    if v < 62 { return v - 4 }
+    if v == 62 {
+        if url == 1 { return 45 }
+        return 43
+    }
+    if url == 1 { return 95 }
+    return 47
+}
+
+fn rt_b64_encode(name, values, url) {
+    rt_dg_list(name, values)
+    let n = dg_n
+    var len = rt_dg_div3(n + 2) * 4
+    if url == 1 {
+        let rest = n - rt_dg_div3(n) * 3
+        len = rt_dg_div3(n) * 4
+        if rest == 1 { len = len + 2 }
+        if rest == 2 { len = len + 3 }
+    }
+    let s = rt_str_new(len)
+    var i = 0
+    var o = 0
+    if n > 96 {
+        // whole groups with the 64 characters in a row, four letters in one store
+        let t = rt_blk_alloc_raw(64, 0)
+        while i < 64 {
+            stb(t, i, rt_b64_char(i, url))
+            i = i + 1
+        }
+        i = 0
+        let p = dg_p
+        let q = s + 8
+        // a store writes eight bytes: the last groups are left to the loop below
+        while i + 9 <= n {
+            let word = bor(bor(shl(ldb(p, i), 16), shl(ldb(p, i + 1), 8)), ldb(p, i + 2))
+            st(q, o, bor(bor(ldb(t, shr(word, 18)), shl(ldb(t, band(shr(word, 12), 63)), 8)), bor(shl(ldb(t, band(shr(word, 6), 63)), 16), shl(ldb(t, band(word, 63)), 24))))
+            i = i + 3
+            o = o + 4
+        }
+        rt_blk_free(t, 64)
+    }
+    while i < n {
+        let b0 = ldb(dg_p, i)
+        var b1 = 0
+        var b2 = 0
+        if i + 1 < n { b1 = ldb(dg_p, i + 1) }
+        if i + 2 < n { b2 = ldb(dg_p, i + 2) }
+        let word = shl(b0, 16) + shl(b1, 8) + b2
+        if o < len { stb(s + 8, o, rt_b64_char(band(shr(word, 18), 63), url)) }
+        if o + 1 < len { stb(s + 8, o + 1, rt_b64_char(band(shr(word, 12), 63), url)) }
+        if i + 1 < n {
+            if o + 2 < len { stb(s + 8, o + 2, rt_b64_char(band(shr(word, 6), 63), url)) }
+        } else if url == 0 {
+            stb(s + 8, o + 2, 61)
+        }
+        if i + 2 < n {
+            if o + 3 < len { stb(s + 8, o + 3, rt_b64_char(band(word, 63), url)) }
+        } else if url == 0 {
+            stb(s + 8, o + 3, 61)
+        }
+        i = i + 3
+        o = o + 4
+    }
+    rt_dg_done()
+    return rt_seal(s)
+}
+
+fn rt_base64(values) { return rt_b64_encode("std.encoding.base64", values, 0) }
+
+fn rt_base64url(values) { return rt_b64_encode("std.encoding.base64url", values, 1) }
+
+// the value (0..63) of a base64 character, or -1; the URL-safe form has - and _ instead of + and /
+fn rt_b64_value(c, url) {
+    if c >= 65 and c <= 90 { return c - 65 }
+    if c >= 97 and c <= 122 { return c - 71 }
+    if c >= 48 and c <= 57 { return c + 4 }
+    if url == 1 {
+        if c == 45 { return 62 }
+        if c == 95 { return 63 }
+        return -1
+    }
+    if c == 43 { return 62 }
+    if c == 47 { return 63 }
+    return -1
+}
+
+fn rt_b64_invalid_count(done) {
+    var m = rt_concat("", "Invalid base64-encoded string: number of data characters (")
+    m = rt_concat(m, rt_itos(rt_dg_div3(done) * 4 + 1))
+    return rt_concat(m, ") cannot be 1 more than a multiple of 4")
+}
+
+// base64.b64decode(text, validate=True) of CPython 3.13 (binascii.a2b_base64 in strict mode); url = 1 first adds the missing "=" padding of a text without any
+fn rt_b64_decode(name, text, url) {
+    if rt_tag(text) != T_STR {
+        var m = rt_concat(name, ": argument should be a bytes-like object or ASCII string, not '")
+        m = rt_concat(m, rt_type_name(text))
+        return rt_fail(rt_concat(m, "'"))
+    }
+    var n = shr(ld(text, 0), 16)
+    var i = 0
+    var pads_in = 0
+    while i < n {
+        let c = ldb(text + 8, i)
+        if c >= 128 { return rt_fail(rt_concat(name, ": string argument should contain only ASCII characters")) }
+        if c == 61 { pads_in = pads_in + 1 }
+        i = i + 1
+    }
+    // the bytes to decode: the text, and for the URL form without padding the missing "=" signs
+    var extra = 0
+    if url == 1 and pads_in == 0 { extra = band(4 - band(n, 3), 3) }
+    let total = n + extra
+    let out = rt_blk_alloc_raw(total + 8, 0)
+    var o = 0
+    var quad = 0
+    var left = 0
+    var pads = 0
+    var failure = 0
+    i = 0
+    if n > 64 {
+        // four letters at a time, up to the end or the first that is none
+        let values = rt_blk_alloc_raw(256, 0)
+        while i < 256 {
+            stb(values, i, band(rt_b64_value(i, url), 255))
+            i = i + 1
+        }
+        i = 0
+        while i + 4 <= n {
+            let a = ldb(values, ldb(text + 8, i))
+            let b = ldb(values, ldb(text + 8, i + 1))
+            let c = ldb(values, ldb(text + 8, i + 2))
+            let d = ldb(values, ldb(text + 8, i + 3))
+            if bor(bor(a, b), bor(c, d)) > 63 { break }
+            let w = bor(bor(shl(a, 18), shl(b, 12)), bor(shl(c, 6), d))
+            stb(out, o, shr(w, 16))
+            stb(out, o + 1, band(shr(w, 8), 255))
+            stb(out, o + 2, band(w, 255))
+            o = o + 3
+            i = i + 4
+        }
+        rt_blk_free(values, 256)
+    }
+    while i < total and failure == 0 {
+        var c = 61
+        if i < n { c = ldb(text + 8, i) }
+        if c == 61 {
+            if quad == 0 {
+                if o == 0 { failure = rt_b64_msg(name, "Leading padding not allowed") } else { failure = rt_b64_msg(name, "Excess padding not allowed") }
+            } else if quad == 1 {
+                failure = rt_b64_msg(name, rt_b64_invalid_count(o))
+            } else {
+                pads = pads + 1
+                if quad + pads >= 4 {
+                    quad = 0
+                    if i + 1 < total {
+                        var nxt = 61
+                        if i + 1 < n { nxt = ldb(text + 8, i + 1) }
+                        if nxt == 61 {
+                            failure = rt_b64_msg(name, "Excess padding not allowed")
+                        } else if rt_b64_value(nxt, url) < 0 {
+                            failure = rt_b64_msg(name, "Only base64 data is allowed")
+                        } else {
+                            failure = rt_b64_msg(name, "Excess data after padding")
+                        }
+                    }
+                    i = total
+                }
+            }
+        } else {
+            let v = rt_b64_value(c, url)
+            if v < 0 {
+                failure = rt_b64_msg(name, "Only base64 data is allowed")
+            } else if pads > 0 {
+                failure = rt_b64_msg(name, "Discontinuous padding not allowed")
+            } else if quad == 0 {
+                quad = 1
+                left = v
+            } else if quad == 1 {
+                stb(out, o, shl(left, 2) + shr(v, 4))
+                o = o + 1
+                left = band(v, 15)
+                quad = 2
+            } else if quad == 2 {
+                stb(out, o, shl(left, 4) + shr(v, 2))
+                o = o + 1
+                left = band(v, 3)
+                quad = 3
+            } else {
+                stb(out, o, shl(left, 6) + v)
+                o = o + 1
+                quad = 0
+            }
+        }
+        i = i + 1
+    }
+    if failure != 0 {
+        rt_blk_free(out, total + 8)
+        return rt_fail(failure)
+    }
+    if quad != 0 {
+        rt_blk_free(out, total + 8)
+        if quad == 1 { return rt_fail(rt_b64_msg(name, rt_b64_invalid_count(o))) }
+        return rt_fail(rt_b64_msg(name, "Incorrect padding"))
+    }
+    let l = rt_list_new(o)
+    var k = 0
+    while k < o {
+        st(ld(l, 24), k * 8, shl(ldb(out, k), 1) + 1)
+        k = k + 1
+    }
+    rt_blk_free(out, total + 8)
+    return l
+}
+
+fn rt_b64_msg(name, text) { return rt_concat(rt_concat(name, ": "), text) }
+
+fn rt_unbase64(text) { return rt_b64_decode("std.encoding.unbase64", text, 0) }
+
+fn rt_unbase64url(text) { return rt_b64_decode("std.encoding.unbase64url", text, 1) }

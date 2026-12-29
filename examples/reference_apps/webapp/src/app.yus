@@ -1,0 +1,312 @@
+// Taskpad: accounts, sessions and a task list with create / edit / complete / delete, rendered on the server (std.ui pages, SQLite).
+//
+// Security, in the order a request meets it:
+//   * std.web: Host check, Origin / Sec-Fetch-Site check of every POST, HttpOnly SameSite=Strict session cookie, security headers, body limit, a rate limit per client address;
+//   * before_request: sign-in required for /tasks and /account, a CSRF token of the session in every POST form;
+//   * login: a login guard (5 wrong passwords in 5 minutes lock that name+address for 15 minutes), the session id changes at sign-in, an unknown name costs as much time as a wrong password;
+//   * every query that touches a task names its owner; a task of someone else is a 404.
+import std.web as web
+import std.database as database
+import std.system as system
+import std.files as files
+import std.http as http
+import std.crypto as crypto
+import "../../common/webkit.yus" as kit
+import "tables.yus" as tables
+import "../../common/passwords.yus" as passwords
+import "store.yus" as store
+import "rules.yus" as rules
+import "views.yus" as views
+
+var site = null
+var db = null
+var guard = null
+
+let ID = {"params": {"id": {"type": "int", "min": 1, "max": 1000000000}}}
+
+fn me(req) {
+    return web.session_get(req, "uid", 0)
+}
+
+// what every page needs (views.yus); a flash message is shown once
+fn base(req, active) {
+    let flash = web.session_get(req, "flash", "")
+    if flash != "" { web.session_set(req, "flash", "") }
+    // a session (and with it a CSRF token) is created only where a form needs one: the landing page and the error pages stay session-free
+    var csrf = ""
+    if me(req) != 0 or active == "login" or active == "register" { csrf = kit.csrf_token(req) }
+    return {"active": active, "user": web.session_get(req, "name", ""), "csrf": csrf, "flash": flash}
+}
+
+fn signed_in(req, id, name) {
+    web.session_rotate(req)
+    web.session_set(req, "uid", id)
+    web.session_set(req, "name", name)
+    web.session_set(req, "csrf", crypto.token_hex(16))
+    return null
+}
+
+fn before_request(req) {
+    let path = req["path"]
+    let method = req["method"]
+    let private = path == "/tasks" or path.starts("/tasks/") or path.starts("/account")
+    if private and me(req) == 0 {
+        if method == "GET" { return web.redirect("/login?next=" + kit.local_path(path, "/tasks")) }
+        return web.redirect("/login")
+    }
+    if method == "POST" and not kit.csrf_ok(req) { web.abort(403, "The form expired. Reload the page and try again.") }
+    return null
+}
+
+// ---------------------------------------------------------------- public pages
+fn index(req) {
+    if me(req) != 0 { return web.redirect("/tasks") }
+    return web.page(views.index(base(req, "home")))
+}
+
+fn health(req) {
+    return web.json({"status": "ok", "users": database.query(db, "SELECT COUNT(*) AS n FROM users")[0]["n"]})
+}
+
+// ---------------------------------------------------------------- register and sign in
+fn register_form(req) {
+    if me(req) != 0 { return web.redirect("/tasks") }
+    return web.page(views.register(base(req, "register"), "", {}))
+}
+
+fn register_failed(req, username, errors) {
+    return web.page(views.register(base(req, "register"), username, errors), 422)
+}
+
+fn register(req) {
+    let username = kit.field(req, "username")
+    let checked = rules.check_credentials(req["body"])
+    var errors = checked["errors"]
+    if kit.field(req, "password") != kit.field(req, "password2") { errors["password2"] = "does not match the password" }
+    if len(errors) > 0 { return register_failed(req, username, errors) }
+    let id = store.create_user(db, username, passwords.hash(kit.field(req, "password")))
+    if id == null {
+        errors["username"] = "is already taken"
+        return register_failed(req, username, errors)
+    }
+    signed_in(req, id, username)
+    web.session_set(req, "flash", "Welcome to Taskpad, " + username + ".")
+    return web.redirect("/tasks")
+}
+
+fn login_form(req) {
+    if me(req) != 0 { return web.redirect("/tasks") }
+    return web.page(views.login(base(req, "login"), "", "", kit.local_path(kit.query(req, "next"), "/tasks")))
+}
+
+fn login_failed_page(req, username, message, status, next) {
+    return web.page(views.login(base(req, "login"), username, message, next), status)
+}
+
+fn too_many(req, username, wait, next) {
+    let page = login_failed_page(req, username, "Too many attempts. Try again in " + str(int((wait + 59) / 60)) + " minute(s).", 429, next)
+    return web.headers(page, {"Retry-After": str(wait)})
+}
+
+fn login(req) {
+    let username = kit.field(req, "username")
+    let password = kit.field(req, "password")
+    let next = kit.local_path(kit.field(req, "next"), "/tasks")
+    let key = username.lower() + "|" + req["client"]
+    let wait = web.login_blocked(guard, key)
+    if wait > 0 { return too_many(req, username, wait, next) }
+    if username == "" or password == "" or len(username) > 64 or len(password) > 128 { return login_failed_page(req, username, "Enter your name and password.", 422, next) }
+    let user = store.user_by_name(db, username)
+    var record = passwords.fake_record()
+    if user != null { record = user["pass_record"] }
+    let good = passwords.verify(password, record)
+    if user == null or not good {
+        let lock = web.login_failed(guard, key)
+        if lock > 0 { return too_many(req, username, lock, next) }
+        return login_failed_page(req, username, "Wrong name or password.", 401, next)
+    }
+    web.login_succeeded(guard, key)
+    if passwords.outdated(user["pass_record"]) { store.set_record(db, user["id"], passwords.hash(password)) }
+    signed_in(req, user["id"], user["username"])
+    return web.redirect(next)
+}
+
+fn logout(req) {
+    web.session_destroy(req)
+    return web.redirect("/")
+}
+
+// ---------------------------------------------------------------- tasks
+fn tasks_url(filter, q, page) {
+    var url = "/tasks?filter=" + filter
+    if q != "" { url = url + "&q=" + http.quote(q) }
+    if page > 1 { url = url + "&page=" + str(page) }
+    return url
+}
+
+fn tasks(req, values, errors, status) {
+    let uid = me(req)
+    let filter = rules.filter_of(kit.query(req, "filter"))
+    var q = kit.query(req, "q").trim()
+    if len(q) > 100 { q = q[:100] }
+    let total = store.count_tasks(db, uid, filter, q)
+    var pages = int((total + store.PAGE_SIZE - 1) / store.PAGE_SIZE)
+    if pages < 1 { pages = 1 }
+    var page = kit.small_int(kit.query(req, "page"), 1)
+    if page < 1 { page = 1 }
+    if page > pages { page = pages }
+    let counts = store.totals(db, uid)
+    let list = {"tasks": store.list_tasks(db, uid, filter, q, page), "filter": filter, "q": q, "page": page, "pages": pages, "matching": total, "counts": counts, "here": tasks_url(filter, q, page),
+        "urls": {"all": tasks_url("all", q, 1), "open": tasks_url("open", q, 1), "done": tasks_url("done", q, 1), "prev": tasks_url(filter, q, page - 1), "next": tasks_url(filter, q, page + 1)}}
+    return web.page(views.tasks(base(req, "tasks"), list, values, errors), status)
+}
+
+fn tasks_list(req) {
+    return tasks(req, {"title": "", "notes": "", "priority": "normal", "due": ""}, {}, 200)
+}
+
+fn task_create(req) {
+    let r = rules.check_task(req["body"])
+    if not r["ok"] {
+        return tasks(req, {"title": kit.field(req, "title"), "notes": kit.field(req, "notes"), "priority": kit.field(req, "priority"), "due": kit.field(req, "due")}, r["errors"], 422)
+    }
+    store.add_task(db, me(req), r["value"])
+    web.session_set(req, "flash", "Task added.")
+    return web.redirect("/tasks")
+}
+
+fn task_edit_form(req) {
+    let t = store.get_task(db, me(req), req["valid"]["params"]["id"])
+    if t == null { web.abort(404) }
+    return web.page(views.edit(base(req, "tasks"), t["id"], t, {}))
+}
+
+fn task_edit(req) {
+    let id = req["valid"]["params"]["id"]
+    let t = store.get_task(db, me(req), id)
+    if t == null { web.abort(404) }
+    let r = rules.check_task(req["body"])
+    if not r["ok"] {
+        return web.page(views.edit(base(req, "tasks"), id, {"title": kit.field(req, "title"), "notes": kit.field(req, "notes"), "priority": kit.field(req, "priority"), "due": kit.field(req, "due")}, r["errors"]), 422)
+    }
+    store.update_task(db, me(req), id, r["value"])
+    web.session_set(req, "flash", "Task saved.")
+    return web.redirect("/tasks")
+}
+
+fn task_toggle(req) {
+    if not store.toggle_task(db, me(req), req["valid"]["params"]["id"]) { web.abort(404) }
+    return web.redirect(kit.local_path(kit.field(req, "return_to"), "/tasks"))
+}
+
+fn task_delete(req) {
+    if not store.delete_task(db, me(req), req["valid"]["params"]["id"]) { web.abort(404) }
+    web.session_set(req, "flash", "Task deleted.")
+    return web.redirect(kit.local_path(kit.field(req, "return_to"), "/tasks"))
+}
+
+// ---------------------------------------------------------------- account
+fn account(req) {
+    return web.page(views.account(base(req, "account"), store.totals(db, me(req)), "", ""))
+}
+
+fn account_password(req) {
+    let uid = me(req)
+    let user = store.user_by_name(db, web.session_get(req, "name", ""))
+    let current = kit.field(req, "current")
+    let fresh = kit.field(req, "password")
+    var problem = ""
+    if user == null or not passwords.verify(current, user["pass_record"]) {
+        problem = "The current password is wrong."
+    } else if len(fresh) < 8 or len(fresh) > 128 {
+        problem = "The new password must have 8 to 128 characters."
+    } else if fresh != kit.field(req, "password2") {
+        problem = "The new password and its repetition differ."
+    }
+    if problem != "" { return web.page(views.account(base(req, "account"), store.totals(db, uid), problem, ""), 422) }
+    store.set_record(db, uid, passwords.hash(fresh))
+    web.session_rotate(req)
+    return web.page(views.account(base(req, "account"), store.totals(db, uid), "", "Password changed."))
+}
+
+fn account_delete(req) {
+    let user = store.user_by_name(db, web.session_get(req, "name", ""))
+    if user == null or not passwords.verify(kit.field(req, "current"), user["pass_record"]) {
+        return web.page(views.account(base(req, "account"), store.totals(db, me(req)), "The password is wrong, nothing was deleted.", ""), 422)
+    }
+    store.delete_user(db, user["id"])
+    web.session_end_all(site, "uid", user["id"])
+    web.session_destroy(req)
+    return web.redirect("/")
+}
+
+// ---------------------------------------------------------------- errors
+fn failure_page(info) {
+    let status = info["status"]
+    var accept = ""
+    if info["accept"] != null { accept = info["accept"] }
+    var title = "Something went wrong"
+    var hint = "Please try again in a moment."
+    if status == 404 {
+        title = "Not found"
+        hint = "There is nothing at this address."
+    }
+    if status == 403 {
+        title = "Not allowed"
+        hint = "That request was refused. Reload the page and try again."
+    }
+    if status == 413 {
+        title = "Too large"
+        hint = "What you sent is too big."
+    }
+    if status == 429 {
+        title = "Too many requests"
+        hint = "Please wait a little and try again."
+    }
+    var answer = web.text(title, status)
+    if accept.starts("application/json") {
+        answer = web.json({"error": title, "status": status}, status)
+    } else if "text/html" in accept.lower() {
+        answer = web.page(views.failure(status, title, hint), status)
+    }
+    if status == 429 { return web.headers(answer, {"Retry-After": "60"}) }
+    return answer
+}
+
+fn build() {
+    let data = system.getenv("DATA_DIR", "./data")
+    files.mkdir(data)
+    db = database.open(data + "/webapp.sqlite")
+    tables.make(db)
+    site = web.app()
+    guard = web.login_guard(kit.env_int("LOGIN_FAILURES", 5, 1, 1000), 300, kit.env_int("LOGIN_LOCKOUT", 900, 1, 86400))
+    web.csp(site, "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'self'; object-src 'none'")
+    web.session_lifetime(site, 1800, 28800)
+    web.rate_limit(site, kit.env_int("RATE_LIMIT", 300, 1, 1000000), 60)
+    web.on_error(site, failure_page)
+    web.before(site, before_request)
+    kit.deployment(site)
+    web.get(site, "/", index)
+    web.get(site, "/health", health)
+    let join = web.group(site, "/register")
+    web.rate_limit(join, kit.env_int("AUTH_LIMIT", 20, 1, 1000000), 60)
+    web.get(join, "/", register_form)
+    web.post(join, "/", register)
+    let enter = web.group(site, "/login")
+    web.rate_limit(enter, kit.env_int("AUTH_LIMIT", 20, 1, 1000000), 60)
+    web.get(enter, "/", login_form)
+    web.post(enter, "/", login)
+    web.post(site, "/logout", logout)
+    web.get(site, "/tasks", tasks_list)
+    web.post(site, "/tasks", task_create)
+    web.route(site, "GET", "/tasks/:id/edit", task_edit_form, ID)
+    web.route(site, "POST", "/tasks/:id/edit", task_edit, ID)
+    web.route(site, "POST", "/tasks/:id/toggle", task_toggle, ID)
+    web.route(site, "POST", "/tasks/:id/delete", task_delete, ID)
+    web.get(site, "/account", account)
+    web.post(site, "/account/password", account_password)
+    web.post(site, "/account/delete", account_delete)
+    web.look(site, views.LOOK)
+    web.asset(site, "/static/favicon.svg", views.icon(), 300)
+    return site
+}

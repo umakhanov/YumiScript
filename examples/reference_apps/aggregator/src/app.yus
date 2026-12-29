@@ -1,0 +1,305 @@
+// The site of Pleiada.  Everything that costs credits goes through store.yus; what the models say comes from brains.yus; how it looks stands in views.yus and room.yus.
+import std.web as web
+import std.ui as ui
+import std.system as system
+import std.files as files
+import std.crypto as crypto
+import std.tasks as tasks
+import std.io as io
+import "store.yus" as store
+import "brains.yus" as brains
+import "look.yus" as look
+import "views.yus" as views
+import "room.yus" as room
+import "../../common/passwords.yus" as passwords
+
+let DATA = system.getenv("DATA_DIR", "data")
+let FILES = DATA + "/files"
+// a cash desk for trying: it takes no money.  Never switch it on where people pay
+let DESK = system.getenv("TEST_DESK", "") == "1"
+let guard = web.login_guard()
+// one place that tries many addresses with one password
+let crowd = web.login_guard(limit = 30, seconds = 600, lockout = 900)
+// a new account brings credits: twenty in an hour from one place; and one person presses sixty buttons in a minute
+let joins = web.login_guard(limit = int(system.getenv("JOINS_AN_HOUR", "20")), seconds = 3600, lockout = 3600)
+let presses = web.login_guard(limit = 60, seconds = 60, lockout = 60)
+var live = {}              // number of an answer -> its text so far, for everybody who looks at it
+
+fn me(req) { return web.session_get(req, "uid", 0) }
+fn field(req, name) {
+    let given = req["body"]
+    if given == null { return "" }
+    let all = given.get(name, [])
+    return if all == [] { "" } else { all[0].trim() }
+}
+// a number that somebody else wrote; what is none is -1, and nothing has that number
+fn whole(text) {
+    if text == "" or len(text) > 15 { return -1 }
+    for c in text { if not (c in "0123456789") { return -1 } }
+    return int(text)
+}
+fn number(req) { return whole(req["params"].get("id", "0")) }
+// what every page of the inside needs
+fn base(req) { return {"user": store.user(me(req)), "path": req["path"]} }
+fn enter(req, id) {
+    web.session_rotate(req)
+    web.session_set(req, "uid", id)
+}
+
+let OPEN = ["/", "/login", "/join", "/health", "/paid"]
+fn before(req) {
+    let path = req["path"]
+    if path in OPEN or path.starts("/login/") or path.starts("/fonts/") or path.starts("/look.") { return null }
+    let id = me(req)
+    if id == 0 or store.user(id) == null { return web.redirect("/login") }
+    if req["method"] == "POST" {
+        if web.login_blocked(presses, str(id)) > 0 { return web.text("Слишком быстро. Подождите минуту", 429) }
+        web.login_failed(presses, str(id))
+    }
+    if path.starts("/files/") and not store.owns(id, path[7:]) { web.abort(404) }
+    if path.starts("/admin") and store.user(id)["admin"] != 1 { web.abort(404) }
+}
+
+// ---- in and out
+fn home(req) { return web.page(views.home(me(req) != 0, brains.MODELS, brains.PACKS)) }
+fn login(req) {
+    let email = field(req, "email").lower()
+    let key = email + "|" + req["client"]
+    if web.login_blocked(guard, key) > 0 or web.login_blocked(crowd, req["client"]) > 0 { return web.page(views.login(email, "Слишком много попыток. Подождите немного."), 429) }
+    let found = store.by_email(email)
+    let right = passwords.verify(field(req, "password"), if found == null or found["pass_record"] == "" { passwords.fake_record() } else { found["pass_record"] })
+    if found == null or not right {
+        web.login_failed(guard, key)
+        web.login_failed(crowd, req["client"])
+        return web.page(views.login(email, "Почта или пароль не подходят"), 401)
+    }
+    web.login_succeeded(guard, key)
+    enter(req, found["id"])
+    return web.redirect("/chat")
+}
+fn join(req) {
+    let email = field(req, "email").lower()
+    let name = field(req, "name")
+    let password = field(req, "password")
+    let checked = web.validate({"email": [email]}, {"email": {"type": "email", "max": 120}})
+    let wrong = if not checked["ok"] { "Проверьте адрес почты" } else if len(password) < 8 { "Пароль: не меньше 8 знаков" } else if store.by_email(email) != null { "Эта почта уже занята. Войдите" } else { "" }
+    if wrong != "" { return web.page(views.join(name, email, wrong), 422) }
+    if web.login_blocked(joins, req["client"]) > 0 { return web.page(views.join(name, email, "Отсюда сегодня уже много новых аккаунтов. Попробуйте через час"), 429) }
+    web.login_failed(joins, req["client"])
+    let id = store.join({"email": email, "name": if name == "" { email.split("@")[0] } else { name[:40] }, "pass_record": passwords.hash(password)})
+    enter(req, id)
+    return web.redirect("/chat")
+}
+fn logout(req) {
+    web.session_destroy(req)
+    return web.redirect("/")
+}
+
+// ---- the chat
+fn chat(req) {
+    let id = number(req)
+    let one = if id == 0 { null } else { web.found(store.chat(me(req), id)) }
+    return web.page(room.page(base(req), store.chats(me(req)), one, if one == null { [] } else { store.talk(id) }, brains.MODELS))
+}
+fn say(req) {
+    let user = me(req)
+    let body = field(req, "body")[:8000]
+    let model = if brains.is_model(field(req, "model")) { field(req, "model") } else { "swift" }
+    let given = (req["files"] ?? {}).get("photo", []).keep(fn(one) => one["size"] > 0)
+    if body == "" and given == [] { return refused("Напишите что-нибудь") }
+    let place = whole(field(req, "chat"))
+    if place != 0 { web.found(store.chat(user, place)) }
+    let who = str(user)
+    if given != [] {
+        // opening pictures costs the server much more than sending them costs the sender
+        if len(given) > 4 { return refused("Не больше четырёх картинок сразу") }
+        if store.user(user)["credits"] < brains.model(model)["cost"] { return refused("Кредиты закончились. Пополните их в разделе «Кредиты»") }
+        if who in opening { return refused("Ваша прошлая картинка ещё открывается") }
+    }
+    var kept = []
+    for one in given {
+        opening[who] = true
+        var file = ""
+        try {
+            if one["size"] > 6000000 { throw "too large" }
+            file = brains.keep_picture(one, FILES)
+        } catch problem {
+            throw_away(store.unused(user, kept))
+            io.write_err("picture: " + str(problem) + "\n")
+            return refused("Это не картинка, которую можно открыть, или она больше 6 МБ")
+        } finally { opening.remove(who) }
+        store.uploaded(user, file, one["filename"])
+        kept.add(file)
+    }
+    let made = store.ask(user, place, if body == "" { "Что на картинке?" } else { body }, model, brains.model(model)["cost"], str(user) + ":" + field(req, "key"), kept)
+    if made == null or made["again"] { throw_away(store.unused(user, kept)) }
+    if made == null { return refused("Кредиты закончились. Пополните их в разделе «Кредиты»") }
+    if not made["again"] { tasks.spawn(fn() => think(made["chat"], made["answer"], model)) }
+    // a new chat gets an address of its own
+    if not ui.wants_piece(req) or place == 0 { return web.redirect("/chat/" + str(made["chat"])) }
+    if made["again"] { return web.piece(ui.piece([], "end")) }
+    let question = store.message(user, made["question"])
+    return web.piece(ui.piece([room.bubble(question + {"files": store.files_of(question["id"])}), room.bubble(store.message(user, made["answer"]))], "end"))
+}
+var opening = {}           // whose pictures are being opened now
+fn throw_away(names) { for name in names { try { files.remove(FILES + "/" + name) } catch problem { io.write_err("remove: " + str(problem) + "\n") } } }
+fn refused(why) { return web.text(why, 422) }
+
+// asks the model; runs beside the pages, so an answer is finished also when the reader has closed the page
+fn think(chat, id, model) {
+    let key = str(id)
+    live[key] = ""
+    let good = brains.finish(chat, id, model, FILES, fn(text) { live[key] = text })
+    live.remove(key)
+    return good
+}
+// the answer while it is written: every piece is the whole text so far, so that a page that comes later has missed nothing
+fn answer(req) {
+    let id = number(req)
+    let user = me(req)
+    web.found(store.message(user, id))
+    return web.sse(fn(out) {
+        var shown = -1
+        for i in range(3000) {
+            let text = live.get(str(id))
+            if text == null { break }
+            if len(text) != shown {
+                shown = len(text)
+                web.event(out, ui.piece([room.words(text, true)]))
+            }
+            // a long answer is drawn anew less often
+            if not web.pause(out, 0.12 + max(0, shown) / 40000) { return null }
+        }
+        web.event(out, ui.piece([room.finished(store.message(user, id))]))
+    })
+}
+fn forget(req) {
+    throw_away(store.forget_chat(me(req), number(req)))
+    return web.redirect("/chat")
+}
+fn credits(req) { return web.piece(ui.piece([views.coins(store.user(me(req))["credits"])])) }
+
+// ---- pictures and films
+fn studio(req) { return web.page(views.studio(base(req), store.works(me(req), 12), brains.COST, crypto.token_hex(12))) }
+fn create(req) {
+    let kind = if field(req, "kind") == "film" { "film" } else { "picture" }
+    let prompt = field(req, "prompt")[:1000]
+    if len(prompt) < 3 { return refused("Опишите, что должно получиться") }
+    if store.order_work(me(req), kind, prompt, brains.COST[kind], str(me(req)) + ":" + field(req, "key")) == null { return refused("Кредитов не хватает. Пополните их в разделе «Кредиты»") }
+    if ui.wants_piece(req) { return web.piece(ui.piece([views.works(store.works(me(req), 12))], say = "Готовим. Страницу можно закрыть: работа не пропадёт")) }
+    return web.redirect("/studio")
+}
+// one work while it is made: the page asks every two seconds until it hears that this was the last piece
+fn work(req) {
+    let one = web.found(store.work(me(req), number(req)))
+    return web.piece(ui.piece([views.work(one)], last = one["state"] in ["done", "failed"]))
+}
+fn gallery(req) { return web.page(views.gallery(base(req), store.works(me(req)).keep(fn(one) => one["state"] == "done"))) }
+
+var busy = 0
+fn worker() {
+    while busy < 3 {
+        let one = store.next_work()
+        if one == null { return null }
+        busy = busy + 1
+        tasks.spawn(fn() {
+            store.worked(one["id"], brains.make(one, FILES))
+            busy = busy - 1
+        })
+    }
+}
+
+// ---- money
+fn account(req) { return web.page(views.account(base(req), store.ledger(me(req)), brains.PACKS, DESK, system.getenv("BOT_NAME", ""), web.session_get(req, "link", ""))) }
+fn buy(req) {
+    if not DESK { web.abort(404) }
+    let pack = web.found(brains.pack(req["params"]["pack"]))
+    return web.redirect("/desk/" + store.order(me(req), pack["credits"], pack["rubles"] * 100, "RUB"))
+}
+fn desk_order(req) {
+    let one = web.found(store.order_of(req["params"]["code"]))
+    if not DESK or one["user_id"] != me(req) { web.abort(404) }
+    return one
+}
+fn desk(req) { return web.page(views.desk(base(req), desk_order(req))) }
+fn desk_paid(req) {
+    let one = desk_order(req)
+    store.paid(one["code"], one["amount"], one["currency"], "desk:" + one["code"])
+    return web.redirect("/account")
+}
+// what a payment service tells: {"code", "amount", "currency", "payment", "sign"}; 200 also when it says it again
+fn paid(code: str, amount: int, currency: str, payment: str, sign: str) {
+    let key = system.getenv("PAY_KEY", "")
+    if key == "" or not crypto.equal(sign, crypto.hmac_sha256(key, f"$code|$amount|$currency|$payment")) { web.abort(403, "wrong sign") }
+    let said = store.paid(code, amount, currency, payment)
+    if said == "wrong" { web.abort(409, "there is no such order, or it was another sum") }
+    return {"ok": true, "said": said}
+}
+fn link(req) {
+    web.session_set(req, "link", store.link_code(me(req)))
+    return web.redirect("/account#telegram")
+}
+
+// ---- the admin
+fn admin(req) { return web.page(views.admin(base(req), store.totals(), store.people(), store.orders())) }
+fn give(req) {
+    let given = web.validate({"user": [field(req, "user")], "amount": [field(req, "amount")]}, {"user": {"type": "int", "min": 1}, "amount": {"type": "int", "min": 1, "max": 100000}}, coerce = true)
+    if not given["ok"] { return web.page(views.refused("Число от 1 до 100 000", "/admin"), 422) }
+    web.found(store.user(given["value"]["user"]))
+    store.give(given["value"]["user"], given["value"]["amount"], "admin" + str(me(req)))
+    return web.redirect("/admin")
+}
+
+fn open() {
+    files.mkdir(FILES)
+    files.chmod(DATA, 448)      // 0700: the talks are for nobody else on this computer
+    store.open(system.getenv("DATABASE_URL", DATA + "/pleiada.sqlite"))
+}
+fn site() {
+    open()
+    store.recover()
+    let app = web.app()
+    web.csp(app, "default-src 'self'; img-src 'self' data: blob:; media-src 'self'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'self'; object-src 'none'")
+    web.keep_sessions(app, DATA + "/sessions.sqlite")
+    web.session_lifetime(app, 2592000, 7776000)
+    web.limits(app, upload = 8000000, on_disk = true)
+    web.look(app, look.LOOK)
+    web.before(app, before)
+    web.get(app, "/", home)
+    web.get(app, "/health", fn() => {"ok": true})
+    web.get(app, "/login", fn() => web.page(views.login("", "")))
+    web.post(app, "/login", login)
+    web.get(app, "/join", fn() => web.page(views.join("", "", "")))
+    web.post(app, "/join", join)
+    web.post(app, "/logout", logout)
+    web.get(app, "/chat", chat)
+    web.get(app, "/chat/:id", chat)
+    web.post(app, "/chat/:id/forget", forget)
+    web.post(app, "/say", say)
+    web.get(app, "/answer/:id", answer)
+    web.get(app, "/credits", credits)
+    web.get(app, "/studio", studio)
+    web.post(app, "/studio", create)
+    web.get(app, "/works/:id", work)
+    web.get(app, "/gallery", gallery)
+    web.get(app, "/account", account)
+    web.post(app, "/buy/:pack", buy)
+    web.get(app, "/desk/:code", desk)
+    web.post(app, "/desk/:code", desk_paid)
+    web.post(app, "/paid", paid)
+    web.post(app, "/link", link)
+    web.get(app, "/admin", admin)
+    web.post(app, "/admin/give", give)
+    web.static(app, "/files", FILES, 86400)
+    web.static(app, "/fonts", system.getenv("APP_ROOT", ".") + "/fonts", 86400)
+    let address = system.getenv("PUBLIC_URL", "")
+    if address != "" {
+        web.about(app, address, name = "Плеяда")
+        for service in ["google", "telegram"] {
+            let id = system.getenv(service.upper() + "_ID", "")
+            if id != "" { web.login_with(app, service, id, system.getenv(service.upper() + "_SECRET", ""), fn(req, person) { enter(req, store.known(service, if service == "telegram" { int(person["id"]) } else { person["id"] }, person["name"])) }) }
+        }
+    }
+    tasks.every(0.5, worker)
+    return app
+}

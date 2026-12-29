@@ -1,0 +1,212 @@
+// ecosystem/session: signed-cookie sessions and a password-record format, v3 subset.  Built on the native std.crypto (hmac_sha256, pbkdf2_hmac_sha256, random_bytes, equal) and ecosystem/codec.yus; no TEMP-ADAPTER.
+//
+//   import "ecosystem/session/session.yus" as session
+//   let value = session.sign(secret, {"user": "ann"}, now, 3600)        // cookie VALUE: base64url(json) "." hex(HMAC-SHA256(secret, "yumiscript-session-v1." base64url(json)))
+//   let s = session.verify(secret, value, now)                          // the data map (plus "iat", "exp", "sid"), or null: bad format, bad MAC, expired, tampered
+//   session.cookie("sid", value, {"max_age": 3600, "secure": true})     // Set-Cookie value: HttpOnly; SameSite=Lax; Path=/ by default; Secure unless opts["secure"] == false
+//   session.clear_cookie("sid")                                         // expires it (Max-Age=0)
+//   session.cookies(request_headers) -> map name -> value               // parses the Cookie header (first occurrence of a name wins; malformed pairs skipped)
+//   session.csrf_token(secret, s) -> text                                // HMAC of the session id: send it in a form / header and compare with session.safe_equal
+//   session.new_secret() -> text (32 random bytes, hex)                  // for a first run; a deployment keeps its secret in a private file/argument, never in the repo
+//   session.hash_password(password, iterations) -> record text           // "pbkdf2-sha256$ITER$salt_hex$hash_hex" (16 random salt bytes, PBKDF2-HMAC-SHA256, RFC 8018)
+//   session.check_password(password, record) -> bool                     // compares in full, no early exit; false for any malformed record
+//   session.needs_rehash(record, wanted_iterations) -> bool
+//
+//   session.record_params(record) -> {"iterations", "salt_hex", "hash_hex"} or null     session.make_record(iterations, salt_hex, hash_hex) -> record text     session.new_salt_hex() -> 32 hex digits
+//
+// Cost: PBKDF2-HMAC-SHA256 runs at about 0.16 s per 100000 iterations and 0.9 s per 600000 (OWASP 2023) on the development machine (native, one core).  A request handler that calls
+// check_password / hash_password with such counts BLOCKS the poll loop for that long; use ecosystem/session/kdf.yus (a worker process driven from the loop) for the real count.
+// What is NOT solved here (see docs/stages/h.md, "Sessions and passwords"): the signed cookie alone is stateless (revocation lives in the application's sessions table, see
+// examples/apps/support_bot).  This library invents no cipher, hash or KDF: it composes HMAC-SHA256 and PBKDF2 only.
+import std.collections as collections
+import std.json as json
+import std.string as string
+import std.crypto as nc
+import std.encoding as encoding
+import "../codec.yus" as codec
+
+let PREFIX = "yumiscript-session-v1."
+
+fn has(hay, needle) {
+    return len(string.split(hay, needle)) > 1
+}
+
+fn index_of(hay, needle) {
+    let parts = string.split(hay, needle)
+    if len(parts) < 2 { return -1 }
+    return len(parts[0])
+}
+
+fn b64url(bytes) {
+    return codec.b64url(bytes)
+}
+
+fn b64url_decode(s) {
+    return codec.b64url_decode(s)
+}
+
+fn mac_of(secret, body) {
+    return nc.hmac_sha256(secret, PREFIX + body)
+}
+
+fn safe_equal(a, b) {
+    return nc.equal(a, b)
+}
+
+fn new_secret() {
+    return codec.hex(nc.random_bytes(32))
+}
+
+fn sign(secret, data, now, ttl) {
+    if len(secret) < 16 { throw "session: the secret must have at least 16 characters" }
+    if ttl <= 0 { throw "session: ttl must be positive" }
+    var payload = {}
+    for kv in collections.items(data) { payload[kv[0]] = kv[1] }
+    payload["iat"] = now
+    payload["exp"] = now + ttl
+    payload["sid"] = codec.hex(nc.random_bytes(16))
+    let body = b64url(encoding.utf8(json.encode(payload)))
+    return body + "." + mac_of(secret, body)
+}
+
+fn verify(secret, value, now) {
+    if len(secret) < 16 { return null }
+    let parts = string.split(value, ".")
+    if len(parts) != 2 { return null }
+    if len(parts[1]) != 64 { return null }
+    if not safe_equal(mac_of(secret, parts[0]), parts[1]) { return null }
+    let raw = b64url_decode(parts[0])
+    if raw == null { return null }
+    let raw_text = codec.text_strict(raw)
+    if raw_text == null { return null }
+    var data = null
+    try {
+        data = json.parse(raw_text)
+        let m: map[any, any] = data
+    } catch e {
+        return null
+    }
+    if not collections.contains(data, "exp") or not collections.contains(data, "iat") or not collections.contains(data, "sid") { return null }
+    try {
+        let e: int = data["exp"]
+        let i: int = data["iat"]
+        if now >= e or now < i - 300 { return null }
+    } catch e {
+        return null
+    }
+    return data
+}
+
+fn valid_cookie_name(name) {
+    if name == "" { return false }
+    for ch in string.chars(name) {
+        if not (has("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", ch)) { return false }
+    }
+    return true
+}
+
+fn valid_cookie_value(v) {
+    // the value produced by sign() is base64url + "." + hex; refuse anything that could add attributes or headers
+    for ch in string.chars(v) {
+        if not (has("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.", ch)) { return false }
+    }
+    return true
+}
+
+fn cookie(name, value, opts) {
+    if not valid_cookie_name(name) { throw "session: bad cookie name" }
+    if not valid_cookie_value(value) { throw "session: bad cookie value" }
+    var path = "/"
+    var secure = true
+    var same_site = "Lax"
+    var max_age = null
+    if collections.contains(opts, "path") { path = opts["path"] }
+    if collections.contains(opts, "secure") { secure = opts["secure"] }
+    if collections.contains(opts, "same_site") { same_site = opts["same_site"] }
+    if collections.contains(opts, "max_age") { max_age = opts["max_age"] }
+    if same_site != "Lax" and same_site != "Strict" and same_site != "None" { throw "session: bad SameSite" }
+    if same_site == "None" and not secure { throw "session: SameSite=None needs Secure" }
+    if not string.starts_with(path, "/") or has(path, ";") or has(path, "\r") or has(path, "\n") { throw "session: bad cookie path" }
+    var s = name + "=" + value + "; Path=" + path + "; HttpOnly; SameSite=" + same_site
+    if secure { s = s + "; Secure" }
+    if max_age != null { s = s + "; Max-Age=" + str(max_age) }
+    return s
+}
+
+fn clear_cookie(name, opts) {
+    var o = {}
+    for kv in collections.items(opts) { o[kv[0]] = kv[1] }
+    o["max_age"] = 0
+    return cookie(name, "deleted", o)
+}
+
+fn cookies(headers) {
+    var out = {}
+    if not collections.contains(headers, "cookie") { return out }
+    for part in string.split(headers["cookie"], ";") {
+        let pair = string.trim(part)
+        let at = index_of(pair, "=")
+        if at > 0 {
+            let k = string.slice(pair, 0, at)
+            var v = string.slice(pair, at + 1, len(pair))
+            if len(v) >= 2 and string.starts_with(v, "\"") and string.ends_with(v, "\"") { v = string.slice(v, 1, len(v) - 1) }
+            if not collections.contains(out, k) { out[k] = v }
+        }
+    }
+    return out
+}
+
+fn csrf_token(secret, s) {
+    return nc.hmac_sha256(secret, "yumiscript-csrf-v1." + s["sid"])
+}
+
+// ---------------------------------------------------------------- password records
+fn new_salt_hex() {
+    return codec.hex(nc.random_bytes(16))
+}
+
+fn make_record(iterations, salt_hex, hash_hex) {
+    return "pbkdf2-sha256$" + str(iterations) + "$" + salt_hex + "$" + hash_hex
+}
+
+fn hash_password(password, iterations) {
+    if iterations < 1 or iterations > 100000000 { throw "session: iterations must be in 1..100000000" }
+    let salt = nc.random_bytes(16)
+    return make_record(iterations, codec.hex(salt), nc.pbkdf2_hmac_sha256(password, salt, iterations))
+}
+
+fn is_hex(s) {
+    for ch in string.chars(s) {
+        if not has("0123456789abcdef", ch) { return false }
+    }
+    return true
+}
+
+// {"iterations", "salt_hex", "hash_hex"} of a well-formed record (32 hex digits of salt, 64 of hash, 1..100000000 iterations), else null
+fn record_params(record) {
+    let p = string.split(record, "$")
+    if len(p) != 4 or p[0] != "pbkdf2-sha256" { return null }
+    var n = 0
+    try {
+        n = int(p[1])
+    } catch e {
+        return null
+    }
+    if n < 1 or n > 100000000 or len(p[2]) != 32 or len(p[3]) != 64 { return null }
+    if not is_hex(p[2]) or not is_hex(p[3]) { return null }
+    if str(n) != p[1] { return null }
+    return {"iterations": n, "salt_hex": p[2], "hash_hex": p[3]}
+}
+
+fn check_password(password, record) {
+    let r = record_params(record)
+    if r == null { return false }
+    let h = nc.pbkdf2_hmac_sha256(password, codec.from_hex(r["salt_hex"]), r["iterations"])
+    return nc.equal(h, r["hash_hex"])
+}
+
+fn needs_rehash(record, wanted) {
+    let r = record_params(record)
+    if r == null { return true }
+    return r["iterations"] < wanted
+}

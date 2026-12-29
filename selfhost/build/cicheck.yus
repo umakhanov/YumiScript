@@ -1,0 +1,978 @@
+// cicheck: scripts/ci_check.py written in YumiScript (native profile v3): all six checks, hygiene, zones, build, regression, selfcompile, independence.
+//
+//   cicheck [--stage g|h|i|kl|integrator|all] [--base REF] [--checks hygiene,zones,build,regression,selfcompile,independence] [--strict] [--root DIR] [--list FILE] [--changed FILE]
+//
+//   hygiene       secrets, tokens and server addresses: in the lines ADDED since --base (git diff -U0 BASE...HEAD), or, with no --base, in every tracked file (git ls-files; files over
+//                 2 MB or not valid UTF-8 are skipped); same patterns (GitHub tokens, AWS keys, private keys, IPv4 addresses) and the same allowances as scripts/ci_check.py
+//   zones         the files changed since --base (git diff --name-only BASE...HEAD) must lie in the zone of --stage (COORDINATION.md section 3; the same ZONES table)
+//   build         `python3 -m compileall -q yumiscript.py yumiscript_core` (the Python reference compiles); when native_runtime/target/release/yumiscript is missing: `cargo build --release --offline`
+//                 in native_runtime (NOT RUN when there is no cargo)
+//   regression    the profile tests of the stage (the same PROFILE_TESTS table: `python3 -W error::ResourceWarning -m unittest MODULES` in tests/, and unittest discovery in the
+//                 sub-directories of the stage); stage all / integrator: `scripts/test_protocol.py reports/ci_protocol.txt`. The test suite is Python: this check starts the interpreter
+//   selfcompile   `scripts/native_bootstrap.py --quick --out reports/ci_bootstrap.md` for stage g / all / integrator (NOT RUN without the Rust VM); other stages: PASS, not required.
+//                 (bootstrap.yus is the YumiScript harness of the same proof; this check runs the reference script so that the verdict and the last line are the original's)
+//   independence  bootstrap/yumic-seed and build/yumiscript-vm are static ELF files (no PT_INTERP, no PT_DYNAMIC)
+//   --list FILE     the file names (one per line, relative to --root) to scan instead of `git ls-files`: a source archive has no .git (`release inventory` writes such a list)
+//   --changed FILE  the changed file names (one per line) instead of `git diff --name-only`: the zones check then needs no git
+//   The output lines are those of ci_check.py: `STATUS   check         note`, then ALL CHECKS PASSED / CHECKS FAILED. git is the only external program of hygiene and zones, and only when
+//   neither --list nor --changed (nor, for the added lines, --base) can be answered without it; build, regression and selfcompile start python3 (and cargo): the interpreter is
+//   $YUMI_PYTHON, else `python3`, else `python`, found in $PATH. A check that cannot run is reported NOT RUN (a failure with --strict); that includes a missing interpreter (the
+//   original has none to miss: it is itself Python).
+//   Differences from ci_check.py (the tests list them): \d is ASCII digits only (Python's also matches other Unicode digits); text is not decoded through Python's universal-newline
+//   layer but the same line separators are applied by hand; a changed file whose name git quotes is compared as git prints it, as in the original; a missing tests/<sub> directory or
+//   native_runtime directory is a FAIL here (the original stops with a traceback); the children have no time limit in the original, 6 hours here.
+//   --yumiscript-only with --native: the regression runs only the YumiScript test programs (the G.2 release gate); the Python reference suite is left out and named in the note
+//   --native      build, regression and selfcompile run YumiScript programs only (no Python, cargo or Rust VM; see the block "native checks" below): the seed builds the toolchain and the
+//                 build tools, `build bundle --check`, `testrun --yus tests`, `bootstrap --quick`; --seed FILE, --work DIR (kept), --tests DIR, --jobs N (default 2). Same output lines
+//                 and verdict words; what is judged differs (the YumiScript chain, not the Python reference), docs/BUILD_ON_YUMISCRIPT.md lists it.
+// Exit codes: 0 no FAIL (and, with --strict, no NOT RUN), 1 a check failed or (strict) did not run, 2 usage.
+// Build: ./bootstrap/yumic-seed build selfhost/build/cicheck.yus -o cicheck --profile=v3
+import "procs.yus" as procs
+import std.files as files
+import std.cli as cli
+import std.system as system
+import std.string as string
+import std.collections as collections
+import std.encoding as encoding
+import std.crypto as crypto
+import std.io as io
+
+let ZONE_G = ["selfhost/native/**", "selfhost/vm/**", "selfhost/build/**", "selfhost/cli/**", "selfhost/ypm/**", "selfhost/lexer.yus", "selfhost/parser.yus",
+          "selfhost/compiler.yus", "selfhost/analyzer*.yus", "selfhost/values.yus", "selfhost/yumic.yus", "selfhost/*_main.yus",
+          "bootstrap/**", "native_runtime/**", "scripts/native_bootstrap.py", "scripts/gen_rt_bundle.py",
+          "docs/BUILD_ON_YUMISCRIPT.md", "docs/VM_ON_YUMISCRIPT.md", "docs/SYSLIB_MECHANISM.md", "docs/stages/g.md",
+          "experiments/**", "devtools/**", "tests/manifests/**", "tests/test_native*.py", "tests/test_vm_yumiscript.py", "tests/test_build_yumiscript.py", "tests/test_yumic*.py",
+          "tests/test_selfhost*.py", "tests/test_bootstrap_tools.py", "tests/nativebuild.py", "tests/test_build_tools_yumiscript.py", "tests/test_independence_yumiscript.py", "tests/test_cicheck_yumiscript.py", "tests/test_hygiene_yumiscript.py", "tests/test_cli_yumiscript.py", "scripts/cli_parity.py", "docs/CLI_PARITY.md", "tests/test_testrun*.py", "tests/testrun_support.py", "tests/release_support.py", "tests/test_release*.py", "tests/test_artifacts_yumiscript.py", "reports/DEPENDENCIES_G_INDEPENDENCE.md", "reports/INDEPENDENCE_*.md", "examples/testing/**", "tests/g2_programs/**", "tests/test_cli_parity.py", "tests/test_telegram_sim_native.py", "tests/test_toolchain_layout.py", "scripts/release.py"]
+let ZONE_H = ["selfhost/std/**", "ecosystem/**", "examples/apps/**", "deploy/**", "PACKAGE_MANAGER.md", "STANDARD_LIBRARY.md",
+          "docs/stages/h.md", "tests/test_telegram*.py", "tests/test_web*.py", "tests/test_database*.py", "tests/test_miniapp.py",
+          "tests/test_ypm.py", "tests/test_workers.py", "tests/test_std_yumiscript.py", "tests/apps/**"]
+let ZONE_I = ["platform/**", "selfhost/native/targets/**", "docs/PLATFORMS.md", "docs/stages/i.md", "tests/platform/**",
+          ".github/workflows/platform-*.yml"]
+let ZONE_KL = ["benchmarks/**", "tests/fuzz/**", "tests/security/**", "tests/docs/**", "tests/editors/**", "editors/**", "scripts/bench_run.py", "scripts/fuzz_*.py", "yumiscript_core/fsprobe.py", "reports/**", "SECURITY.md", "docs/PERFORMANCE.md",
+           "docs/SECURITY_REVIEW.md", "docs/stages/kl.md", "scripts/bench_*.py", "scripts/fuzz_*.py", "scripts/audit_*.py"]
+let ZONES = {"g": ZONE_G, "h": ZONE_H, "i": ZONE_I, "kl": ZONE_KL}
+let IP_OK = ["127.", "0.0.0.0", "10.", "192.168.", "255.", "169.254.", "1.2.3.", "8.8.8.8", "192.0.2.", "198.51.100.", "203.0.113."]
+let HYGIENE_SKIP = ["tests/test_templates.py", "scripts/ci_check.py"]
+let STAGES = ["g", "h", "i", "kl", "integrator", "all"]
+let PORTED = ["hygiene", "zones", "build", "regression", "selfcompile", "independence"]
+let TESTS_G = ["test_native", "test_native_backend", "test_native_backend_v2", "test_native_v3", "test_native_numeric", "test_native_memory",
+          "test_native_system", "test_native_process", "test_native_json", "test_native_time", "test_native_math", "test_native_helpers",
+          "test_vm_yumiscript", "test_build_yumiscript", "test_yumic", "test_selfhost", "test_bootstrap_tools"]
+let TESTS_H = ["test_telegram", "test_telegram_sim", "test_web", "test_web_schema", "test_miniapp", "test_ypm", "test_workers", "test_std_yumiscript",
+          "test_stdlib"]
+let TESTS_I = ["test_platform", "test_delivery", "test_release"]
+let TESTS_KL = ["test_stability", "test_resources", "test_large_sources"]
+let PROFILE_TESTS = {"g": TESTS_G, "h": TESTS_H, "i": TESTS_I, "kl": TESTS_KL}
+let PROFILE_SUBDIRS = {"kl": ["fuzz", "security", "docs", "editors"], "h": ["apps"], "i": ["platform"]}
+let VM_REL = "/native_runtime/target/release/yumiscript"
+let LONG_MS = 21600000
+let KINDS = ["GitHub token", "GitHub token", "AWS key", "private key", "IPv4 address"]
+
+fn usage() {
+    io.write_err("usage: cicheck [--stage g|h|i|kl|integrator|all] [--base REF] [--checks hygiene,zones,build,regression,selfcompile,independence] [--strict] [--root DIR] [--list FILE] [--changed FILE]\n")
+    io.write_err("              [--native [--seed FILE] [--work DIR] [--tests DIR] [--jobs N]]\n")
+    system.exit(2)
+}
+
+fn contains(items, x) { return collections.contains(items, x) }
+
+fn pad(text, width) {
+    var out = text
+    while len(out) < width { out = out + " " }
+    return out
+}
+
+// ---- helpers ----------------------------------------------------------------------------------------------------------------------
+
+fn is_number(text) {
+    if text == "" { return false }
+    for b in encoding.utf8(text) {
+        if b < 48 or b > 57 { return false }
+    }
+    return true
+}
+
+fn is_space_byte(b) { return b == 32 or (b >= 9 and b <= 13) }
+
+// Python's str.split() on whitespace (ASCII whitespace here)
+fn split_words(text) {
+    var out = []
+    var cur = []
+    for b in encoding.utf8(text) {
+        if is_space_byte(b) {
+            if len(cur) > 0 {
+                out = out + [encoding.text(cur)]
+                cur = []
+            }
+        } else {
+            cur = cur + [b]
+        }
+    }
+    if len(cur) > 0 { out = out + [encoding.text(cur)] }
+    return out
+}
+
+let SEPARATORS = ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", " ", " "]
+
+// Python's str.splitlines() (\n, \r\n, \r, \x0b, \x0c, \x1c-\x1e, \x85,  ,  )
+fn splitlines(text) {
+    if text == "" { return [] }
+    var t = string.replace(text, "\r\n", "\n")
+    t = string.replace(t, "\r", "\n")
+    for sep in SEPARATORS { t = string.replace(t, sep, "\n") }
+    var parts = string.split(t, "\n")
+    if len(parts) > 0 and parts[len(parts) - 1] == "" { parts = first_n(parts, len(parts) - 1) }
+    return parts
+}
+
+fn first_n(items, n) {
+    var out = []
+    var i = 0
+    while i < n and i < len(items) {
+        out = out + [items[i]]
+        i = i + 1
+    }
+    return out
+}
+
+fn starts_any(text, prefixes) {
+    for p in prefixes {
+        if string.starts_with(text, p) { return true }
+    }
+    return false
+}
+
+fn read_lines_file(path) {
+    var out = []
+    for line in splitlines(files.read_text(path)) {
+        if line != "" { out = out + [line] }
+    }
+    return out
+}
+
+// ---- glob (glob_re of ci_check.py: ** is any text, * is any text without "/", the rest literal; the whole name has to match) -----------------------------------
+
+fn glob_match(pattern, name, pi, ni) {
+    let pn = len(pattern)
+    let nn = len(name)
+    var p = pi
+    var n = ni
+    while p < pn {
+        if p + 1 < pn and pattern[p] == 42 and pattern[p + 1] == 42 {
+            // ** : any run, including "/"
+            var k = n
+            while k <= nn {
+                if glob_match(pattern, name, p + 2, k) { return true }
+                k = k + 1
+            }
+            return false
+        }
+        if pattern[p] == 42 {
+            var k = n
+            while true {
+                if glob_match(pattern, name, p + 1, k) { return true }
+                if k >= nn or name[k] == 47 { break }
+                k = k + 1
+            }
+            return false
+        }
+        if n >= nn or name[n] != pattern[p] { return false }
+        p = p + 1
+        n = n + 1
+    }
+    return n == nn
+}
+
+fn in_zone(stage, name) {
+    let bytes = encoding.utf8(name)
+    for pattern in ZONES[stage] {
+        if glob_match(encoding.utf8(pattern), bytes, 0, 0) { return true }
+    }
+    return false
+}
+
+// ---- hygiene patterns -------------------------------------------------------------------------------------------------------------
+
+fn is_digit(b) { return b >= 48 and b <= 57 }
+
+fn is_alnum(b) { return is_digit(b) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) }
+
+fn is_word(b) { return is_alnum(b) or b == 95 }
+
+fn at(raw, i, word) {
+    let w = encoding.utf8(word)
+    if i + len(w) > len(raw) { return false }
+    var k = 0
+    while k < len(w) {
+        if raw[i + k] != w[k] { return false }
+        k = k + 1
+    }
+    return true
+}
+
+// the end of a match of gh[pousr]_[A-Za-z0-9]{30,} at i, or -1
+fn match_github(raw, i) {
+    if not (at(raw, i, "ghp_") or at(raw, i, "gho_") or at(raw, i, "ghu_") or at(raw, i, "ghs_") or at(raw, i, "ghr_")) { return -1 }
+    var k = i + 4
+    while k < len(raw) and is_alnum(raw[k]) { k = k + 1 }
+    if k - (i + 4) >= 30 { return k }
+    return -1
+}
+
+// github_pat_[A-Za-z0-9_]{30,}
+fn match_github_pat(raw, i) {
+    if not at(raw, i, "github_pat_") { return -1 }
+    var k = i + 11
+    while k < len(raw) and is_word(raw[k]) { k = k + 1 }
+    if k - (i + 11) >= 30 { return k }
+    return -1
+}
+
+// AKIA[0-9A-Z]{16}
+fn match_aws(raw, i) {
+    if not at(raw, i, "AKIA") { return -1 }
+    var k = i + 4
+    while k < i + 20 {
+        if k >= len(raw) { return -1 }
+        let b = raw[k]
+        if not (is_digit(b) or (b >= 65 and b <= 90)) { return -1 }
+        k = k + 1
+    }
+    return i + 20
+}
+
+// -----BEGIN [A-Z ]*PRIVATE KEY-----   ([A-Z ]* is greedy and gives back)
+fn match_private_key(raw, i) {
+    if not at(raw, i, "-----BEGIN ") { return -1 }
+    let from = i + 11
+    var run = from
+    while run < len(raw) and (raw[run] == 32 or (raw[run] >= 65 and raw[run] <= 90)) { run = run + 1 }
+    var k = run
+    while k >= from {
+        if at(raw, k, "PRIVATE KEY-----") { return k + 16 }
+        k = k - 1
+    }
+    return -1
+}
+
+// is raw[a, b) an octet of 25[0-5]|2[0-4]\d|1?\d?\d, taken whole
+fn octet_ok(raw, a, b) {
+    let n = b - a
+    if n == 1 or n == 2 { return true }
+    if n != 3 { return false }
+    let c0 = raw[a]
+    if c0 == 49 { return true }
+    if c0 == 50 {
+        if raw[a + 1] >= 48 and raw[a + 1] <= 52 { return true }
+        return raw[a + 1] == 53 and raw[a + 2] >= 48 and raw[a + 2] <= 53
+    }
+    return false
+}
+
+// (?<![\d.])octet(\.octet){3}(?![\d.]) at i: the end, or -1. Each octet has to run to the next "." or the end of the digits, so it is the whole digit run.
+fn match_ipv4(raw, i) {
+    if not is_digit(raw[i]) { return -1 }
+    if i > 0 and (is_digit(raw[i - 1]) or raw[i - 1] == 46) { return -1 }
+    var pos = i
+    var count = 0
+    while count < 4 {
+        var k = pos
+        while k < len(raw) and is_digit(raw[k]) { k = k + 1 }
+        if k == pos or not octet_ok(raw, pos, k) { return -1 }
+        count = count + 1
+        if count == 4 {
+            if k < len(raw) and raw[k] == 46 { return -1 }
+            return k
+        }
+        if k >= len(raw) or raw[k] != 46 { return -1 }
+        pos = k + 1
+    }
+    return -1
+}
+
+// re.search(r"v?\d+\.\d+\.\d+\.\d+[-\w]*", text): four digit runs joined by single dots anywhere
+fn has_dotted_quad(raw) {
+    var chain = 0
+    var last_end = -2
+    var i = 0
+    while i < len(raw) {
+        if is_digit(raw[i]) {
+            var k = i
+            while k < len(raw) and is_digit(raw[k]) { k = k + 1 }
+            if last_end >= 0 and i == last_end + 1 and raw[last_end] == 46 { chain = chain + 1 } else { chain = 1 }
+            if chain >= 4 { return true }
+            last_end = k
+            i = k
+        } else {
+            i = i + 1
+        }
+    }
+    return false
+}
+
+// the findings of one line: ["what", ...] in the order of ci_check.py (pattern by pattern, each left to right, matches not overlapping)
+fn line_findings(text) {
+    let raw = encoding.utf8(text)
+    var found = [[], [], [], [], []]
+    var next_ok = [0, 0, 0, 0, 0]
+    var version = -1
+    var i = 0
+    while i < len(raw) {
+        let b = raw[i]
+        if b == 103 {
+            if i >= next_ok[0] {
+                let e = match_github(raw, i)
+                if e >= 0 {
+                    found[0] = found[0] + [KINDS[0]]
+                    next_ok[0] = e
+                }
+            }
+            if i >= next_ok[1] {
+                let e = match_github_pat(raw, i)
+                if e >= 0 {
+                    found[1] = found[1] + [KINDS[1]]
+                    next_ok[1] = e
+                }
+            }
+        } else if b == 65 {
+            if i >= next_ok[2] {
+                let e = match_aws(raw, i)
+                if e >= 0 {
+                    found[2] = found[2] + [KINDS[2]]
+                    next_ok[2] = e
+                }
+            }
+        } else if b == 45 {
+            if i >= next_ok[3] {
+                let e = match_private_key(raw, i)
+                if e >= 0 {
+                    found[3] = found[3] + [KINDS[3]]
+                    next_ok[3] = e
+                }
+            }
+        } else if is_digit(b) {
+            if i >= next_ok[4] {
+                let e = match_ipv4(raw, i)
+                if e >= 0 {
+                    let matched = encoding.text(first_n_bytes(raw, i, e))
+                    var skip = starts_any(matched, IP_OK)
+                    if not skip {
+                        if version < 0 {
+                            version = 0
+                            if has_dotted_quad(raw) and has_version(text) { version = 1 }
+                        }
+                        skip = version == 1
+                    }
+                    next_ok[4] = e
+                    if not skip { found[4] = found[4] + [KINDS[4]] }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return found[0] + found[1] + found[2] + found[3] + found[4]
+}
+
+fn first_n_bytes(raw, a, b) {
+    var out = []
+    var k = a
+    while k < b {
+        out = out + [raw[k]]
+        k = k + 1
+    }
+    return out
+}
+
+fn has_version(text) { return len(string.split(string.lower(text), "version")) > 1 }
+
+// ---- the checks -------------------------------------------------------------------------------------------------------------------
+
+var GIT_PROBLEM = ""
+
+// the output of `git ARGS` in root, or null (GIT_PROBLEM says why)
+fn git(root, args) {
+    let program = procs.exists_program("git")
+    if program == null {
+        GIT_PROBLEM = "no git program"
+        return null
+    }
+    let r = procs.run([program] + args, {"cwd": root, "env_extra": {}, "timeout_ms": 600000})
+    if r["code"] != 0 {
+        GIT_PROBLEM = "git failed"
+        return null
+    }
+    return r["out"]
+}
+
+// the changed files since base, or null
+fn changed_files(root, base, changed_list) {
+    if changed_list != "" { return split_words(files.read_text(changed_list)) }
+    if base == "" { return null }
+    let out = git(root, ["diff", "--name-only", base + "...HEAD"])
+    if out == null { return null }
+    return split_words(out)
+}
+
+// [[file, line number, text], ...]
+fn lines_of_file(root, name, found) {
+    let path = root + "/" + name
+    if contains(HYGIENE_SKIP, name) { return }
+    var info = null
+    try {
+        info = files.stat(path)
+    } catch problem {
+        return
+    }
+    if info["kind"] != "file" or info["size"] > 2000000 { return }
+    var text = null
+    try {
+        text = files.read_text(path)
+    } catch problem {
+        return
+    }
+    var n = 1
+    for line in splitlines(text) {
+        found.push([name, n, line])
+        n = n + 1
+    }
+}
+
+fn check_hygiene(root, base, list_file) {
+    let lines = collections.list_builder()
+    // like ci_check.py: no base, or a base git cannot diff against, scans every tracked file
+    var changed = null
+    if base != "" { changed = changed_files(root, base, "") }
+    if changed == null {
+        var tracked = null
+        if list_file != "" {
+            tracked = split_words(files.read_text(list_file))
+        } else {
+            let out = git(root, ["ls-files"])
+            if out != null { tracked = split_words(out) }
+        }
+        if tracked == null { return ["NOT RUN", "needs git (git ls-files) or --list FILE: " + GIT_PROBLEM] }
+        for name in tracked { lines_of_file(root, name, lines) }
+    } else {
+        let diff = git(root, ["diff", "-U0", base + "...HEAD"])
+        if diff == null { return ["NOT RUN", "git diff failed: " + GIT_PROBLEM] }
+        var current = ""
+        for text in splitlines(diff) {
+            if string.starts_with(text, "+++ b/") {
+                current = string.slice(text, 6, len(text))
+            } else if string.starts_with(text, "+") and not string.starts_with(text, "+++") and not contains(HYGIENE_SKIP, current) {
+                lines.push([current, 0, string.slice(text, 1, len(text))])
+            }
+        }
+    }
+    var bad = []
+    let all = lines.to_list()
+    for item in all {
+        for what in line_findings(item[2]) { bad = bad + [item[0] + ":" + str(item[1]) + ": " + what] }
+    }
+    if len(bad) > 0 { return ["FAIL", string.join("; ", first_n(bad, 10))] }
+    return ["PASS", str(len(all)) + " lines scanned"]
+}
+
+fn check_zones(root, stage, base, changed_list) {
+    if not contains(ZONES, stage) { return ["PASS", "no zone limits for stage " + stage] }
+    let names = changed_files(root, base, changed_list)
+    if names == null { return ["NOT RUN", "needs --base REF that exists in this clone"] }
+    var outside = []
+    for name in names {
+        if not in_zone(stage, name) { outside = outside + [name] }
+    }
+    if len(outside) > 0 { return ["FAIL", "outside the zone of stage " + stage + ": " + string.join(", ", first_n(outside, 10))] }
+    return ["PASS", str(len(names)) + " files inside the zone"]
+}
+
+// ---- build, regression, selfcompile (they start python3 and cargo, like the original) ---------------------------------------------
+
+let SPACE_CHARS = [" ", "\t", "\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x1f", "\x85", "\u00a0", "\u1680", "\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005", "\u2006",
+    "\u2007", "\u2008", "\u2009", "\u200a", "\u2028", "\u2029", "\u202f", "\u205f", "\u3000"]
+
+// Python's str.strip()
+fn py_strip(text) {
+    let chars = string.chars(text)
+    var a = 0
+    var b = len(chars)
+    while a < b and contains(SPACE_CHARS, chars[a]) { a = a + 1 }
+    while b > a and contains(SPACE_CHARS, chars[b - 1]) { b = b - 1 }
+    return string.slice(text, a, b)
+}
+
+// the text as Python's universal-newline layer gives it
+fn universal(text) { return string.replace(string.replace(text, "\r\n", "\n"), "\r", "\n") }
+
+// text[-n:]
+fn last_chars(text, n) {
+    if len(text) <= n { return text }
+    return string.slice(text, len(text) - n, len(text))
+}
+
+// the last n lines of text.strip().splitlines()
+fn last_lines(text, n) {
+    let lines = splitlines(py_strip(universal(text)))
+    if len(lines) <= n { return lines }
+    var out = []
+    var i = len(lines) - n
+    while i < len(lines) {
+        out = out + [lines[i]]
+        i = i + 1
+    }
+    return out
+}
+
+// an executable file called name in $PATH (what `which` finds), or null
+fn find_program(name) {
+    for dir in string.split(system.getenv("PATH", ""), ":") {
+        if dir == "" { continue }
+        let candidate = dir + "/" + name
+        var info = null
+        try {
+            info = files.stat(candidate)
+        } catch problem {
+            continue
+        }
+        let mode = info["mode"]
+        if info["kind"] == "file" and (mode % 2 == 1 or int(mode / 8) % 2 == 1 or int(mode / 64) % 2 == 1) { return candidate }
+    }
+    return null
+}
+
+// the Python interpreter: $YUMI_PYTHON, python3, python
+fn python_program() {
+    let given = system.getenv("YUMI_PYTHON", "")
+    if given != "" {
+        if string.starts_with(given, "/") { return given }
+        return find_program(given)
+    }
+    let found = find_program("python3")
+    if found != null { return found }
+    return find_program("python")
+}
+
+fn python_missing() { return ["NOT RUN", "needs a Python interpreter in $PATH (python3; $YUMI_PYTHON names another): the reference and its tests are Python"] }
+
+// the position of the first digit run after "skipped=" in text, as text, or null (re.search(r"skipped=(\d+)"))
+fn skipped_count(text) {
+    let parts = string.split(text, "skipped=")
+    var i = 1
+    while i < len(parts) {
+        var digits = ""
+        for ch in string.chars(parts[i]) {
+            if len(ch) == 1 and is_digit(encoding.utf8(ch)[0]) { digits = digits + ch } else { break }
+        }
+        if digits != "" { return digits }
+        i = i + 1
+    }
+    return null
+}
+
+// the extra environment of the unittest runs: the Rust VM when it exists and YUMI_NATIVE_VM is not set (env.setdefault)
+fn test_env(root, pythonpath) {
+    var extra = {"PYTHONPATH": pythonpath}
+    if files.exists(root + VM_REL) and system.getenv("YUMI_NATIVE_VM") == null { extra["YUMI_NATIVE_VM"] = root + VM_REL }
+    return extra
+}
+
+// [exit status, text] of one unittest run: the last three lines of standard error, then the skip note
+fn unittest_run(py, argv, cwd, extra) {
+    let r = procs.run([py, "-W", "error::ResourceWarning", "-m", "unittest"] + argv, {"cwd": cwd, "env_extra": extra, "timeout_ms": LONG_MS})
+    var text = string.join(" ", last_lines(r["err"], 3))
+    let skipped = skipped_count(universal(r["err"]))
+    if skipped != null { text = text + " [SKIPPED " + skipped + ": skips are not passes]" }
+    return [r["code"], text]
+}
+
+fn check_build(root) {
+    let py = python_program()
+    if py == null { return python_missing() }
+    let r = procs.run([py, "-m", "compileall", "-q", "yumiscript.py", "yumiscript_core"], {"cwd": root, "env_extra": {}, "timeout_ms": LONG_MS})
+    if r["code"] != 0 { return ["FAIL", last_chars(universal(r["out"]), 300) + last_chars(universal(r["err"]), 300)] }
+    var note = "reference compiles"
+    if not files.exists(root + VM_REL) {
+        let cargo = find_program("cargo")
+        if cargo == null { return ["NOT RUN", note + "; no Rust VM and no cargo (build it: cd native_runtime && cargo build --release)"] }
+        let c = procs.run([cargo, "build", "--release", "--offline"], {"cwd": root + "/native_runtime", "env_extra": {}, "timeout_ms": LONG_MS})
+        if c["code"] != 0 { return ["FAIL", "cargo build failed: " + last_chars(universal(c["err"]), 300)] }
+        note = note + "; Rust VM built"
+    }
+    return ["PASS", note]
+}
+
+fn check_regression(root, stage) {
+    let py = python_program()
+    if py == null { return python_missing() }
+    if stage == "all" or stage == "integrator" {
+        let r = procs.run([py, "-W", "error::ResourceWarning", "scripts/test_protocol.py", root + "/reports/ci_protocol.txt"], {"cwd": root, "env_extra": {}, "timeout_ms": LONG_MS})
+        let lines = splitlines(py_strip(universal(r["out"])))
+        var last = ""
+        if len(lines) > 0 { last = lines[len(lines) - 1] }
+        if r["code"] == 0 { return ["PASS", last] }
+        return ["FAIL", last]
+    }
+    var modules = []
+    if contains(PROFILE_TESTS, stage) {
+        for m in PROFILE_TESTS[stage] {
+            if files.exists(root + "/tests/" + m + ".py") { modules = modules + [m] }
+        }
+    }
+    let first = unittest_run(py, modules, root + "/tests", test_env(root, root + "/tests:" + root))
+    var code = first[0]
+    var text = first[1]
+    if contains(PROFILE_SUBDIRS, stage) {
+        for sub in PROFILE_SUBDIRS[stage] {
+            let folder = root + "/tests/" + sub
+            let one = unittest_run(py, ["discover", "-s", folder, "-p", "test_*.py"], folder, test_env(root, root))
+            if code == 0 { code = one[0] }
+            text = text + " | tests/" + sub + ": " + one[1]
+        }
+    }
+    if code == 0 { return ["PASS", text] }
+    return ["FAIL", text]
+}
+
+fn check_selfcompile(root, stage) {
+    if not (stage == "g" or stage == "all" or stage == "integrator") { return ["PASS", "not required for this stage"] }
+    if not files.exists(root + VM_REL) { return ["NOT RUN", "needs the Rust VM (stage 0)"] }
+    let py = python_program()
+    if py == null { return python_missing() }
+    let r = procs.run([py, "scripts/native_bootstrap.py", "--quick", "--out", root + "/reports/ci_bootstrap.md"], {"cwd": root, "env_extra": {}, "timeout_ms": LONG_MS})
+    let out = universal(r["out"])
+    let lines = splitlines(py_strip(out))
+    var last = ""
+    if len(lines) > 0 { last = lines[len(lines) - 1] }
+    if r["code"] == 0 and len(string.split(out, "ALL CHECKS PASSED")) > 1 { return ["PASS", last] }
+    return ["FAIL", last]
+}
+
+// ---- native checks (--native): build, regression and selfcompile with YumiScript programs only (no Python, no cargo, no Rust VM) ------------------------------------------
+// The programs are built from the tree by the seed (bootstrap/yumic-seed, $YUMI_SEED or --seed FILE) into a work directory (--work DIR, kept; else a fresh directory below
+// $TMPDIR that is removed at the end) and are shared by the checks of one run.
+//   build        the seed builds the stage compiler, the stage compiler builds the six tools of the toolchain (yumic, yumiscript-vm, yumiscript-ypm, yumiscript-edit, yumiscript-sim, yumiscript) and the
+//                eight build tools (build, bootstrap, cicheck, release, testrun, gen_rt_bundle, independence, artifacts); then `build bundle --check` (the runtime bundle is current)
+//   selfcompile  stages g / all / integrator: the YumiScript harness `bootstrap --quick --out reports/ci_bootstrap.md` (s0 == s1 == s2 == s3, stages 0-5); the verdict rule is the original's
+//                (status 0 and ALL CHECKS PASSED in the output, the last output line as the note); other stages: PASS, not required
+//   regression   `testrun --yus TESTS` (every test_*.yus below the tests directory, run by the YumiScript front, VM-refused programs built natively) plus, when a Python interpreter is found,
+//                the Python modules of the stage as extra jobs (the same PROFILE_TESTS table, sub-directories and `scripts/test_protocol.py` for all / integrator, same arguments and
+//                environment as the original); without an interpreter those are named in the note and not run. FAIL when a job fails, times out or does not run; skips are noted
+//                (`[SKIPPED n: skips are not passes]`), never counted as passes
+let NATIVE_PROGRAMS = [["yumic", "selfhost/yumic.yus"], ["yumiscript-vm", "selfhost/vm/yumiscript_vm.yus"], ["yumiscript-ypm", "selfhost/ypm/main.yus"],
+    ["yumiscript-edit", "selfhost/cli/edit.yus"], ["yumiscript-sim", "selfhost/cli/sim.yus"], ["yumiscript", "selfhost/cli/yumiscript.yus"],
+    ["build", "selfhost/build/build.yus"], ["bootstrap", "selfhost/build/bootstrap.yus"], ["cicheck", "selfhost/build/cicheck.yus"],
+    ["release", "selfhost/build/release.yus"], ["testrun", "selfhost/build/testrun.yus"], ["gen_rt_bundle", "selfhost/build/gen_rt_bundle.yus"],
+    ["independence", "selfhost/build/independence.yus"], ["artifacts", "selfhost/build/artifacts.yus"]]
+let NATIVE_TOOLCHAIN = ["yumic", "yumiscript-vm", "yumiscript-ypm", "yumiscript-edit", "yumiscript-sim", "yumiscript"]
+var NATIVE_DIR = ""
+var NATIVE_TEMP = false
+
+fn native_seed(root, opt) {
+    if opt["seed"] != "" { return opt["seed"] }
+    let given = system.getenv("YUMI_SEED", "")
+    if given != "" { return given }
+    return root + "/bootstrap/yumic-seed"
+}
+
+// the work directory (created once per run)
+fn native_work(opt) {
+    if NATIVE_DIR != "" { return NATIVE_DIR }
+    var base = opt["work"]
+    if base == "" {
+        var tmp = system.getenv("TMPDIR", "")
+        if tmp == "" { tmp = "/tmp" }
+        base = tmp + "/cicheck-native-" + crypto.token_hex(6)
+        NATIVE_TEMP = true
+    }
+    files.mkdir_p(base + "/bin")
+    NATIVE_DIR = files.realpath(base)
+    return NATIVE_DIR
+}
+
+fn one_line(text) { return string.join(" ", split_words(text)) }
+
+// "" when SOURCE was built into TARGET, else the end of the compiler's text
+fn native_compile(root, compiler, source, target) {
+    if not files.exists(root + "/" + source) { return "missing " + source }
+    let r = procs.run([compiler, "build", root + "/" + source, "-o", target, "--profile=v3", "--reproducible"], {"cwd": root, "env_extra": {}, "timeout_ms": LONG_MS})
+    if r["code"] != 0 { return one_line(last_chars(universal(r["out"]) + universal(r["err"]), 300)) }
+    return ""
+}
+
+// the problems of building the named programs ("name: text"); a program already in WORK/bin is not built again
+fn native_build_programs(root, seed, work, names) {
+    var failed = []
+    let stage = work + "/bin/stage"
+    if not files.exists(stage) {
+        let first = native_compile(root, seed, "selfhost/yumic.yus", stage)
+        if first != "" { return ["stage compiler (built by the seed): " + first] }
+    }
+    for entry in NATIVE_PROGRAMS {
+        if not contains(names, entry[0]) { continue }
+        let target = work + "/bin/" + entry[0]
+        if files.exists(target) { continue }
+        let problem = native_compile(root, stage, entry[1], target)
+        if problem != "" { failed = failed + [entry[0] + ": " + problem] }
+    }
+    return failed
+}
+
+fn native_no_seed(seed) { return ["NOT RUN", "needs the bootstrap seed (" + seed + "; --seed FILE or $YUMI_SEED name another): it builds every YumiScript program"] }
+
+fn check_build_native(root, opt) {
+    let seed = native_seed(root, opt)
+    if not files.exists(seed) { return native_no_seed(seed) }
+    let work = native_work(opt)
+    var names = []
+    for entry in NATIVE_PROGRAMS { names = names + [entry[0]] }
+    let failed = native_build_programs(root, seed, work, names)
+    if len(failed) > 0 { return ["FAIL", string.join("; ", first_n(failed, 5))] }
+    let b = procs.run([work + "/bin/build", "bundle", "--check", "--root=" + root], {"cwd": root, "env_extra": {}, "timeout_ms": LONG_MS})
+    if b["code"] != 0 { return ["FAIL", "runtime bundle is stale: " + one_line(last_chars(universal(b["out"]) + universal(b["err"]), 300))] }
+    return ["PASS", str(len(NATIVE_PROGRAMS) + 1) + " YumiScript programs built by the seed, runtime bundle current"]
+}
+
+fn check_selfcompile_native(root, stage, opt) {
+    if not (stage == "g" or stage == "all" or stage == "integrator") { return ["PASS", "not required for this stage"] }
+    let seed = native_seed(root, opt)
+    if not files.exists(seed) { return native_no_seed(seed) }
+    let work = native_work(opt)
+    let failed = native_build_programs(root, seed, work, ["bootstrap"])
+    if len(failed) > 0 { return ["FAIL", string.join("; ", first_n(failed, 5))] }
+    let r = procs.run([work + "/bin/bootstrap", "--quick", "--out", root + "/reports/ci_bootstrap.md", "--root", root, "--seed", seed], {"cwd": root, "env_extra": {}, "timeout_ms": LONG_MS})
+    let out = universal(r["out"])
+    let lines = splitlines(py_strip(out))
+    var last = ""
+    if len(lines) > 0 { last = lines[len(lines) - 1] }
+    if r["code"] == 0 and len(string.split(out, "ALL CHECKS PASSED")) > 1 { return ["PASS", last] }
+    return ["FAIL", last]
+}
+
+fn jstr(text) {
+    return "\"" + string.replace(string.replace(text, "\\", "\\\\"), "\"", "\\\"") + "\""
+}
+
+fn jobject(pairs) {
+    var parts = []
+    for p in pairs { parts = parts + [jstr(p[0]) + ": " + p[1]] }
+    return "{" + string.join(", ", parts) + "}"
+}
+
+fn jlist(items) {
+    var parts = []
+    for item in items { parts = parts + [jstr(item)] }
+    return "[" + string.join(", ", parts) + "]"
+}
+
+fn spec_job(name, argv, cwd, env) {
+    var env_pairs = []
+    for pair in collections.items(env) { env_pairs = env_pairs + [[pair[0], jstr(pair[1])]] }
+    return jobject([["name", jstr(name)], ["argv", jlist(argv)], ["cwd", jstr(cwd)], ["env", jobject(env_pairs)], ["timeout", str(int(LONG_MS / 1000))]])
+}
+
+// the number just before `key` in text (its trailing digits), 0 when there is none
+fn number_before(text, key) {
+    let parts = string.split(text, key)
+    if len(parts) < 2 { return 0 }
+    let chars = string.chars(parts[0])
+    var digits = ""
+    var i = len(chars) - 1
+    while i >= 0 {
+        if len(chars[i]) == 1 and is_digit(encoding.utf8(chars[i])[0]) { digits = chars[i] + digits } else { break }
+        i = i - 1
+    }
+    if digits == "" { return 0 }
+    return int(digits)
+}
+
+fn line_starting(text, prefix) {
+    for line in splitlines(text) {
+        if string.starts_with(line, prefix) { return line }
+    }
+    return ""
+}
+
+var YUMI_ONLY = false
+
+fn check_regression_native(root, stage, opt) {
+    let seed = native_seed(root, opt)
+    if not files.exists(seed) { return native_no_seed(seed) }
+    let work = native_work(opt)
+    let failed = native_build_programs(root, seed, work, NATIVE_TOOLCHAIN + ["testrun"])
+    if len(failed) > 0 { return ["FAIL", string.join("; ", first_n(failed, 5))] }
+    var tests = opt["tests"]
+    if tests == "" { tests = root + "/tests" }
+    var jobs = []
+    var left_out = ""
+    var py = python_program()
+    if YUMI_ONLY { py = null }
+    var modules = []
+    if contains(PROFILE_TESTS, stage) and stage != "all" and stage != "integrator" {
+        for m in PROFILE_TESTS[stage] {
+            if files.exists(root + "/tests/" + m + ".py") { modules = modules + [m] }
+        }
+    }
+    let wanted = stage == "all" or stage == "integrator" or len(modules) > 0 or contains(PROFILE_SUBDIRS, stage)
+    if wanted and YUMI_ONLY {
+        left_out = "; --yumiscript-only: the Python reference suite of stage " + stage + " is an optional reference check, not part of this gate"
+    } else if wanted and py == null {
+        left_out = "; the Python modules of stage " + stage + " are not run (no interpreter in $PATH)"
+    } else if wanted {
+        if stage == "all" or stage == "integrator" {
+            jobs = jobs + [spec_job("py.test_protocol", [py, "-W", "error::ResourceWarning", "scripts/test_protocol.py", root + "/reports/ci_protocol.txt"], root, {})]
+        } else {
+            if len(modules) > 0 {
+                jobs = jobs + [spec_job("py.stage_" + stage, [py, "-W", "error::ResourceWarning", "-m", "unittest"] + modules, root + "/tests", test_env(root, root + "/tests:" + root))]
+            }
+            if contains(PROFILE_SUBDIRS, stage) {
+                for sub in PROFILE_SUBDIRS[stage] {
+                    let folder = root + "/tests/" + sub
+                    jobs = jobs + [spec_job("py.discover_" + sub, [py, "-W", "error::ResourceWarning", "-m", "unittest", "discover", "-s", folder, "-p", "test_*.py"], folder, test_env(root, root))]
+                }
+            }
+        }
+    }
+    if len(jobs) == 0 and not files.exists(tests) { return ["NOT RUN", "no tests directory (" + tests + ") and no Python module to run" + left_out] }
+    let spec = work + "/regression-spec.json"
+    files.write_text(spec, "[" + string.join(", ", jobs) + "]\n")
+    let out_dir = work + "/regression"
+    if files.exists(out_dir) { procs.rmtree(out_dir) }
+    var argv = [work + "/bin/testrun", "--jobs", opt["jobs"], "--timeout", "1800", "--out", out_dir, "--yumiscript", work + "/bin/yumiscript", "--spec", spec]
+    if files.exists(tests) { argv = argv + ["--yus", tests] }
+    let r = procs.run(argv, {"cwd": root, "env_extra": {}, "timeout_ms": LONG_MS})
+    let out = universal(r["out"])
+    let total = line_starting(out, "TOTAL ")
+    if total == "" {
+        let lines = splitlines(py_strip(out + universal(r["err"])))
+        var last = ""
+        if len(lines) > 0 { last = lines[len(lines) - 1] }
+        return ["FAIL", "testrun gave no TOTAL line (status " + str(r["code"]) + "): " + last]
+    }
+    let count = number_before(total, " jobs:")
+    if count == 0 { return ["NOT RUN", "no test_*.yus below " + tests + " and no Python module to run"] }
+    let bad = number_before(total, " failed") + number_before(total, " timed out") + number_before(total, " not run")
+    var skipped = number_before(total, " skipped (not passed)") + number_before(line_starting(out, "INNER "), " of them skipped")
+    var note = string.slice(total, 6, len(total))
+    if skipped > 0 { note = note + " [SKIPPED " + str(skipped) + ": skips are not passes]" }
+    note = note + left_out
+    if r["code"] != 0 or bad > 0 { return ["FAIL", note] }
+    return ["PASS", note]
+}
+
+fn le(bytes, from, count) {
+    var value = 0
+    var i = count - 1
+    while i >= 0 {
+        value = value * 256 + bytes[from + i]
+        i = i - 1
+    }
+    return value
+}
+
+// true: a static ELF, false: dynamic (PT_INTERP / PT_DYNAMIC), null: not a 64-bit ELF; like elf_is_static of ci_check.py (the first 4096 bytes)
+fn elf_is_static(path) {
+    let data = files.read_chunk(path, 0, 4096)
+    if len(data) < 64 or data[0] != 127 or data[1] != 69 or data[2] != 76 or data[3] != 70 or data[4] != 2 { return null }
+    let phoff = le(data, 32, 8)
+    let phentsize = le(data, 54, 2)
+    let phnum = le(data, 56, 2)
+    var i = 0
+    while i < phnum {
+        if phoff + i * phentsize + 4 > len(data) { return null }
+        let kind = le(data, phoff + i * phentsize, 4)
+        if kind == 3 or kind == 2 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn check_independence(root) {
+    var targets = [root + "/bootstrap/yumic-seed"]
+    if files.exists(root + "/build/yumiscript-vm") { targets = targets + [root + "/build/yumiscript-vm"] }
+    var bad = []
+    var seen = 0
+    for target in targets {
+        if not files.exists(target) { continue }
+        let result = elf_is_static(target)
+        seen = seen + 1
+        if result != true { bad = bad + [string.slice(target, len(root) + 1, len(target))] }
+    }
+    if seen == 0 { return ["NOT RUN", "no native binaries found"] }
+    if len(bad) > 0 { return ["FAIL", "dynamic or not ELF: " + string.join(", ", bad)] }
+    return ["PASS", str(seen) + " binaries are static (no PT_INTERP/PT_DYNAMIC)"]
+}
+
+fn main() {
+    let args = cli.args()
+    var stage = "all"
+    var base = ""
+    var checks = PORTED
+    var strict = false
+    var root = "."
+    var list_file = ""
+    var changed_list = ""
+    var native = false
+    var opt = {"seed": "", "work": "", "tests": "", "jobs": "2"}
+    var i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "--strict" {
+            strict = true
+            i = i + 1
+        } else if a == "--native" {
+            native = true
+            i = i + 1
+        } else if a == "--yumiscript-only" {
+            // the release gate of G.2: with --native, the regression runs the YumiScript test programs only; the Python reference suite stays an optional reference check
+            YUMI_ONLY = true
+            i = i + 1
+        } else if i + 1 < len(args) and (a == "--stage" or a == "--base" or a == "--checks" or a == "--root" or a == "--list" or a == "--changed" or a == "--seed" or a == "--work" or a == "--tests" or a == "--jobs") {
+            let v = args[i + 1]
+            if a == "--stage" {
+                if not contains(STAGES, v) { usage() }
+                stage = v
+            }
+            if a == "--base" { base = v }
+            if a == "--checks" { checks = string.split(v, ",") }
+            if a == "--root" { root = v }
+            if a == "--list" { list_file = v }
+            if a == "--changed" { changed_list = v }
+            if a == "--seed" { opt["seed"] = v }
+            if a == "--work" { opt["work"] = v }
+            if a == "--tests" { opt["tests"] = v }
+            if a == "--jobs" {
+                if not is_number(v) { usage() }
+                opt["jobs"] = v
+            }
+            i = i + 2
+        } else {
+            usage()
+        }
+    }
+    for name in checks {
+        if not contains(PORTED, name) { usage() }
+    }
+    root = files.realpath(root)
+    var worst = 0
+    for name in checks {
+        var result = null
+        if name == "hygiene" { result = check_hygiene(root, base, list_file) }
+        if name == "zones" { result = check_zones(root, stage, base, changed_list) }
+        if name == "build" {
+            if native { result = check_build_native(root, opt) } else { result = check_build(root) }
+        }
+        if name == "regression" {
+            if native { result = check_regression_native(root, stage, opt) } else { result = check_regression(root, stage) }
+        }
+        if name == "selfcompile" {
+            if native { result = check_selfcompile_native(root, stage, opt) } else { result = check_selfcompile(root, stage) }
+        }
+        if name == "independence" { result = check_independence(root) }
+        io.write(pad(result[0], 8) + " " + pad(name, 13) + " " + result[1] + "\n")
+        if result[0] == "FAIL" or (result[0] == "NOT RUN" and strict) { worst = 1 }
+    }
+    if NATIVE_TEMP { procs.rmtree(NATIVE_DIR) }
+    if worst == 0 { io.write("ALL CHECKS PASSED\n") } else { io.write("CHECKS FAILED\n") }
+    return worst
+}
+
+system.exit(main())

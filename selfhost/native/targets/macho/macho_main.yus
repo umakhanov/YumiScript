@@ -1,0 +1,220 @@
+// PROTOTYPE (stage I round 2, not a supported target; the static format was killed on a real Mac, see macho.yus, round 10): writes two small macOS arm64 executables with the encoder of
+// ../aarch64/a64.yus and the Mach-O writer macho.yus.
+//   macho_main.yus OUTDIR [STYLE]   STYLE: dyld (default, the format macOS accepts: dyld + libSystem + LC_MAIN + PIE), static, static_pie (diagnostics only)
+//   macho_main.yus OUTDIR   ->   OUTDIR/exit42   exit(42)                                         (BSD system call 1)
+//                                 OUTDIR/hello    write(1, "Hello from YumiScript on macOS arm64\n", 33); exit(0)   (BSD system calls 4, 1)
+//                                 OUTDIR/sysdemo  exercises darwin_layer.yus (write, getrandom, clock_gettime, mmap, open, fcntl, errno translation, pipe2, fork +
+//                                                 wait4, nanosleep) and prints one "ok NAME" or "FAIL NAME" line per check (round 4)
+// Run on a Mac with platform/verify_macho_on_mac.sh; structure checks run on Linux in tests/platform/test_macho.py.
+import "../aarch64/a64.yus" as a
+import "macho.yus" as macho
+import "darwin_layer.yus" as layer
+import std.cli as cli
+import std.files as files
+import std.encoding as encoding
+import std.collections as collections
+
+fn align_up(n, to) { return n + (to - n % to) % to }
+
+let MESSAGE = "Hello from YumiScript on macOS arm64\n"
+let NR_EXIT = 1
+let NR_WRITE = 4
+
+fn exit_with(code) {
+    a.mov_imm(0, code)
+    a.mov_imm(16, NR_EXIT)
+    a.svc(0x80)
+}
+
+var demo_text = []                 // constants of sysdemo after the layer's table: the message strings
+var demo_at = {}                   // message -> [offset in the constants segment, length]
+var demo_base = 0
+
+fn message(text) {
+    if not collections.contains(demo_at, text) {
+        let bytes = encoding.utf8(text)
+        demo_at[text] = [demo_base + len(demo_text), len(bytes)]
+        demo_text = demo_text + bytes
+    }
+    return demo_at[text]
+}
+
+fn say(text) {
+    let m = message(text)
+    a.lea_data(1, 0, m[0])
+    a.mov_imm(0, 1)
+    a.mov_imm(2, m[1])
+    layer.emit_call(1)
+}
+
+// after a comparison: print "ok NAME" when the condition holds, "FAIL NAME" otherwise
+fn report(cc, name) {
+    let yes = a.new_label()
+    let done = a.new_label()
+    a.b_cond(cc, yes)
+    say("FAIL " + name + "\n")
+    a.b(done)
+    a.bind(yes)
+    say("ok " + name + "\n")
+    a.bind(done)
+}
+
+// frame of the demo: [sp+0] 16 bytes of random data, [sp+16] timespec, [sp+32] pipe fds, [sp+48] wait status, [sp+56] child pid, [sp+64] path scratch
+fn demo() {
+    let main_label = a.new_label()
+    layer.begin()
+    layer.set_constants_at(0)
+    a.bl(main_label)
+    a.mov_imm(0, 0)
+    layer.emit_call(60)
+    a.bind(main_label)
+    a.stp_pre(a.FP, a.LR, a.SP, -16)
+    a.sub_imm(a.SP, a.SP, 96)
+    say("ok write\n")
+    // getrandom(buf, 16, 0) = 16
+    a.add_imm(0, a.SP, 0)
+    a.mov_imm(1, 16)
+    a.mov_imm(2, 0)
+    layer.emit_call(318)
+    a.cmp_imm(0, 16)
+    report(a.CC_EQ, "getrandom")
+    // clock_gettime(CLOCK_REALTIME, ts): seconds after 2020-09-13, nanoseconds below 10^9
+    a.mov_imm(0, 0)
+    a.add_imm(1, a.SP, 16)
+    layer.emit_call(228)
+    a.cmp_imm(0, 0)
+    report(a.CC_EQ, "clock_gettime result")
+    a.ldr(2, a.SP, 16)
+    a.mov_imm64(3, 1600000000)
+    a.cmp(2, 3)
+    report(a.CC_HI, "clock_gettime seconds")
+    a.ldr(2, a.SP, 24)
+    a.mov_imm64(3, 1000000000)
+    a.cmp(2, 3)
+    report(a.CC_LO, "clock_gettime nanoseconds")
+    // mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS (Linux values), -1, 0): usable memory
+    a.mov_imm(0, 0)
+    a.mov_imm(1, 4096)
+    a.mov_imm(2, 3)
+    a.mov_imm(3, 34)
+    a.movn(4, 0, 0)
+    a.mov_imm(5, 0)
+    layer.emit_call(9)
+    a.mov(9, 0)
+    a.mov_imm(1, 4660)
+    a.strx(1, 9, 8)
+    a.ldr(2, 9, 8)
+    a.cmp(2, 1)
+    report(a.CC_EQ, "mmap anonymous")
+    // open("/dev/null", O_RDWR | O_CLOEXEC (Linux values)), then fcntl(fd, F_GETFD) has FD_CLOEXEC set
+    let null_path = message("/dev/null\0")
+    a.lea_data(0, 0, null_path[0])
+    a.mov_imm(1, 524290)
+    a.mov_imm(2, 0)
+    layer.emit_call(2)
+    a.cmp_imm(0, 0)
+    report(a.CC_GE, "open /dev/null")
+    a.mov_imm(1, 1)
+    a.mov_imm(2, 0)
+    layer.emit_call(72)
+    a.and_imm(0, 0, 1)
+    a.cmp_imm(0, 1)
+    report(a.CC_EQ, "O_CLOEXEC kept")
+    // open of a missing file: -ENOENT (2 on both systems)
+    let missing = message("/nonexistent-yumiscript-path\0")
+    a.lea_data(0, 0, missing[0])
+    a.mov_imm(1, 0)
+    a.mov_imm(2, 0)
+    layer.emit_call(2)
+    a.cmn_imm(0, 2)
+    report(a.CC_EQ, "errno ENOENT")
+    // pipe2(fds, O_NONBLOCK (Linux 0x800)), then read of the empty pipe: Darwin EAGAIN 35 must become Linux -11
+    a.add_imm(0, a.SP, 32)
+    a.mov_imm(1, 2048)
+    layer.emit_call(293)
+    a.cmp_imm(0, 0)
+    report(a.CC_EQ, "pipe2")
+    a.add_imm(9, a.SP, 32)
+    a.ldr_w(0, 9, 0)
+    a.add_imm(1, a.SP, 0)
+    a.mov_imm(2, 1)
+    layer.emit_call(0)
+    a.cmn_imm(0, 11)
+    report(a.CC_EQ, "errno EAGAIN to -11")
+    // fork + wait4: the child exits with 7, the parent sees status 7 << 8
+    layer.emit_call(57)
+    let parent = a.new_label()
+    a.cbnz(0, parent)
+    a.mov_imm(0, 7)
+    layer.emit_call(60)
+    a.bind(parent)
+    a.strx(0, a.SP, 56)
+    a.add_imm(1, a.SP, 48)
+    a.mov_imm(2, 0)
+    a.mov_imm(3, 0)
+    layer.emit_call(61)
+    a.ldr_w(2, a.SP, 48)
+    a.mov_imm(3, 1792)
+    a.cmp(2, 3)
+    report(a.CC_EQ, "fork and wait4")
+    // nanosleep(10 ms)
+    a.mov_imm(1, 0)
+    a.strx(1, a.SP, 16)
+    a.mov_imm(1, 10000000)
+    a.strx(1, a.SP, 24)
+    a.add_imm(0, a.SP, 16)
+    a.mov_imm(1, 0)
+    layer.emit_call(35)
+    a.cmp_imm(0, 0)
+    report(a.CC_EQ, "nanosleep")
+    a.add_imm(a.SP, a.SP, 96)
+    a.ldp_post(a.FP, a.LR, a.SP, 16)
+    a.ret()
+    layer.emit_shims()
+}
+
+fn program(which) {
+    a.reset()
+    var constants = []
+    if which == 2 {
+        demo_text = []
+        demo_at = {}
+        let table = layer.constants()
+        demo_base = align_up(len(table), 8)
+        demo()
+        constants = table
+        while len(constants) < demo_base { constants = constants + [0] }
+        constants = constants + demo_text + [0]
+    } else if which == 0 {
+        exit_with(42)
+    } else {
+        let text = encoding.utf8(MESSAGE)
+        constants = text + [0]                   // a C string: the NUL is part of __cstring, not written
+        a.lea_data(1, 0, 0)                      // x1 = the message (segment 0 = the constants, patched below)
+        a.mov_imm(0, 1)
+        a.mov_imm(2, len(text))
+        a.mov_imm(16, NR_WRITE)
+        a.svc(0x80)
+        exit_with(0)
+    }
+    a.link_labels()
+    let code_len = a.here()
+    let place = macho.layout(code_len, len(constants))
+    a.link_data(place["code_vaddr"], place["const_vaddr"], 0)
+    var name = "exit42"
+    if which == 1 { name = "hello" }
+    if which == 2 { name = "sysdemo" }
+    return macho.build(place, a.to_bytes(), constants, 0, "yumiscript-" + name)
+}
+
+let given = cli.parse(cli.args())
+if len(given["arguments"]) < 1 { throw "usage: macho_main OUTDIR [dyld|static|static_pie]" }
+let dir = given["arguments"][0]
+if len(given["arguments"]) > 1 { macho.use_style(given["arguments"][1]) }
+let names = ["exit42", "hello", "sysdemo"]
+for i in range(3) {
+    let path = dir + "/" + names[i]
+    files.write_bytes(path, program(i))
+    files.make_executable(path)
+}
+print("wrote", dir)

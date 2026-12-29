@@ -1,0 +1,378 @@
+// Dynamic tests of the helper programs of the syslib mechanism, written in YumiScript (no Python): yhp-sqlite and yhp-tls (selfhost/helpers/*.yus, programs written in YumiScript over the
+// UNMODIFIED system programs `sqlite3` and `openssl`) are built with the same compiler and used through the prototype clients of experiments/syslib (sqlite_demo, https_demo).
+// The oracles are other system programs, never the helper itself: `sqlite3` reads the database file that the helper wrote, `openssl s_server` is the TLS peer (its standard input
+// and output are driven from here, so the HTTP answer is written by this test), `openssl req` makes the certificate.
+// Covers what test_native_process.SqliteHelperTests / TlsHelperTests check with a Python harness (their legacy C and Go helpers are replaced by the helpers of selfhost/helpers
+// since G.7): static executables, a database through the helper with typed rows, errors and a unique violation that does not poison the session, 500 rows in one transaction,
+// a helper that survives protocol errors, an HTTPS GET with a verified certificate, an unknown certificate (no way to skip verification), a wrong host name, a refused connection.
+// A machine without `sqlite3` or `openssl` gets a SKIP (NOT MEASURED), never a pass.   Nothing compares a speed.   Run: testrun --yus tests/g2_programs
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.net as net
+import std.process as process
+import std.string as string
+import std.system as system
+import std.time as time
+
+var DIR = ""
+
+fn dir() {
+    if DIR == "" { DIR = pl.scratch("helpers-dynamic") }
+    return DIR
+}
+
+fn first_existing(paths) {
+    for p in paths {
+        if files.exists(p) { return p }
+    }
+    return null
+}
+
+fn sqlite3_program() { return first_existing(["/usr/bin/sqlite3", "/bin/sqlite3", "/usr/local/bin/sqlite3"]) }
+fn openssl_program() { return first_existing(["/usr/bin/openssl", "/bin/openssl", "/usr/local/bin/openssl"]) }
+
+fn need_sqlite() {
+    if sqlite3_program() == null { mt.skip("the system program sqlite3 is not installed: yhp-sqlite needs it (NOT MEASURED)") }
+}
+
+fn need_openssl() {
+    if openssl_program() == null { mt.skip("the system program openssl is not installed: yhp-tls needs it (NOT MEASURED)") }
+}
+
+fn sqlite_helper() { return pl.build_program(dir(), "selfhost/helpers/yhp_sqlite.yus", "yhp-sqlite") }
+fn tls_helper() { return pl.build_program(dir(), "selfhost/helpers/yhp_tls.yus", "yhp-tls") }
+fn demo(name) { return pl.build_program(dir(), "experiments/syslib/probes/" + name + ".yus", "helpers_" + name) }
+
+// the environment of a helper client: the system program that the helper wraps is named by YUMI_SQLITE (never found by chance)
+fn env_for_sqlite() { return {"YUMI_SQLITE": sqlite3_program(), "PATH": "/usr/bin:/bin"} }
+
+fn sub(xs, from, to) {
+    var out = []
+    var i = from
+    while i < to {
+        out = out + [xs[i]]
+        i = i + 1
+    }
+    return out
+}
+
+fn lines_of(text) {
+    var parts = string.split(text, "\n")
+    if len(parts) > 0 and parts[len(parts) - 1] == "" { parts = sub(parts, 0, len(parts) - 1) }
+    return parts
+}
+
+fn test_the_helpers_are_static_executables() {
+    pl.assert_static_elf(sqlite_helper())
+    pl.assert_static_elf(tls_helper())
+}
+
+// what sqlite_demo prints after the line that names the version; the same for every helper that speaks the protocol (a unique violation reports the extended code 2067)
+let DEMO = [
+    "insert {changes: 1, rowid: 1}",
+    "insert {changes: 1, rowid: 2}",
+    "[id, name, qty, price, note]",
+    "[1, apple, 3, 1.5, null]",
+    "[2, tab\there é中, 7, 2.25, [0, 255, 16]]",
+    "[3, null, null, null, null]",
+    "{columns: [n, total], rows: [[2, 10]]}",
+    "{changes: 2, rowid: 3}",
+    "error: sqlite error 1: no such table: nosuch",
+    "error: sqlite error 1: near \"from\": syntax error",
+    "error: sqlite error 2067: UNIQUE constraint failed: items.name",
+    "[[apple]]",
+    "exit 0"
+]
+
+fn rows_by_sqlite3(db, sql) {
+    let r = procs.run([sqlite3_program(), "-separator", "|", db, sql], {"env": {}})
+    mt.assert_equal(r["code"], 0, r["err"])
+    return lines_of(r["out"])
+}
+
+fn test_a_database_through_the_helper_and_the_file_it_wrote() {
+    need_sqlite()
+    let db = dir() + "/app.db"
+    let r = procs.run([demo("sqlite_demo"), sqlite_helper(), db], {"env": env_for_sqlite(), "timeout_ms": 120000})
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+    let lines = lines_of(r["out"])
+    mt.assert_true(string.starts_with(lines[0], "helper sqlite 3."), lines[0])
+    mt.assert_equal(sub(lines, 1, len(lines)), DEMO)
+    // the independent oracle: the sqlite3 program reads the file the helper wrote (typed values, a NUL-free blob, a tab and non-ASCII text, NULLs)
+    mt.assert_equal(rows_by_sqlite3(db, "select id, name, qty, price, hex(note), typeof(note) from items order by id"),
+                    ["1|apple|4|1.5||null", "2|tab\there é中|8|2.25|00FF10|blob", "3|||||null"])
+}
+
+fn test_five_hundred_rows_in_one_transaction_and_a_second_open_in_the_same_helper() {
+    need_sqlite()
+    let db = dir() + "/bulk.db"
+    let r = procs.run([demo("sqlite_demo"), sqlite_helper(), db, "500"], {"env": env_for_sqlite(), "timeout_ms": 300000})
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+    mt.assert_in("bulk 503\n", r["out"])
+    // 0 + 1 + ... + 499 = 124750
+    mt.assert_equal(rows_by_sqlite3(db, "select count(*), sum(qty) from items where name like 'bulk%'"), ["500|124750"])
+}
+
+fn request(p, line) {
+    process.write(p, line + "\n")
+    return process.read_line(p)
+}
+
+fn test_the_helper_survives_protocol_errors() {
+    need_sqlite()
+    let p = process.spawn([sqlite_helper()], {"env": env_for_sqlite(), "stdin": "pipe", "stdout": "pipe"})
+    mt.assert_true(string.starts_with(process.read_line(p), "HELLO\tyhp-sqlite\tYHP1\tsqlite 3."))
+    mt.assert_equal(request(p, "garbage"), "?\terr\t1\tmalformed request")
+    mt.assert_equal(request(p, "1\tquery\tselect 1"), "1\terr\t21\tno database open")
+    mt.assert_equal(request(p, "2\topen\t:memory:"), "2\tok")
+    mt.assert_equal(request(p, "3\topen\t:memory:"), "3\terr\t21\tdatabase already open")
+    mt.assert_equal(request(p, "4\tfrob"), "4\terr\t1\tunknown verb")
+    mt.assert_equal(request(p, "5\texec\tcreate table t (v)"), "5\tok\t0\t0")
+    mt.assert_equal(request(p, "6\texec\tinsert into t values (?)\ttline\\none\\ttab\\\\"), "6\tok\t1\t1")
+    process.write(p, "7\tquery\tselect v, ?, ? from t\tx0a0b\tn\n")
+    mt.assert_equal(process.read_line(p), "7\tcols\tv\t?\t?")
+    mt.assert_equal(process.read_line(p), "7\trow\ttline\\none\\ttab\\\\\tx0a0b\tn")
+    mt.assert_equal(process.read_line(p), "7\tok\t1")
+    mt.assert_equal(request(p, "8\tclose"), "8\tok")
+    mt.assert_equal(process.wait(p, 20000), 0)
+}
+
+// ------------------------------------------------------------------ yhp-tls against `openssl s_server`
+fn free_port() {
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    net.close(l)
+    return port
+}
+
+fn make_certificate() {
+    let key = dir() + "/key.pem"
+    let cert = dir() + "/cert.pem"
+    if not files.exists(cert) {
+        let r = procs.run([openssl_program(), "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "2", "-subj", "/CN=localhost",
+                           "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1"], {"env": {}, "merge": true, "timeout_ms": 120000})
+        mt.assert_equal(r["code"], 0, r["out"])
+    }
+    return {"key": key, "cert": cert}
+}
+
+// an `openssl s_server` on a free port: its standard input is what it sends to the client, its standard output is what the client sent
+fn start_tls_server(files_of) {
+    let port = free_port()
+    let p = process.spawn([openssl_program(), "s_server", "-accept", str(port), "-cert", files_of["cert"], "-key", files_of["key"], "-quiet"],
+                          {"env": {}, "stdin": "pipe", "stdout": "pipe", "stderr": "null"})
+    var up = false
+    var tries = 0
+    while not up and tries < 400 {
+        try {
+            let c = net.connect("127.0.0.1", port, 1000)
+            net.close(c)
+            up = true
+        } catch e {
+            time.sleep(0.05)
+        }
+        tries = tries + 1
+    }
+    mt.assert_true(up, "s_server did not listen")
+    return {"p": p, "port": port}
+}
+
+fn stop_tls_server(s) {
+    process.kill(s["p"], 9)
+    process.wait(s["p"], 20000)
+}
+
+fn answer_one_request(s, text) {
+    // the request head (up to the blank line), then the answer with the right Content-Length , then the end of its standard input: s_server closes the connection
+    // (the `openssl s_client` under yhp-tls writes what it received to a pipe and flushes it when the connection ends)
+    var head = []
+    while true {
+        let line = process.read_line(s["p"])
+        if line == null { break }
+        let clean = string.trim(line)
+        if clean == "" and len(head) > 0 { break }
+        if clean != "" { head = head + [clean] }
+    }
+    process.write(s["p"], "HTTP/1.1 200 OK\r\nContent-Length: " + str(len(encoding.utf8(text))) + "\r\nConnection: close\r\n\r\n" + text)
+    process.close_stdin(s["p"])
+    return head
+}
+
+fn test_an_https_get_through_the_helper_with_a_verified_certificate() {
+    need_openssl()
+    let tls = make_certificate()
+    let s = start_tls_server(tls)
+    let h = process.spawn([demo("https_demo"), tls_helper(), "localhost", str(s["port"]), "/path", tls["cert"]], {"env": {"PATH": "/usr/bin:/bin"}, "stdin": "null", "stdout": "pipe", "stderr": "null"})
+    let head = answer_one_request(s, "secure hello /path é")
+    let first = process.read_line(h)
+    let second = process.read_line(h)
+    process.wait(h, 30000)
+    stop_tls_server(s)
+    mt.assert_equal(head[0], "GET /path HTTP/1.1")
+    mt.assert_true(collections.contains(head, "Host: localhost"), str(head))
+    // the line names the protocol and the cipher the handshake agreed on
+    mt.assert_true(string.starts_with(first, "OK TLS 1.2 TLS_") or string.starts_with(first, "OK TLS 1.3 TLS_"), first)
+    mt.assert_equal(second, "200 secure hello /path é")
+}
+
+fn tls_failure(host, port, tls, with_ca) {
+    var args = [demo("https_demo"), tls_helper(), host, str(port), "/"]
+    if with_ca { args = args + [tls["cert"]] }
+    let r = procs.run(args, {"env": {"PATH": "/usr/bin:/bin"}, "timeout_ms": 60000})
+    return string.trim(r["out"])
+}
+
+fn test_an_unknown_certificate_is_rejected_and_verification_cannot_be_skipped() {
+    need_openssl()
+    let tls = make_certificate()
+    let s = start_tls_server(tls)
+    let text = tls_failure("localhost", s["port"], tls, false)
+    stop_tls_server(s)
+    mt.assert_true(string.starts_with(text, "ERR tls helper: ERR handshake: tls: failed to verify certificate: x509: "), text)
+    mt.assert_in("unknown authority", text)
+}
+
+fn test_a_wrong_host_name_is_rejected() {
+    need_openssl()
+    let tls = make_certificate()
+    let s = start_tls_server(tls)
+    let text = tls_failure("127.0.0.2", s["port"], tls, true)
+    stop_tls_server(s)
+    mt.assert_true(string.starts_with(text, "ERR tls helper: ERR "), text)
+    mt.assert_in("not valid for 127.0.0.2", text)
+}
+
+fn test_a_refused_connection_is_reported_by_the_helper() {
+    need_openssl()
+    let tls = make_certificate()
+    let text = tls_failure("localhost", free_port(), tls, true)
+    mt.assert_true(string.starts_with(text, "ERR tls helper: ERR "), text)
+    mt.assert_in("Connection refused", text)
+}
+
+// a line from a child within ms milliseconds, or null: the stream is read while the connection stays open (the point of the test: nothing waits for the end of the connection)
+fn line_within(p, ms) {
+    var buffer = []
+    let t0 = time.monotonic()
+    while (time.monotonic() - t0) * 1000 < ms {
+        var left = ms - int((time.monotonic() - t0) * 1000)
+        if left < 1 { left = 1 }
+        if len(net.poll([p], left)) > 0 {
+            let chunk = process.read_some(p, 4096)
+            if chunk == null { return null }
+            buffer = buffer + chunk
+            if len(buffer) > 0 and buffer[len(buffer) - 1] == 10 { return encoding.text(buffer) }
+        }
+    }
+    return null
+}
+
+fn test_the_helper_passes_data_on_while_the_connection_stays_open() {
+    need_openssl()
+    let tls = make_certificate()
+    let s = start_tls_server(tls)
+    let h = process.spawn([tls_helper(), "--ca", tls["cert"], "localhost", str(s["port"])], {"env": {"PATH": "/usr/bin:/bin"}, "stdin": "pipe", "stdout": "pipe", "stderr": "null"})
+    let hello = process.read_line(h)
+    mt.assert_true(string.starts_with(hello, "OK TLS 1."), str(hello))
+    // server -> client: the first portion arrives while the server holds the connection (its standard input is open, nothing closes)
+    process.write(s["p"], "first portion\n")
+    let first = line_within(h, 8000)
+    mt.assert_equal(first, "first portion\n", "the first portion of the answer was not passed on before the connection was closed")
+    // client -> server in the same session, again without closing anything; the helper passes on both directions independently
+    process.write(h, "from the client\n")
+    mt.assert_equal(process.read_line(s["p"]), "from the client")
+    process.write(s["p"], "second portion\n")
+    mt.assert_equal(line_within(h, 8000), "second portion\n")
+    // the end of the connection ends the stream and the helper: the server closes (its standard input ends)
+    process.close_stdin(s["p"])
+    var ended = false
+    let t0 = time.monotonic()
+    while not ended and time.monotonic() - t0 < 20.0 {
+        if len(net.poll([h], 500)) > 0 {
+            let chunk = process.read_some(h, 4096)
+            if chunk == null { ended = true }
+        }
+    }
+    mt.assert_true(ended, "the stream did not end when the server closed the connection")
+    process.close_stdin(h)
+    process.wait(h, 20000)
+    stop_tls_server(s)
+}
+
+// std.http writes the request and then closes its end of the helper's standard input; the answer has to flow while the server keeps the connection open (not only when it closes)
+fn test_the_helper_passes_data_on_after_the_client_closed_its_input() {
+    need_openssl()
+    let tls = make_certificate()
+    let s = start_tls_server(tls)
+    let h = process.spawn([tls_helper(), "--ca", tls["cert"], "localhost", str(s["port"])], {"env": {"PATH": "/usr/bin:/bin"}, "stdin": "pipe", "stdout": "pipe", "stderr": "null"})
+    let hello = process.read_line(h)
+    mt.assert_true(string.starts_with(hello, "OK TLS 1."), str(hello))
+    process.write(h, "request\n")
+    mt.assert_equal(process.read_line(s["p"]), "request")
+    process.close_stdin(h)
+    process.write(s["p"], "first portion\n")
+    mt.assert_equal(line_within(h, 8000), "first portion\n", "the first portion did not arrive while the server holds the connection open")
+    process.write(s["p"], "second portion\n")
+    mt.assert_equal(line_within(h, 8000), "second portion\n")
+    process.close_stdin(s["p"])
+    process.wait(h, 20000)
+    stop_tls_server(s)
+}
+
+// bytes without a line end, and a block much bigger than a line, are passed on at once too (nothing waits for a newline or for a full buffer of s_client)
+fn test_the_helper_passes_on_a_partial_line_and_a_big_block_while_the_connection_stays_open() {
+    need_openssl()
+    let tls = make_certificate()
+    let s = start_tls_server(tls)
+    let h = process.spawn([tls_helper(), "--ca", tls["cert"], "localhost", str(s["port"])], {"env": {"PATH": "/usr/bin:/bin"}, "stdin": "pipe", "stdout": "pipe", "stderr": "null"})
+    mt.assert_true(string.starts_with(process.read_line(h), "OK TLS 1."))
+    process.write(s["p"], "no line end")
+    var got = ""
+    let t0 = time.monotonic()
+    while len(got) < 11 and time.monotonic() - t0 < 8.0 {
+        if len(net.poll([h], 500)) > 0 {
+            let chunk = process.read_some(h, 4096)
+            if chunk == null { break }
+            got = got + encoding.text(chunk)
+        }
+    }
+    mt.assert_equal(got, "no line end", "bytes without a line end were held back while the connection stays open")
+    var block = ""
+    var i = 0
+    while i < 3000 {
+        block = block + "0123456789abcdef"
+        i = i + 1
+    }
+    process.write(s["p"], block + "\n")
+    var total = 0
+    let t1 = time.monotonic()
+    while total < len(block) + 1 and time.monotonic() - t1 < 15.0 {
+        if len(net.poll([h], 500)) > 0 {
+            let chunk = process.read_some(h, 65536)
+            if chunk == null { break }
+            total = total + len(chunk)
+        }
+    }
+    mt.assert_equal(total, len(block) + 1, "the big block did not arrive while the connection stays open")
+    process.close_stdin(s["p"])
+    process.close_stdin(h)
+    process.wait(h, 20000)
+    stop_tls_server(s)
+}
+
+mt.test("test_the_helpers_are_static_executables", test_the_helpers_are_static_executables)
+mt.test("test_a_database_through_the_helper_and_the_file_it_wrote", test_a_database_through_the_helper_and_the_file_it_wrote)
+mt.test("test_five_hundred_rows_in_one_transaction_and_a_second_open_in_the_same_helper", test_five_hundred_rows_in_one_transaction_and_a_second_open_in_the_same_helper)
+mt.test("test_the_helper_survives_protocol_errors", test_the_helper_survives_protocol_errors)
+mt.test("test_an_https_get_through_the_helper_with_a_verified_certificate", test_an_https_get_through_the_helper_with_a_verified_certificate)
+mt.test("test_an_unknown_certificate_is_rejected_and_verification_cannot_be_skipped", test_an_unknown_certificate_is_rejected_and_verification_cannot_be_skipped)
+mt.test("test_a_wrong_host_name_is_rejected", test_a_wrong_host_name_is_rejected)
+mt.test("test_a_refused_connection_is_reported_by_the_helper", test_a_refused_connection_is_reported_by_the_helper)
+mt.test("test_the_helper_passes_data_on_while_the_connection_stays_open", test_the_helper_passes_data_on_while_the_connection_stays_open)
+mt.test("test_the_helper_passes_data_on_after_the_client_closed_its_input", test_the_helper_passes_data_on_after_the_client_closed_its_input)
+mt.test("test_the_helper_passes_on_a_partial_line_and_a_big_block_while_the_connection_stays_open", test_the_helper_passes_on_a_partial_line_and_a_big_block_while_the_connection_stays_open)
+system.exit(mt.run())

@@ -1,0 +1,364 @@
+// std.email: sends a letter through the mail server of a provider (SMTP, RFC 5321; the letter itself: RFC 5322, 2045-2047, 2231).  Native programs only (the reference has no std.net).
+//
+//   let mail = email.server("smtp.example.com", "shop@example.com", system.getenv("MAIL_PASSWORD"))
+//   email.send(mail, "ann@example.com", "Your order", "Thank you!")
+//   email.send(mail, ["Ann <ann@example.com>", "bob@example.com"], "Report", "See the file.", html = "<p>See the file.</p>", files = ["report.pdf"], reply_to = "help@example.com")
+//
+//   server(host, user = null, password = null, port = 465, sender = null, tls = null, timeout = 30)
+//       port 465: TLS from the first byte; another port: STARTTLS, and without it nothing is sent.  Certificate and name of the server are always checked (helper yhp-tls).
+//       tls: "start", "starttls" or "none" says it openly; "none" is allowed only for a server on this computer, and is the rule there for ports other than 465 and 587.
+//       sender: who the letter is from; without it the user, when that is an address.  password: text or a Secret of std.secrets.
+//   send(server, to, subject, text, html = null, files = [], cc = [], bcc = [], reply_to = null, sender = null)
+//       to, cc, bcc: an address or a list of them, "ann@example.com" or "Ann Lee <ann@example.com>".  files: paths, or maps {"name", "data" or "path", "mime"} as in std.api.
+//       Returns null when the server took the letter for every recipient; when it refuses one of them, nothing is sent and the error names it.  Whether the letter arrives, only the
+//       mailbox shows: the server may still send it back.
+//
+// Every error is text "std.email.send: ..." with the answer of the server; the password is in none of them.  Nothing is tried again by itself: a letter could come twice.
+// Texts and files travel in base64, so any language and any line length is safe.  A line break in a subject, a name or an address is refused (it would be a header of its own).
+// Not there: reading mail, OAuth2 sign-in, addresses with letters outside of ASCII, a signature (DKIM: the provider adds it), one connection for many letters.
+import std.string as string
+import std.collections as collections
+import std.encoding as encoding
+import std.crypto as crypto
+import std.files as files
+import std.time as time
+import std.datetime as datetime
+import "_py.yus" as py
+import "../../ecosystem/api/wire.yus" as wire
+import "../../ecosystem/api/forms.yus" as forms
+
+let _LINE = 57               // bytes that become one line of 76 characters
+let _PIECE = 57000
+let _MOST = 100              // recipients of one letter: what every server has to take (RFC 5321, 4.5.3.1.8)
+let _MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+let _DAYS = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+let _LOCAL = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.!#$%&'*+/=?^_`{|}~-"
+let _DOMAIN = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-"
+
+class Server(host: str, port: int, tls: str, timeout, _user, _password, _sender) {
+    fn sign_in() { return [self._user, self._password] }
+    fn sender() { return self._sender }
+}
+
+fn _fail(text, name = "send") { throw "std.email." + name + ": " + text }
+
+fn server(host, user = null, password = null, port = 465, sender = null, tls = null, timeout = 30) {
+    if not py.is_str(host) or host == "" or not _only(host, _DOMAIN + ":") { _fail("the server is a name like smtp.example.com", "server") }
+    if not py.is_int(port) or port < 1 or port > 65535 { _fail("the port is a number from 1 to 65535", "server") }
+    if not (py.is_int(timeout) or py.is_float(timeout)) or timeout <= 0 { _fail("the timeout is a number of seconds", "server") }
+    if (user == null) != (password == null) { _fail("a user needs a password, and a password a user (is the environment variable set?)", "server") }
+    var secret = password
+    if user != null {
+        if py.type_name(password) == "object" { try { secret = password.reveal() } catch { } }
+        for value in [user, secret] { if not py.is_str(value) or value == "" or _has(value, "\0") { _fail("user and password are texts", "server") } }
+    }
+    let here = wire.is_loopback(host)
+    var way = tls
+    if way == null { way = if port == 465 { "start" } else if here and port != 587 { "none" } else { "starttls" } }
+    if way != "start" and way != "starttls" and way != "none" { _fail("tls is \"start\", \"starttls\" or \"none\"", "server") }
+    if way == "none" and not here { _fail("without TLS a letter and a password can be read on the way: only for a server on this computer", "server") }
+    var from = sender
+    if from == null and user != null and _has(user, "@") { from = user }
+    if from != null { _address(from, "server") }
+    return Server(host, port, way, timeout, user, secret, from)
+}
+
+// ---------------------------------------------------------------- addresses and headers
+fn _has(text, part) { return len(string.split(text, part, 1)) > 1 }
+
+fn _only(text, allowed) {
+    for c in text { if not _has(allowed, c) { return false } }
+    return true
+}
+
+// characters that end a header or that no reader sees
+fn _controls(text) {
+    for c in text { if ord(c) < 32 or ord(c) == 127 { return true } }
+    return false
+}
+
+fn _ascii(text) {
+    for c in text { if ord(c) > 126 or ord(c) < 32 { return false } }
+    return true
+}
+
+// "Ann Lee <ann@example.com>" -> ["Ann Lee", "ann@example.com"]
+fn _address(given, who = "send") {
+    if not py.is_str(given) { _fail("an address is a text", who) }
+    let shown = py.shown(given)
+    if _controls(given) { _fail("a line break or another control character in the address " + shown, who) }
+    var name = ""
+    var plain = string.trim(given)
+    if string.ends_with(plain, ">") {
+        let parts = string.split(plain, "<")
+        if len(parts) != 2 { _fail("this is no address: " + shown, who) }
+        name = string.trim(parts[0])
+        plain = string.trim(string.slice(parts[1], 0, len(parts[1]) - 1))
+        if len(name) > 1 and name[0] == "\"" and name[len(name) - 1] == "\"" { name = string.slice(name, 1, len(name) - 1) }
+    }
+    let halves = string.split(plain, "@")
+    if len(halves) > 2 and _has(plain, ",") { _fail("several addresses are a list: [\"ann@example.com\", \"bob@example.com\"]", who) }
+    if len(halves) != 2 or halves[0] == "" or halves[1] == "" or len(halves[0]) > 64 or len(plain) > 254 { _fail("this is no address: " + shown, who) }
+    if not _ascii(plain) { _fail("letters outside of ASCII in the address " + shown + " (write the domain as xn--...)", who) }
+    if not _only(halves[0], _LOCAL) or not _only(halves[1], _DOMAIN) or halves[1][0] in ".-" or halves[1][len(halves[1]) - 1] in ".-" or _has(halves[1], "..") { _fail("this is no address: " + shown, who) }
+    return [name, plain]
+}
+
+fn _addresses(given) {
+    if given == null { return [] }
+    if py.is_list(given) { return given.map(fn(one) => _address(one)) }
+    return [_address(given)]
+}
+
+// text of a header that is not plain ASCII: "=?UTF-8?B?...?=", at most 60 characters each, so that a line with the name of the header stays below 76; split between characters (RFC 2047)
+fn _words(text) {
+    var out = []
+    var part = []
+    for c in text {
+        let more = encoding.utf8(c)
+        if len(part) + len(more) > 36 {
+            out.add("=?UTF-8?B?" + encoding.base64(part) + "?=")
+            part = []
+        }
+        part += more
+    }
+    out.add("=?UTF-8?B?" + encoding.base64(part) + "?=")
+    return string.join("\r\n ", out)
+}
+
+fn _header_text(text) { return if _ascii(text) and len(text) < 900 and not _has(text, "=?") { text } else { _words(text) } }
+
+fn _shown(address) {
+    if address[0] == "" { return address[1] }
+    let name = if _ascii(address[0]) and len(address[0]) < 60 and not _has(address[0], "=?") { "\"" + string.replace(string.replace(address[0], "\\", "\\\\"), "\"", "\\\"") + "\"" } else { _words(address[0]) }
+    return name + " <" + address[1] + ">"
+}
+
+fn _two(n) { return if n < 10 { "0" + str(n) } else { str(n) } }
+
+fn _date(seconds) {
+    let t = datetime.utc(seconds)                // 2026-12-24T10:00:00...
+    return _DAYS[(seconds div 86400) % 7] + ", " + t[8:10] + " " + _MONTHS[int(t[5:7]) - 1] + " " + t[0:4] + " " + t[11:19] + " +0000"
+}
+
+fn _file_name(name) {
+    if _ascii(name) and not _has(name, "\"") and not _has(name, "\\") { return "filename=\"" + name + "\"" }
+    let out = collections.string_builder()
+    for b in encoding.utf8(name) { if b < 128 and (_only(chr(b), _DOMAIN) or chr(b) == "_") { out.push(chr(b)) } else { out.push("%" + "0123456789ABCDEF"[b div 16] + "0123456789ABCDEF"[b % 16]) } }
+    return "filename*=UTF-8''" + out.to_string()                 // RFC 2231
+}
+
+// ---------------------------------------------------------------- the letter: a list of texts and of contents that are read while they are sent
+fn _lines(bytes) {
+    let text = encoding.base64(bytes)
+    let out = collections.string_builder()
+    var at = 0
+    while at < len(text) {
+        out.push(text[at:at + 76] + "\r\n")
+        at += 76
+    }
+    return out.to_string()
+}
+
+fn _text_part(kind, text) {
+    let plain = string.replace(string.replace(text, "\r\n", "\n"), "\r", "\n")
+    return "Content-Type: text/" + kind + "; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n" + _lines(encoding.utf8(string.replace(plain, "\n", "\r\n")))
+}
+
+fn _file_part(given) {
+    let f = forms.describe(given)
+    for value in [f["name"], f["mime"]] { if not py.is_str(value) or value == "" or _controls(value) { _fail("a file needs a name and a kind without line breaks") } }
+    if not _ascii(f["mime"]) { _fail("this is no kind of a file: " + py.shown(f["mime"])) }
+    return [["Content-Type: " + f["mime"] + "\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; " + _file_name(f["name"]) + "\r\n\r\n"], [f]]
+}
+
+// [items, size]: an item is a text, or a file as forms.describe gives it
+fn _letter(from, to, copies, reply_to, subject, text, html, attached) {
+    let mark = "yumiscript-" + crypto.token_hex(16)
+    let now = int(time.unix())
+    var head = "Date: " + _date(now) + "\r\nFrom: " + _shown(from) + "\r\nTo: " + string.join(",\r\n ", to.map(_shown)) + "\r\n"
+    if len(to) == 0 { head = "Date: " + _date(now) + "\r\nFrom: " + _shown(from) + "\r\nTo: undisclosed-recipients:;\r\n" }
+    if len(copies) > 0 { head += "Cc: " + string.join(",\r\n ", copies.map(_shown)) + "\r\n" }
+    if len(reply_to) > 0 { head += "Reply-To: " + string.join(",\r\n ", reply_to.map(_shown)) + "\r\n" }
+    head += "Subject: " + _header_text(subject) + "\r\nMessage-ID: <" + crypto.token_hex(16) + "@" + string.split(from[1], "@")[1] + ">\r\nMIME-Version: 1.0\r\n"
+    var body = _text_part("plain", text)
+    if html != null { body = "Content-Type: multipart/alternative;\r\n boundary=\"a-" + mark + "\"\r\n\r\n--a-" + mark + "\r\n" + body + "--a-" + mark + "\r\n" + _text_part("html", html) + "--a-" + mark + "--\r\n" }
+    if len(attached) == 0 { return [head + body] }
+    var items = [head + "Content-Type: multipart/mixed;\r\n boundary=\"m-" + mark + "\"\r\n\r\n--m-" + mark + "\r\n" + body]
+    for given in attached {
+        let part = _file_part(given)
+        items.add("--m-" + mark + "\r\n" + part[0][0])
+        items.add(part[1][0])
+    }
+    items.add("--m-" + mark + "--\r\n")
+    return items
+}
+
+fn _size(items) {
+    var n = 0
+    for item in items {
+        if py.is_str(item) { n += len(item) } else {
+            let coded = (item["size"] + 2) div 3 * 4
+            n += coded + (coded + 75) div 76 * 2
+        }
+    }
+    return n
+}
+
+// ---------------------------------------------------------------- the talk with the server
+class _Talk(link, timeout, waiting = "", offers = {}) {
+    // the next answer: [code, text]; an answer of several lines is one
+    fn answer() {
+        var said = []
+        while true {
+            let cut = string.split(self.waiting, "\n", 1)
+            if len(cut) == 2 {
+                let line = string.trim(cut[0], "\r")
+                self.waiting = cut[1]
+                if len(line) < 3 or not _only(line[0:3], "0123456789") { _fail("this server does not speak SMTP: " + py.shown(line[0:80])) }
+                said.add(line[4:200])
+                if len(said) > 200 { _fail("the answer of the server does not end") }
+                if len(line) == 3 or line[3] != "-" { return [int(line[0:3]), string.join(" ", said), said] }
+            } else {
+                if len(self.waiting) > 65536 { _fail("the answer of the server does not end") }
+                let more = self.link.pull_within(int(self.timeout * 1000))
+                if more == null { _fail("the server did not answer within " + str(self.timeout) + " seconds") }
+                if len(more) == 0 { _fail("the server closed the connection") }
+                // nothing of the server reaches a terminal or a log as a command
+                for b in more { self.waiting += chr(if 32 <= b < 127 or b == 10 or b == 13 or b == 9 { b } else { 63 }) }
+            }
+        }
+    }
+    fn ask(line) {
+        self.link.send(encoding.utf8(line + "\r\n"))
+        return self.answer()
+    }
+    fn greet() {
+        let got = self.ask("EHLO [127.0.0.1]")
+        if got[0] != 250 { _fail("the server refused the greeting" + _why(got)) }
+        for line in got[2] {
+            let words = string.split(string.upper(line), " ")
+            self.offers[words[0]] = words[1:]
+        }
+    }
+}
+
+// what the server said, for a reader
+fn _why(got) {
+    let later = if got[0] >= 400 and got[0] < 500 { "; this may pass, try it again later" } else { "" }
+    return " (" + str(got[0]) + " " + got[1][0:300] + ")" + later
+}
+
+fn _sign_in(talk, user, password) {
+    if not collections.contains(talk.offers, "AUTH") { _fail("the server offers no sign-in here: is it the right port?") }
+    let ways = talk.offers["AUTH"]
+    var got = null
+    if collections.contains(ways, "PLAIN") { got = talk.ask("AUTH PLAIN " + encoding.base64(encoding.utf8("\0" + user + "\0" + password))) }
+    else if collections.contains(ways, "LOGIN") {
+        got = talk.ask("AUTH LOGIN")
+        if got[0] == 334 { got = talk.ask(encoding.base64(encoding.utf8(user))) }
+        if got[0] == 334 { got = talk.ask(encoding.base64(encoding.utf8(password))) }
+    } else { _fail("the server offers only sign-ins that std.email does not have: " + string.join(", ", ways)) }
+    // the words of the server are not repeated: they could hold what was sent
+    if got[0] != 235 { _fail("the server refused the user or the password (" + str(got[0]) + ")" + (if got[0] < 500 { "; this may pass, try it again later" } else { ": many providers want a password made for programs here" })) }
+}
+
+fn _transmit(link, items) {
+    for item in items {
+        if py.is_str(item) { link.send(encoding.utf8(item)) }
+        else if item["data"] != null {
+            var at = 0
+            while at < len(item["data"]) {
+                link.send(encoding.utf8(_lines(item["data"][at:at + _PIECE])))
+                at += _PIECE
+            }
+        } else {
+            var at = 0
+            while at < item["size"] {
+                var piece = []
+                let want = if item["size"] - at < _PIECE { item["size"] - at } else { _PIECE }
+                while len(piece) < want {
+                    let more = files.read_chunk(item["path"], at + len(piece), want - len(piece))
+                    if len(more) == 0 { _fail(item["path"] + " became shorter while it was sent") }
+                    piece += more
+                }
+                link.send(encoding.utf8(_lines(piece)))
+                at += want
+            }
+        }
+    }
+}
+
+fn send(server, to, subject, text, html = null, files = [], cc = [], bcc = [], reply_to = null, sender = null) {
+    if py.type_name(server) != "object" { _fail("the first argument is what email.server(...) gives") }
+    for value in [subject, text] { if not py.is_str(value) { _fail("subject and text are texts") } }
+    if html != null and not py.is_str(html) { _fail("html is a text") }
+    if _controls(subject) { _fail("a line break or another control character in the subject") }
+    let given = if sender != null { sender } else { server.sender() }
+    if given == null { _fail("who is the letter from? email.server(..., sender = \"shop@example.com\")") }
+    let from = _address(given)
+    let first = _addresses(to)
+    let copies = _addresses(cc)
+    var all = []
+    for one in first + copies + _addresses(bcc) { if one[1] not in all { all.add(one[1]) } }
+    if len(all) == 0 { _fail("the letter has no recipient") }
+    if len(all) > _MOST { _fail("at most " + str(_MOST) + " recipients for one letter") }
+    let attached = if files == null { [] } else if py.is_list(files) { files } else { [files] }
+    let answers = _addresses(reply_to)
+    var items = null
+    try { items = _letter(from, first, copies, answers, subject, text, html, attached) } catch problem { _fail(_plain(problem)) }
+
+    var link = null
+    let host = if _has(server.host, ":") { "[" + server.host + "]" } else { server.host }
+    try {
+        link = wire.dial((if server.tls == "none" { "http://" } else { "https://" }) + host + ":" + str(server.port), server.timeout, starttls = if server.tls == "starttls" { "smtp" } else { null })
+    } catch problem { _fail(_plain(problem)) }
+    try { _deliver(link, server, from[1], all, items) } catch problem {
+        link.close()
+        _fail(_plain(problem))
+    }
+    link.close()
+}
+
+// the message without the names of the parts below
+fn _plain(problem) {
+    var text = problem.message
+    for front in ["std.email.send: ", "std.api.connect: ", "std.api.timeout: ", "std.api.interrupted: ", "std.api.forms: "] { if string.starts_with(text, front) { return string.slice(text, len(front), len(text)) } }
+    if string.starts_with(text, "std.net.") or string.starts_with(text, "std.process.") { return "the connection broke" }
+    return text
+}
+
+fn _deliver(link, server, from, all, items) {
+    let talk = _Talk(link, server.timeout)
+    // behind STARTTLS the server waits for a new greeting of the client
+    if server.tls != "starttls" {
+        let hello = talk.answer()
+        if hello[0] != 220 { _fail("the server refused the connection" + _why(hello)) }
+    }
+    talk.greet()
+    let who = server.sign_in()
+    if who[0] != null { _sign_in(talk, who[0], who[1]) }
+    var size = ""
+    if collections.contains(talk.offers, "SIZE") {
+        let n = _size(items)
+        let most = talk.offers["SIZE"]
+        if len(most) > 0 and _only(most[0], "0123456789") and len(most[0]) < 16 and int(most[0]) > 0 and n > int(most[0]) { _fail("the letter is " + str(n) + " bytes long, the server takes " + most[0]) }
+        size = " SIZE=" + str(n)
+    }
+    var got = talk.ask("MAIL FROM:<" + from + ">" + size)
+    if got[0] != 250 { _fail("the server refused the sender " + from + _why(got)) }
+    for one in all {
+        got = talk.ask("RCPT TO:<" + one + ">")
+        if got[0] != 250 and got[0] != 251 { _fail("nothing was sent: the server refused the recipient " + one + _why(got)) }
+    }
+    got = talk.ask("DATA")
+    if got[0] != 354 { _fail("the server refused the letter" + _why(got)) }
+    _transmit(link, items)
+    try { got = talk.ask(".") } catch problem {
+        // the server has the whole letter: whether it went on, nobody knows.  A program that simply tries again would send it twice
+        _fail(string.replace(str(problem), "std.email.send: ", "") + ", after it had got the whole letter: it may have arrived, sending it again can bring it twice")
+    }
+    if got[0] != 250 { _fail("the server refused the letter" + _why(got)) }
+    // the letter is on its way: what happens now does not matter any more
+    try { talk.ask("QUIT") } catch { }
+}

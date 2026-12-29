@@ -1,0 +1,536 @@
+// std.image: photographs and pictures on a server: open, another size, crop, turn, words and a second picture on top, save.  Native programs only (the reference has no such module).
+//
+//   let photo = image.open("holiday.jpg")                          a path, bytes, or a file that a visitor sent: req["files"]["photo"]
+//   photo.fit(1200, 1200).save("small.webp")                       every step gives a new picture, the old one stays as it is
+//   let font = image.font("fonts/Rubik.ttf")
+//   photo.cover(1200, 630).text("Привет", 40, 40, font, size = 64).save("card.jpg", quality = 85)
+//
+// Reads JPEG (also progressive), PNG, WebP and GIF (the first picture), and HEIC of an iPhone when the system has a program for it (ffmpeg, heif-convert, sips).  Writes JPEG, PNG and WebP.
+// A photograph is turned the way the camera was held.  What the camera wrote beside the picture (the place, the time, the owner) is not in a file that is saved here.
+// A file of a stranger can say that it is enormous: more than `most` million pixels (50; of a visitor 25, or 50 when it is an ordinary JPEG that is only made smaller) is refused before anything is unpacked.
+// The loops over the pixels are in the runtime (selfhost/native/rt/image.yus); a step works in this thread until it is done, a large photograph takes a good part of a second.
+import std._par as par
+import std.parallel as parallel
+import std.time as time
+import std._image as raw
+import std.collections as collections
+import std.files as files
+import std.math as math
+import std.string as string
+import "_font.yus" as fonts
+import "_heic.yus" as heic
+import "_jpeg.yus" as jpeg
+import "_png.yus" as png
+import "_webp.yus" as webp
+import "_py.yus" as py
+
+let _ACROSS = 5
+let _DOWN = 6
+let _MULTIPLY = 7
+let _DIVIDE = 8
+let _IS_CLEAR = 9
+let _TURN = 10
+let _COPY = 11
+let _OVER = 12
+let _FILL = 13
+let _SMEAR = 14
+let _ROUND = 15
+let _INK = 41
+
+let _LARGEST = 65500           // pixels on a side: what fits into the files
+
+// Where the pixels are.  pixels: a buffer of four bytes each, or null while the file has not been unpacked: then `file`, `known` (what its first bytes say).  way: how the camera was held (1 to 8).
+// clear: some of it can be seen through
+class _Held(pixels, wide, tall, way, clear, file, known) {}
+
+class Picture(width, height, format, held) {
+    fn fit(width, height) { return _fit(self, width, height) }
+    fn cover(width, height) { return _cover(self, width, height) }
+    fn resize(width, height = null) { return _resize(self, width, height) }
+    fn crop(x, y, width, height) { return _crop(self, x, y, width, height) }
+    fn turn(degrees) { return _turn(self, degrees) }
+    fn mirror() { return _made_of(self, _turned(_solid(self), 2)) }
+    fn round(radius) { return _round(self, radius) }
+    fn blur(radius) { return _blur(self, radius) }
+    fn over(other, x = 0, y = 0, opacity = 1) { return _over(self, other, x, y, opacity) }
+    fn text(words, x, y, font, size = 32, color = "#ffffff", width = null, align = "left") { return _text(self, words, x, y, font, size, color, width, align) }
+    fn save(file, quality = 82) { return _save(self, file, quality) }
+    fn bytes(format = "jpeg", quality = 82) { return _bytes(self, format, quality) }
+}
+
+fn _fail(name, why) { py.fail("image." + name, why) }
+
+fn _near(v) { return int(math.floor(v + 0.5)) }
+
+fn _whole(name, what, value, least, most) {
+    if not (py.is_int(value) or py.is_float(value)) or value != value { _fail(name, what + " is a number, not " + py.repr(value)) }
+    let v = if py.is_int(value) { value } else { _near(value) }
+    if v < least or v > most { _fail(name, what + " is from " + str(least) + " to " + str(most) + ", not " + str(value)) }
+    return v
+}
+
+// ---------------------------------------------------------------------------------------------------------------- open
+
+// what a visitor sent, as std.web gives it.  It may be made to hurt: 50 million pixels of nothing are a file of 140 KB, and 400 MB while they are open
+fn _is_sent(source) { return py.is_map(source) or py.is_list(source) and len(source) > 0 and py.is_map(source[0]) }
+
+fn _upload_name(place) {
+    let steps = string.split(place, "/")
+    let last = steps[len(steps) - 1]
+    if len(last) != 50 or last[:18] != "yumiscript-upload-" { return false }
+    for c in last[18:] { if c not in "0123456789abcdef" { return false } }
+    return true
+}
+
+fn _file_of(name, given, most = 268435456) {
+    var source = given
+    // what a visitor sent: req["files"]["photo"], or one file of it
+    if py.is_list(source) and len(source) > 0 and py.is_map(source[0]) { source = source[0] }
+    if py.is_map(source) and py.has(source, "data") {
+        let place = source.get("path")
+        source = source["data"]
+        // a large one waits on the disk under a name that std.web made of 16 random bytes.  A map that came as JSON may say anything: it must not name a file of the server
+        if source == null and py.is_str(place) and _upload_name(place) { source = place } else if not py.is_list(source) { _fail(name, "expected an uploaded file") }
+    }
+    if py.is_str(source) {
+        var size = 0
+        try { size = files.size(source) } catch problem { _fail(name, "there is no file " + source) }
+        if size > most { _fail(name, source + " has more than 256 MiB") }
+        let out = raw.room(size)
+        var at = 0
+        while at < size {
+            let part = files.read_chunk(source, at, 1048576)
+            if len(part) == 0 { _fail(name, source + " became shorter while it was read") }
+            raw.do(20, [at], [out, part])
+            at = at + len(part)
+        }
+        return out
+    }
+    if py.is_list(source) {
+        let out = raw.room(len(source))
+        if raw.do(20, [0], [out, source]) < 0 { _fail(name, "expected a path or the bytes of a picture (numbers from 0 to 255)") }
+        return out
+    }
+    _fail(name, "expected a path or the bytes of a picture, not " + py.repr(source)[:80])
+}
+
+fn _kind_of(file) {
+    if file.len() < 14 { return "" }
+    fn at(from, words) {
+        for i, c in words { if file.get(from + i) != ord(c) { return false } }
+        return true
+    }
+    if file.get(0) == 255 and file.get(1) == 216 { return "jpeg" }
+    if file.get(0) == 137 and at(1, "PNG\r\n") { return "png" }
+    if at(0, "GIF8") { return "gif" }
+    if at(0, "RIFF") and at(8, "WEBP") { return "webp" }
+    if heic.is_one(file) { return "heic" }
+    return ""
+}
+
+// width, height and format of a picture without unpacking it
+fn info(source) {
+    let p = _opened("info", source, 1000000)
+    return {"width": p.width, "height": p.height, "format": p.format}
+}
+
+fn open(source, most = null) { return _opened("open", source, most ?? (if _is_sent(source) { 0 } else { 50 })) }
+
+// beside(source, work): work(source) in a process of its own, so that the other visitors of a site do not wait for a large photograph:
+//   image.beside(req["files"]["photo"], fn(photo) => image.open(photo).fit(1600, 1600).bytes("webp"))
+// At most two at a time in a program, the others wait: an open picture takes some hundred megabytes, and a hundred of them would take the whole computer.  The memory goes back at the end.
+// What work answers comes back as a copy: bytes, or what was saved.  On Windows the work is done here.
+var _open_beside = 0
+var _line = []             // who waits, the first one first
+var _asked = 0
+var _apart = false         // this is the process of its own
+
+var _deep = 0
+
+fn beside(source, work) {
+    if _apart { return work(source) }
+    if _deep != par.deep() {
+        // a worker of parallel.map: the pictures that the program had open when it began are not its own
+        _deep = par.deep()
+        _open_beside = 0
+        _line = []
+    }
+    _asked = _asked + 1
+    let turn = _asked
+    _line = _line + [turn]
+    try { while _line[0] != turn or _open_beside >= 2 { time.sleep(0.01) } } finally { _line = _line.keep(fn(one) => one != turn) }
+    _open_beside = _open_beside + 1
+    try {
+        return parallel.map([source], fn(one) {
+            _apart = true
+            return work(one)
+        }, 1)[0]
+    } finally { _open_beside = _open_beside - 1 }
+}
+
+fn _opened(name, source, limit) {
+    var most = limit
+    let file = _file_of(name, source)
+    let kind = _kind_of(file)
+    if kind == "" { _fail(name, "this is no picture that can be read: JPEG, PNG, WebP, GIF, HEIC") }
+    var known = if kind == "jpeg" { jpeg.facts(file) } else if kind == "png" { png.png_facts(file) } else if kind == "webp" { webp.facts(file) } else if kind == "heic" { heic.facts(file) } else { png.gif_facts(file) }
+    let w = known["width"]
+    let h = known["height"]
+    if most == 0 {
+        // of a visitor.  A camera writes ordinary JPEG with half of the color: 48 million pixels of it are 280 MB while they are made smaller; anything else of that size is more
+        most = 25
+        if kind == "jpeg" and w * h > 25000000 and jpeg.is_light(known) {
+            most = 50
+            known["half"] = true
+        }
+    }
+    if w * h > most * 1000000 { _fail(name, "the picture has " + str(w) + " x " + str(h) + " pixels, more than most = " + str(most) + " million") }
+    let held = _Held(null, w, h, known["turned"], false, file, known)
+    if held.way > 4 { return Picture(h, w, kind, held) }
+    return Picture(w, h, kind, held)
+}
+
+// The pixels as they stand in the file (not yet turned) with at least `need_w` x `need_h` of them: a JPEG gives a half, a quarter or an eighth for less work.  0: all of them
+fn _rough(p, need_w = 0, need_h = 0) {
+    let held = p.held
+    if held.pixels != null { return held }
+    if p.format != "jpeg" {
+        let got = if p.format == "png" { png.png_pixels(held.file, held.known) } else if p.format == "webp" { webp.pixels(held.file, held.known) } else if p.format == "heic" { _of_heic(held) } else { png.gif_pixels(held.file, held.known) }
+        p.held = _Held(got[0], got[1], got[2], 1, got[3], null, null)
+        return p.held
+    }
+    var n = 8
+    if need_w > 0 { while n > 1 and held.wide * n div 16 >= need_w * 3 div 2 and held.tall * n div 16 >= need_h * 3 div 2 { n = n div 2 } }
+    if n == 8 and collections.contains(held.known, "half") {
+        throw "std.image: this photograph of a visitor has " + str(p.width) + " x " + str(p.height) + " pixels, more than 25 million: it can only be made smaller, to about a third of its sides or less (fit, cover, resize). To have it whole: image.open(file, most = 50)"
+    }
+    let got = jpeg.pixels(held.file, held.known, n)
+    let out = _Held(got[0], got[1], got[2], held.way, false, null, null)
+    if n == 8 and held.way < 2 { p.held = out }
+    return out
+}
+
+// another program made a JPEG of it, or its tiles are here already
+fn _of_heic(held) {
+    let got = heic.pixels(held.file, held.known, fn(path) => _file_of("open", path, 1073741824))
+    if len(got) > 1 { return got }
+    let known = jpeg.facts(got[0])
+    if known["width"] * known["height"] > 200000000 { throw "this HEIC file cannot be read: it is too large" }
+    let flat = jpeg.pixels(got[0], known, 8)
+    let turned = _turned(_Held(flat[0], flat[1], flat[2], known["turned"], false, null, null), known["turned"])
+    return [turned.pixels, turned.wide, turned.tall, false]
+}
+
+// all pixels the right way up
+fn _solid(p) {
+    let held = _rough(p)
+    if held.way < 2 { return held }
+    let out = _turned(held, held.way)
+    p.held = out
+    return out
+}
+
+fn _new(wide, tall, clear) { return _Held(raw.room(wide * tall * 4), wide, tall, 1, clear, null, null) }
+fn _made_of(p, held) { return Picture(held.wide, held.tall, p.format, held) }
+
+fn _turned(held, way) {
+    if way < 2 { return held }
+    let out = if way > 4 { _new(held.tall, held.wide, held.clear) } else { _new(held.wide, held.tall, held.clear) }
+    raw.do(_TURN, [held.wide, held.tall, way], [held.pixels, out.pixels])
+    return out
+}
+
+// ---------------------------------------------------------------------------------------------------------------- size
+
+fn _bow(x) {
+    let v = abs(x)
+    if v < 1.0 { return (1.5 * v - 2.5) * v * v + 1.0 }
+    if v < 2.0 { return ((-0.5 * v + 2.5) * v - 4.0) * v + 2.0 }
+    return 0.0
+}
+
+// What every new pixel takes from which old ones: [first old pixel of each, weights, how many].  from..upto: the part of the old row that is used
+fn _weights(old, from, upto, new) {
+    let step = (upto - from) / new
+    let wide = if step > 1.0 { step } else { 1.0 }
+    let reach = 2.0 * wide
+    var taps = int(reach * 2.0) + 2
+    if taps > old { taps = old }
+    let starts = raw.room(new * 8)
+    let weights = raw.room(new * taps * 8)
+    let values = collections.list_builder()
+    for i in range(new) {
+        let middle = from + (i + 0.5) * step
+        var first = int(math.floor(middle - reach + 0.5))
+        if first + taps > old { first = old - taps }
+        if first < 0 { first = 0 }
+        starts.set_i64_le(i * 8, first)
+        values.clear()
+        var sum = 0.0
+        for k in range(taps) {
+            let v = _bow((first + k + 0.5 - middle) / wide)
+            values.push(v)
+            sum = sum + v
+        }
+        var left = 16384
+        var top = 0
+        var best = -1
+        for k in range(taps) {
+            let w = _near(values.get(k) / sum * 16384.0)
+            weights.set_i64_le((i * taps + k) * 8, w)
+            left = left - w
+            if w > best {
+                best = w
+                top = k
+            }
+        }
+        weights.set_i64_le((i * taps + top) * 8, best + left)
+    }
+    return [starts, weights, taps]
+}
+
+// box: [left, top, right, bottom] of the old picture, numbers with a point
+fn _sized(held, box, wide, tall) {
+    var from = held
+    if held.clear {
+        from = _new(held.wide, held.tall, true)
+        raw.do(_COPY, [held.wide, held.tall, held.wide, held.tall, 0, 0, 0, 0, held.wide, held.tall], [held.pixels, from.pixels])
+        raw.do(_MULTIPLY, [held.wide * held.tall], [from.pixels])
+    }
+    if box[0] != 0 or box[2] != held.wide or wide != held.wide {
+        let w = _weights(from.wide, box[0], box[2], wide)
+        let next = _new(wide, from.tall, held.clear)
+        raw.do(_ACROSS, [from.wide, from.tall, wide, w[2]], [from.pixels, w[0], w[1], next.pixels])
+        from = next
+    }
+    if box[1] != 0 or box[3] != held.tall or tall != held.tall {
+        let w = _weights(from.tall, box[1], box[3], tall)
+        let next = _new(wide, tall, held.clear)
+        raw.do(_DOWN, [wide, from.tall, tall, w[2]], [from.pixels, w[0], w[1], next.pixels])
+        from = next
+    }
+    if held.clear { raw.do(_DIVIDE, [wide * tall], [from.pixels]) }
+    return from
+}
+
+fn _side(name, what, value) { return _whole(name, what, value, 1, _LARGEST) }
+
+// the part x, y, w, h of a picture (numbers with a point) in another size
+fn _taken(p, x, y, w, h, wide, tall) {
+    let sideways = p.held.way > 4
+    // how many pixels of the whole picture are wanted
+    let need_w = int(p.width * wide / w)
+    let need_h = int(p.height * tall / h)
+    let held = _rough(p, if sideways { need_h } else { need_w }, if sideways { need_w } else { need_h })
+    let way = held.way
+    let kx = (if way > 4 { held.tall } else { held.wide }) / p.width
+    let ky = (if way > 4 { held.wide } else { held.tall }) / p.height
+    let a = x * kx
+    let b = y * ky
+    let c = if x + w == p.width { (if way > 4 { held.tall } else { held.wide }) * 1.0 } else { (x + w) * kx }
+    let d = if y + h == p.height { (if way > 4 { held.wide } else { held.tall }) * 1.0 } else { (y + h) * ky }
+    if way < 2 { return _made_of(p, _sized(held, [a, b, c, d], wide, tall)) }
+    // the box as it lies in the picture that is not turned yet
+    let W = held.wide
+    let H = held.tall
+    let box = [null, null, [W - c, b, W - a, d], [W - c, H - d, W - a, H - b], [a, H - d, c, H - b], [b, a, d, c], [b, H - c, d, H - a], [W - d, H - c, W - b, H - a], [W - d, a, W - b, c]][way]
+    let small = _sized(held, box, if way > 4 { tall } else { wide }, if way > 4 { wide } else { tall })
+    return _made_of(p, _turned(small, way))
+}
+
+fn _resize(p, width, height) {
+    let w = _side("resize", "width", width)
+    var h = 0
+    if height == null {
+        h = _near(p.height * w / p.width)
+        if h < 1 { h = 1 }
+    } else { h = _side("resize", "height", height) }
+    return _taken(p, 0, 0, p.width, p.height, w, _side("resize", "height", h))
+}
+
+// the whole picture inside of a frame; a small one stays small
+fn _fit(p, width, height) {
+    let w = _side("fit", "width", width)
+    let h = _side("fit", "height", height)
+    if p.width <= w and p.height <= h { return _made_of(p, _solid(p)) }
+    if p.width * h > p.height * w {
+        let other = _near(p.height * w / p.width)
+        return _taken(p, 0, 0, p.width, p.height, w, if other < 1 { 1 } else { other })
+    }
+    let other = _near(p.width * h / p.height)
+    return _taken(p, 0, 0, p.width, p.height, if other < 1 { 1 } else { other }, h)
+}
+
+// the frame is full, what does not fit is cut off on both sides
+fn _cover(p, width, height) {
+    let w = _side("cover", "width", width)
+    let h = _side("cover", "height", height)
+    if p.width * h > p.height * w {
+        let part = p.height * w / h
+        return _taken(p, (p.width - part) / 2, 0, part, p.height, w, h)
+    }
+    let part = p.width * h / w
+    return _taken(p, 0, (p.height - part) / 2, p.width, part, w, h)
+}
+
+fn _crop(p, x, y, width, height) {
+    let left = _whole("crop", "x", x, 0, p.width - 1)
+    let top = _whole("crop", "y", y, 0, p.height - 1)
+    let w = _side("crop", "width", width)
+    let h = _side("crop", "height", height)
+    if left + w > p.width or top + h > p.height { _fail("crop", "the picture has " + str(p.width) + " x " + str(p.height) + " pixels, the part would end at " + str(left + w) + " x " + str(top + h)) }
+    let held = _solid(p)
+    let out = _new(w, h, held.clear)
+    raw.do(_COPY, [held.wide, held.tall, w, h, left, top, 0, 0, w, h], [held.pixels, out.pixels])
+    return _made_of(p, out)
+}
+
+fn _turn(p, degrees) {
+    if not py.is_int(degrees) or degrees % 90 != 0 { _fail("turn", "degrees is 90, 180, 270 (clockwise) or a negative one of them, not " + py.repr(degrees)) }
+    return _made_of(p, _turned(_solid(p), [1, 6, 3, 8][degrees % 360 div 90]))
+}
+
+fn _copied(held) {
+    let out = _new(held.wide, held.tall, held.clear)
+    raw.do(_COPY, [held.wide, held.tall, held.wide, held.tall, 0, 0, 0, 0, held.wide, held.tall], [held.pixels, out.pixels])
+    return out
+}
+
+fn _round(p, radius) {
+    let half = (if p.width < p.height { p.width } else { p.height }) div 2
+    let r = _whole("round", "radius", radius, 0, 1000000)
+    let out = _copied(_solid(p))
+    raw.do(_ROUND, [out.wide, out.tall, if r > half { half } else { r }], [out.pixels])
+    out.clear = true
+    return _made_of(p, out)
+}
+
+// three times the middle of the neighbours is close to the bell curve that a lens makes
+fn _blur(p, radius) {
+    let r = _whole("blur", "radius", radius, 0, 1000)
+    var held = _copied(_solid(p))
+    if r == 0 { return _made_of(p, held) }
+    if held.clear { raw.do(_MULTIPLY, [held.wide * held.tall], [held.pixels]) }
+    var other = _new(held.wide, held.tall, held.clear)
+    // columns are done as rows of the picture lying on its side
+    for side in range(2) {
+        for time in range(3) {
+            raw.do(_SMEAR, [held.wide, held.tall, r div 3 + (if time < r % 3 { 1 } else { 0 })], [held.pixels, other.pixels])
+            let done = other
+            other = held
+            held = done
+        }
+        held = _turned(held, 5)
+        other = _new(held.wide, held.tall, held.clear)
+    }
+    if held.clear { raw.do(_DIVIDE, [held.wide * held.tall], [held.pixels]) }
+    return _made_of(p, held)
+}
+
+fn _over(p, other, x, y, opacity) {
+    let left = _whole("over", "x", x, -1000000, 1000000)
+    let top = _whole("over", "y", y, -1000000, 1000000)
+    if not py.is_int(opacity) and not py.is_float(opacity) or opacity < 0 or opacity > 1 { _fail("over", "opacity is from 0 to 1, not " + py.repr(opacity)) }
+    let above = _solid(other)
+    let out = _copied(_solid(p))
+    // the part of the other picture that lies on this one
+    let a = if left < 0 { -left } else { 0 }
+    let b = if top < 0 { -top } else { 0 }
+    var w = above.wide - a
+    var h = above.tall - b
+    if left + a + w > out.wide { w = out.wide - left - a }
+    if top + b + h > out.tall { h = out.tall - top - b }
+    if w > 0 and h > 0 { raw.do(_OVER, [above.wide, above.tall, out.wide, out.tall, a, b, left + a, top + b, w, h, _near(opacity * 255)], [above.pixels, out.pixels]) }
+    return _made_of(p, out)
+}
+
+// ---------------------------------------------------------------------------------------------------------------- words
+
+// a font of the project: a .ttf or .woff file (or its bytes).  font.width("Привет", 40) says how many pixels a line takes
+fn font(source) { return fonts.opened(_file_of("font", source)) }
+
+// x, y: the upper left corner of the words.  width: longer lines go on below; align: "left", "center", "right" in this width (without it in the longest line)
+fn _text(p, words, x, y, font, size, color, width, align) {
+    if not py.is_str(words) { _fail("text", "expected words, not " + py.repr(words)) }
+    if len(words) > 20000 { _fail("text", "more than 20000 letters") }
+    if py.is_str(font) or py.is_int(font) or font == null { _fail("text", "font is what image.font(\"My.ttf\") gives") }
+    if not (align in ["left", "center", "right"]) { _fail("text", "align is \"left\", \"center\" or \"right\", not " + py.repr(align)) }
+    let c = _color("text", color)
+    if not py.is_int(size) and not py.is_float(size) or size < 1 or size > 4000 { _fail("text", "size is from 1 to 4000 pixels, not " + py.repr(size)) }
+    let left = _whole("text", "x", x, -1000000, 1000000)
+    let top = _whole("text", "y", y, -1000000, 1000000)
+    let mask = fonts.mask(font, words, size, if width == null { null } else { _side("text", "width", width) }, align)
+    let out = _copied(_solid(p))
+    let from_x = left - mask[3]
+    let from_y = top - mask[3]
+    let a = if from_x < 0 { -from_x } else { 0 }
+    let b = if from_y < 0 { -from_y } else { 0 }
+    var w = mask[1] - a
+    var h = mask[2] - b
+    if from_x + a + w > out.wide { w = out.wide - from_x - a }
+    if from_y + b + h > out.tall { h = out.tall - from_y - b }
+    if w > 0 and h > 0 { raw.do(_INK, [mask[1], mask[2], out.wide, out.tall, a, b, from_x + a, from_y + b, w, h] + c, [mask[0], out.pixels]) }
+    return _made_of(p, out)
+}
+
+// ---------------------------------------------------------------------------------------------------------------- new and saved
+
+let _HEX = "0123456789abcdef"
+
+// "#rgb", "#rrggbb" or "#rrggbbaa" as [red, green, blue, opacity]
+fn _color(name, value) {
+    var t = if py.is_str(value) { string.lower(value) } else { "" }
+    if len(t) == 4 { t = "#" + t[1] + t[1] + t[2] + t[2] + t[3] + t[3] }
+    if len(t) == 7 { t = t + "ff" }
+    var out = []
+    if len(t) == 9 and t[0] == "#" {
+        for i in range(4) {
+            let a = _HEX.find(t[1 + i * 2])
+            let b = _HEX.find(t[2 + i * 2])
+            if a != null and b != null { out.add(a * 16 + b) }
+        }
+    }
+    if len(out) != 4 { _fail(name, "color is written \"#1a2b3c\", with two more digits for its opacity, not " + py.repr(value)) }
+    return out
+}
+
+// an empty picture of one color; without a color nothing is in it
+fn blank(width, height, color = "#00000000") {
+    let w = _side("blank", "width", width)
+    let h = _side("blank", "height", height)
+    if w * h > 100000000 { _fail("blank", "more than 100 million pixels") }
+    let c = _color("blank", color)
+    let out = _new(w, h, c[3] < 255)
+    raw.do(_FILL, [w * h] + c, [out.pixels])
+    return Picture(w, h, "png", out)
+}
+
+fn _packed(name, p, format, quality) {
+    let q = _whole(name, "quality", quality, 1, 100)
+    let kind = {"jpg": "jpeg", "jpeg": "jpeg", "png": "png", "webp": "webp"}.get(string.lower(str(format)))
+    if kind == null { _fail(name, "a picture is saved as jpeg, png or webp, not " + py.repr(format)) }
+    var held = _solid(p)
+    if kind == "png" { return png.png_written(held.pixels, held.wide, held.tall, held.clear) }
+    if kind == "webp" { return webp.written(held.pixels, held.wide, held.tall, held.clear, q) }
+    if held.clear {
+        // JPEG knows no holes: white is behind them
+        let white = _new(held.wide, held.tall, false)
+        raw.do(_FILL, [held.wide * held.tall, 255, 255, 255, 255], [white.pixels])
+        raw.do(_OVER, [held.wide, held.tall, held.wide, held.tall, 0, 0, 0, 0, held.wide, held.tall, 255], [held.pixels, white.pixels])
+        held = white
+    }
+    return jpeg.written(held.pixels, held.wide, held.tall, q)
+}
+
+fn _save(p, file, quality) {
+    if not py.is_str(file) { _fail("save", "expected the name of a file, not " + py.repr(file)) }
+    let parts = string.split(file, ".")
+    let done = _packed("save", p, parts[len(parts) - 1], quality)
+    raw.write(file, done[0], done[1])
+    return p
+}
+
+fn _bytes(p, format, quality) {
+    let done = _packed("bytes", p, format, quality)
+    return done[0].slice(0, done[1])
+}

@@ -1,0 +1,390 @@
+// `yumiscript fix`: writes the older ways of selfhost/renames.yus in the new way.
+//
+//   fixed(source, path) -> {"text": the new source, "changes": n, "left": [[line, col, text], ...]}
+//
+// The checker says which calls mean the same in the new way; this file only writes them.  Everything else stays letter for letter: texts, comments, blanks, line ends.  A call with a
+// comment inside is left for a person, and so is a file whose new text cannot be read or would get a new error.
+import std.string as string
+import "checks.yus" as checks
+import "checker.yus" as checker
+import "renames.yus" as renames
+
+// ---------------------------------------------------------------- the pieces of the source: [kind, from, to]; name, number, text, comment, line, sign
+// a text with ${...} is several pieces: `text`, the sign `${`, the pieces inside, the sign `}`, `text` ...
+fn _letter(c) { return c == "_" or c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c > "~" and string.is_alnum(c) }
+fn _digit(c) { return c >= "0" and c <= "9" }
+
+fn pieces(cs) {
+    var out = []
+    var at = 0
+    while at < len(cs) {
+        let step = _piece(cs, at)
+        out += step[0]
+        at = step[1]
+    }
+    return out
+}
+
+// [pieces, where it goes on]
+fn _piece(cs, at) {
+    let c = cs[at]
+    let n = len(cs)
+    let next = if at + 1 < n { cs[at + 1] } else { "" }
+    if c == "\n" { return [[["line", at, at + 1]], at + 1] }
+    if c in [" ", "\t", "\r"] { return [[], at + 1] }
+    if c == "#" or c == "/" and next == "/" {
+        var end = at
+        while end < n and cs[end] != "\n" { end += 1 }
+        return [[["comment", at, end]], end]
+    }
+    if c == "\"" or c == "'" { return _text(cs, at, at, false) }
+    if c == "f" and (next == "\"" or next == "'") { return _text(cs, at, at + 1, true) }
+    var end = at + 1
+    if _letter(c) {
+        while end < n and (_letter(cs[end]) or _digit(cs[end])) { end += 1 }
+        return [[["name", at, end]], end]
+    }
+    if _digit(c) {
+        while end < n and (_letter(cs[end]) or _digit(cs[end]) or cs[end] == "." and end + 1 < n and _digit(cs[end + 1])) { end += 1 }
+        return [[["number", at, end]], end]
+    }
+    if c + next in ["=>", "->", "==", "!=", "<=", ">=", "**", "+=", "-=", "*=", "/=", "%=", "@{"] { end = at + 2 }
+    return [[["sign", at, end]], end]
+}
+
+fn _text(cs, from, quote_at, values) {
+    let q = cs[quote_at]
+    let long = quote_at + 2 < len(cs) and cs[quote_at + 1] == q and cs[quote_at + 2] == q and q == "\""
+    let size = if long { 3 } else { 1 }
+    var out = []
+    var start = from
+    var at = quote_at + size
+    while at < len(cs) {
+        let c = cs[at]
+        if c == "\\" { at += 2 }
+        else if c == q and (not long or at + 2 < len(cs) and cs[at + 1] == q and cs[at + 2] == q) {
+            out.add(["text", start, at + size])
+            return [out, at + size]
+        } else if values and c == "$" and at + 1 < len(cs) and cs[at + 1] == "$" { at += 2 }
+        else if values and c == "$" and at + 1 < len(cs) and cs[at + 1] == "{" {
+            out.add(["text", start, at])
+            out.add(["sign", at, at + 2])
+            at += 2
+            var depth = 0
+            while at < len(cs) {
+                // what stands behind the colon says how the value looks: no pieces of the program
+                if depth == 0 and cs[at] == ":" { while at < len(cs) and cs[at] != "}" { at += 1 } }
+                if depth == 0 and at < len(cs) and cs[at] == "}" { break }
+                let step = _piece(cs, at)
+                for one in step[0] {
+                    let sign = if one[0] == "sign" { _source(cs, one[1], one[2]) } else { "" }
+                    if sign in ["(", "[", "{", "@{"] { depth += 1 }
+                    if sign in [")", "]", "}"] { depth -= 1 }
+                }
+                out += step[0]
+                at = step[1]
+            }
+            if at < len(cs) { out.add(["sign", at, at + 1]) }
+            start = at + 1
+            at += 1
+        } else { at += 1 }
+    }
+    out.add(["text", start, len(cs)])
+    return [out, len(cs)]
+}
+
+fn _source(cs, from, to) { return cs[from:to].join("") }
+
+// ---------------------------------------------------------------- one file
+class _Work(cs, ps, words, wanted, ends, alias_of, changed = 0, refused = []) {
+    fn said(i) { return if i >= 0 and i < len(self.words) { self.words[i] } else { "" } }
+
+    // the piece that closes the bracket at `i`
+    fn closing(i) {
+        var depth = 0
+        var at = i
+        while at < len(self.ps) {
+            if self.ps[at][0] == "sign" {
+                if self.words[at] in ["(", "[", "{", "@{", "${"] { depth += 1 }
+                if self.words[at] in [")", "]", "}"] { depth -= 1 }
+                if depth == 0 { return at }
+            }
+            at += 1
+        }
+        return -1
+    }
+
+    // the arguments between the brackets: [first piece, piece behind the last] of each; null when a comment stands among them
+    fn arguments(open, close) {
+        var out = []
+        var from = open + 1
+        var depth = 0
+        for i in range(open + 1, close + 1) {
+            let word = self.words[i]
+            if self.ps[i][0] == "comment" { return null }
+            if self.ps[i][0] == "sign" {
+                if depth == 0 and (word == "," or i == close) {
+                    let bare = self.bare(from, i)
+                    if bare[0] < bare[1] { out.add(bare) }
+                    from = i + 1
+                } else if word in ["(", "[", "{", "@{", "${"] { depth += 1 } else if word in [")", "]", "}"] { depth -= 1 }
+            }
+        }
+        return out
+    }
+    fn bare(from, to) {
+        var a = from
+        var b = to
+        while a < b and self.ps[a][0] == "line" { a += 1 }
+        while b > a and self.ps[b - 1][0] == "line" { b -= 1 }
+        return [a, b]
+    }
+
+    // the new text of the pieces from..to, with what stands between them
+    fn text(from, to) {
+        if from >= to { return "" }
+        var out = []
+        var i = from
+        var at = self.ps[from][1]
+        while i < to {
+            let one = self.ps[i]
+            let made = if one[1] not in self.wanted { null } else if one[0] == "name" { self.call(i) } else if self.words[i] == "[" { self.condition(i) } else { null }
+            if made == null and i in self.ends {
+                // `== -1` behind find
+                out.add(_source(self.cs, at, one[1]) + self.ends[i][0])
+                i = self.ends[i][1]
+                at = self.ps[i - 1][2]
+                self.changed += 1
+            } else if made == null {
+                out.add(_source(self.cs, at, one[2]))
+                at = one[2]
+                i += 1
+            } else {
+                // `xs = append(xs, x)` becomes `xs.add(x)`: the sign and the second name go
+                if made[2] == "grow" { out = out[:-1] } else if made[2] and len(out) > 0 and self.said(i - 1) == "not" and i - 1 >= from { out = out[:-1] + [_cut(out[-1])] } else { out.add(_source(self.cs, at, one[1])) }
+                out.add(made[0])
+                i = made[1]
+                at = self.ps[i - 1][2]
+            }
+        }
+        return out.join("")
+    }
+
+    // [">", 5] of a condition of std.database: the call that says the same
+    fn condition(i) {
+        let job = self.wanted[self.ps[i][1]]
+        let close = self.closing(i)
+        let args = if close < 0 { null } else { self.arguments(i, close) }
+        let alias = self.alias_of("database")
+        if args == null or alias == null { return self.refuse(job) }
+        let value = self.text(args[1][0], args[1][1])
+        let name = renames.CONDITIONS[job["sign"]]
+        self.changed += 1
+        return [if name == "" { value } else { alias + "." + name + "(" + value + ")" }, close + 1, false]
+    }
+
+    // [the new text of the call that begins at piece i, the piece behind it, does it take a `not` in front with it]; null: it stays
+    fn call(i) {
+        let job = self.wanted[self.ps[i][1]]
+        let entry = renames.OLD[job["name"]]
+        let open = if entry["how"] == "append" { i + 1 } else { i + 3 }
+        if self.said(open) != "(" or open == i + 3 and self.said(i + 1) != "." { return null }
+        let close = self.closing(open)
+        let args = if close < 0 { null } else { self.arguments(open, close) }
+        if args == null or len(args) not in entry["count"] { return self.refuse(job) }
+        let how = entry["how"]
+        let texts = args.map(fn(a) => self.text(a[0], a[1]))
+        let alias = self.words[i]
+        var made = ""
+        var takes_not = false
+        if how == "append" {
+            let name = args[0][1] - args[0][0] == 1 and self.ps[args[0][0]][0] == "name" and self.said(i - 1) == "=" and self.said(i - 2) == self.words[args[0][0]]
+            if name and (i == 2 or self.ps[i - 3][0] in ["line", "comment"] or self.said(i - 3) in ["{", ";"]) {
+                self.changed += 1
+                return [".add(" + texts[1] + ")", close + 1, "grow"]
+            }
+            made = self.closed(args[0], texts[0]) + " + [" + texts[1] + "]"
+            if not self.free(i, close + 1) { made = "(" + made + ")" }
+        }
+        if how == "member" { made = alias + "." + entry["to"] + "(" + texts.join(", ") + ")" }
+        if how == "swap" or how == "module" {
+            var ordered = texts
+            if how == "swap" or entry.get("swap", false) {
+                let first = entry.get("first", 0)
+                if not self.calm(args[first]) and not self.calm(args[first + 1]) { return self.refuse(job) }
+                ordered = texts[:first] + [texts[first + 1], texts[first]] + texts[first + 2:]
+            }
+            var front = alias + "." + self.words[i + 2]
+            if how == "module" {
+                let name = self.alias_of(entry["to"][0])
+                if name == null { return self.refuse(job) }
+                front = name + "." + entry["to"][1]
+            }
+            made = front + "(" + ordered.join(", ") + ")"
+        }
+        if how == "method" {
+            let of = entry["of"]
+            if of > 0 and not self.calm(args[of]) and not self.calm(args[0]) { return self.refuse(job) }
+            made = self.closed(args[of], texts[of]) + "." + entry["to"] + "(" + entry["args"].keep(fn(n) => n < len(texts)).map(fn(n) => texts[n]).join(", ") + ")"
+        }
+        if how == "slice" { made = self.closed(args[0], texts[0]) + "[" + (if self.said(args[1][0]) == "0" and args[1][1] - args[1][0] == 1 { "" } else { texts[1] }) + ":" + (if texts[2] == "len(" + texts[0] + ")" and self.calm(args[0]) { "" } else { texts[2] }) + "]" }
+        if how == "in" {
+            if not self.calm(args[0]) and not self.calm(args[1]) { return self.refuse(job) }
+            takes_not = self.said(i - 1) == "not"
+            made = self.operand(args[1], texts[1]) + (if takes_not { " not in " } else { " in " }) + self.operand(args[0], texts[0])
+            if not self.free(i - (if takes_not { 1 } else { 0 }), close + 1) {
+                if takes_not { return self.refuse(job) }
+                made = "(" + made + ")"
+            }
+        }
+        if how == "between" {
+            if args.keep(fn(a) => not self.calm(a)) != [] { return self.refuse(job) }
+            made = self.operand(args[1], texts[1]) + " <= " + self.operand(args[0], texts[0]) + " <= " + self.operand(args[2], texts[2])
+            if not self.free(i, close + 1) or self.said(i - 1) == "not" { made = "(" + made + ")" }
+        }
+        if how == "route" { made = alias + "." + job["verb"] + "(" + texts[0] + ", " + texts[2] + ", " + texts[3] + ")" }
+        self.changed += 1
+        return [made, close + 1, takes_not]
+    }
+    fn refuse(job) {
+        self.refused.add(job)
+        return null
+    }
+
+    // no call inside: when it is worked out makes no difference
+    fn calm(a) {
+        for i in range(a[0], a[1]) { if self.words[i] == "(" and i > a[0] and (self.ps[i - 1][0] == "name" and self.words[i - 1] not in ["and", "or", "not", "in", "fn", "is", "div"] or self.words[i - 1] in [")", "]"]) and not self.inside_function(a, i) { return false } }
+        return true
+    }
+    fn inside_function(a, i) { return self.words[a[0]] == "fn" }
+
+    // a value that an action or [ ] can follow; anything else goes into brackets
+    fn closed(a, text) {
+        let first = self.ps[a[0]]
+        if first[0] == "number" or first[0] == "sign" and self.words[a[0]] not in ["(", "[", "@{"] or first[0] == "name" and self.words[a[0]] in ["fn", "if", "not"] { return "(" + text + ")" }
+        return if self.single(a) { text } else { "(" + text + ")" }
+    }
+    // one value with what follows it: name.name(...)[...]
+    fn single(a) {
+        var i = a[0]
+        while i < a[1] {
+            let word = self.words[i]
+            if self.ps[i][0] == "text" or self.ps[i][0] == "line" { i += 1 ; continue }
+            if self.ps[i][0] == "name" { if word in ["and", "or", "not", "in", "div", "is", "if", "fn", "else"] { return false } ; i += 1 ; continue }
+            if self.ps[i][0] == "number" { i += 1 ; continue }
+            if word in ["(", "[", "@{", "${"] { i = self.closing(i) + 1 ; continue }
+            if word != "." { return false }
+            i += 1
+        }
+        return true
+    }
+    // a side of `in` or `<=`: what binds weaker goes into brackets
+    fn operand(a, text) {
+        var i = a[0]
+        while i < a[1] {
+            let word = self.words[i]
+            if self.ps[i][0] == "name" and word in ["and", "or", "not", "in", "if", "fn", "is"] or self.ps[i][0] == "sign" and word in ["==", "!=", "<", ">", "<=", ">="] { return "(" + text + ")" }
+            i = if self.ps[i][0] == "sign" and word in ["(", "[", "{", "@{", "${"] { self.closing(i) + 1 } else { i + 1 }
+        }
+        return text
+    }
+    // does nothing beside it bind stronger than `in`?
+    fn free(from, to) {
+        let before = self.said(from - 1)
+        let after = self.said(to)
+        let left = from == 0 or self.ps[from - 1][0] == "line" or before in ["(", "[", "{", "${", ",", "=", "=>", ":", ";", "return", "if", "while", "and", "or", "throw"]
+        let right = to >= len(self.ps) or self.ps[to][0] in ["line", "comment"] or after in [")", "]", "}", "{", ",", ";", "and", "or", ":"]
+        return left and right
+    }
+}
+
+// the text without the `not ` at its end
+fn _cut(text) {
+    var at = len(text)
+    while at > 0 and text[at - 1] in [" ", "\t", "\n", "\r"] { at -= 1 }
+    return text[:at - 3]
+}
+
+fn fixed(source, path) {
+    let before = checks.issues(source, path, false)
+    if before.keep(fn(one) => one[0] == "E001") != [] { return {"text": source, "changes": 0, "left": [[before[0][2], before[0][3], "this file cannot be read: " + before[0][1]]]} }
+    let known = checker.olds()
+    let cs = string.chars(source)
+    let ps = pieces(cs)
+    let words = ps.map(fn(p) => if p[0] == "text" { "\"" } else { _source(cs, p[1], p[2]) })
+    // where the lines begin: the checker counts lines and columns
+    var starts = [0]
+    for i, c in cs { if c == "\n" { starts.add(i + 1) } }
+    var wanted = {}
+    var left = []
+    for one in known[0] {
+        let node = one["node"]
+        if one["sure"] { wanted[starts[node["line"] - 1] + node["col"] - 1] = one } else { left.add(one) }
+    }
+    let file = known[1]
+    var ends = {}
+    for one in known[2] {
+        let end = _end_of(one, ps, words, starts[one["node"]["line"] - 1] + one["node"]["col"] - 1)
+        if end == null { left.add(one) } else { ends[end[0]] = [end[1], end[2]] }
+    }
+    let work = _Work(cs, ps, words, wanted, ends, fn(module) => _alias(file, module))
+    var text = if len(ps) == 0 or len(wanted) + len(ends) == 0 { source } else { _source(cs, 0, ps[0][1]) + work.text(0, len(ps)) + _source(cs, ps[-1][2], len(cs)) }
+    if work.changed > 0 {
+        text = _without_idle_imports(text, before, path)
+        // the new text must be a program that is as good as the old one
+        let errors = fn(found) => found.keep(fn(one) => one[0][0] == "E").map(fn(one) => one[0] + one[1]).sort()
+        let after = checks.issues(text, path, false)
+        if errors(after) != errors(before) {
+            let bad = after.keep(fn(one) => one[0][0] == "E")
+            return {"text": source, "changes": 0, "left": [[1, 1, "nothing was changed here: the new text would have the error " + (if bad == [] { "?" } else { bad[0][1] })]]}
+        }
+    }
+    for one in work.refused { left.add(one) }
+    return {"text": text, "changes": work.changed, "left": left.map(fn(one) => [one["node"]["line"], one["node"]["col"], (if "op" in one { "find gives null when there is nothing: compare with null" } else { one["name"] + ": now " + renames.OLD[one["name"]]["now"] })]).sort()}
+}
+
+// The answer of find compared with -1 or 0: [the piece of the sign, the new text, the piece behind the number], or null when it is not certain what was meant.
+// {"op", "value"} as the checker saw it; the comparison begins at the letter `from`
+fn _end_of(one, ps, words, from) {
+    let now = {"== -1": "== null", "!= -1": "!= null", "> -1": "!= null", ">= 0": "!= null", "< 0": "== null"}
+    if one["op"] == null or one["op"] == "" or one["value"] == null { return null }
+    let sign, number = one["value"]
+    let asked = one["op"] + (if sign < 0 { " -" } else { " " }) + str(number)
+    if asked not in now { return null }
+    var depth = 0
+    for i, p in ps {
+        if p[1] < from { continue }
+        let word = words[i]
+        if p[0] == "sign" and word in ["(", "[", "{", "@{", "${"] { depth += 1 }
+        if p[0] == "sign" and word in [")", "]", "}"] { depth -= 1 }
+        if depth < 0 or p[0] == "comment" { return null }
+        if depth == 0 and p[0] == "sign" and word in ["==", "!=", "<", ">", "<=", ">="] {
+            let size = if sign < 0 { 2 } else { 1 }
+            if i + size >= len(ps) or word != one["op"] or words[i + 1:i + 1 + size].join("") != asked[len(word) + 1:] { return null }
+            return [i, now[asked], i + 1 + size]
+        }
+    }
+    return null
+}
+
+// the name under which a file has the module, or null when the plain name means something else there
+fn _alias(file, module) {
+    for alias, n in file.imports { if n["node"] == "std_import" and n["args"][0] == module { return alias } }
+    return if module in file.declared or module in file.functions or module in file.records or module in file.enums or module in file.imports { null } else { module }
+}
+
+// a line `import std.string as string` that was needed before and is not any more
+fn _without_idle_imports(text, before, path) {
+    let idle = fn(found) => found.keep(fn(one) => one[0] == "W401" and one[1].starts("nobody uses the import "))
+    let old = idle(before).map(fn(one) => one[1])
+    var lines = text.split("\n")
+    var gone = {}
+    for one in idle(checks.issues(text, path, false)) {
+        let words = lines[one[2] - 1].trim().split()
+        let plain = len(words) == 2 or len(words) == 4 and words[2] == "as"
+        if one[1] not in old and plain and words[0] == "import" and words[1].starts("std.") and not words[1].ends(",") { gone[one[2] - 1] = true }
+    }
+    var out = []
+    for i, line in lines { if i not in gone { out.add(line) } }
+    return out.join("\n")
+}

@@ -1,0 +1,804 @@
+// testrun: a parallel test runner written in YumiScript (native profile v3): `yumiscript test` for many programs at once, and a generic runner for external suites.
+//
+//   testrun [--jobs N] [--timeout SECONDS] [--out DIR] [--yumiscript PATH] [--skip-code N] [--strict] [--fail-fast] [--measure [--interval MS]]
+//           [--yus FILE|DIR]... [--spec FILE.json]... [--cmd NAME -- PROGRAM ARGS...]
+//
+//   --yus PATH   a test program (FILE) or every test_*.yus below DIR, sorted; each runs as `yumiscript run FILE` (the front next to this program, or --yumiscript PATH)
+//   --spec FILE   a JSON list of jobs: {"name", "argv": [...], "cwd", "env": {...} (added to the environment), "timeout" (seconds), "skip_code", "requires": ["program", ...]}
+//   --cmd NAME -- PROGRAM ARGS...   one external job (everything after `--` is its argv): unittest, a shell script, another runner
+//   A --yus program can declare the time it needs in its header (the comment lines before its first statement): `// testrun-timeout: SECONDS`; the job then gets the larger
+//   of that and --timeout (the whole independence run or a quick bootstrap needs more than the default; the command line can only raise a declared limit).
+//   Verdicts per job: PASS (exit 0), FAIL (any other exit), TIMEOUT (killed after --timeout, default 600), SKIP (exit code --skip-code, default 77, or a "requires" program is
+//   missing: the job is not started). A SKIP is never a pass: it is counted and listed apart, and with --strict it makes the exit status 1.
+//   Skips INSIDE a job are counted too: a Python unittest summary `OK (skipped=N)` / `FAILED (..., skipped=N)` adds N to "inner skips" (and "Ran M tests" to "inner tests").
+//   A --yus program that `yumiscript run` refuses because the VM path lacks a standard library module (std.web, std.http, std.database, std.csv ...: "not ported to the Rust runtime yet") A program that stops with "VM instruction limit exceeded" (the VM path runs a bounded number of instructions) is treated the same way: it is built natively and the ELF runs (never a skip).
+//   is built natively (`yumic build --profile=v3`, next to --yumiscript or --yumic PATH, into OUT/native/NAME) and its executable is run: the verdict is the executable's. When the
+//   native build refuses the program as well, or the program needs a helper that is not installed (yhp-sqlite, yhp-tls), the job is a SKIP whose line says why (never a pass).
+//   --no-native turns this off (the old behaviour: the VM refusal is a FAIL). SUMMARY ends with `NATIVE n jobs ...`: how many jobs ran as native executables.
+//   Output: OUT/logs/NAME.log (the command, the merged stdout+stderr, the exit status and time) for every job, and OUT/SUMMARY (one line per job in the order given, then totals).
+//   Jobs run at most --jobs at a time (default 2); the children die with the runner (die_with_parent). Standard output shows each verdict as the job ends.
+//   --fail-fast: stop starting new jobs after the first FAIL or TIMEOUT (jobs not started are listed as NOT RUN, which also fails the run).
+//   --measure: every job also reports its CPU time and peak RSS (selfhost/build/procstat.yus: /proc, the child and the processes below it; VmHWM sampled every --interval ms, default 10): in the
+//   verdict line, in the log footer and as a `MEASURE` line in SUMMARY.  A job that went through the native build is the sum of the build and the run (CPU) and the larger peak (RSS).
+//   Native test programs (selfhost/build/mtest.yus: assert_* functions, `Ran N tests in T s` + `OK` / `FAILED (failures=.., errors=..)`, exit 0 / 1, exit 77 when every test was skipped, exit 5
+//   when none was registered) are ordinary --yus jobs: their summary line is read like Python unittest's ("inside: N tests, M skipped").
+// Exit codes: 0 no FAIL / TIMEOUT / NOT RUN (and with --strict no SKIP), 1 otherwise, 2 usage, 3 a spec or an output file could not be used.
+// Build: ./bootstrap/yumic-seed build selfhost/build/testrun.yus -o testrun --profile=v3
+import "procs.yus" as procs
+import "procstat.yus" as procstat
+import std.process as process
+import std.net as net
+import std.time as time
+import std.files as files
+import std.cli as cli
+import std.system as system
+import std.string as string
+import std.collections as collections
+import std.encoding as encoding
+import std.json as json
+import std.io as io
+import std.path as path
+import "../errtext.yus" as et
+
+fn usage() {
+    io.write_err("usage: testrun [--jobs N] [--timeout SECONDS] [--out DIR] [--yumiscript PATH] [--yumic PATH] [--no-native] [--skip-code N] [--strict] [--fail-fast] [--measure] [--interval MS] [--protocol FILE] [--yus FILE|DIR]... [--spec FILE.json]... [--cmd NAME -- PROGRAM ARGS...]\n")
+    system.exit(2)
+}
+
+fn die(code, text) {
+    io.write_err("testrun: " + text + "\n")
+    system.exit(code)
+}
+
+fn all_digits(text) {
+    if len(text) == 0 { return false }
+    for c in text {
+        if c < "0" or c > "9" { return false }
+    }
+    return true
+}
+
+fn number_arg(args, i, name) {
+    if i + 1 >= len(args) or not all_digits(args[i + 1]) {
+        io.write_err("testrun: " + name + " needs a number\n")
+        usage()
+    }
+    return int(args[i + 1])
+}
+
+fn sep(text) {
+    if text == "" { return "" }
+    return ", "
+}
+
+fn cost_text(cpu, known, rss, tree) {
+    var text = "cpu " + procstat.seconds(cpu) + " s"
+    if not known { text = "cpu at least " + procstat.seconds(cpu) + " s" }
+    if rss > 0 { text = text + ", peak RSS " + str(rss) + " KiB" } else { text = text + ", peak RSS unknown" }
+    if tree > rss and rss > 0 { text = text + " (tree " + str(tree) + " KiB)" }
+    return text
+}
+
+fn tenths(ms) { return str(int(ms / 100) / 10) + " s" }
+
+// ---- discovery ----------------------------------------------------------------------------------------------------------------
+
+fn collect(dir, found) {
+    for name in collections.sorted(files.list_dir(dir)) {
+        let full = dir + "/" + name
+        let kind = files.stat(full)["kind"]
+        if kind == "dir" {
+            collect(full, found)
+        } else if kind == "file" and string.starts_with(name, "test_") and string.ends_with(name, ".yus") {
+            found.push(full)
+        }
+    }
+}
+
+fn base_name(p) {
+    let parts = string.split(p, "/")
+    var i = len(parts) - 1
+    while i > 0 and parts[i] == "" { i = i - 1 }
+    return parts[i]
+}
+
+// the name of a test below the directory given to --yus: its last component, then the path below it
+fn name_below(dir, file) {
+    var top = dir
+    while len(top) > 1 and string.ends_with(top, "/") { top = string.slice(top, 0, len(top) - 1) }
+    return job_name_of(base_name(top) + string.slice(file, len(top), len(file)))
+}
+
+// `// testrun-timeout: SECONDS` among the comment lines at the top of a test program: SECONDS, or -1 when there is none (or the file cannot be read)
+fn declared_timeout(file) {
+    var text = ""
+    try { text = files.read_text(file) } catch e { return -1 }
+    let key = "// testrun-timeout:"
+    for line in string.split(text, "\n") {
+        let t = string.trim(line)
+        if t != "" and not string.starts_with(t, "//") { return -1 }
+        if string.starts_with(t, key) {
+            let value = string.trim(string.slice(t, len(key), len(t)))
+            if value == "" { return -1 }
+            for c in string.chars(value) {
+                if not string.is_digit(c) { return -1 }
+            }
+            return int(value)
+        }
+    }
+    return -1
+}
+
+fn job_name_of(file) {
+    var text = file
+    while string.starts_with(text, "./") { text = string.slice(text, 2, len(text)) }
+    if string.ends_with(text, ".yus") { text = string.slice(text, 0, len(text) - 4) }
+    return string.replace(string.replace(text, "/", "."), " ", "_")
+}
+
+fn safe_name(name) {
+    var out = ""
+    for c in name {
+        if string.is_alnum(c) or c == "." or c == "-" or c == "_" { out = out + c } else { out = out + "_" }
+    }
+    return out
+}
+
+fn default_yumiscript() {
+    let here = path.parent(system.executable())
+    if files.exists(here + "/yumiscript") { return here + "/yumiscript" }
+    return "yumiscript"
+}
+
+fn spawn_job(argv, cwd, env) {
+    var spec = {"stdin": "null", "stdout": "pipe", "stderr": "stdout", "die_with_parent": true}
+    if len(env) > 0 { spec["env_extra"] = env }
+    if cwd != "" { spec["cwd"] = cwd }
+    return process.spawn(argv, spec)
+}
+
+fn has(text, needle) { return len(string.split(text, needle)) > 1 }
+
+// the VM path (`yumiscript run`) says it does not have a module or feature: the native build may
+// "unknown standard module: net" is the VM's refusal of std.net (the YumiScript CLI has no sockets; the native runtime has): narrow on purpose, other unknown modules stay failures
+fn refused_by_vm(text) { return has(text, "not ported to the Rust runtime yet") or has(text, "yumiscript: not supported yet at") or has(text, "VM instruction limit exceeded") or has(text, "unknown standard module: net") }
+
+// the native build says it cannot compile the program: nothing was measured
+fn refused_by_native(text) { return has(text, "native: unsupported") or has(text, "not supported") }
+
+// "helper yhp-sqlite not found": the helper program of std.sqlite / https is not installed on this machine
+// The program is "not measured" only when every failure in its output says so: one test that failed for another reason is a failure.
+fn missing_helper(text) {
+    let failures = string.split(string.replace("\n" + text, "\nERROR: ", "\nFAIL: "), "\nFAIL: ")
+    var missing = ""
+    for i, one in failures {
+        if i == 0 and len(failures) > 1 { continue }
+        var said = ""
+        for name in ["yhp-sqlite", "yhp-tls", "yhp-tlsd"] {
+            if said == "" and has(one, "helper " + name + " not found") { said = name }
+        }
+        if said == "" { return "" }
+        missing = said
+    }
+    return missing
+}
+
+fn first_line(text) {
+    let parts = string.split(string.trim(text, "\n"), "\n")
+    if len(parts) == 0 { return "" }
+    return parts[len(parts) - 1]
+}
+
+fn default_yumic(yumiscript) {
+    let here = path.parent(yumiscript)
+    if yumiscript != "yumiscript" and files.exists(here + "/yumic") { return here + "/yumic" }
+    let own = path.parent(system.executable())
+    if files.exists(own + "/yumic") { return own + "/yumic" }
+    let given = system.getenv("YUMI_YUMIC")
+    if given != null and given != "" { return given }
+    return "yumic"
+}
+
+fn make_job(name, argv, cwd, env, timeout, skip_code, requires, file = "") {
+    // timeout and skip_code are -1 for "the command line default", filled in when the whole command line has been read
+    return {"name": name, "argv": argv, "cwd": cwd, "env": env, "timeout": timeout, "skip_code": skip_code, "requires": requires, "file": file}
+}
+
+fn load_spec(file) {
+    var data = null
+    try {
+        data = json.parse(files.read_text(file))
+    } catch problem {
+        die(3, file + ": " + et.plain(problem))
+    }
+    var out = []
+    var n = 0
+    for entry in data {
+        n = n + 1
+        if not collections.contains(entry, "name") or not collections.contains(entry, "argv") { die(3, file + ": job " + str(n) + " needs \"name\" and \"argv\"") }
+        var cwd = ""
+        var env = {}
+        var limit = -1
+        var skip = -1
+        var requires = []
+        if collections.contains(entry, "cwd") { cwd = entry["cwd"] }
+        if collections.contains(entry, "env") { env = entry["env"] }
+        if collections.contains(entry, "timeout") { limit = entry["timeout"] }
+        if collections.contains(entry, "skip_code") { skip = entry["skip_code"] }
+        if collections.contains(entry, "requires") { requires = entry["requires"] }
+        out = out + [make_job(entry["name"], entry["argv"], cwd, env, limit, skip, requires)]
+    }
+    return out
+}
+
+// ---- results ------------------------------------------------------------------------------------------------------------------
+
+// the number after `key` in text (digits), or 0
+fn number_after(text, key) {
+    let at = string.split(text, key, 1)
+    if len(at) < 2 { return 0 }
+    var digits = ""
+    for c in at[1] {
+        if c >= "0" and c <= "9" { digits = digits + c } else { break }
+    }
+    if digits == "" { return 0 }
+    return int(digits)
+}
+
+fn tail_text(text, lines) {
+    let parts = string.split(text, "\n")
+    var out = []
+    var i = len(parts) - lines
+    if i < 0 { i = 0 }
+    while i < len(parts) {
+        out = out + [parts[i]]
+        i = i + 1
+    }
+    return string.join("\n", out)
+}
+
+fn missing_requirement(job) {
+    for program in job["requires"] {
+        if procs.exists_program(program) == null { return program }
+    }
+    return null
+}
+
+fn main() {
+    let args = cli.args()
+    var jobs_limit = 2
+    var timeout = 600
+    var out_dir = "testrun-out"
+    var yumiscript = ""
+    var yumic = ""
+    var native_on = true
+    var skip_code = 77
+    var strict = false
+    var fail_fast = false
+    var protocol = ""
+    var measure_on = false
+    var interval = 10
+    var jobs = []
+    var i = 0
+    while i < len(args) {
+        let a = args[i]
+        if a == "--jobs" {
+            jobs_limit = number_arg(args, i, a)
+            if jobs_limit < 1 { usage() }
+            i = i + 2
+        } else if a == "--timeout" {
+            timeout = number_arg(args, i, a)
+            i = i + 2
+        } else if a == "--skip-code" {
+            skip_code = number_arg(args, i, a)
+            i = i + 2
+        } else if a == "--out" and i + 1 < len(args) {
+            out_dir = args[i + 1]
+            i = i + 2
+        } else if a == "--yumiscript" and i + 1 < len(args) {
+            yumiscript = args[i + 1]
+            i = i + 2
+        } else if a == "--yumic" and i + 1 < len(args) {
+            yumic = args[i + 1]
+            i = i + 2
+        } else if a == "--no-native" {
+            native_on = false
+            i = i + 1
+        } else if a == "--strict" {
+            strict = true
+            i = i + 1
+        } else if a == "--measure" {
+            measure_on = true
+            i = i + 1
+        } else if a == "--interval" {
+            interval = number_arg(args, i, a)
+            if interval < 1 { usage() }
+            i = i + 2
+        } else if a == "--fail-fast" {
+            fail_fast = true
+            i = i + 1
+        } else if a == "--protocol" and i + 1 < len(args) {
+            protocol = args[i + 1]
+            i = i + 2
+        } else if a == "--yus" and i + 1 < len(args) {
+            let found = collections.list_builder()
+            var kind = "missing"
+            try {
+                kind = files.stat(args[i + 1])["kind"]
+            } catch problem {
+                kind = "missing"
+            }
+            if kind == "dir" {
+                collect(args[i + 1], found)
+            } else if kind == "file" {
+                found.push(args[i + 1])
+            } else {
+                die(3, args[i + 1] + ": no such file or directory")
+            }
+            for file in found.to_list() {
+                if kind == "dir" { jobs = jobs + [{"yus": file, "name": name_below(args[i + 1], file)}] } else { jobs = jobs + [{"yus": file, "name": job_name_of(base_name(file))}] }
+            }
+            i = i + 2
+        } else if a == "--spec" and i + 1 < len(args) {
+            jobs = jobs + load_spec(args[i + 1])
+            i = i + 2
+        } else if a == "--cmd" and i + 3 < len(args) and args[i + 2] == "--" {
+            var argv = []
+            var k = i + 3
+            while k < len(args) {
+                argv = argv + [args[k]]
+                k = k + 1
+            }
+            jobs = jobs + [make_job(args[i + 1], argv, "", {}, -1, -1, [])]
+            i = len(args)
+        } else {
+            usage()
+        }
+    }
+    if len(jobs) == 0 { usage() }
+    if yumiscript == "" { yumiscript = default_yumiscript() }
+    if yumic == "" { yumic = default_yumic(yumiscript) }
+    var resolved = []
+    for job in jobs {
+        if collections.contains(job, "yus") {
+            // YUMI_RUN_VM_ONLY: `yumiscript run` reports the VM's refusal instead of building the program natively itself, so that testrun builds it (out/native) and counts it
+            var limit = timeout
+            let declared = declared_timeout(job["yus"])
+            if declared > limit { limit = declared }
+            resolved = resolved + [make_job(job["name"], [yumiscript, "run", "--max-steps", "1000000", job["yus"]], "", {"YUMI_RUN_VM_ONLY": "1"}, limit, skip_code, [], job["yus"])]
+        } else {
+            var limit = job["timeout"]
+            var skip = job["skip_code"]
+            if limit < 0 { limit = timeout }
+            if skip < 0 { skip = skip_code }
+            resolved = resolved + [make_job(job["name"], job["argv"], job["cwd"], job["env"], limit, skip, job["requires"])]
+        }
+    }
+    jobs = resolved
+    // the job names are file names in OUT/logs: they must be distinct
+    var names = []
+    for job in jobs {
+        let name = safe_name(job["name"])
+        if collections.contains(names, name) { die(2, "two jobs are called " + name) }
+        names = names + [name]
+    }
+    try {
+        files.mkdir_p(out_dir + "/logs")
+    } catch problem {
+        die(3, out_dir + ": " + et.plain(problem))
+    }
+
+    let total = len(jobs)
+    let verdict = collections.list_builder()
+    let detail = collections.list_builder()
+    let handles = collections.list_builder()
+    let buffers = collections.list_builder()
+    let begun = collections.list_builder()
+    let elapsed = collections.list_builder()
+    let codes = collections.list_builder()
+    var running = collections.list_builder()
+    // a program the VM path refuses is built natively and its ELF is run: phase 0 = `yumiscript run`, 1 = the native build, 2 = the ELF
+    let phase = collections.list_builder()
+    let argv_now = collections.list_builder()
+    let before = collections.list_builder()
+    let spent = collections.list_builder()
+    let meters = collections.list_builder()
+    let cpu_sum = collections.list_builder()
+    let rss_max = collections.list_builder()
+    let tree_max = collections.list_builder()
+    let cpu_known = collections.list_builder()
+    var native_runs = 0
+    var native_dir = out_dir + "/native"
+    for job in jobs {
+        phase.push(0)
+        meters.push(null)
+        cpu_sum.push(0)
+        rss_max.push(0)
+        tree_max.push(0)
+        cpu_known.push(true)
+        argv_now.push(job["argv"])
+        before.push("")
+        spent.push(0)
+        verdict.push("NOT RUN")
+        detail.push("")
+        handles.push(null)
+        buffers.push(collections.list_builder())
+        begun.push(0)
+        elapsed.push(0)
+        codes.push(0)
+    }
+    // the jobs with the longest limits start first (they decide when the whole run ends); jobs with equal limits keep their order, and SUMMARY is in the order given
+    var order = []
+    var limits = []
+    for job in jobs { if not collections.contains(limits, job["timeout"]) { limits = limits + [job["timeout"]] } }
+    for limit in collections.reversed(collections.sorted(limits)) {
+        var at = 0
+        while at < total {
+            if jobs[at]["timeout"] == limit { order = order + [at] }
+            at = at + 1
+        }
+    }
+    var next = 0
+    var finished = 0
+    var stop = false
+    let wall_start = time.monotonic()
+    while finished < total {
+        // start jobs while there is room
+        while not stop and running.len() < jobs_limit and next < total {
+            let index = order[next]
+            next = next + 1
+            let job = jobs[index]
+            let missing = missing_requirement(job)
+            if missing != null {
+                verdict.set(index, "SKIP")
+                detail.set(index, "requires " + missing + ", which is not installed")
+                finished = finished + 1
+                write_log(out_dir, names[index], job, "not started: requires " + missing + " (not installed)\n", 0, "SKIP")
+                io.write("SKIP " + job["name"] + " (requires " + missing + ")\n")
+            } else {
+                var h = null
+                try {
+                    h = spawn_job(argv_now.get(index), job["cwd"], job["env"])
+                } catch problem {
+                    h = null
+                    verdict.set(index, "FAIL")
+                    detail.set(index, "cannot start: " + et.plain(problem))
+                    finished = finished + 1
+                    write_log(out_dir, names[index], job, "cannot start: " + et.plain(problem) + "\n", 127, "FAIL, exit 127")
+                    io.write("FAIL " + job["name"] + " (cannot start: " + et.plain(problem) + ")\n")
+                    if fail_fast { stop = true }
+                }
+                if h != null {
+                    handles.set(index, h)
+                    if measure_on { meters.set(index, procstat.new_meter(process.pid(h))) }
+                    begun.set(index, time.monotonic())
+                    verdict.set(index, "RUNNING")
+                    running.push(index)
+                }
+            }
+        }
+        if running.len() == 0 { break }
+        var active = []
+        var k = 0
+        while k < running.len() {
+            active = active + [handles.get(running.get(k))]
+            k = k + 1
+        }
+        var wait_ms = 200
+        if measure_on and interval < wait_ms { wait_ms = interval }
+        net.poll(active, wait_ms)
+        let still = collections.list_builder()
+        k = 0
+        while k < running.len() {
+            let index = running.get(k)
+            k = k + 1
+            let h = handles.get(index)
+            let buffer = buffers.get(index)
+            if measure_on { meters.set(index, procstat.sample(meters.get(index))) }
+            var ended = false
+            var reading = true
+            while reading {
+                let chunk = process.read_some(h, 65536, 1)
+                if chunk == null {
+                    ended = true
+                    reading = false
+                } else if len(chunk) == 0 {
+                    reading = false
+                } else {
+                    buffer.extend(chunk)
+                }
+            }
+            let age = (time.monotonic() - begun.get(index)) * 1000
+            let job = jobs[index]
+            var timed_out = false
+            if not ended and age > job["timeout"] * 1000 {
+                timed_out = true
+                try { process.kill(h, 9) } catch problem { }
+                // collect what the child wrote before it was killed
+                var more = true
+                while more {
+                    let chunk = process.read_some(h, 65536, 1)
+                    if chunk == null { more = false } else if len(chunk) == 0 { more = false } else { buffer.extend(chunk) }
+                }
+                ended = true
+            }
+            var restart = false
+            var h2 = h
+            var code = 0
+            var text = ""
+            var label = "FAIL"
+            var note = ""
+            if ended {
+                if measure_on {
+                    // the child has ended: its CPU time is final once the kernel shows it as a zombie, which must be read BEFORE wait() reaps it
+                    let done_meter = procstat.settle(procstat.sample(meters.get(index)), 1000)
+                    meters.set(index, done_meter)
+                    if procstat.cpu_ms(done_meter) < 0 or not done_meter["final"] { cpu_known.set(index, false) }
+                    if procstat.cpu_ms(done_meter) > 0 { cpu_sum.set(index, cpu_sum.get(index) + procstat.cpu_ms(done_meter)) }
+                    if done_meter["hwm_kb"] > rss_max.get(index) { rss_max.set(index, done_meter["hwm_kb"]) }
+                    if done_meter["tree_kb"] > tree_max.get(index) { tree_max.set(index, done_meter["tree_kb"]) }
+                }
+                code = process.wait(h)
+                text = encoding.text(buffer.to_list())
+                note = "exit " + str(code)
+                let this_phase = phase.get(index)
+                if timed_out {
+                    label = "TIMEOUT"
+                    note = "killed after " + str(job["timeout"]) + " s"
+                } else if code == 0 {
+                    label = "PASS"
+                    note = ""
+                } else if code == job["skip_code"] {
+                    label = "SKIP"
+                    note = "exit " + str(code) + " (skip)"
+                }
+                if native_on and this_phase == 0 and label == "FAIL" and job["file"] != "" and refused_by_vm(text) {
+                    // the VM path refuses the program (a standard library module it does not have): build it natively, then run the ELF
+                    before.set(index, text)
+                    phase.set(index, 1)
+                    spent.set(index, int(age))
+                    argv_now.set(index, [yumic, "build", job["file"], "-o", native_dir + "/" + names[index], "--profile=v3", "--absolute-paths"])
+                    try {
+                        files.mkdir_p(native_dir)
+                        h2 = spawn_job(argv_now.get(index), "", {})
+                        restart = true
+                    } catch problem {
+                        note = "cannot start the native build: " + et.plain(problem)
+                    }
+                } else if this_phase == 1 {
+                    let log_so_far = before.get(index) + "\n--- the VM path refused this program; native build: " + string.join(" ", argv_now.get(index)) + "\n"
+                    spent.set(index, spent.get(index) + int(age))
+                    if code == 0 and not timed_out {
+                        before.set(index, log_so_far + text)
+                        phase.set(index, 2)
+                        argv_now.set(index, [native_dir + "/" + names[index]])
+                        try {
+                            h2 = spawn_job(argv_now.get(index), job["cwd"], job["env"])
+                            restart = true
+                        } catch problem {
+                            note = "cannot start the native executable: " + et.plain(problem)
+                        }
+                    } else if not timed_out and refused_by_native(text) {
+                        label = "SKIP"
+                        note = "not measured: the native build refuses it (" + first_line(text) + ")"
+                    } else if not timed_out {
+                        note = "native build failed, exit " + str(code)
+                    }
+                    if not restart { text = log_so_far + text }
+                } else if this_phase == 2 {
+                    native_runs = native_runs + 1
+                    let helper = missing_helper(text)
+                    if label == "FAIL" and helper != "" {
+                        label = "SKIP"
+                        note = "not measured: needs the helper " + helper + ", which is not installed"
+                    }
+                    note = note + sep(note) + "ran as a native executable"
+                    text = before.get(index) + "\n--- native executable: " + string.join(" ", argv_now.get(index)) + "\n" + text
+                }
+            }
+            if restart {
+                handles.set(index, h2)
+                if measure_on { meters.set(index, procstat.new_meter(process.pid(h2))) }
+                buffers.set(index, collections.list_builder())
+                begun.set(index, time.monotonic())
+                still.push(index)
+            } else if ended {
+                let total_age = int(age) + spent.get(index)
+                if phase.get(index) == 0 { spent.set(index, 0) }
+                let inner_skips = number_after(tail_text(text, 4), "skipped=")
+                let inner_tests = number_after(tail_text(text, 8), "Ran ")
+                if inner_skips > 0 or inner_tests > 0 { note = note + sep(note) + "inside: " + str(inner_tests) + " tests, " + str(inner_skips) + " skipped" }
+                verdict.set(index, label)
+                detail.set(index, note)
+                codes.set(index, code)
+                elapsed.set(index, total_age)
+                finished = finished + 1
+                var cost = ""
+                if measure_on { cost = cost_text(cpu_sum.get(index), cpu_known.get(index), rss_max.get(index), tree_max.get(index)) }
+                write_log(out_dir, names[index], job, text, code, label + " in " + tenths(total_age) + sep(note) + note + sep(cost) + cost)
+                var line = label + " " + job["name"] + " (" + tenths(total_age)
+                if note != "" { line = line + ", " + note }
+                if cost != "" { line = line + ", " + cost }
+                io.write(line + ")\n")
+                if fail_fast and (label == "FAIL" or label == "TIMEOUT") { stop = true }
+            } else {
+                still.push(index)
+            }
+        }
+        running = still
+    }
+
+    // SUMMARY
+    var passed = 0
+    var failed = 0
+    var skipped = 0
+    var timeouts = 0
+    var not_run = 0
+    var inner_skips_total = 0
+    var inner_tests_total = 0
+    var cpu_total = 0
+    var rss_top = 0
+    var rss_top_job = ""
+    let lines = collections.list_builder()
+    lines.push("SUMMARY testrun, " + str(total) + " jobs, " + str(jobs_limit) + " at a time")
+    var index = 0
+    while index < total {
+        let label = verdict.get(index)
+        if label == "PASS" { passed = passed + 1 } else if label == "FAIL" { failed = failed + 1 } else if label == "SKIP" { skipped = skipped + 1 } else if label == "TIMEOUT" { timeouts = timeouts + 1 } else { not_run = not_run + 1 }
+        var line = label + " " + jobs[index]["name"] + " (" + tenths(elapsed.get(index))
+        if detail.get(index) != "" { line = line + ", " + detail.get(index) }
+        if measure_on and meters.get(index) != null {
+            line = line + ", " + cost_text(cpu_sum.get(index), cpu_known.get(index), rss_max.get(index), tree_max.get(index))
+            cpu_total = cpu_total + cpu_sum.get(index)
+            if rss_max.get(index) > rss_top { rss_top = rss_max.get(index)
+                rss_top_job = jobs[index]["name"] }
+        }
+        lines.push(line + ")")
+        inner_skips_total = inner_skips_total + number_after(detail.get(index), "tests, ")
+        inner_tests_total = inner_tests_total + number_after(detail.get(index), "inside: ")
+        index = index + 1
+    }
+    lines.push("")
+    lines.push("TOTAL " + str(total) + " jobs: " + str(passed) + " passed, " + str(failed) + " failed, " + str(timeouts) + " timed out, " + str(skipped) + " skipped (not passed), " + str(not_run) + " not run")
+    lines.push("INNER " + str(inner_tests_total) + " tests ran inside the jobs that report a count, " + str(inner_skips_total) + " of them skipped (not passed)")
+    lines.push("NATIVE " + str(native_runs) + " jobs were refused by the VM path and ran as native executables (their pass / fail / skip is counted above)")
+    if measure_on {
+        lines.push("MEASURE cpu " + procstat.seconds(cpu_total) + " s in all jobs, the largest peak RSS " + str(rss_top) + " KiB (" + rss_top_job + "); sampled from /proc every " + str(interval) + " ms, RSS counted not PSS, a job that ran as a native executable adds its build")
+    } else {
+        lines.push("MEASURE NOT MEASURED (run with --measure for CPU time and memory)")
+    }
+    lines.push("WALL " + tenths(int((time.monotonic() - wall_start) * 1000)))
+    var ok = failed == 0 and timeouts == 0 and not_run == 0
+    if strict and (skipped > 0 or inner_skips_total > 0) { ok = false }
+    var result = "RESULT: PASSED"
+    if not ok { result = "RESULT: FAILED" }
+    if ok and skipped + inner_skips_total > 0 { result = "RESULT: PASSED WITH SKIPS (skips are not passes)" }
+    lines.push(result)
+    let text = string.join("\n", lines.to_list()) + "\n"
+    try {
+        files.write_text(out_dir + "/SUMMARY", text)
+    } catch problem {
+        die(3, out_dir + "/SUMMARY: " + et.plain(problem))
+    }
+    io.write(text)
+    if protocol != "" { write_protocol(protocol, out_dir, jobs, verdict.to_list(), detail.to_list(), elapsed.to_list(), int((time.monotonic() - wall_start) * 1000)) }
+    if ok { return 0 }
+    return 1
+}
+
+// ---- the protocol (--protocol FILE): the shape of scripts/test_protocol.py ------------------------------------------------------
+// One line per test: `STATUS id  seconds  [reason]`, STATUS PASS / SKIP / FAIL / ERROR, sorted by id, after a `Totals:` line.  The id of a test that a native test program (mtest) reports
+// as `NAME ... ok|FAIL|ERROR|skipped 'REASON'` is JOB.NAME (the seconds are `-`: mtest does not time single tests); a job that reports no single tests is one line with the job name:
+// PASS, SKIP and FAIL as the job's verdict, a TIMEOUT or a job that did not run is ERROR.  A job that failed without any failing test line of its own gets a line of its own as well, so a failure never vanishes.
+
+fn pad_right(text, width) {
+    var out = text
+    while len(out) < width { out = out + " " }
+    return out
+}
+
+fn pad_left(text, width) {
+    var out = text
+    while len(out) < width { out = " " + out }
+    return out
+}
+
+fn protocol_rows(name, label, ms, note, log) {
+    var rows = []
+    var bad = false
+    for line in string.split(log, "\n") {
+        let parts = string.split(line, " ... ", 1)
+        if len(parts) != 2 or parts[0] == "" or len(string.split(parts[0], " ")) > 1 { continue }
+        let word = parts[1]
+        var status = ""
+        var reason = ""
+        if word == "ok" {
+            status = "PASS"
+        } else if word == "FAIL" {
+            status = "FAIL"
+        } else if word == "ERROR" {
+            status = "ERROR"
+        } else if string.starts_with(word, "skipped '") and string.ends_with(word, "'") {
+            status = "SKIP"
+            reason = string.slice(word, 9, len(word) - 1)
+        } else {
+            continue
+        }
+        if status == "FAIL" or status == "ERROR" { bad = true }
+        rows = rows + [[status, name + "." + parts[0], "-", reason]]
+    }
+    var job_status = "PASS"
+    if label == "SKIP" { job_status = "SKIP" } else if label == "FAIL" { job_status = "FAIL" } else if label != "PASS" { job_status = "ERROR" }
+    if len(rows) == 0 {
+        var reason = ""
+        if job_status != "PASS" { reason = note }
+        if job_status == "ERROR" { reason = label + sep(note) + note }
+        return [[job_status, name, procstat.seconds(ms), reason]]
+    }
+    if job_status != "PASS" and job_status != "SKIP" and not bad {
+        let kind = job_status
+        rows = rows + [[kind, name, procstat.seconds(ms), label + sep(note) + note]]
+    }
+    return rows
+}
+
+fn write_protocol(file, out_dir, jobs, verdict, detail, elapsed, wall_ms) {
+    var rows = []
+    var index = 0
+    while index < len(jobs) {
+        let name = jobs[index]["name"]
+        var log = ""
+        try {
+            log = files.read_text(out_dir + "/logs/" + safe_name(name) + ".log")
+        } catch problem {
+            log = ""
+        }
+        rows = rows + protocol_rows(name, verdict[index], elapsed[index], detail[index], log)
+        index = index + 1
+    }
+    var counts = {"PASS": 0, "SKIP": 0, "FAIL": 0, "ERROR": 0}
+    var width = 0
+    var keys = []
+    var n = 0
+    for row in rows {
+        counts[row[0]] = counts[row[0]] + 1
+        if len(row[1]) > width { width = len(row[1]) }
+        var tag = str(n)
+        while len(tag) < 8 { tag = "0" + tag }
+        keys = keys + [row[1] + "\x01" + tag]
+        n = n + 1
+    }
+    var lines = ["YumiScript testrun - test protocol (" + str(len(jobs)) + " jobs)",
+                 "Totals: " + str(len(rows)) + " tests, " + str(counts["PASS"]) + " PASS, " + str(counts["SKIP"]) + " SKIP, " + str(counts["FAIL"]) + " FAIL, " + str(counts["ERROR"]) + " ERROR, " + str(int((wall_ms + 500) / 1000)) + " s",
+                 "A SKIP is not a pass: it means the test did not run (reason on its line).", ""]
+    for key in collections.sorted(keys) {
+        let at = string.split(key, "\x01")
+        let row = rows[int(at[len(at) - 1])]
+        var seconds = "-"
+        if row[2] != "-" { seconds = row[2] + "s" }
+        var line = pad_right(row[0], 5) + " " + pad_right(row[1], width) + "  " + pad_left(seconds, 7)
+        if row[3] != "" { line = line + "  [" + string.split(row[3], "\n")[0] + "]" }
+        lines = lines + [line]
+    }
+    try {
+        files.write_text(file, string.join("\n", lines) + "\n")
+    } catch problem {
+        die(3, file + ": " + et.plain(problem))
+    }
+    return null
+}
+
+fn write_log(out_dir, name, job, output, code, verdict) {
+    var head = "$ " + string.join(" ", job["argv"]) + "\n"
+    if job["cwd"] != "" { head = head + "cwd: " + job["cwd"] + "\n" }
+    head = head + "---\n"
+    let foot = "\n--- " + verdict + "\n"
+    try {
+        files.write_text(out_dir + "/logs/" + safe_name(name) + ".log", head + output + foot)
+    } catch problem {
+        io.write_err("testrun: cannot write the log of " + name + ": " + et.plain(problem) + "\n")
+    }
+    return null
+}
+
+system.exit(main())

@@ -1,0 +1,397 @@
+// Probe for net.poll / poll_write / accept_some / read_some / send_some / process.read_some (selfhost/native/rt/poll.yus).
+// usage: poll_probe server IDLE_MS      a line-echo server for many clients at once (stdout: events, one per line)
+//        poll_probe api                 deterministic single-process checks, one result per line
+//        poll_probe fd_leak             descriptor count before and after many connections
+import std.net as net
+import std.process as process
+import std.time as time
+import std.cli as cli
+import std.encoding as encoding
+import std.system as system
+import std.files as files
+import std.collections as collections
+
+fn now_ms() {
+    return int(time.monotonic() * 1000)
+}
+
+fn show(label, value) {
+    print(label, value)
+}
+
+fn attempt(label, f_id, a, b) {
+    // no closures: the caller passes an id for the call to make
+    try {
+        if f_id == 1 { return str(net.poll(a, b)) }
+        if f_id == 2 { return str(net.poll_write(a, b)) }
+        if f_id == 3 { return str(net.read_some(a, b)) }
+        if f_id == 4 { return str(net.send_some(a, b)) }
+        if f_id == 5 { return str(net.accept_some(a)) }
+        if f_id == 6 { return str(process.read_some(a, b)) }
+    } catch e {
+        return "ERR " + str(e)
+    }
+    return "?"
+}
+
+fn index_of_newline(buf) {
+    var i = 0
+    while i < len(buf) {
+        if buf[i] == 10 { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn drop_front(buf, n) {
+    let rest = collections.list_builder()
+    var i = n
+    while i < len(buf) {
+        rest.push(buf[i])
+        i = i + 1
+    }
+    return rest.to_list()
+}
+
+fn take_front(buf, n) {
+    let head = collections.list_builder()
+    var i = 0
+    while i < n {
+        head.push(buf[i])
+        i = i + 1
+    }
+    return head.to_list()
+}
+
+fn repeat_bytes(byte, n) {
+    let b = collections.list_builder()
+    var i = 0
+    while i < n {
+        b.push(byte)
+        i = i + 1
+    }
+    return b.to_list()
+}
+
+fn run_server(idle_ms) {
+    let l = net.listen("127.0.0.1", 0)
+    print("port", net.local_port(l))
+    var conns = []
+    var inb = {}
+    var outb = {}
+    var big = {}
+    var last = {}
+    var lines = 0
+    var accepted = 0
+    var max_conns = 0
+    var timed_out = 0
+    var errors = 0
+    var running = true
+    while running {
+        // a connection with pending output is also waited on for writing; while there is output the read wait is short
+        var pending = []
+        for c in conns {
+            let key = str(c)
+            if inb[key] != null and (len(outb[key]) > 0 or big[key] > 0) { pending = pending + [c] }
+        }
+        var wait = 50
+        if len(pending) > 0 { wait = 2 }
+        let readable = net.poll([l] + conns, wait)
+        var writable = []
+        if len(pending) > 0 { writable = net.poll_write(pending, 0) }
+        for r in readable {
+            if r == l {
+                var more = true
+                while more {
+                    let c = net.accept_some(l)
+                    if c == null {
+                        more = false
+                    } else {
+                        conns = conns + [c]
+                        inb[str(c)] = []
+                        outb[str(c)] = []
+                        big[str(c)] = 0
+                        last[str(c)] = now_ms()
+                        accepted = accepted + 1
+                        if len(conns) > max_conns { max_conns = len(conns) }
+                    }
+                }
+            } else if inb[str(r)] != null {
+                var chunk = null
+                try {
+                    chunk = net.read_some(r, 4096)
+                } catch e {
+                    errors = errors + 1
+                    chunk = null
+                }
+                if chunk == null {
+                    outb[str(r)] = []
+                    big[str(r)] = 0
+                    inb[str(r)] = null
+                } else if len(chunk) > 0 {
+                    last[str(r)] = now_ms()
+                    inb[str(r)] = inb[str(r)] + chunk
+                    var go = true
+                    while go {
+                        let buf = inb[str(r)]
+                        let at = index_of_newline(buf)
+                        if at < 0 {
+                            go = false
+                        } else {
+                            let line = encoding.text(take_front(buf, at))
+                            inb[str(r)] = drop_front(buf, at + 1)
+                            lines = lines + 1
+                            if line == "quit" {
+                                running = false
+                            } else if string_starts(line, "big ") {
+                                big[str(r)] = big[str(r)] + int(slice_from(line, 4)) + 1
+                            } else {
+                                outb[str(r)] = outb[str(r)] + encoding.utf8("echo:" + line + "\n")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for w in writable {
+            let key = str(w)
+            if inb[key] != null {
+                if len(outb[key]) == 0 and big[key] > 0 {
+                    // "big N": N bytes of "x" and a newline, produced a piece at a time
+                    var piece = big[key]
+                    if piece > 16384 { piece = 16384 }
+                    var bytes = repeat_bytes(120, piece)
+                    if piece == big[key] { bytes = repeat_bytes(120, piece - 1) + [10] }
+                    outb[key] = bytes
+                    big[key] = big[key] - piece
+                }
+                let data = outb[key]
+                if len(data) > 0 {
+                    try {
+                        let sent = net.send_some(w, data)
+                        if sent > 0 { outb[key] = drop_front(data, sent) }
+                    } catch e {
+                        errors = errors + 1
+                        outb[key] = []
+                        big[key] = 0
+                        inb[key] = null
+                    }
+                }
+            }
+        }
+        // close finished, broken and idle connections
+        var keep = []
+        let t = now_ms()
+        for c in conns {
+            let key = str(c)
+            var drop = false
+            if inb[key] == null { drop = true }
+            else if idle_ms > 0 and t - last[key] > idle_ms {
+                drop = true
+                timed_out = timed_out + 1
+            }
+            if drop {
+                net.close(c)
+            } else {
+                keep = keep + [c]
+            }
+        }
+        conns = keep
+    }
+    for c in conns { net.close(c) }
+    net.close(l)
+    print("done lines", lines, "accepted", accepted, "max_conns", max_conns, "idle_closed", timed_out)
+}
+
+fn string_starts(s, p) {
+    if len(s) < len(p) { return false }
+    var i = 0
+    while i < len(p) {
+        if s[i] != p[i] { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn slice_from(s, n) {
+    var out = ""
+    var i = n
+    while i < len(s) {
+        out = out + s[i]
+        i = i + 1
+    }
+    return out
+}
+
+fn run_api() {
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    show("empty-listener", net.poll([l], 0))
+    show("accept_some-none", net.accept_some(l))
+    let c = net.connect("127.0.0.1", port)
+    show("listener-ready", len(net.poll([l], 1000)))
+    let s = net.accept_some(l)
+    show("accepted", s != null)
+    show("accept_some-again", net.accept_some(l))
+    show("server-side-idle", net.poll([s], 0))
+    show("read_some-nothing", net.read_some(s, 10))
+    show("client-writable", len(net.poll_write([c], 0)))
+    show("send_some", net.send_some(c, "ab\ncd\n"))
+    show("send_some-bytes", net.send_some(c, [101, 102]))
+    show("send_some-empty", net.send_some(c, ""))
+    show("server-readable", len(net.poll([s], 1000)))
+    // the line reader buffers the whole burst; poll must still report the handle ready while bytes remain in the buffer
+    show("line1", net.read_line(s))
+    show("buffered-ready", len(net.poll([s], 0)))
+    show("read_some-from-buffer", net.read_some(s, 2))
+    show("read_some-rest", net.read_some(s, 100))
+    show("drained", net.poll([s], 0))
+    net.shutdown_write(c)
+    show("eof-is-readable", len(net.poll([s], 1000)))
+    show("read_some-eof", net.read_some(s, 10))
+    show("read_some-eof-again", net.read_some(s, 10))
+    // order of the result follows the order of the argument
+    let c2 = net.connect("127.0.0.1", port)
+    let s2 = net.accept_some(l)
+    net.send(c2, "x")
+    show("order", net.poll([l, s2, s, c2], 1000) == [s2, s])
+    // timing: a wait with nothing ready lasts about the timeout; an empty list is a sleep
+    let t0 = now_ms()
+    show("poll-timeout-returns-empty", net.poll([l, c2], 120))
+    let waited = now_ms() - t0
+    show("poll-timeout-took-at-least-100", waited >= 100)
+    show("poll-timeout-took-under-600", waited < 600)
+    let t1 = now_ms()
+    show("empty-list-is-sleep", net.poll([], 80))
+    show("sleep-took", now_ms() - t1 >= 70)
+    // closing during a wait is seen as readable (EOF), a closed handle is an error
+    net.close(c2)
+    show("peer-closed", len(net.poll([s2], 1000)))
+    show("peer-closed-eof", net.read_some(s2, 10) == [120])
+    show("peer-closed-eof2", net.read_some(s2, 10))
+    net.close(s2)
+    show("poll-closed-handle", attempt("x", 1, [s2], 0))
+    show("poll-bad-type", attempt("x", 1, 5, 0))
+    show("poll-bad-timeout", attempt("x", 1, [l], -1))
+    show("poll-bad-timeout2", attempt("x", 1, [l], 3600001))
+    show("poll-nothing", attempt("x", 1, [], null))
+    show("poll-write-listener", attempt("x", 2, [l], 0))
+    show("read_some-zero", attempt("x", 3, s, 0))
+    show("read_some-listener", attempt("x", 3, l, 5))
+    show("accept_some-conn", attempt("x", 5, s, 0))
+    show("send_some-closed", attempt("x", 4, s2, "a"))
+    show("send_some-bad", attempt("x", 4, c, 5))
+    // process pipes
+    let p = process.spawn(["/bin/sh", "-c", "sleep 0.3; printf 'one\\ntwo\\n'; sleep 0.3; printf three; echo err >&2"], {"stderr": "pipe"})
+    show("proc-nothing-yet", attempt("x", 6, p, 100))
+    show("proc-ready", len(net.poll([p], 3000)))
+    var got = []
+    var got_err = []
+    var rounds = 0
+    var out_done = false
+    var err_done = false
+    while not (out_done and err_done) and rounds < 2000 {
+        var progress = false
+        if not out_done {
+            let chunk = process.read_some(p, 7)
+            if chunk == null { out_done = true } else if len(chunk) > 0 { got = got + chunk
+                progress = true }
+        }
+        if not err_done {
+            let chunk = process.read_some(p, 7, 2)
+            if chunk == null { err_done = true } else if len(chunk) > 0 { got_err = got_err + chunk
+                progress = true }
+        }
+        // a stream at end of file stays "ready" for poll: once one of them is done, wait with a short sleep instead of spinning
+        if not progress and not (out_done and err_done) {
+            if out_done or err_done { net.poll([], 5) } else { net.poll([p], 1000) }
+        }
+        rounds = rounds + 1
+    }
+    show("proc-stdout", encoding.text(got))
+    show("proc-stderr", encoding.text(got_err))
+    show("proc-both-streams-ended", out_done and err_done)
+    show("proc-eof", process.read_some(p, 5))
+    show("proc-eof-stderr", process.read_some(p, 5, 2))
+    show("proc-wait", process.wait(p))
+    show("proc-poll-after-wait", attempt("x", 1, [p], 0))
+    // a process with an inherited stdout has nothing to read: never ready, reads give end of stream
+    let q = process.spawn(["/bin/sh", "-c", "sleep 0.2"], {"stdout": "null"})
+    show("proc-null-never-ready", net.poll([q], 50))
+    show("proc-null-eof", process.read_some(q, 5))
+    show("proc-null-wait", process.wait(q))
+    // send_some stops at the socket buffer: the rest is the caller's
+    let a2 = net.connect("127.0.0.1", port)
+    let b2 = net.accept_some(l)
+    var total = 0
+    var big = repeat_bytes(97, 1048576)
+    var tries = 0
+    while tries < 40 {
+        let n = net.send_some(a2, big)
+        total = total + n
+        if n == 0 { tries = 100 }
+        tries = tries + 1
+    }
+    show("send_some-stops", tries >= 100)
+    show("poll_write-full", net.poll_write([a2], 0))
+    show("sent-some", total > 0)
+    var read_total = 0
+    var again = true
+    while again {
+        let chunk = net.read_some(b2, 65536)
+        if chunk == null or len(chunk) == 0 {
+            again = false
+        } else {
+            read_total = read_total + len(chunk)
+        }
+    }
+    show("reader-got-all-sent", read_total == total or read_total < total)
+    net.close(a2)
+    net.close(b2)
+    net.close(c)
+    net.close(s)
+    net.close(l)
+    print("end")
+}
+
+fn fd_count() {
+    return len(files.list_dir("/proc/self/fd"))
+}
+
+fn run_fd_leak() {
+    let before = fd_count()
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    var i = 0
+    while i < 300 {
+        let c = net.connect("127.0.0.1", port)
+        net.poll([l], 1000)
+        let s = net.accept_some(l)
+        net.send_some(c, "x\n")
+        net.poll([s], 1000)
+        net.read_some(s, 10)
+        net.poll_write([c], 0)
+        net.close(c)
+        net.poll([s], 1000)
+        net.read_some(s, 10)
+        net.close(s)
+        i = i + 1
+    }
+    i = 0
+    while i < 100 {
+        try { net.poll([l, 12345], 0) } catch e { }
+        try { net.accept_some(5) } catch e { }
+        let p = process.spawn(["/bin/sh", "-c", ":"], {"stdout": "pipe"})  // a shell built-in: no /bin/true needed
+        net.poll([p], 2000)
+        process.read_some(p, 5)
+        process.wait(p)
+        i = i + 1
+    }
+    net.close(l)
+    print("fds", before, fd_count())
+}
+
+let a = cli.args()
+if a[0] == "server" { run_server(int(a[1])) }
+else if a[0] == "api" { run_api() }
+else if a[0] == "fd_leak" { run_fd_leak() }

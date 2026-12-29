@@ -1,0 +1,202 @@
+// PNG and GIF for std.image: what stands in the pieces of a file, and the way to pixels and back (PNG: ISO/IEC 15948, GIF: GIF89a, of a film the first picture).
+// The loops are in selfhost/native/rt/image.yus.
+import std._image as raw
+import std.collections as collections
+
+let _MOVE = 21
+let _INFLATE = 22
+let _ROWS = 23
+let _UNFOLD = 24
+let _DIFFERENCES = 25
+let _DEFLATE = 26
+let _CRC = 27
+let _LZW = 28
+let _PLACES = 29
+let _FILL = 13
+let _IS_CLEAR = 9
+
+fn _no(what, why) { throw "this " + what + " file cannot be read: " + why }
+
+fn _name(file, at) { return chr(file.get(at)) + chr(file.get(at + 1)) + chr(file.get(at + 2)) + chr(file.get(at + 3)) }
+
+fn png_facts(file) {
+    if file.len() < 33 or file.get(12) != 73 or file.get(13) != 72 { _no("PNG", "it ends in the middle") }
+    let bits = file.get(24)
+    let kind = file.get(25)
+    let right = {"0": [1, 2, 4, 8, 16], "2": [8, 16], "3": [1, 2, 4, 8], "4": [8, 16], "6": [8, 16]}.get(str(kind))
+    let found = {"width": file.read_u32_be(16), "height": file.read_u32_be(20), "turned": 1, "bits": bits, "kind": kind, "woven": file.get(28) == 1}
+    if right == null or not (bits in right) or file.get(26) != 0 or file.get(27) != 0 or file.get(28) > 1 { _no("PNG", "its first piece makes no sense") }
+    if found["width"] == 0 or found["height"] == 0 { _no("PNG", "it has no pixels") }
+    return found
+}
+
+// [buffer, width, height, some of it can be seen through]
+fn png_pixels(file, known) {
+    let width = known["width"]
+    let height = known["height"]
+    let kind = known["kind"]
+    let bits = known["bits"]
+    let numbers = {"0": 1, "2": 3, "3": 1, "4": 2, "6": 4}[str(kind)]
+    // the data are in pieces: how many bytes, then one behind the other
+    let parts = collections.list_builder()
+    let table = raw.room(1024)
+    raw.do(_FILL, [256, 0, 0, 0, 255], [table])
+    var gone = -1
+    var size = 0
+    var colors = 0
+    var at = 8
+    var clear = kind == 4 or kind == 6
+    while at + 8 <= file.len() {
+        let count = file.read_u32_be(at)
+        let name = _name(file, at + 4)
+        let from = at + 8
+        if name == "IEND" { break }
+        if from + count > file.len() { _no("PNG", "it ends in the middle") }
+        if name == "IDAT" {
+            parts.push([from, count])
+            size = size + count
+        } else if name == "PLTE" {
+            colors = count div 3
+            if count % 3 != 0 or colors > 256 { _no("PNG", "its table of colors makes no sense") }
+            for i in range(count) { table.set(i div 3 * 4 + i % 3, file.get(from + i)) }
+        } else if name == "tRNS" {
+            clear = true
+            if kind == 3 {
+                if count > 256 { _no("PNG", "its table of colors makes no sense") }
+                for i in range(count) { table.set(i * 4 + 3, file.get(from + i)) }
+            } else if kind == 0 and count >= 2 { gone = file.read_u16_be(from) * 4295032833 } else if kind == 2 and count >= 6 { gone = file.read_u16_be(from) * 4294967296 + file.read_u16_be(from + 2) * 65536 + file.read_u16_be(from + 4) }
+        }
+        at = from + count + 4
+    }
+    if kind == 3 and colors == 0 { _no("PNG", "its table of colors is missing") }
+    if size < 6 { _no("PNG", "it has no picture") }
+    let packed = raw.room(size)
+    var place = 0
+    for part in parts.to_list() {
+        raw.do(_MOVE, [part[0], place, part[1]], [file, packed])
+        place = place + part[1]
+    }
+    if packed.get(0) % 16 != 8 or packed.get(1) div 32 % 2 == 1 { _no("PNG", "its data are damaged") }
+    // [first pixel across, down, steps across, down]
+    let passes = if known["woven"] { [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]] } else { [[0, 0, 1, 1]] }
+    var plan = []
+    var total = 0
+    for p in passes {
+        let w = (width - p[0] + p[2] - 1) div p[2]
+        let h = (height - p[1] + p[3] - 1) div p[3]
+        if w > 0 and h > 0 {
+            let row = (w * numbers * bits + 7) div 8
+            plan.add([total, row, w, h, p])
+            total = total + h * (row + 1)
+        }
+    }
+    let data = raw.room(total)
+    let got = raw.do(_INFLATE, [2, size, total], [packed, data])
+    if got == -3 or got >= 0 and got < total { _no("PNG", "it ends in the middle") }
+    if got == -1 { _no("PNG", "its data are damaged") }
+    let out = raw.room(width * height * 4)
+    for one in plan {
+        let p = one[4]
+        if raw.do(_ROWS, [one[0], one[1], one[3], if numbers * bits < 8 { 1 } else { numbers * bits div 8 }], [data]) < 0 { _no("PNG", "its data are damaged") }
+        raw.do(_UNFOLD, [one[0], one[1], one[2], one[3], bits, kind, width, height, p[0], p[1], p[2], p[3], gone], [data, table, out])
+    }
+    return [out, width, height, clear and raw.do(_IS_CLEAR, [width * height], [out]) == 1]
+}
+
+fn _word(out, at, v) { out.set_u32_be(at, v) }
+
+// the file of these pixels: a buffer and how many bytes of it
+fn png_written(pixels, width, height, clear) {
+    let size = if clear { 4 } else { 3 }
+    let rows = raw.room((width * size + 1) * height)
+    raw.do(_DIFFERENCES, [width, height, size], [pixels, rows])
+    let total = rows.len()
+    let out = raw.room(total + total div 8 + 262144)
+    for i, b in [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82] { out.set(i, b) }
+    _word(out, 16, width)
+    _word(out, 20, height)
+    out.set(24, 8)
+    out.set(25, if clear { 6 } else { 2 })
+    _word(out, 29, raw.do(_CRC, [12, 17], [out]))
+    for i, b in [73, 68, 65, 84] { out.set(37 + i, b) }
+    let end = raw.do(_DEFLATE, [total, 41], [rows, out])
+    if end < 0 { throw "std.image: a PNG file became larger than its pixels" }
+    _word(out, 33, end - 41)
+    _word(out, end, raw.do(_CRC, [37, end - 37], [out]))
+    for i, b in [0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130] { out.set(end + 4 + i, b) }
+    return [out, end + 16]
+}
+
+// ---------------------------------------------------------------------------------------------------------------- GIF
+
+fn gif_facts(file) {
+    let w = file.read_u16_le(6)
+    let h = file.read_u16_le(8)
+    if w == 0 or h == 0 { _no("GIF", "it has no pixels") }
+    return {"width": w, "height": h, "turned": 1}
+}
+
+fn gif_pixels(file, known) {
+    let width = known["width"]
+    let height = known["height"]
+    let end = file.len()
+    fn colors(at, count) {
+        if at + count * 3 > end { _no("GIF", "it ends in the middle") }
+        let table = raw.room(1024)
+        raw.do(_FILL, [256, 0, 0, 0, 255], [table])
+        for i in range(count * 3) { table.set(i div 3 * 4 + i % 3, file.get(at + i)) }
+        return table
+    }
+    let flags = file.get(10)
+    var at = 13
+    var table = null
+    if flags >= 128 {
+        let count = 2 ** (flags % 8 + 1)
+        table = colors(at, count)
+        at = at + count * 3
+    }
+    var gone = -1
+    while true {
+        if at + 10 > end { _no("GIF", "it has no picture") }
+        let what = file.get(at)
+        if what == 33 {
+            // an addition; only the one about what can be seen through is of use
+            if file.get(at + 1) == 249 and file.get(at + 3) % 2 == 1 { gone = file.get(at + 6) }
+            at = at + 2
+            while at < end and file.get(at) != 0 { at = at + file.get(at) + 1 }
+            at = at + 1
+        } else if what == 44 {
+            let left = file.read_u16_le(at + 1)
+            let top = file.read_u16_le(at + 3)
+            let w = file.read_u16_le(at + 5)
+            let h = file.read_u16_le(at + 7)
+            let own = file.get(at + 9)
+            at = at + 10
+            if own >= 128 {
+                let count = 2 ** (own % 8 + 1)
+                table = colors(at, count)
+                at = at + count * 3
+            }
+            if table == null { _no("GIF", "its table of colors is missing") }
+            if left + w > width or top + h > height { _no("GIF", "its first picture is larger than the file says") }
+            if at + 1 >= end { _no("GIF", "it ends in the middle") }
+            let bits = file.get(at)
+            at = at + 1
+            let packed = raw.room(end - at)
+            var size = 0
+            while at < end and file.get(at) != 0 {
+                var part = file.get(at)
+                if at + 1 + part > end { part = end - at - 1 }
+                raw.do(_MOVE, [at + 1, size, part], [file, packed])
+                size = size + part
+                at = at + part + 1
+            }
+            let places = raw.room(w * h)
+            let got = raw.do(_LZW, [size, bits, w * h], [packed, places])
+            if got < w * h { _no("GIF", "it ends in the middle or is damaged") }
+            let out = raw.room(width * height * 4)
+            raw.do(_PLACES, [width, height, left, top, w, h, if own div 64 % 2 == 1 { 1 } else { 0 }, gone], [places, table, out])
+            return [out, width, height, raw.do(_IS_CLEAR, [width * height], [out]) == 1]
+        } else { _no("GIF", "it has no picture") }
+    }
+}

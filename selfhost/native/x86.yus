@@ -1,0 +1,825 @@
+// x86-64 machine-code encoder, written in YumiScript.
+//
+// Only the instructions the native backend needs, all with 64-bit operands, encoded by hand from the Intel SDM
+// (REX prefix, ModRM, rel32 jumps, RIP-relative addressing). The code goes into one byte buffer; jumps and calls to
+// labels, and RIP-relative references to the read-only and zero-initialised data, are patched later:
+//   label fixups   -> `link_labels()`   (after all code is emitted)
+//   data  fixups   -> `link_data(code_vaddr, ro_vaddr, bss_vaddr)`   (when the segment addresses are known)
+import "quick.yus" as quick
+import std.collections as collections
+
+// register numbers
+let RAX = 0
+let RCX = 1
+let RDX = 2
+let RBX = 3
+let RSP = 4
+let RBP = 5
+let RSI = 6
+let RDI = 7
+let R8 = 8
+let R9 = 9
+let R10 = 10
+let R11 = 11
+let R12 = 12
+let R13 = 13
+let R14 = 14
+let R15 = 15
+
+// condition codes (the low nibble of Jcc / SETcc); B/AE/BE/A are the unsigned ones
+let CC_O = 0
+let CC_B = 2
+let CC_AE = 3
+let CC_E = 4
+let CC_NE = 5
+let CC_BE = 6
+let CC_A = 7
+let CC_S = 8
+let CC_NS = 9
+let CC_P = 10
+let CC_NP = 11
+let CC_L = 12
+let CC_GE = 13
+let CC_LE = 14
+let CC_G = 15
+
+// ALU operations: [opcode of "op r/m64, r64", /digit of "op r/m64, imm"]
+let ADD = [1, 0]
+let OR = [9, 1]
+let AND = [33, 4]
+let SUB = [41, 5]
+let XOR = [49, 6]
+let CMP = [57, 7]
+
+var code = collections.byte_buffer()
+var label_offsets = collections.list_builder()
+var jump_fixups = collections.list_builder()   // pairs: position of a rel32, label
+var data_fixups = collections.list_builder()   // triples: position of a rel32, kind (0 read-only, 1 bss), offset
+
+// position rows of runtime errors (ir3.yus "RUNTIME-ERROR POSITIONS"): while `note` is a packed (module, line, column) of a user instruction, every call records
+// [offset of the return address, note]
+var note = 0
+var calls = 0                                 // how many instructions so far lose the registers of a call (check_places.yus)
+var rows = collections.list_builder()
+
+fn set_note(n) { note = n }
+
+fn current_note() { return note }
+
+fn position_rows() { return rows.to_list() }
+
+fn reset() {
+    note = 0
+    rows = collections.list_builder()
+    code = collections.byte_buffer()
+    label_offsets = collections.list_builder()
+    jump_fixups = collections.list_builder()
+    data_fixups = collections.list_builder()
+}
+
+fn size() { return code.len() }
+
+// where the code and its references stand now: [bytes, jumps, data references] (codegen.yus stored_functions)
+fn here() { return [code.len(), jump_fixups.len(), data_fixups.len()] }
+
+fn append_base64(text) { quick.add_base64(code, text) }
+fn code_buffer() { return code }
+
+fn refer_to_label(at, label) {
+    jump_fixups.push(at)
+    jump_fixups.push(label)
+}
+
+// kinds 2 and 3: the number itself stands there, link_data has nothing to add
+fn refer_to_data(at, kind, offset) {
+    data_fixups.push(at)
+    data_fixups.push(kind)
+    data_fixups.push(offset)
+}
+
+// mov r64, NUMBER where the number belongs to the program (how many globals it has, how large its heap may be)
+fn mov_ri_later(dst, number, kind) {
+    mov_ri(dst, number)
+    if number <= 4294967295 { refer_to_data(code.len() - 4, kind, number) }
+}
+
+// the references between two such places: [[place in the code, label] ...], [[place in the code, kind, offset] ...]
+fn references(from, to) {
+    let jumps = collections.list_builder()
+    var i = from[1]
+    while i < to[1] {
+        jumps.push([jump_fixups.get(i), jump_fixups.get(i + 1)])
+        i = i + 2
+    }
+    let words = collections.list_builder()
+    i = from[2]
+    while i < to[2] {
+        words.push([data_fixups.get(i), data_fixups.get(i + 1), data_fixups.get(i + 2)])
+        i = i + 3
+    }
+    return [jumps.to_list(), words.to_list()]
+}
+
+fn bytes() { return code.to_list() }
+
+fn new_label() {
+    label_offsets.push(-1)
+    return label_offsets.len() - 1
+}
+
+fn bind(label) {
+    if label_offsets.get(label) != -1 { throw "native: internal error: label bound twice" }
+    label_offsets.set(label, code.len())
+}
+
+fn label_offset(label) { return label_offsets.get(label) }
+
+fn hi(r) {
+    if r >= 8 { return 1 }
+    return 0
+}
+
+fn modrm(mode, reg, rm) { return mode * 64 + (reg % 8) * 8 + (rm % 8) }
+
+// REX.W prefix for an operation on 64-bit registers: `reg` goes into ModRM.reg, `rm` into ModRM.rm
+fn rex_w(reg, rm) { code.push(72 + hi(reg) * 4 + hi(rm)) }
+
+// [rbp + disp] as the ModRM.rm operand
+fn mem_rbp(reg, disp) {
+    if disp >= -128 and disp <= 127 {
+        code.push(modrm(1, reg, 5))
+        code.put_i8(disp)
+    } else {
+        code.push(modrm(2, reg, 5))
+        code.put_i32_le(disp)
+    }
+}
+
+fn mov_rr(dst, src) {
+    if dst == src { return null }
+    rex_w(src, dst)
+    code.push(137)
+    code.push(modrm(3, src, dst))
+}
+
+fn mov_ri(dst, imm) {
+    if imm >= 0 and imm <= 4294967295 {
+        // mov r32, imm32 zero-extends into the 64-bit register
+        if dst >= 8 { code.push(65) }
+        code.push(184 + dst % 8)
+        code.put_u32_le(imm)
+    } else if imm >= -2147483648 and imm < 0 {
+        rex_w(0, dst)
+        code.push(199)
+        code.push(modrm(3, 0, dst))
+        code.put_i32_le(imm)
+    } else {
+        rex_w(0, dst)
+        code.push(184 + dst % 8)
+        code.put_i64_le(imm)
+    }
+}
+
+fn mov_load(dst, disp) {
+    rex_w(dst, 5)
+    code.push(139)
+    mem_rbp(dst, disp)
+}
+
+fn mov_store(disp, src) {
+    rex_w(src, 5)
+    code.push(137)
+    mem_rbp(src, disp)
+}
+
+fn alu_rr(op, dst, src) {
+    rex_w(src, dst)
+    code.push(op[0])
+    code.push(modrm(3, src, dst))
+}
+
+fn alu_ri(op, dst, imm) {
+    rex_w(0, dst)
+    if imm >= -128 and imm <= 127 {
+        code.push(131)
+        code.push(modrm(3, op[1], dst))
+        code.put_i8(imm)
+    } else {
+        code.push(129)
+        code.push(modrm(3, op[1], dst))
+        code.put_i32_le(imm)
+    }
+}
+
+fn imul_rr(dst, src) {
+    rex_w(dst, src)
+    code.push(15)
+    code.push(175)
+    code.push(modrm(3, dst, src))
+}
+
+fn neg(r) {
+    rex_w(0, r)
+    code.push(247)
+    code.push(modrm(3, 3, r))
+}
+
+fn cqo() {
+    code.push(72)
+    code.push(153)
+}
+
+fn idiv(r) {
+    rex_w(0, r)
+    code.push(247)
+    code.push(modrm(3, 7, r))
+}
+
+// unsigned divide of rdx:rax by r
+fn div(r) {
+    rex_w(0, r)
+    code.push(247)
+    code.push(modrm(3, 6, r))
+}
+
+fn test_rr(a, b) {
+    rex_w(b, a)
+    code.push(133)
+    code.push(modrm(3, b, a))
+}
+
+// SETcc on al, then zero-extend to eax (only the accumulator is needed)
+fn setcc_al(cc) {
+    code.push(15)
+    code.push(144 + cc)
+    code.push(modrm(3, 0, 0))
+    code.push(15)
+    code.push(182)
+    code.push(modrm(3, 0, 0))
+}
+
+fn push(r) {
+    if r >= 8 { code.push(65) }
+    code.push(80 + r % 8)
+}
+
+fn pop(r) {
+    if r >= 8 { code.push(65) }
+    code.push(88 + r % 8)
+}
+
+fn ret() { code.push(195) }
+
+fn leave() { code.push(201) }
+
+// the Windows target has no system-call instruction: a call of the dispatcher at this label instead (targets/pe/pe_link.yus); -1 = the Linux instruction
+var os_call = -1
+
+fn set_os_call(label) { os_call = label }
+
+fn syscall() {
+    calls = calls + 1
+    if os_call >= 0 {
+        code.push(232)
+        jump_to(os_call)
+        return null
+    }
+    code.push(15)
+    code.push(5)
+}
+
+// mov [rsi], dl
+fn store_dl_at_rsi() {
+    code.push(136)
+    code.push(modrm(0, 2, 6))
+}
+
+// mov byte [rsi], imm8
+fn store_byte_at_rsi(value) {
+    code.push(198)
+    code.push(modrm(0, 0, 6))
+    code.push(value)
+}
+
+fn jump_to(label) {
+    jump_fixups.push(code.len())
+    jump_fixups.push(label)
+    code.put_i32_le(0)
+}
+
+fn jmp(label) {
+    code.push(233)
+    jump_to(label)
+}
+
+fn jcc(cc, label) {
+    code.push(15)
+    code.push(128 + cc)
+    jump_to(label)
+}
+
+fn call(label) {
+    calls = calls + 1
+    code.push(232)
+    jump_to(label)
+    if note != 0 {
+        rows.push(code.len())
+        rows.push(note)
+    }
+}
+
+fn data_ref(kind, offset) {
+    data_fixups.push(code.len())
+    data_fixups.push(kind)
+    data_fixups.push(offset)
+    code.put_i32_le(0)
+}
+
+// lea dst, [rip + data]
+fn lea_data(dst, kind, offset) {
+    rex_w(dst, 0)
+    code.push(141)
+    code.push(modrm(0, dst, 5))
+    data_ref(kind, offset)
+}
+
+fn mov_load_data(dst, kind, offset) {
+    rex_w(dst, 0)
+    code.push(139)
+    code.push(modrm(0, dst, 5))
+    data_ref(kind, offset)
+}
+
+fn mov_store_data(kind, offset, src) {
+    rex_w(src, 0)
+    code.push(137)
+    code.push(modrm(0, src, 5))
+    data_ref(kind, offset)
+}
+
+// cmp rsp, [rip + data]
+fn cmp_rsp_data(kind, offset) {
+    rex_w(RSP, 0)
+    code.push(59)
+    code.push(modrm(0, RSP, 5))
+    data_ref(kind, offset)
+}
+
+// ---------------------------------------------------------------------------------------------- memory operands (profile v2)
+// [base + disp] as the ModRM.rm operand (SIB byte for rsp/r12, forced displacement for rbp/r13)
+fn mem_operand(reg, base, disp) {
+    let b = base % 8
+    var mode = 2
+    if disp == 0 and b != 5 { mode = 0 } else if disp >= -128 and disp <= 127 { mode = 1 }
+    code.push(modrm(mode, reg, b))
+    if b == 4 { code.push(36) }
+    if mode == 1 { code.put_i8(disp) }
+    if mode == 2 { code.put_i32_le(disp) }
+}
+
+// [base + index * 8 + disp]  (index must not be rsp)
+fn mem_index8(reg, base, index, disp) {
+    let b = base % 8
+    var mode = 2
+    if disp == 0 and b != 5 { mode = 0 } else if disp >= -128 and disp <= 127 { mode = 1 }
+    code.push(modrm(mode, reg, 4))
+    code.push(3 * 64 + (index % 8) * 8 + b)
+    if mode == 1 { code.put_i8(disp) }
+    if mode == 2 { code.put_i32_le(disp) }
+}
+
+// REX.W with the X bit for an index register
+fn rex_w_index(reg, index, base) { code.push(72 + hi(reg) * 4 + hi(index) * 2 + hi(base)) }
+
+// mov dst, [base + disp]
+fn mov_rm(dst, base, disp) {
+    rex_w(dst, base)
+    code.push(139)
+    mem_operand(dst, base, disp)
+}
+
+// mov [base + disp], src
+fn mov_mr(base, disp, src) {
+    rex_w(src, base)
+    code.push(137)
+    mem_operand(src, base, disp)
+}
+
+// mov dst, [base + index*8 + disp]
+fn mov_rm_index8(dst, base, index, disp) {
+    rex_w_index(dst, index, base)
+    code.push(139)
+    mem_index8(dst, base, index, disp)
+}
+
+// mov [base + index*8 + disp], src
+fn mov_mr_index8(base, index, disp, src) {
+    rex_w_index(src, index, base)
+    code.push(137)
+    mem_index8(src, base, index, disp)
+}
+
+// lea dst, [base + disp]
+fn lea_rm(dst, base, disp) {
+    rex_w(dst, base)
+    code.push(141)
+    mem_operand(dst, base, disp)
+}
+
+// op dst, [base + disp]   (op is ADD/SUB/CMP/...: the "r64, r/m64" form is opcode + 2)
+fn alu_rm(op, dst, base, disp) {
+    rex_w(dst, base)
+    code.push(op[0] + 2)
+    mem_operand(dst, base, disp)
+}
+
+// movzx dst, byte [base + disp]
+fn movzx_rm8(dst, base, disp) {
+    if dst >= 8 or base >= 8 { code.push(64 + hi(dst) * 4 + hi(base)) }
+    code.push(15)
+    code.push(182)
+    mem_operand(dst, base, disp)
+}
+
+// mov byte [base + disp], src (low byte; src is rax, rcx or rdx)
+fn mov_m8r(base, disp, src) {
+    if base >= 8 { code.push(65) }
+    code.push(136)
+    mem_operand(src, base, disp)
+}
+
+// shl dst, count
+fn shl_ri(dst, count) {
+    rex_w(0, dst)
+    code.push(193)
+    code.push(modrm(3, 4, dst))
+    code.push(count)
+}
+
+// shift dst by cl: kind 4 = shl, 5 = shr (logical), 7 = sar (arithmetic)
+fn shift_cl(kind, dst) {
+    rex_w(0, dst)
+    code.push(211)
+    code.push(modrm(3, kind, dst))
+}
+
+// shift dst by an immediate count (same kinds)
+fn shift_ri(kind, dst, count) {
+    rex_w(0, dst)
+    code.push(193)
+    code.push(modrm(3, kind, dst))
+    code.push(count)
+}
+
+// test r64, imm32 (sign-extended)
+fn test_ri(r, imm) {
+    rex_w(0, r)
+    code.push(247)
+    code.push(modrm(3, 0, r))
+    code.put_i32_le(imm)
+}
+
+// test r8, 1: the tag bit of a value
+fn test_low(r) {
+    if r == 0 {
+        code.push(168)
+        code.push(1)
+        return null
+    }
+    // a REX prefix also makes sil and dil (without it 4..7 are ah ch dh bh)
+    if r >= 4 { code.push(64 + hi(r)) }
+    code.push(246)
+    code.push(modrm(3, 0, r))
+    code.push(1)
+}
+
+// lea dst, [src + src + 1]: an int with its tag
+fn lea_twice(dst, src) {
+    rex_w_index(dst, src, src)
+    code.push(141)
+    code.push(modrm(1, dst, 4))
+    code.push((src % 8) * 8 + src % 8)
+    code.push(1)
+}
+
+// lea dst, [base + index]
+// the bit of `value` whose number is in `number` (modulo 64): 163 into the carry flag, 171 set, 179 cleared
+fn bit_of(opcode, value, number) {
+    rex_w(number, value)
+    code.push(15)
+    code.push(opcode)
+    code.push(modrm(3, number, value))
+}
+
+// dst = -1 when the carry flag is set, else 0
+fn carry_mask(dst) {
+    rex_w(dst, dst)
+    code.push(25)
+    code.push(modrm(3, dst, dst))
+}
+
+fn lea_sum(dst, base, index) {
+    rex_w_index(dst, index, base)
+    code.push(141)
+    code.push(modrm(1, dst, 4))
+    code.push((index % 8) * 8 + base % 8)
+    code.push(0)
+}
+
+// lea dst, [base + index * 8]
+fn lea_index8(dst, base, index) {
+    rex_w_index(dst, index, base)
+    code.push(141)
+    code.push(modrm(1, dst, 4))
+    code.push(3 * 64 + (index % 8) * 8 + base % 8)
+    code.push(0)
+}
+
+// lea dst, [low + high * 4]
+fn lea_quad(dst, low, high) {
+    rex_w_index(dst, high, low)
+    code.push(141)
+    code.push(modrm(1, dst, 4))
+    code.push(2 * 64 + (high % 8) * 8 + low % 8)
+    code.push(0)
+}
+
+// mul r64: rdx:rax = rax * r
+fn mul(r) {
+    rex_w(0, r)
+    code.push(247)
+    code.push(modrm(3, 4, r))
+}
+
+// imul r64: rdx:rax = rax * r, signed
+fn imul_high(r) {
+    rex_w(0, r)
+    code.push(247)
+    code.push(modrm(3, 5, r))
+}
+
+// imul dst, src, imm32
+fn imul_rri(dst, src, imm) {
+    if imm < -2147483648 or imm > 2147483647 {
+        push(1)
+        mov_ri(1, imm)
+        if dst != src { mov_rr(dst, src) }
+        imul_rr(dst, 1)
+        pop(1)
+        return null
+    }
+    rex_w(dst, src)
+    code.push(105)
+    code.push(modrm(3, dst, src))
+    code.put_i32_le(imm)
+}
+
+// lea dst, [rip + label]: the address of a code label (rel32 fixup, patched like a jump)
+fn lea_label(dst, label) {
+    rex_w(dst, 0)
+    code.push(141)
+    code.push(modrm(0, dst, 5))
+    jump_to(label)
+}
+
+// ---- SSE2 scalar double instructions (profile v3 Float64).  Operands are xmm registers (numbers 0..15) and 64-bit general
+// registers; all encodings are register-to-register (ModRM mod = 3): prefix [REX] 0F opcode ModRM.
+fn sse_op(prefix, wide, opcode, reg, rm) {
+    code.push(prefix)
+    let rex = 64 + wide * 8 + hi(reg) * 4 + hi(rm)
+    if rex != 64 { code.push(rex) }
+    code.push(15)
+    code.push(opcode)
+    code.push(modrm(3, reg, rm))
+}
+
+// movq xmm, r64 (66 REX.W 0F 6E /r) and movq r64, xmm (66 REX.W 0F 7E /r)
+fn movq_xr(x, r) { sse_op(102, 1, 110, x, r) }
+
+fn movq_rx(r, x) { sse_op(102, 1, 126, x, r) }
+
+// addsd 58, mulsd 59, subsd 5C, divsd 5E, sqrtsd 51 (F2 0F op /r): dst = dst OP src
+fn xorps(a, b) {
+    let rex = 64 + hi(a) * 4 + hi(b)
+    if rex != 64 { code.push(rex) }
+    code.push(15)
+    code.push(87)
+    code.push(modrm(3, a, b))
+}
+
+fn movaps(dst, src) {
+    let rex = 64 + hi(dst) * 4 + hi(src)
+    if rex != 64 { code.push(rex) }
+    code.push(15)
+    code.push(40)
+    code.push(modrm(3, dst, src))
+}
+
+fn movsd_mem(opcode, x, base) {
+    code.push(242)
+    let rex = 64 + hi(x) * 4 + hi(base)
+    if rex != 64 { code.push(rex) }
+    code.push(15)
+    code.push(opcode)
+}
+
+fn movsd_load(x, base, disp) {
+    movsd_mem(16, x, base)
+    mem_operand(x, base, disp)
+}
+
+fn movsd_store(base, disp, x) {
+    movsd_mem(17, x, base)
+    mem_operand(x, base, disp)
+}
+
+fn movsd_index8(opcode, x, base, index) {
+    code.push(242)
+    let rex = 64 + hi(x) * 4 + hi(index) * 2 + hi(base)
+    if rex != 64 { code.push(rex) }
+    code.push(15)
+    code.push(opcode)
+    mem_index8(x, base, index, 0)
+}
+
+fn movsd_load_index8(x, base, index) { movsd_index8(16, x, base, index) }
+
+fn movsd_store_index8(base, index, x) { movsd_index8(17, x, base, index) }
+
+fn push_xmm(x) {
+    alu_ri(SUB, RSP, 8)
+    movsd_store(RSP, 0, x)
+}
+
+fn pop_xmm(x) {
+    movsd_load(x, RSP, 0)
+    alu_ri(ADD, RSP, 8)
+}
+
+// mov r32, r32: the low 32 bits, zero above
+fn mov_rr32(dst, src) {
+    let rex = 64 + hi(src) * 4 + hi(dst)
+    if rex != 64 { code.push(rex) }
+    code.push(137)
+    code.push(modrm(3, src, dst))
+}
+
+// ror r32, n
+fn ror32(r, n) {
+    if hi(r) == 1 { code.push(65) }
+    code.push(193)
+    code.push(modrm(3, 1, r))
+    code.push(n)
+}
+
+fn cpuid() {
+    code.push(15)
+    code.push(162)
+}
+
+// xmm0 .. xmm7 and rax .. rdi only
+fn sse38(opcode, a, b) {
+    code.push(15)
+    code.push(56)
+    code.push(opcode)
+    code.push(modrm(3, a, b))
+}
+
+fn sse66(opcode, a, b) {
+    code.push(102)
+    code.push(15)
+    code.push(opcode)
+    code.push(modrm(3, a, b))
+}
+
+fn pshufd(a, b, order) {
+    sse66(112, a, b)
+    code.push(order)
+}
+
+fn palignr(a, b, bytes) {
+    code.push(102)
+    code.push(15)
+    code.push(58)
+    code.push(15)
+    code.push(modrm(3, a, b))
+    code.push(bytes)
+}
+
+fn shufps(a, b, order) {
+    code.push(15)
+    code.push(198)
+    code.push(modrm(3, a, b))
+    code.push(order)
+}
+
+fn movups_load(x, base, disp) {
+    code.push(15)
+    code.push(16)
+    mem_operand(x, base, disp)
+}
+
+fn movups_store(base, disp, x) {
+    code.push(15)
+    code.push(17)
+    mem_operand(x, base, disp)
+}
+
+fn push_xmm_whole(x) {
+    alu_ri(SUB, RSP, 16)
+    movups_store(RSP, 0, x)
+}
+
+fn pop_xmm_whole(x) {
+    movups_load(x, RSP, 0)
+    alu_ri(ADD, RSP, 16)
+}
+
+// compare two doubles: CC_P after it means that one is a nan
+fn ucomisd(a, b) { sse_op(102, 0, 46, a, b) }
+
+fn addsd(dst, src) { sse_op(242, 0, 88, dst, src) }
+
+fn mulsd(dst, src) { sse_op(242, 0, 89, dst, src) }
+
+fn subsd(dst, src) { sse_op(242, 0, 92, dst, src) }
+
+fn divsd(dst, src) { sse_op(242, 0, 94, dst, src) }
+
+fn sqrtsd(dst, src) { sse_op(242, 0, 81, dst, src) }
+
+// cvtsi2sd xmm, r64 (F2 REX.W 0F 2A /r) and cvttsd2si r64, xmm (F2 REX.W 0F 2C /r, truncating)
+fn cvtsi2sd(x, r) { sse_op(242, 1, 42, x, r) }
+
+fn cvttsd2si(r, x) { sse_op(242, 1, 44, r, x) }
+
+// cmpsd xmm, xmm, predicate (F2 0F C2 /r ib): all ones in the low quadword when the predicate holds (0 eq, 1 lt, 2 le, 3 unordered)
+fn cmpsd(dst, src, predicate) {
+    sse_op(242, 0, 194, dst, src)
+    code.push(predicate)
+}
+
+// call r64
+fn call_r(r) {
+    calls = calls + 1
+    if r >= 8 { code.push(65) }
+    code.push(255)
+    code.push(modrm(3, 2, r))
+    if note != 0 {
+        rows.push(code.len())
+        rows.push(note)
+    }
+}
+
+// jmp r64
+fn jmp_r(r) {
+    if r >= 8 { code.push(65) }
+    code.push(255)
+    code.push(modrm(3, 4, r))
+}
+
+// rep movsb / rep movsq (rcx units from [rsi] to [rdi]; the direction flag is clear at process start and never set)
+fn rep_movsb() {
+    calls = calls + 1
+    code.push(243)
+    code.push(164)
+}
+
+fn rep_movsq() {
+    calls = calls + 1
+    code.push(243)
+    code.push(72)
+    code.push(165)
+}
+
+// rep stosq: rcx quadwords of rax stored at [rdi]
+fn rep_stosq() {
+    calls = calls + 1
+    code.push(243)
+    code.push(72)
+    code.push(171)
+}
+
+// Resolve every jump and call to its label (rel32 is relative to the end of the instruction).
+fn link_labels() {
+    var i = 0
+    while i < jump_fixups.len() {
+        let at = jump_fixups.get(i)
+        let target = label_offsets.get(jump_fixups.get(i + 1))
+        if target < 0 { throw "native: internal error: jump to a label that was never bound" }
+        code.set_i32_le(at, target - (at + 4))
+        i = i + 2
+    }
+}
+
+// Resolve every RIP-relative data reference once the segments have their virtual addresses.
+fn link_data(code_vaddr, ro_vaddr, bss_vaddr) {
+    var i = 0
+    while i < data_fixups.len() {
+        let at = data_fixups.get(i)
+        var base = ro_vaddr
+        if data_fixups.get(i + 1) == 1 { base = bss_vaddr }
+        if data_fixups.get(i + 1) >= 2 { code.set_u32_le(at, data_fixups.get(i + 2)) } else { code.set_i32_le(at, base + data_fixups.get(i + 2) - (code_vaddr + at + 4)) }
+        i = i + 3
+    }
+}

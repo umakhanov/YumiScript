@@ -1,0 +1,704 @@
+// std.tasks in YumiScript for native programs: spawn, wait, cancel, done, failed, queue, submit, drain, stats, every, stop, gather, map, sleep, timeout, shutdown
+// (the whole module of the reference: yumiscript_core/concurrency.py, documented in CONCURRENCY.md).
+//
+// The reference runs every task, queue worker and periodic job on an OS thread, but only ONE of them runs YumiScript code at a time (the interpreter lock): a thread
+// gives the lock up only inside a blocking library call (sleep, waiting for a task, HTTP, ...), the "switch points".  Cancellation and deadlines are checked at the
+// same switch points.  A native program uses GREEN THREADS (rt/coro.yus, std.coro): one OS thread, one stack per task, a switch at exactly those points.  So the
+// model is the same, not an imitation: a statement without a blocking call is never interleaved, and a task that never blocks runs to its end before the next one starts.
+//
+// Same: every function, its arguments and its refusals ("expected a task", "task wait timed out", "queue is full", ...), the results, the states (done / failed /
+// cancelled / timed out), the counters of a queue, the JSON error lines that a failing task / queue item / periodic job writes to stderr, the limit of 1000 running
+// objects, `finally` blocks that run when a task is cancelled or hits its deadline while `catch` does not take that unwinding (the runtime guard of every catch block:
+// rt_catch_guard in rt/coro.yus), the nested deadline of tasks.timeout (the earlier one wins), the shutdown that ends the sleeps of the main program.  Waiting is event
+// driven (a finished task wakes its waiters; no polling).
+// Different, explicitly (PARTIAL; tests/test_native_tasks.py and docs/RUST_VM_COVERAGE.md say the same):
+//  * nothing runs in parallel on several cores, and the ORDER in which ready tasks run is the scheduler's (round robin by slot), not the OS's: a program must not depend on
+//    which of two ready tasks starts first.  A task that computes without ever blocking cannot be interrupted by a deadline (the reference cannot either).
+//  * a cancel / deadline reaches a task only inside a runtime switch point: std.time.sleep, tasks.sleep, tasks.wait / drain / stop / gather, std.coro and the network waits of a
+//    program that has other green threads.  A blocking kernel call of a program without other green threads (a plain socket read) is not interrupted.
+//  * tasks.timeout(f, s) that expires OUTSIDE any task: the reference lets its internal Deadline exception end the program with a Python traceback (a defect of the
+//    reference); the native program ends with "YumiScript error: operation timed out" and status 1.  Inside a task it is the same as in the reference ("task timed out").
+//  * a task function takes at most 8 arguments (spawn's args list is spread by hand); a green thread has a 2 MiB stack (deep recursion inside a task ends with the usual
+//    recursion-depth error); an argument-count mistake of a task function has the runtime's text, not Python's; printing a task shows `<_Task>`, not `<task NAME done>`.
+//  * a queue worker takes the next item when it is scheduled (the reference's workers take items while the submitting thread still runs), so whether `submit` finds the
+//    queue full right after a burst of submits can differ; the counters after drain() are identical.
+import std.collections as collections
+import std.coro as coro
+import std.string as string
+import std.time as time
+import std.io as io
+import "_py.yus" as py
+
+let _NS = 1000000000
+var _next_id = 0
+var _shutting = false
+let _registry = collections.list_builder()
+
+class _Outcome(kind: int, value) {}
+
+class _Task(id: int, name, entry, args, deadline: int, waiters, h: int = 0 - 1, finished: bool = false, cancelled: bool = false, errored: bool = false, timed_out: bool = false, message: str = "", result = null) {
+    fn settle(kind, value) {
+        if kind == 0 { self.result = value }
+        if kind == 1 { self.cancelled = true }
+        if kind == 2 { self.timed_out = true }
+        if kind == 2 or kind == 3 {
+            self.errored = true
+            self.message = value
+        }
+        self.finished = true
+    }
+}
+
+class _Queue(id: int, entry, name, size: int, items, waiters, joiners, idlers, handles, head: int = 0, closed: bool = false, cancelled: bool = false, errors: int = 0, processed: int = 0, pending: int = 0, alive: int = 0) {
+    fn queued() { return self.items.len() - self.head }
+    fn take() {
+        let item = self.items.get(self.head)
+        self.items.set(self.head, null)
+        self.head = self.head + 1
+        if self.head == self.items.len() {
+            self.items.clear()
+            self.head = 0
+        }
+        return item
+    }
+    fn put(item) { self.items.push(item) }
+}
+
+class _Periodic(id: int, seconds, entry, name, waiters, immediately: bool, h: int = 0 - 1, stopped: bool = false, finished: bool = false, runs: int = 0, errors: int = 0) {
+}
+
+class _Sem(free: int, waiters) {
+    fn take() { self.free = self.free - 1 }
+    fn give() { self.free = self.free + 1 }
+}
+
+fn _is_task(v) {
+    try {
+        let x: _Task = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn _is_queue(v) {
+    try {
+        let x: _Queue = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn _is_periodic(v) {
+    try {
+        let x: _Periodic = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn _callable(v) {
+    if v == null { return false }
+    return not (py.is_str(v) or py.is_int(v) or py.is_float(v) or py.is_bool(v) or py.is_list(v) or py.is_map(v) or py.is_tuple(v) or py.is_set(v) or _is_task(v) or _is_queue(v) or _is_periodic(v))
+}
+
+// Python truth value
+fn _truthy(v) {
+    if v == null { return false }
+    if py.is_bool(v) { return v }
+    if py.is_int(v) { return v != 0 }
+    if py.is_float(v) { return v != 0.0 }
+    if py.is_str(v) { return len(v) > 0 }
+    if py.is_list(v) or py.is_map(v) or py.is_tuple(v) or py.is_set(v) { return len(v) > 0 }
+    return true
+}
+
+fn _num(v) { return py.is_int(v) or py.is_float(v) }
+
+fn _real(v) { return _num(v) or py.is_bool(v) }
+
+fn _is_zero(v) { return _real(v) and not _truthy(v) }
+
+// seconds -> nanoseconds (clamped to about 31 years; NaN gives 0)
+fn _ns(seconds) {
+    if py.is_bool(seconds) {
+        if seconds { return _NS }
+        return 0
+    }
+    if py.is_int(seconds) {
+        if seconds > 1000000000 { return 1000000000 * _NS }
+        if seconds < 0 - 1000000000 { return 0 - 1000000000 * _NS }
+        return seconds * _NS
+    }
+    if seconds != seconds { return 0 }
+    if seconds > 1000000000.0 { return 1000000000 * _NS }
+    if seconds < 0.0 - 1000000000.0 { return 0 - 1000000000 * _NS }
+    return int(seconds * 1000000000.0)
+}
+
+// the absolute end (monotonic ns, never 0) of "now + seconds"; null: no end (0).  op "wait": Event.wait's refusal of a non-number, else the `+` one
+fn _end_of(where, seconds, op) {
+    if seconds == null { return 0 }
+    if not _real(seconds) {
+        if op == "wait" { py.fail(where, "'>' not supported between instances of '" + py.type_name(seconds) + "' and 'int'") }
+        py.fail(where, "unsupported operand type(s) for +: 'float' and '" + py.type_name(seconds) + "'")
+    }
+    var e = coro.now() + _ns(seconds)
+    if e <= 0 { e = 1 }
+    return e
+}
+
+fn _new_id() {
+    _next_id = _next_id + 1
+    return _next_id
+}
+
+fn _discard(id) {
+    var i = 0
+    while i < _registry.len() {
+        if _registry.get(i).id == id {
+            let last = _registry.pop()
+            if i < _registry.len() { _registry.set(i, last) }
+            return null
+        }
+        i = i + 1
+    }
+    return null
+}
+
+fn _wake_all(waiters) {
+    var i = 0
+    let n = waiters.len()
+    while i < n {
+        coro.wake(waiters.get(i))
+        i = i + 1
+    }
+    waiters.clear()
+}
+
+fn _forget(waiters, me) {
+    var i = 0
+    while i < waiters.len() {
+        if waiters.get(i) == me {
+            let last = waiters.pop()
+            if i < waiters.len() { waiters.set(i, last) }
+            return null
+        }
+        i = i + 1
+    }
+    return null
+}
+
+// wait until pred() is true or the absolute end (0: none) passes; the reference's `with waiting():` (a cancel / deadline is checked before and after)
+fn _await(pred, waiters, end) {
+    coro.check()
+    let me = coro.self()
+    var ok = false
+    while true {
+        if pred() {
+            ok = true
+            break
+        }
+        var ms = 0 - 1
+        if end != 0 {
+            let left = end - coro.now()
+            if left <= 0 { break }
+            ms = int((left + 999999) / 1000000)
+        }
+        waiters.push(me)
+        try {
+            coro.park(ms)
+        } finally {
+            _forget(waiters, me)
+        }
+    }
+    coro.check()
+    return ok
+}
+
+// "uncaught exception: " + text for a program's `throw`, the text itself otherwise (what str(error) of the reference's exception says without the position)
+fn _text(v, user) {
+    var s = str(v)
+    if user {
+        // like the reference: the position of the throw, then "uncaught exception: "
+        s = "uncaught exception: " + s
+        let at = coro.thrown_at()
+        if at != null { s = at + s }
+    }
+    return s
+}
+
+fn _json_text(s) {
+    let out = collections.string_builder()
+    out.push("\"")
+    for c in string.chars(s) {
+        let code = ord(c)
+        if c == "\"" {
+            out.push("\\\"")
+        } else if c == "\\" {
+            out.push("\\\\")
+        } else if code == 10 {
+            out.push("\\n")
+        } else if code == 13 {
+            out.push("\\r")
+        } else if code == 9 {
+            out.push("\\t")
+        } else if code == 8 {
+            out.push("\\b")
+        } else if code == 12 {
+            out.push("\\f")
+        } else if code < 32 {
+            out.push("\\u" + py.hex_pad(code, 4))
+        } else {
+            out.push(c)
+        }
+    }
+    out.push("\"")
+    return out.to_string()
+}
+
+// the reference's log_error: one JSON line on stderr (the text is cut at 500 characters)
+fn _log_error(label, text) {
+    // the text as the reference's str(error): a runtime error or a library failure keeps the position of its call site (`FILE:L:C: division by zero`), an
+    // uncaught user exception the position of its throw
+    var t = text
+    if len(t) > 500 { t = string.slice(t, 0, 500) }
+    io.write_err("{\"level\": \"error\", \"message\": " + _json_text(label + ": " + t) + "}\n")
+}
+
+// run f(a): a _Outcome of kind 0 (value), 1 (cancelled), 2 (deadline), 3 (an exception: value is its text)
+fn _guarded(f, a) {
+    var old = 0
+    try {
+        old = coro.absorb()
+        let v = f(a)
+        coro.restore(old)
+        return _Outcome(0, v)
+    } catch problem {
+        coro.restore(old)
+        let k = coro.kind()
+        if k == 1 { return _Outcome(1, null) }
+        if k == 2 { return _Outcome(2, "operation timed out") }
+        return _Outcome(3, _text(problem, coro.user_thrown()))
+    }
+}
+
+fn _call(f, args) {
+    let n = len(args)
+    if n == 0 { return f() }
+    if n == 1 { return f(args[0]) }
+    if n == 2 { return f(args[0], args[1]) }
+    if n == 3 { return f(args[0], args[1], args[2]) }
+    if n == 4 { return f(args[0], args[1], args[2], args[3]) }
+    if n == 5 { return f(args[0], args[1], args[2], args[3], args[4]) }
+    if n == 6 { return f(args[0], args[1], args[2], args[3], args[4], args[5]) }
+    if n == 7 { return f(args[0], args[1], args[2], args[3], args[4], args[5], args[6]) }
+    return f(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7])
+}
+
+// ---------------------------------------------------------------- tasks
+
+fn _call_task(t) { return _call(t.entry, t.args) }
+
+fn _task_main(t) {
+    coro.limit(t.deadline)
+    let o = _guarded(_call_task, t)
+    t.settle(o.kind, o.value)
+    _discard(t.id)
+    _wake_all(t.waiters)
+    if o.kind >= 2 { _log_error("task " + t.name, o.value) }
+    coro.exit()
+}
+
+fn _start_task(where, name, f, args, timeout_s) {
+    var label = name
+    if _truthy(name) {
+        if not py.is_str(name) { py.fail(where, "can only concatenate str (not \"" + py.type_name(name) + "\") to str") }
+    } else {
+        label = "task"
+    }
+    var deadline = 0
+    if timeout_s != null { deadline = _end_of(where, timeout_s, "add") }
+    let t = _Task(_new_id(), label, f, args, deadline, collections.list_builder())
+    _registry.push(t)
+    t.h = coro.start(fn() => _task_main(t))
+    return t
+}
+
+fn spawn(f, args = null, name = null, timeout = null) {
+    if not _callable(f) { py.fail("tasks.spawn", "expected a function") }
+    if args != null and not py.is_list(args) { py.fail("tasks.spawn", "task arguments must be a list") }
+    if timeout != null and (not _num(timeout) or timeout <= 0) { py.fail("tasks.spawn", "task timeout must be positive") }
+    if _registry.len() >= 1000 { py.fail("tasks.spawn", "too many running tasks") }
+    var list = []
+    if args != null { list = args }
+    if len(list) > 8 { py.fail("tasks.spawn", "native tasks take at most 8 arguments") }
+    return _start_task("tasks.spawn", name, f, list, timeout)
+}
+
+fn _need_task(where, v) {
+    if not _is_task(v) { py.fail(where, "expected a task") }
+}
+
+// the reference's wait(task, timeout): the result, or its refusals
+fn _wait_task(where, task, end) {
+    let ok = _await(fn() => task.finished, task.waiters, end)
+    if not ok { py.fail(where, "task wait timed out") }
+    if task.cancelled { py.fail(where, "task was cancelled") }
+    if task.timed_out { py.fail(where, "task timed out") }
+    if task.errored { py.fail(where, "task failed: " + task.message) }
+    return task.result
+}
+
+fn wait(task, timeout = null) {
+    // the work of tasks.every: until somebody stops it.  A program whose last line this is goes on with its work
+    if _is_periodic(task) {
+        if not _await(fn() => task.finished, task.waiters, _end_of("tasks.wait", timeout, "wait")) { py.fail("tasks.wait", "task wait timed out") }
+        return null
+    }
+    _need_task("tasks.wait", task)
+    return _wait_task("tasks.wait", task, _end_of("tasks.wait", timeout, "wait"))
+}
+
+fn _cancel_task(t) {
+    if not t.finished { coro.cancel(t.h) }
+}
+
+fn done(task) {
+    _need_task("tasks.done", task)
+    return task.finished
+}
+
+fn failed(task) {
+    _need_task("tasks.failed", task)
+    return task.errored and task.finished
+}
+
+fn cancel(target) {
+    if _is_task(target) {
+        _cancel_task(target)
+    } else if _is_queue(target) or _is_periodic(target) {
+        _stop_any(target, 0)
+    } else {
+        py.fail("tasks.cancel", "expected a task, queue or periodic job")
+    }
+}
+
+// ---------------------------------------------------------------- queues
+
+fn _item_call(pair) { return pair[0](pair[1]) }
+
+fn _worker_loop(q) {
+    while true {
+        if q.queued() == 0 and (q.closed or q.cancelled) { return null }
+        if q.queued() == 0 {
+            let me = coro.self()
+            q.waiters.push(me)
+            try {
+                coro.park(0 - 1)
+            } finally {
+                _forget(q.waiters, me)
+            }
+        } else {
+            let item = q.take()
+            if q.cancelled {
+                q.processed = q.processed + 1
+            } else {
+                let o = _guarded(_item_call, [q.entry, item])
+                if o.kind == 0 {
+                    q.processed = q.processed + 1
+                } else if o.kind >= 2 {
+                    q.errors = q.errors + 1
+                    _log_error("queue " + q.name, o.value)
+                }
+            }
+            q.pending = q.pending - 1
+            _wake_all(q.idlers)
+        }
+    }
+}
+
+fn _worker_main(q) {
+    _guarded(_worker_loop, q)
+    q.alive = q.alive - 1
+    _forget(q.handles, coro.self())
+    _wake_all(q.joiners)
+    coro.exit()
+}
+
+fn queue(f, workers = 2, size = 100, name = "queue") {
+    if not _callable(f) { py.fail("tasks.queue", "expected a function") }
+    if not py.is_int(workers) or workers < 1 or workers > 32 or not py.is_int(size) or size < 1 or size > 100000 {
+        py.fail("tasks.queue", "queue needs 1..32 workers and size 1..100000")
+    }
+    let q = _Queue(_new_id(), f, str(name), size, collections.list_builder(), collections.list_builder(), collections.list_builder(), collections.list_builder(), collections.list_builder())
+    _registry.push(q)
+    var i = 0
+    while i < workers {
+        q.alive = q.alive + 1
+        q.handles.push(coro.start(fn() => _worker_main(q)))
+        i = i + 1
+    }
+    return q
+}
+
+fn _need_queue(where, v) {
+    if not _is_queue(v) { py.fail(where, "expected a queue") }
+}
+
+fn submit(target, item) {
+    _need_queue("tasks.submit", target)
+    if target.closed { py.fail("tasks.submit", "queue is closed") }
+    target.pending = target.pending + 1
+    if target.queued() >= target.size {
+        target.pending = target.pending - 1
+        py.fail("tasks.submit", "queue is full")
+    }
+    target.put(item)
+    _wake_all(target.waiters)
+}
+
+fn drain(target, timeout = null) {
+    _need_queue("tasks.drain", target)
+    let end = _end_of("tasks.drain", timeout, "add")
+    return _await(fn() => target.pending == 0, target.idlers, end)
+}
+
+fn stats(target) {
+    _need_queue("tasks.stats", target)
+    return {"pending": target.pending, "processed": target.processed, "errors": target.errors}
+}
+
+// workers stop at their next switch point (the reference: the queue's cancel event)
+fn _cancel_queue(q) {
+    q.cancelled = true
+    var i = 0
+    let hs = q.handles.to_list()
+    while i < len(hs) {
+        coro.cancel(hs[i])
+        i = i + 1
+    }
+    _wake_all(q.waiters)
+}
+
+fn _stop_queue(q, timeout) {
+    q.closed = true
+    if _is_zero(timeout) { _cancel_queue(q) }
+    if timeout == null { py.fail("tasks.stop", "unsupported operand type(s) for +: 'float' and 'NoneType'") }
+    let end = _end_of("tasks.stop", timeout, "add")
+    _wake_all(q.waiters)
+    let ok = _await(fn() => q.alive == 0, q.joiners, end)
+    if not ok { _cancel_queue(q) }
+    _discard(q.id)
+    return ok
+}
+
+// ---------------------------------------------------------------- periodic jobs
+
+fn _periodic_call(p) { return p.entry() }
+
+fn _periodic_loop(p) {
+    var first = p.immediately
+    while not p.stopped and not _shutting {
+        var stop_now = false
+        if not first {
+            if _await(fn() => p.stopped, p.waiters, coro.now() + _ns(p.seconds)) { stop_now = true }
+        }
+        if stop_now { break }
+        first = false
+        let o = _guarded(_periodic_call, p)
+        if o.kind == 0 {
+            p.runs = p.runs + 1
+        } else if o.kind == 1 {
+            break
+        } else {
+            p.errors = p.errors + 1
+            _log_error("periodic " + p.name, o.value)
+        }
+    }
+}
+
+fn _periodic_main(p) {
+    _guarded(_periodic_loop, p)
+    p.finished = true
+    _discard(p.id)
+    _wake_all(p.waiters)
+    coro.exit()
+}
+
+fn every(seconds, f, name = null, immediately = false) {
+    if not _callable(f) { py.fail("tasks.every", "expected a function") }
+    if not _num(seconds) or not (0.01 <= seconds and seconds <= 604800) { py.fail("tasks.every", "period must be between 0.01 seconds and 7 days") }
+    var label = "job"
+    if _truthy(name) { label = str(name) }
+    let p = _Periodic(_new_id(), seconds, f, label, collections.list_builder(), _truthy(immediately))
+    _registry.push(p)
+    p.h = coro.start(fn() => _periodic_main(p))
+    return p
+}
+
+fn _signal_periodic(p) {
+    p.stopped = true
+    if not p.finished { coro.cancel(p.h) }
+    _wake_all(p.waiters)
+}
+
+fn _stop_periodic(p, timeout) {
+    _signal_periodic(p)
+    if _truthy(timeout) {
+        let end = _end_of("tasks.stop", timeout, "wait")
+        _await(fn() => p.finished, p.waiters, end)
+    }
+}
+
+fn _stop_any(target, timeout) {
+    if _is_queue(target) { return _stop_queue(target, timeout) }
+    _stop_periodic(target, timeout)
+    return true
+}
+
+fn stop(target, timeout = 10) {
+    if _is_queue(target) { return _stop_queue(target, timeout) }
+    if _is_periodic(target) {
+        _stop_periodic(target, timeout)
+        return true
+    }
+    if _is_task(target) {
+        _cancel_task(target)
+        return _await(fn() => target.finished, target.waiters, _end_of("tasks.stop", timeout, "wait"))
+    }
+    py.fail("tasks.stop", "expected a task, queue or periodic job")
+}
+
+// ---------------------------------------------------------------- gather, map, sleep, timeout, shutdown
+
+fn _gather_body(sem, f) {
+    coro.check()
+    // like the reference's Semaphore.acquire inside `waiting()`: not interrupted by a deadline; a deadline that passed meanwhile is raised after the acquire
+    while sem.free <= 0 {
+        let me = coro.self()
+        sem.waiters.push(me)
+        try {
+            coro.park(0 - 1)
+        } finally {
+            _forget(sem.waiters, me)
+        }
+    }
+    sem.take()
+    coro.check()
+    try {
+        return f()
+    } finally {
+        sem.give()
+        _wake_all(sem.waiters)
+    }
+}
+
+fn _gather(where, fns, limit, timeout) {
+    var good = py.is_list(fns)
+    if good {
+        for f in fns {
+            if not _callable(f) { good = false }
+        }
+    }
+    if not good { py.fail(where, "expected a list of functions") }
+    if not py.is_int(limit) or limit < 1 or limit > 64 { py.fail(where, "limit must be 1..64") }
+    let sem = _Sem(limit, collections.list_builder())
+    let tasks = collections.list_builder()
+    var i = 0
+    for f in fns {
+        tasks.push(_start_task(where, "gather-" + str(i), _gather_body, [sem, f], timeout))
+        i = i + 1
+    }
+    let out = collections.list_builder()
+    for t in tasks.to_list() {
+        var end = 0
+        if timeout != null {
+            var more = timeout
+            if py.is_bool(timeout) {
+                more = 0
+                if timeout { more = 1 }
+            }
+            end = _end_of(where, more + 1, "add")
+        }
+        out.push(_wait_task(where, t, end))
+    }
+    return out.to_list()
+}
+
+fn gather(fns, limit = 4, timeout = null) { return _gather("tasks.gather", fns, limit, timeout) }
+
+fn _bind(f, item) { return fn() => f(item) }
+
+/// f(item) of every item, up to `limit` at the same time, answers in the order of the list.  (function, list) is the order before 1.0; it goes on working
+fn map(items, f, limit = 4, timeout = null) {
+    if _callable(items) and not _callable(f) { return map(f, items, limit, timeout) }
+    // range(100) is a list to everybody who writes it
+    if _callable(f) and not py.is_list(items) {
+        var all = null
+        try { all = items.map(fn(n) => n) } catch problem { all = null }
+        if py.is_list(all) { return map(all, f, limit, timeout) }
+    }
+    if not _callable(f) or not py.is_list(items) { py.fail("tasks.map", "expected a list and a function") }
+    if len(items) == 0 { return [] }
+    let fns = collections.list_builder()
+    for item in items { fns.push(_bind(f, item)) }
+    // the checks of gather report under its own name in the reference (it calls the unwrapped function)
+    return _gather("tasks.map", fns.to_list(), limit, timeout)
+}
+
+fn sleep(seconds) {
+    if not _num(seconds) or not (0 <= seconds and seconds <= 86400) { py.fail("tasks.sleep", "sleep seconds must be between 0 and 86400") }
+    time.sleep(seconds)
+}
+
+fn timeout(f, seconds) {
+    if not _callable(f) or not _num(seconds) or seconds <= 0 { py.fail("tasks.timeout", "expected a function and positive seconds") }
+    let prev = coro.limit(0 - 1)
+    var wanted = coro.now() + _ns(seconds)
+    if prev != 0 and prev < wanted { wanted = prev }
+    coro.limit(wanted)
+    try {
+        let r = f()
+        coro.check()
+        return r
+    } finally {
+        coro.limit(prev)
+    }
+}
+
+fn _join_wait(o) {
+    if _is_task(o) { return o.waiters }
+    if _is_queue(o) { return o.joiners }
+    return o.waiters
+}
+
+fn _is_over(o) {
+    if _is_queue(o) { return o.alive == 0 }
+    return o.finished
+}
+
+fn shutdown(timeout = 10) {
+    _shutting = true
+    coro.shutdown()
+    let items = _registry.to_list()
+    for o in items {
+        if _is_task(o) {
+            _cancel_task(o)
+        } else if _is_queue(o) {
+            o.closed = true
+            _cancel_queue(o)
+        } else {
+            _signal_periodic(o)
+        }
+    }
+    if timeout == null { py.fail("tasks.shutdown", "unsupported operand type(s) for +: 'float' and 'NoneType'") }
+    let end = _end_of("tasks.shutdown", timeout, "add")
+    coro.check()
+    for o in items {
+        _await(fn() => _is_over(o), _join_wait(o), end)
+    }
+    return _registry.len()
+}

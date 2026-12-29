@@ -1,0 +1,364 @@
+// Was a product bug (fixed 2026-12-12 in selfhost/std/web.yus: while a request runs on a green thread the loop waits at most 2 ms, because the busy connection is not in its poll set; before, the next keep-alive request waited for the 200 ms idle timeout, median 0.2006 s, dev and production);
+// tests/test_web.py ProductionWebTests.test_keep_alive_requests_are_not_delayed_by_nagle needs a median under 0.02 s.  Registered in equiv.json.
+// tests/test_web.py without Python, the four methods that the network recordings could not replay (multipart upload, WebSocket echo / broadcast / origin, keep-alive latency, graceful shutdown
+// with an open stream): the fixture application tests/fixtures/webapp/app.yus is run by the NATIVE `yumiscript run` in dev mode and in production mode (the native production server is a worker
+// group: YUMI_WORKERS=2), and driven by a YumiScript HTTP / WebSocket client.  Every assertion of the Python methods is made, in each mode the Python test ran it in.
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "../../selfhost/std/_ws.yus" as ws
+import "probe_lib.yus" as pl
+import "cliruns_lib.yus" as cl
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.http as http
+import std.json as json
+import std.net as net
+import std.process as process
+import std.string as string
+import std.system as system
+import std.time as time
+
+var SERIAL = 0
+
+fn now_ms() { return int(time.monotonic() * 1000) }
+
+// [process, "http://127.0.0.1:PORT", directory]
+fn start(mode) {
+    SERIAL = SERIAL + 1
+    let d = pl.scratch("net5web") + "/s" + str(SERIAL)
+    files.mkdir_p(d + "/uploads")
+    pl.copy_tree(pl.root() + "/tests/fixtures/webapp", d + "/app")
+    var env = {"PATH": "/usr/bin:/bin", "MODE": mode, "UPLOAD_DIR": d + "/uploads", "MARK_FILE": d + "/mark.txt", "YUMI_HELPER_DIR": cl.tools(), "HOME": d}
+    if mode == "production" { env["YUMI_WORKERS"] = "2" }
+    let proc = process.spawn([cl.tools() + "/yumiscript", "run", "app.yus"], {"stdin": "null", "stdout": "pipe", "stderr": "pipe", "env": env, "cwd": d + "/app", "die_with_parent": true})
+    var out = ""
+    let begin = now_ms()
+    while not collections.contains(out, "\n") {
+        if now_ms() - begin > 60000 { mt.fail("the server printed no address: " + out) }
+        let chunk = process.read_some(proc, 65536, 1)
+        if chunk == null {
+            let err = process.read_some(proc, 65536, 2)
+            var shown = ""
+            if err != null { shown = encoding.text(err) }
+            mt.fail("the server ended: " + out + shown)
+        }
+        if len(chunk) > 0 { out = out + encoding.text(chunk) } else { time.sleep(0.02) }
+    }
+    let url = string.trim(string.split(out, "\n")[0])
+    mt.assert_true(string.starts_with(url, "http://127.0.0.1:"), url)
+    return [proc, url, d]
+}
+
+fn stop(s) {
+    try { process.kill(s[0], 15) } catch e { }
+    try { process.wait(s[0]) } catch e { }
+}
+
+fn hostport(url) { return string.slice(url, len("http://"), len(url)) }
+
+fn request(s, method, path, body, headers) {
+    let r = http.request(method, s[1] + path, body, headers, 10)
+    return [r["status"], r["body"]]
+}
+
+fn repeat(text, n) {
+    var out = ""
+    var piece = text
+    var k = n
+    while k > 0 {
+        if k % 2 == 1 { out = out + piece }
+        piece = piece + piece
+        k = int(k / 2)
+    }
+    return out
+}
+
+// ----------------------------------------------------------------------------------------------- multipart
+fn multipart(fields, file_name, filename, content) {
+    let boundary = "----yumiscriptBoundary7"
+    var body = ""
+    for pair in fields { body = body + "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + pair[0] + "\"\r\n\r\n" + pair[1] + "\r\n" }
+    body = body + "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + file_name + "\"; filename=\"" + filename + "\"\r\nContent-Type: application/octet-stream\r\n\r\n" + content + "\r\n"
+    body = body + "--" + boundary + "--\r\n"
+    return [body, {"Content-Type": "multipart/form-data; boundary=" + boundary}]
+}
+
+fn check_multipart(mode) {
+    let s = start(mode)
+    try {
+        var m = multipart([["title", "Привет"]], "doc", "../../x.txt", "file bytes")
+        var r = request(s, "POST", "/upload", m[0], m[1])
+        var data = json.parse(r[1])
+        mt.assert_equal([r[0], data["size"], data["title"], data["orig"]], [201, 10, "Привет", "x.txt"])
+        let stored = s[2] + "/uploads/" + data["name"]
+        mt.assert_equal(files.read_text(stored), "file bytes")
+        mt.assert_equal(files.stat(stored)["mode"] % 512, 384)  // 0o600
+        mt.assert_true(not collections.contains(data["name"], "x.txt"), data["name"])
+        m = multipart([["title", "t"]], "doc", "evil.exe", "MZ")
+        r = request(s, "POST", "/upload", m[0], m[1])
+        data = json.parse(r[1])
+        mt.assert_equal(r[0], 400)
+        mt.assert_true(collections.contains(data["error"], "not allowed"), data["error"])
+        m = multipart([["title", "t"]], "doc", "big.txt", repeat("x", 70000))
+        mt.assert_equal(request(s, "POST", "/upload", m[0], m[1])[0], 413)
+        mt.assert_equal(request(s, "POST", "/upload", "--nope", {"Content-Type": "multipart/form-data; boundary=zz"})[0], 400)
+        mt.assert_equal(len(files.list_dir(s[2] + "/uploads")), 1)
+    } catch e { stop(s); throw e }
+    stop(s)
+}
+
+fn test_multipart_upload_is_stored_safely() {
+    check_multipart("dev")
+    check_multipart("production")
+}
+
+// ----------------------------------------------------------------------------------------------- WebSocket client
+// [status, connection]; the connection is {"sock", "buf", "pos"}
+fn ws_connect(s, path, origin) {
+    let hp = hostport(s[1])
+    let parts = string.split(hp, ":")
+    let sock = net.connect(parts[0], int(parts[1]), 10)
+    var req = "GET " + path + " HTTP/1.1\r\nHost: " + hp + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+    if origin != null { req = req + "Origin: " + origin + "\r\n" }
+    req = req + "\r\n"
+    net.send(sock, encoding.utf8(req))
+    var buf = []
+    let begin = now_ms()
+    var at = -1
+    while at < 0 {
+        if now_ms() - begin > 10000 { mt.fail("no handshake answer") }
+        net.poll([sock], 100)
+        let chunk = net.read_some(sock, 65536)
+        if chunk == null { break }
+        buf = buf + chunk
+        var i = 0
+        while i + 3 < len(buf) and at < 0 {
+            if buf[i] == 13 and buf[i + 1] == 10 and buf[i + 2] == 13 and buf[i + 3] == 10 { at = i }
+            i = i + 1
+        }
+    }
+    mt.assert_true(at >= 0, "the connection ended before the handshake answer")
+    var head = []
+    var i = 0
+    while i < at {
+        head = head + [buf[i]]
+        i = i + 1
+    }
+    let line = string.split(encoding.text(head), "\r\n")[0]
+    let status = int(string.split(line, " ")[1])
+    return [status, {"sock": sock, "buf": buf, "pos": at + 4}]
+}
+
+fn ws_send(c, text) {
+    try {
+        net.send(c["sock"], ws.ws_frame_ex(1, encoding.utf8(text), true, [55, 13, 99, 201]))
+        return true
+    } catch e { return false }
+}
+
+// [connection, kind, text]: kind "text", "closed" (a close frame or the end of the stream) or "timeout"
+fn ws_recv(c, ms) {
+    var cur = c
+    let begin = now_ms()
+    var message = []
+    while true {
+        var f = null
+        try {
+            f = ws.ws_decode(cur["buf"], cur["pos"], 268435456, false)
+        } catch e { return [cur, "closed", ""] }
+        if f == null {
+            if now_ms() - begin > ms { return [cur, "timeout", ""] }
+            net.poll([cur["sock"]], 100)
+            var chunk = null
+            try { chunk = net.read_some(cur["sock"], 1048576) } catch e { return [cur, "closed", ""] }
+            if chunk == null { return [cur, "closed", ""] }
+            if len(chunk) > 0 {
+                var more = cur
+                more["buf"] = cur["buf"] + chunk
+                cur = more
+            }
+        } else {
+            if collections.contains(f, "error") { return [cur, "closed", ""] }
+            var more = cur
+            more["pos"] = f["next"]
+            cur = more
+            if f["opcode"] == 8 { return [cur, "closed", ""] }
+            if f["opcode"] == 1 or f["opcode"] == 0 {
+                message = message + f["payload"]
+                if f["fin"] { return [cur, "text", encoding.text(message)] }
+            }
+        }
+    }
+    return [cur, "timeout", ""]
+}
+
+fn ws_close(c) { try { net.close(c["sock"]) } catch e { } }
+
+fn expect_text(c, want) {
+    let r = ws_recv(c, 5000)
+    mt.assert_equal(r[1], "text", "no message")
+    mt.assert_equal(r[2], want)
+    return r[0]
+}
+
+fn check_websocket(mode) {
+    let s = start(mode)
+    try {
+        var c = ws_connect(s, "/ws", null)
+        mt.assert_equal(c[0], 101)
+        var a = c[1]
+        ws_send(a, "héllo")
+        a = expect_text(a, "echo:héllo")
+        let big = repeat("x", 100000)
+        ws_send(a, big)
+        let got = ws_recv(a, 5000)
+        mt.assert_equal(got[1], "text")
+        mt.assert_equal(len(got[2]), 100005)
+        ws_close(a)
+        let ca = ws_connect(s, "/chat", null)
+        let cb = ws_connect(s, "/chat", null)
+        mt.assert_equal(ca[0], 101)
+        mt.assert_equal(cb[0], 101)
+        var wa = ca[1]
+        var wb = cb[1]
+        time.sleep(0.2)
+        ws_send(wa, "hi all")
+        wa = expect_text(wa, "hi all")
+        wb = expect_text(wb, "hi all")
+        ws_close(wa)
+        ws_close(wb)
+        let evil = ws_connect(s, "/ws", "http://evil.test")
+        mt.assert_equal(evil[0], 403)
+        ws_close(evil[1])
+        let missing = ws_connect(s, "/missing", null)
+        mt.assert_true(missing[0] == 403 or missing[0] == 404, str(missing[0]))
+        ws_close(missing[1])
+        // an oversized message closes the connection (the server may close while the client is still sending: both outcomes are correct)
+        let o = ws_connect(s, "/ws", null)
+        mt.assert_equal(o[0], 101)
+        var w = o[1]
+        ws_send(w, repeat("y", 1024 * 1024 + 10))
+        var closed = false
+        var rounds = 0
+        while not closed and rounds < 20 {
+            let r = ws_recv(w, 5000)
+            w = r[0]
+            if r[1] == "closed" { closed = true }
+            if r[1] == "timeout" { rounds = 20 }
+            rounds = rounds + 1
+        }
+        mt.assert_true(closed, "the connection must be closed after an oversized message")
+        ws_close(w)
+    } catch e { stop(s); throw e }
+    stop(s)
+}
+
+fn test_websocket_echo_broadcast_and_origin() {
+    check_websocket("dev")
+    check_websocket("production")
+}
+
+// ----------------------------------------------------------------------------------------------- keep-alive without Nagle delay
+fn test_keep_alive_requests_are_not_delayed_by_nagle() {
+    let s = start("production")
+    try {
+        let hp = hostport(s[1])
+        let parts = string.split(hp, ":")
+        let sock = net.connect(parts[0], int(parts[1]), 5)
+        var times = []
+        var n = 0
+        while n < 12 {
+            net.send(sock, encoding.utf8("GET /hello HTTP/1.1\r\nHost: " + hp + "\r\nConnection: keep-alive\r\n\r\n"))
+            let began = time.monotonic()
+            var data = []
+            var head_end = -1
+            while head_end < 0 {
+                net.poll([sock], 2000)
+                let chunk = net.read_some(sock, 65536)
+                mt.assert_true(chunk != null, "the server closed the connection")
+                data = data + chunk
+                var i = 0
+                while i + 3 < len(data) and head_end < 0 {
+                    if data[i] == 13 and data[i + 1] == 10 and data[i + 2] == 13 and data[i + 3] == 10 { head_end = i }
+                    i = i + 1
+                }
+            }
+            var head = []
+            var j = 0
+            while j < head_end {
+                head = head + [data[j]]
+                j = j + 1
+            }
+            var length = -1
+            for row in string.split(encoding.text(head), "\r\n") {
+                if string.starts_with(string.lower(row), "content-length") { length = int(string.trim(string.split(row, ":")[1])) }
+            }
+            mt.assert_true(length >= 0, "no content-length")
+            while len(data) - (head_end + 4) < length {
+                net.poll([sock], 2000)
+                let chunk = net.read_some(sock, 65536)
+                mt.assert_true(chunk != null, "the server closed the connection")
+                data = data + chunk
+            }
+            times = times + [time.monotonic() - began]
+            n = n + 1
+        }
+        net.close(sock)
+        var sorted = []
+        for t in times {
+            var placed = false
+            var out = []
+            for x in sorted {
+                if not placed and t < x {
+                    out = out + [t]
+                    placed = true
+                }
+                out = out + [x]
+            }
+            if not placed { out = out + [t] }
+            sorted = out
+        }
+        mt.assert_true(sorted[6] < 0.02, "median " + str(sorted[6]) + " of " + str(sorted))
+    } catch e { stop(s); throw e }
+    stop(s)
+}
+
+// ----------------------------------------------------------------------------------------------- graceful shutdown with an open stream
+fn check_shutdown(mode) {
+    let s = start(mode)
+    var finished = false
+    try {
+        let hp = hostport(s[1])
+        let parts = string.split(hp, ":")
+        let sock = net.connect(parts[0], int(parts[1]), 10)
+        net.send(sock, encoding.utf8("GET /forever HTTP/1.1\r\nHost: " + hp + "\r\n\r\n"))
+        var text = ""
+        let begin = now_ms()
+        while not collections.contains(text, "data: start\n") {
+            if now_ms() - begin > 10000 { mt.fail("no first event: " + text) }
+            net.poll([sock], 200)
+            let chunk = net.read_some(sock, 65536)
+            mt.assert_true(chunk != null, "the stream ended: " + text)
+            if len(chunk) > 0 { text = text + encoding.text(chunk) }
+        }
+        let started = time.monotonic()
+        process.kill(s[0], 15)
+        let code = process.wait(s[0])
+        finished = true
+        mt.assert_equal(code, 0)
+        mt.assert_true(time.monotonic() - started < 12, "shutdown took long")
+        mt.assert_equal(files.read_text(s[2] + "/mark.txt"), "shutdown-hook")  // the hook ran after the stream ended
+        net.close(sock)
+    } catch e {
+        if not finished { stop(s) }
+        throw e
+    }
+}
+
+fn test_production_graceful_shutdown_with_open_stream() {
+    check_shutdown("production")
+}
+
+mt.test("test_keep_alive_requests_are_not_delayed_by_nagle", test_keep_alive_requests_are_not_delayed_by_nagle)
+system.exit(mt.run())

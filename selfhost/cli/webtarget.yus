@@ -1,0 +1,259 @@
+// The browser target of `yumiscript compile --web` / `yumiscript build --web` and the page and compiler of `yumiscript playground`, written in YumiScript:
+// a port of yumiscript_core/native.py (class Emitter, target "js": the checked integer / boolean subset: int and bool values, + - * with 64-bit overflow
+// checks, comparisons, and / or / not, var / let, assignment, if / else, while, break / continue, print(one value)) and of yumiscript_core/playground.py
+// (JS_RUNTIME, WORKER_HEAD / WORKER_TAIL, RUNNER, STYLE, standalone_html, PAGE).  The page text and the generated script are byte for byte the reference's
+// (tests/test_native_web.py ... see tests/test_cli_web.py); a program outside the subset is refused with the reference's text
+// ("<browser>:LINE:COL: native: unsupported ...", "native: unknown variable x", ...).
+import "../lexer.yus" as lexer
+import "../parser.yus" as parser
+import "../errtext.yus" as et
+import std.collections as collections
+import std.string as string
+
+let JS_RUNTIME = "\nconst checked = x => {\n  if (BigInt.asIntN(64, x) !== x) throw Error(\"integer overflow\");\n  return x;\n};\nconst add = (a,b) => checked(a+b);\nconst sub = (a,b) => checked(a-b);\nconst mul = (a,b) => checked(a*b);\n"
+let BUILTINS = ["print", "input", "len", "range", "int", "float", "str", "abs", "min", "max", "sum", "round", "append", "ord", "chr"]
+
+let WORKER_HEAD = "let count = 0;\nconst output = s => {\n  if (++count > 5000) throw Error(\"output limit reached\");\n  postMessage(s);\n};\n"
+let WORKER_TAIL = "\npostMessage(null);"
+let RUNNER = "\nlet active, timer;\nfunction run(code) {\n  if (active) active.terminate();\n  clearTimeout(timer);\n  const out = document.querySelector(\"pre\");\n  out.textContent = \"\";\n  const url = URL.createObjectURL(new Blob([code], {type:\"text/javascript\"}));\n  const worker = new Worker(url);\n  active = worker;\n  URL.revokeObjectURL(url);\n  function stop() { clearTimeout(timer); worker.terminate(); }\n  worker.onmessage = e => {\n    if (e.data === null) stop();\n    else out.append(document.createTextNode(e.data + \"\\n\"));\n  };\n  worker.onerror = e => { out.append(e.message); stop(); };\n  timer = setTimeout(() => { out.append(\"Execution time limit reached\"); stop(); }, 3000);\n}\n"
+let STYLE = "body{font:16px system-ui;margin:2em auto;padding:0 1em;max-width:56em}\ntextarea,pre{font:16px monospace;box-sizing:border-box;width:100%;padding:1em;background:#f2f5f8}\nbutton{font:inherit;padding:.45em 1em}pre{min-height:4em;white-space:pre-wrap}"
+
+fn is_bool(v) {
+    try {
+        let x: bool = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn is_int(v) {
+    try {
+        let x: int = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+// the reference's YumiScriptError at a node: "<browser>:LINE:COL: message" (thrown as text)
+fn refuse(node, message) {
+    throw "<browser>:" + str(node["line"]) + ":" + str(node["col"]) + ": " + message
+}
+
+fn lookup(scopes, name, node) {
+    var i = len(scopes) - 1
+    while i >= 0 {
+        if collections.contains(scopes[i], name) { return scopes[i][name] }
+        i = i - 1
+    }
+    refuse(node, "native: unknown variable " + name)
+}
+
+fn in_list(items, value) {
+    for x in items {
+        if x == value { return true }
+    }
+    return false
+}
+
+// the emitter state is one list builder (it has identity): [lines, scopes, serial]; scopes is a list of maps kept in a builder too
+fn new_emitter() {
+    let e = collections.list_builder()
+    e.push(collections.list_builder())
+    e.push(collections.list_builder())
+    e.get(1).push({})
+    e.push(0)
+    return e
+}
+
+fn scopes_of(e) { return e.get(1).to_list() }
+
+// returns [code, kind]
+fn expr(e, node) {
+    let k = node["node"]
+    let a = node["args"]
+    if k == "literal" {
+        let x = a[0]
+        if is_bool(x) {
+            if x { return ["true", "bool"] }
+            return ["false", "bool"]
+        }
+        if is_int(x) and x >= 0 and x < 9223372036854775808 { return [str(x) + "n", "int"] }
+    } else if k == "name" {
+        let found = lookup(scopes_of(e), a[0], node)
+        return [found[0], found[1]]
+    } else if k == "unary" {
+        let op = a[0]
+        let inner = expr(e, a[1])
+        if op == "not" or op == "!" { return ["(!(" + inner[0] + "))", "bool"] }
+        if inner[1] == "int" and (op == "-" or op == "+") {
+            if op == "-" { return ["sub(0n," + inner[0] + ")", "int"] }
+            return [inner[0], "int"]
+        }
+    } else if k == "binary" {
+        let op = a[0]
+        let left = expr(e, a[1])
+        let right = expr(e, a[2])
+        if op == "and" or op == "or" {
+            var cop = "||"
+            if op == "and" { cop = "&&" }
+            return ["Boolean(((" + left[0] + ") " + cop + " (" + right[0] + ")))", "bool"]
+        }
+        if left[1] == right[1] and in_list(["<", "<=", "==", "!=", ">", ">="], op) {
+            return ["((" + left[0] + ") " + op + " (" + right[0] + "))", "bool"]
+        }
+        if left[1] == "int" and right[1] == "int" and in_list(["+", "-", "*"], op) {
+            var helper = "add"
+            if op == "-" { helper = "sub" }
+            if op == "*" { helper = "mul" }
+            return [helper + "(" + left[0] + "," + right[0] + ")", "int"]
+        }
+    }
+    refuse(node, "native: unsupported " + k + " expression or operand types")
+}
+
+fn block(e, nodes) {
+    let lines = e.get(0)
+    lines.push("{")
+    e.get(1).push({})
+    for n in nodes { statement(e, n) }
+    e.get(1).pop()
+    lines.push("}")
+}
+
+fn statement(e, node) {
+    let k = node["node"]
+    let a = node["args"]
+    let lines = e.get(0)
+    if k == "declare" {
+        let name = a[0]
+        let scopes = scopes_of(e)
+        let scope = scopes[len(scopes) - 1]
+        if collections.contains(scope, name) or (len(scopes) == 1 and in_list(BUILTINS, name)) { refuse(node, name + " already declared") }
+        let value = expr(e, a[1])
+        let note = a[3]
+        if note != null {
+            var shown = note["type"]
+            if len(note["args"]) > 0 { shown = shown + "[...]" }
+            if shown != value[1] and shown != "any" { refuse(node, "native: unsupported or incompatible annotation") }
+        }
+        e.set(2, e.get(2) + 1)
+        let symbol = "v" + str(e.get(2))
+        // the scope is a map held by value in the builder: replace the last one with the extended copy
+        var updated = scope
+        updated[name] = [symbol, value[1], a[2]]
+        e.get(1).set(len(scopes) - 1, updated)
+        lines.push("let " + symbol + " = " + value[0] + ";")
+    } else if k == "assign" {
+        let found = lookup(scopes_of(e), a[0], node)
+        let value = expr(e, a[1])
+        if not found[2] or value[1] != found[1] { refuse(node, "native: assignment requires mutable binding of same type") }
+        lines.push(found[0] + " = " + value[0] + ";")
+    } else if k == "if" or k == "while" {
+        let condition = expr(e, a[0])
+        lines.push(k + " (" + condition[0] + ")")
+        block(e, a[1])
+        if k == "if" and a[2] != null and len(a[2]) > 0 {
+            lines.push("else")
+            block(e, a[2])
+        }
+    } else if k == "break" or k == "continue" {
+        lines.push(k + ";")
+    } else if k == "expr" and a[0]["node"] == "call" {
+        let callee = a[0]["args"][0]
+        let args = a[0]["args"][1]
+        var shadowed = false
+        for s in scopes_of(e) {
+            if collections.contains(s, "print") { shadowed = true }
+        }
+        if callee["node"] != "name" or callee["args"][0] != "print" or len(args) != 1 or shadowed { refuse(node, "native: only print(int_or_bool) is supported") }
+        let value = expr(e, args[0])
+        lines.push("output(String(" + value[0] + "));")
+    } else {
+        refuse(node, "native: unsupported statement " + k)
+    }
+}
+
+// the generated script (JS_RUNTIME and the statements) of a source text; throws the reference's error text
+fn javascript(source) {
+    var tree = []
+    try {
+        tree = parser.parse(lexer.lex(source))
+    } catch problem {
+        if is_map_error(problem) { throw "<browser>:" + str(problem["line"]) + ":" + str(problem["col"]) + ": " + problem["detail"] }
+        throw problem
+    }
+    let e = new_emitter()
+    for node in tree { statement(e, node) }
+    return JS_RUNTIME + "\n" + string.join("\n", e.get(0).to_list())
+}
+
+// the text a caller shows for a failure of javascript() / standalone_html() / worker_script(): the reference's refusal keeps its "<browser>:LINE:COL: "
+// (et.plain would take it for a runtime position and strip it); any other failure loses the runtime's call-site position, as before
+fn refusal_text(e) {
+    var t = ""
+    try {
+        let s: str = e
+        t = s
+    } catch problem {
+        return et.plain(e)
+    }
+    if string.starts_with(t, "<browser>:") { return t }
+    return et.plain(t)
+}
+
+fn is_map_error(problem) {
+    try {
+        let d = problem["detail"]
+        let l = problem["line"]
+        return true
+    } catch inner {
+        return false
+    }
+}
+
+// json.dumps of a string (ensure_ascii), with "<" written \u003c
+fn json_string(s) {
+    let out = collections.string_builder()
+    out.push("\"")
+    for c in s {
+        let o = ord(c)
+        if c == "\"" { out.push("\\\"") } else if c == "\\" { out.push("\\\\") } else if c == "\n" { out.push("\\n") } else if c == "\r" { out.push("\\r") } else if c == "\t" { out.push("\\t") } else if c == "<" { out.push("\\u003c") } else if o < 32 or o > 126 {
+            out.push(unicode_escape(o))
+        } else {
+            out.push(c)
+        }
+    }
+    out.push("\"")
+    return out.to_string()
+}
+
+fn hex4(n) {
+    let digits = "0123456789abcdef"
+    return digits[int(n / 4096) % 16] + digits[int(n / 256) % 16] + digits[int(n / 16) % 16] + digits[n % 16]
+}
+
+fn unicode_escape(o) {
+    if o >= 65536 {
+        let v = o - 65536
+        return "\\u" + hex4(55296 + int(v / 1024)) + "\\u" + hex4(56320 + v % 1024)
+    }
+    return "\\u" + hex4(o)
+}
+
+fn standalone_html(source) {
+    let code = WORKER_HEAD + javascript(source) + WORKER_TAIL
+    return "<!doctype html><meta charset=utf-8><title>YumiScript</title><style>" + STYLE + "</style><h1>YumiScript</h1><pre></pre><script>" + RUNNER + "\nrun(" + json_string(code) + ");</script>"
+}
+
+// the script a worker runs for the playground's /compile
+fn worker_script(source) {
+    return WORKER_HEAD + javascript(source) + WORKER_TAIL
+}
+
+let PAGE_TEMPLATE = "<!doctype html><meta charset=\"utf-8\"><title>YumiScript Playground</title>\n<style>STYLE_HERE</style><h1>YumiScript Playground</h1>\n<p>Browser target \u00b7 int, bool, arithmetic, conditions and while loops.</p>\n<textarea rows=\"9\" aria-label=\"YumiScript source\">var n = 1\nwhile n &lt; 6 {\n    print(n * n)\n    n = n + 1\n}</textarea>\n<p><button>Run</button></p><pre aria-live=\"polite\"></pre><script>\nRUNNER_HERE\nconst token = location.hash.slice(1);\ndocument.querySelector(\"button\").onclick = async () => {\n  try {\n    const response = await fetch(\"/compile\", {method:\"POST\",\n      headers:{\"X-YumiScript-Token\":token},body:document.querySelector(\"textarea\").value});\n    const result = await response.text();\n    if (response.ok) run(result);\n    else document.querySelector(\"pre\").textContent = result;\n  } catch (e) { document.querySelector(\"pre\").textContent = e.message; }\n};\n</script>"
+
+fn page() {
+    return string.replace(string.replace(PAGE_TEMPLATE, "STYLE_HERE", STYLE), "RUNNER_HERE", RUNNER)
+}

@@ -1,0 +1,86 @@
+// std.crypto, the part written in YumiScript: passwords and sealed data (the primitives are in selfhost/native/rt/kdf.yus and aead.yus).
+//
+//   crypto.hash_password(password)          -> text to keep in the database: "pbkdf2_sha256$_ROUNDS$SALT$HASH" (the form that Django uses too)
+//   crypto.check_password(password, hashed) -> true or false
+//   crypto.seal(data, password)             -> text that only open() with the same password reads; data is text or a list of bytes
+//   crypto.open(sealed, password)           -> the data again, text or bytes as it was given
+//
+// Sealed data, before base64: version (1), kind (0 text, 1 bytes), rounds (4 bytes, the highest first), salt (16), nonce (12), encrypted data, tag (16).
+// The key is PBKDF2-HMAC-SHA-256 of the password, the cipher ChaCha20-Poly1305 (RFC 8439); the 34 bytes in front are its additional data, so none of them can
+// be changed unseen.  Salt and nonce are new for every seal.
+import std.crypto as native
+import std.encoding as encoding
+import std.collections as collections
+import std.string as string
+import "_py.yus" as py
+
+let _ROUNDS = 600000            // OWASP's number for PBKDF2-HMAC-SHA-256
+let _MOST_ROUNDS = 2000000      // what a file or a stored hash may ask for: more would only keep this program busy
+let _HEAD = 34
+
+fn _password(name, password) {
+    if not py.is_str(password) { throw f"std.crypto.$name: the password must be text" }
+}
+
+fn _hex_bytes(hex) {
+    let out = collections.list_builder()
+    var high = -1
+    for c in encoding.utf8(hex) {
+        var digit = c - 48
+        if c > 96 { digit = c - 87 }
+        if high < 0 { high = digit } else {
+            out.push(high * 16 + digit)
+            high = -1
+        }
+    }
+    return out.to_list()
+}
+
+fn _part(items, from, to) {
+    let out = collections.list_builder()
+    for i in range(from, to) { out.push(items[i]) }
+    return out.to_list()
+}
+
+fn hash_password(password) {
+    _password("hash_password", password)
+    let salt = native.token_hex(16)
+    return "pbkdf2_sha256$" + str(_ROUNDS) + "$" + salt + "$" + encoding.base64(_hex_bytes(native.pbkdf2_hmac_sha256(password, salt, _ROUNDS)))
+}
+
+fn check_password(password, hashed) {
+    _password("check_password", password)
+    if not py.is_str(hashed) { throw "std.crypto.check_password: the second argument must be a text made by hash_password" }
+    let parts = string.split(hashed, "$")
+    var rounds = 0
+    if len(parts) == 4 and len(parts[1]) < 8 and string.is_digit(parts[1]) { rounds = int(parts[1]) }
+    if rounds < 1 or rounds > _MOST_ROUNDS or parts[0] != "pbkdf2_sha256" or parts[2] == "" { throw "std.crypto.check_password: the second argument must be a text made by hash_password" }
+    return native.equal(encoding.base64(_hex_bytes(native.pbkdf2_hmac_sha256(password, parts[2], rounds))), parts[3])
+}
+
+fn seal(data, password) {
+    _password("seal", password)
+    var kind = 1
+    if py.is_str(data) { kind = 0 }
+    let head = [1, kind] + encoding.int_to_bytes(_ROUNDS, 4, "big") + native.random_bytes(28)
+    let key = _hex_bytes(native.pbkdf2_hmac_sha256(password, _part(head, 6, 22), _ROUNDS))
+    return encoding.base64(head + native.chacha20_poly1305_seal(key, _part(head, 22, _HEAD), data, head))
+}
+
+fn open(sealed, password) {
+    _password("open", password)
+    // one answer for everything that can be wrong, so that it tells nothing about the part
+    let wrong = "std.crypto.open: the password is wrong or the data was changed"
+    if not py.is_str(sealed) { throw "std.crypto.open: expected the text that seal gave" }
+    var all = []
+    try { all = encoding.unbase64(sealed) } catch e { throw wrong }
+    if len(all) < _HEAD + 16 or encoding.base64(all) != sealed or all[0] != 1 { throw wrong }
+    let rounds = encoding.bytes_to_int(_part(all, 2, 6), "big")
+    if rounds < 1 or rounds > _MOST_ROUNDS { throw wrong }
+    let head = _part(all, 0, _HEAD)
+    let key = _hex_bytes(native.pbkdf2_hmac_sha256(password, _part(head, 6, 22), rounds))
+    let data = native.chacha20_poly1305_open(key, _part(head, 22, _HEAD), _part(all, _HEAD, len(all)), head)
+    if data == null { throw wrong }
+    if head[1] == 1 { return data }
+    return encoding.text(data)
+}

@@ -1,0 +1,940 @@
+// ecosystem/postgres: a PostgreSQL client (frontend/backend protocol 3.0) for native YumiScript programs over std.net (plain TCP; TLS through the yhp-tls helper, see opts "tls").  v3 subset: functions and maps.
+//
+//   import "ecosystem/postgres/postgres.yus" as pg
+//   let c = pg.connect("127.0.0.1", 5432, "user", "password", "database", {})        // opts: "timeout_ms" (default 30000), "read_timeout_ms" (after login; default: the same), "max_message" (default 64 MiB), "typed_params", "oids" (true: every result also carries "oids", the type of each column), "tls"
+//   pg.simple(c, "create table t (id int, name text); insert into t values (1, 'a')")  // simple protocol, several statements: list of results
+//   pg.exec(c, "insert into t values ($1, $2)", [2, "b"])                              // extended protocol with parameters: {"tag": "INSERT 0 1", "affected": 1}
+//   pg.query(c, "select id, name from t where id > $1", [0])                           // {"columns": ["id", "name"], "rows": [[1, "a"], [2, "b"]], "tag": "SELECT 2"}
+//   pg.query_maps(c, sql, params) -> [map]     pg.query_one(c, sql, params) -> map or null     pg.begin(c) / commit(c) / rollback(c)     pg.close(c)
+// Parameters: null, bool, int, float, text, list of ints 0..255 (bytea); sent in text format, the server infers the types (connect option "typed_params": true declares
+// bool / int2 / int4 / int8 / numeric / float8 / bytea like psycopg does; a map {"text": s, "oid": n} always sends s declared as type n).
+// Results (text format) are converted by type: int2/int4/int8/oid -> int, float4/float8 -> float, bool -> bool, bytea -> list of ints, everything else (numeric,
+// text, varchar, json, jsonb, date, timestamp, uuid ...) stays TEXT (numeric stays text on purpose: no precision is lost); NULL -> null.
+// Failures: error answers are thrown as "postgres error SQLSTATE: message" (pg.error_code(e) -> "23505"), the connection stays usable (the protocol is resynchronised at
+// ReadyForQuery); transport and protocol violations are thrown as "postgres: ..." and the connection must be dropped.
+// Authentication: trust, cleartext password, md5, SCRAM-SHA-256 (the server signature is VERIFIED).  SCRAM runs on the native std.crypto (pbkdf2_hmac_sha256, hmac_sha256,
+// sha256_bytes, random_bytes for the nonce, equal); md5 authentication uses the native md5_bytes.
+// Connection state (H2): a connection that failed in transport or protocol (read error, EOF, a FATAL ErrorResponse, a bad message) is marked dead: pg.is_dead(c).  The pool of
+// std.database drops dead connections and never reuses one.  pg.alive(c) checks an IDLE connection without sending anything: it reads what the server has already sent
+// (net.poll with no wait), queues Notifications, consumes ParameterStatus and Notice, and answers false at EOF / a FATAL ErrorResponse / a read error.
+// LISTEN / NOTIFY: a NotificationResponse is never dropped while a message is being read: it goes to the connection's queue (connect option "notes_max": the most that are
+// kept, oldest dropped first, default 1000 for pool connections, -1 = no limit, as a listener uses it).  pg.next_notification(c, timeout_ms) waits (net.poll, other green
+// threads run) for the next one: {"channel", "payload", "pid"}, null on timeout; once the connection is dead and the queue is empty it throws.  LISTEN itself is plain SQL
+// (pg.simple(c, "LISTEN \"name\"")); std.database.listen builds the dedicated listener connection on top of this.
+// COPY (text and CSV formats, as the statement says; the data are TEXT): pg.copy_in(c, "COPY t FROM STDIN", text) -> {"tag": "COPY 3", "affected": 3} sends the text in CopyData
+// messages of at most 64 KiB; pg.copy_out(c, "COPY t TO STDOUT") -> {"data": text, "tag", "affected"} collects what the server sends (at most max_message bytes, 64 MiB by default; more is an
+// error after the stream has been read to its end, so the connection stays usable).  Errors are thrown like those of a query, after ReadyForQuery.
+// Not implemented: TLS without the yhp-tls helper (the client never downgrades), binary COPY and result format, cancel requests, pipelining, SASLprep of non-ASCII passwords
+// (the raw UTF-8 bytes are used), keep-alive probes of a connection that is silent for a long time (a half-open TCP connection is found when it is used).
+import std.net as net
+import std.time as time
+import std.process as process
+import std.string as string
+import std.collections as collections
+import std.encoding as encoding
+import std.crypto as nc
+import "../codec.yus" as codec
+
+// ---------------------------------------------------------------- bytes
+fn be32(n) {
+    let v = n % 4294967296
+    return [int(v / 16777216), int(v / 65536) % 256, int(v / 256) % 256, v % 256]
+}
+
+fn be16(n) {
+    return [int(n / 256) % 256, n % 256]
+}
+
+fn get32(b, off) {
+    let v = b[off] * 16777216 + b[off + 1] * 65536 + b[off + 2] * 256 + b[off + 3]
+    if v >= 2147483648 { return v - 4294967296 }
+    return v
+}
+
+fn get16(b, off) {
+    return b[off] * 256 + b[off + 1]
+}
+
+fn cstr(s) {
+    return encoding.utf8(s) + [0]
+}
+
+// a frontend message: type byte (0 = none, for the startup packet) + length + body
+fn message(type_byte, body) {
+    let out = collections.list_builder()
+    if type_byte != 0 { out.push(type_byte) }
+    out.extend(be32(len(body) + 4))
+    out.extend(body)
+    return out.to_list()
+}
+
+// the text up to the next NUL starting at off; returns [text, next offset]
+fn read_cstr(b, off) {
+    var i = off
+    while i < len(b) and b[i] != 0 { i = i + 1 }
+    let part = collections.list_builder()
+    var j = off
+    while j < i {
+        part.push(b[j])
+        j = j + 1
+    }
+    return [codec.text_lossy(part.to_list()), i + 1]
+}
+
+fn sub(b, from, to) {
+    let out = collections.list_builder()
+    var i = from
+    while i < to {
+        out.push(b[i])
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+// ---------------------------------------------------------------- connection and framing
+// c["flags"]: 0 = dead (1 after a transport or protocol failure), 1 = index of the first queued notification; c["notes"]: the queue of notifications;
+// c["last"]: [the text of the last FATAL ErrorResponse, "" when none]
+fn mark_dead(c) {
+    c["flags"].set(0, 1)
+    return null
+}
+
+fn is_dead(c) {
+    return c["flags"].get(0) == 1
+}
+
+fn fill_raw(c) {
+    if c["k"] == 1 {
+        // through the yhp-tls helper (--starttls postgres): its standard output carries the decrypted stream
+        let data = process.read_bytes(c["h"], 65536)
+        c["buf"].extend(data)
+        return len(data)
+    }
+    let chunk = net.read_bytes(c["h"], 65536)
+    c["buf"].extend(chunk)
+    return len(chunk)
+}
+
+fn fill(c) {
+    try {
+        return fill_raw(c)
+    } catch e {
+        mark_dead(c)
+        throw e
+    }
+}
+
+// the next complete backend message from the buffer: {"t": type byte, "p": payload bytes}, or null when it has not arrived completely (never reads)
+fn take_msg(c) {
+    let buf = c["buf"]
+    let st = c["st"]
+    let pos = st.get(0)
+    if buf.len() - pos < 5 { return null }
+    let n = get32([buf.get(pos + 1), buf.get(pos + 2), buf.get(pos + 3), buf.get(pos + 4)], 0)
+    if n - 4 > c["max"] and (buf.get(pos) == 68 or buf.get(pos) == 100) { throw "postgres: a row of the answer has " + str(n - 4) + " bytes, more than the limit of " + str(c["max"]) + ": ask for fewer columns, or for parts with substr()" }
+    if n < 4 or n - 4 > c["max"] { throw "postgres: bad message length " + str(n) }
+    if buf.len() - pos < 1 + n { return null }
+    let payload = collections.list_builder()
+    var i = pos + 5
+    while i < pos + 1 + n {
+        payload.push(buf.get(i))
+        i = i + 1
+    }
+    let t = buf.get(pos)
+    if pos + 1 + n == buf.len() {
+        buf.clear()
+        st.set(0, 0)
+    } else {
+        st.set(0, pos + 1 + n)
+    }
+    return {"t": t, "p": payload.to_list()}
+}
+
+fn read_msg_raw(c) {
+    var m = take_msg(c)
+    while m == null {
+        let partial = c["buf"].len() - c["st"].get(0) > 0
+        if fill(c) == 0 {
+            if partial { throw "postgres: the server closed the connection inside a message" }
+            throw "postgres: the server closed the connection"
+        }
+        m = take_msg(c)
+    }
+    return m
+}
+
+// one backend message, waiting for it; a failure of the transport or of the framing marks the connection dead
+fn read_msg(c) {
+    try {
+        return read_msg_raw(c)
+    } catch e {
+        mark_dead(c)
+        throw e
+    }
+}
+
+fn send_bytes(c, bytes) {
+    try {
+        if c["k"] == 1 {
+            process.write(c["h"], bytes)
+            return null
+        }
+        net.send(c["h"], bytes)
+    } catch e {
+        mark_dead(c)
+        throw e
+    }
+}
+
+// "postgres error SQLSTATE: message" from an ErrorResponse payload
+fn error_text(p) {
+    var code = ""
+    var msg = ""
+    var i = 0
+    while i < len(p) and p[i] != 0 {
+        let field = p[i]
+        let r = read_cstr(p, i + 1)
+        if field == 67 { code = r[0] }
+        if field == 77 { msg = r[0] }
+        i = r[1]
+    }
+    return "postgres error " + code + ": " + msg
+}
+
+// does the ErrorResponse payload carry severity FATAL or PANIC (the session ends: admin shutdown, idle timeout, ...)?  V is the severity that is not translated
+fn error_fatal(p) {
+    var v = ""
+    var s = ""
+    var i = 0
+    while i < len(p) and p[i] != 0 {
+        let field = p[i]
+        let r = read_cstr(p, i + 1)
+        if field == 86 { v = r[0] }
+        if field == 83 { s = r[0] }
+        i = r[1]
+    }
+    if v == "" { v = s }
+    return v == "FATAL" or v == "PANIC"
+}
+
+fn error_code(e) {
+    let t = str(e)
+    if not string.starts_with(t, "postgres error ") { return "" }
+    let parts = string.split(string.slice(t, 15, len(t)), ":", 1)
+    return parts[0]
+}
+
+// ---------------------------------------------------------------- authentication
+// SCRAM-SHA-256 (RFC 5802 / 7677) in three steps, shared by the blocking client and postgres_async.yus; binary keys go to the native hmac_sha256 as byte lists
+// step 1: {"nonce", "first_bare", "message"} (the SASLInitialResponse message to send)
+fn scram_start() {
+    let nonce = codec.b64(nc.random_bytes(18))
+    let first_bare = "n=,r=" + nonce
+    let first = "n,," + first_bare
+    let body = cstr("SCRAM-SHA-256") + be32(len(encoding.utf8(first))) + encoding.utf8(first)
+    return {"nonce": nonce, "first_bare": first_bare, "message": message(112, body)}
+}
+
+// step 2: from the server-first-message to {"message" (SASLResponse to send), "expected" (hex of the server signature to verify)}
+fn scram_proof(ctx, password, server_first) {
+    var rnonce = ""
+    var salt = null
+    var iters = 0
+    for part in string.split(server_first, ",") {
+        if string.starts_with(part, "r=") { rnonce = string.slice(part, 2, len(part)) }
+        if string.starts_with(part, "s=") { salt = codec.b64_decode(string.slice(part, 2, len(part))) }
+        if string.starts_with(part, "i=") { iters = int(string.slice(part, 2, len(part))) }
+    }
+    let nonce = ctx["nonce"]
+    if not string.starts_with(rnonce, nonce) or len(rnonce) <= len(nonce) { throw "postgres: SCRAM server nonce does not extend the client nonce" }
+    if salt == null or len(salt) < 1 or iters < 1 or iters > 10000000 { throw "postgres: bad SCRAM parameters" }
+    let salted = codec.from_hex(nc.pbkdf2_hmac_sha256(encoding.utf8(password), salt, iters))
+    let client_key = codec.from_hex(nc.hmac_sha256(salted, "Client Key"))
+    let stored_key = codec.from_hex(nc.sha256_bytes(client_key))
+    let without_proof = "c=biws,r=" + rnonce
+    let auth_message = ctx["first_bare"] + "," + server_first + "," + without_proof
+    let signature = codec.from_hex(nc.hmac_sha256(stored_key, auth_message))
+    let proof = codec.xor_bytes(client_key, signature)
+    let server_key = codec.from_hex(nc.hmac_sha256(salted, "Server Key"))
+    return {"message": message(112, encoding.utf8(without_proof + ",p=" + codec.b64(proof))), "expected": nc.hmac_sha256(server_key, auth_message)}
+}
+
+// step 3: throws unless the server-final-message carries the expected signature
+fn scram_verify(expected, server_final) {
+    if not string.starts_with(server_final, "v=") { throw "postgres: bad SCRAM server-final message" }
+    let got = codec.b64_decode(string.slice(server_final, 2, len(server_final)))
+    if got == null or not nc.equal(codec.hex(got), expected) { throw "postgres: the server's SCRAM signature is wrong (not the real server, or a wrong password hash)" }
+    return null
+}
+
+fn scram(c, user, password) {
+    let ctx = scram_start()
+    send_bytes(c, ctx["message"])
+    let m = read_msg(c)
+    if m["t"] == 69 { throw error_text(m["p"]) }
+    if m["t"] != 82 or get32(m["p"], 0) != 11 { throw "postgres: expected SASLContinue" }
+    let pr = scram_proof(ctx, password, codec.text_lossy(sub(m["p"], 4, len(m["p"]))))
+    send_bytes(c, pr["message"])
+    let f = read_msg(c)
+    if f["t"] == 69 { throw error_text(f["p"]) }
+    if f["t"] != 82 or get32(f["p"], 0) != 12 { throw "postgres: expected SASLFinal" }
+    return scram_verify(pr["expected"], codec.text_lossy(sub(f["p"], 4, len(f["p"]))))
+}
+
+// does the AuthenticationSASL message (payload p) offer SCRAM-SHA-256
+fn offers_scram(p) {
+    var i = 4
+    while i < len(p) and p[i] != 0 {
+        let r = read_cstr(p, i)
+        if r[0] == "SCRAM-SHA-256" { return true }
+        i = r[1]
+    }
+    return false
+}
+
+fn startup_message(user, database) {
+    return message(0, be32(196608) + cstr("user") + cstr(user) + cstr("database") + cstr(database) + cstr("client_encoding") + cstr("UTF8") + [0])
+}
+
+fn md5_password(user, password, salt) {
+    let inner = nc.md5(password + user)
+    return "md5" + nc.md5_bytes(encoding.utf8(inner) + salt)
+}
+
+// ---------------------------------------------------------------- connect
+fn connect(host, port, user, password, database, opts) {
+    var timeout = 30000
+    var max_message = 67108864
+    if collections.contains(opts, "timeout_ms") { timeout = opts["timeout_ms"] }
+    if collections.contains(opts, "max_message") { max_message = opts["max_message"] }
+    var h = null
+    var kind = 0
+    if collections.contains(opts, "tls") {
+        // opts["tls"] = {"helper": path of yhp-tls, "ca": PEM file or null, "sni": name or null}: the helper connects, asks the server for TLS (SSLRequest), verifies the
+        // certificate and host name (always) and relays the protocol; the first line it prints is "OK ..." or "ERR message"
+        let tls = opts["tls"]
+        var argv = [tls["helper"], "--starttls", "postgres", "--timeout", str(int(timeout / 1000) + 1)]
+        if tls["ca"] != null { argv = argv + ["--ca", tls["ca"]] }
+        if tls["sni"] != null { argv = argv + ["--sni", tls["sni"]] }
+        argv = argv + [host, str(port)]
+        h = process.spawn(argv, {"stderr": "inherit"})
+        let hello = process.read_line(h)
+        if hello == null or not string.starts_with(hello, "OK") {
+            process.close(h)
+            process.wait(h)
+            if hello == null { throw "postgres: the tls helper ended before its greeting" }
+            throw "postgres: tls: " + string.slice(hello, 4, len(hello))
+        }
+        kind = 1
+    } else {
+        h = net.connect(host, port, timeout)
+        net.set_timeout(h, timeout)
+    }
+    let st = collections.list_builder()
+    st.push(0)
+    var typed = false
+    if collections.contains(opts, "typed_params") { typed = opts["typed_params"] }
+    var with_oids = false
+    if collections.contains(opts, "oids") { with_oids = opts["oids"] }
+    var notes_max = 1000
+    if collections.contains(opts, "notes_max") { notes_max = opts["notes_max"] }
+    let flags = collections.list_builder()
+    flags.push(0)
+    flags.push(0)
+    let last = collections.list_builder()
+    last.push("")
+    var c = {"h": h, "k": kind, "buf": collections.list_builder(), "st": st, "max": max_message, "tx": collections.list_builder(), "params": {}, "typed": typed, "oids": with_oids, "flags": flags, "notes": collections.list_builder(), "nmax": notes_max, "last": last}
+    c["tx"].push(73)
+    try {
+        send_bytes(c, startup_message(user, database))
+        var ready = false
+        while not ready {
+            let m = read_msg(c)
+            let t = m["t"]
+            let p = m["p"]
+            if t == 69 { throw error_text(p) }
+            if t == 82 {
+                let kind = get32(p, 0)
+                if kind == 0 {
+                    // AuthenticationOk
+                } else if (kind == 3 or kind == 5 or kind == 10) and password == "" {
+                    // like libpq: no password is not sent as an empty one
+                    throw "postgres: fe_sendauth: no password supplied"
+                } else if kind == 3 {
+                    send_bytes(c, message(112, cstr(password)))
+                } else if kind == 5 {
+                    send_bytes(c, message(112, cstr(md5_password(user, password, sub(p, 4, 8)))))
+                } else if kind == 10 {
+                    if not offers_scram(p) { throw "postgres: the server offers no SCRAM-SHA-256 (only -PLUS needs TLS, which is not supported)" }
+                    scram(c, user, password)
+                } else if kind == 11 or kind == 12 {
+                    throw "postgres: unexpected SASL message"
+                } else {
+                    throw "postgres: unsupported authentication method " + str(kind)
+                }
+            } else if t == 83 {
+                let a = read_cstr(p, 0)
+                let b = read_cstr(p, a[1])
+                var params = c["params"]
+                params[a[0]] = b[0]
+                c["params"] = params
+            } else if t == 90 {
+                c["tx"].set(0, p[0])
+                ready = true
+            }
+        }
+        // the connect timeout above is for connecting and logging in; opts["read_timeout_ms"] is the wait for an answer afterwards (a long query is not a failure)
+        if kind == 0 and collections.contains(opts, "read_timeout_ms") { net.set_timeout(h, opts["read_timeout_ms"]) }
+    } catch e {
+        drop(c)
+        throw e
+    }
+    return c
+}
+
+// releases the transport (a socket, or the helper process)
+fn drop(c) {
+    if c["k"] == 1 {
+        try { process.close_stdin(c["h"]) } catch e { }
+        try { process.close(c["h"]) } catch e { }
+        try { process.wait(c["h"]) } catch e { }
+        return null
+    }
+    try { net.close(c["h"]) } catch e { }
+    return null
+}
+
+// ---------------------------------------------------------------- results
+fn convert(oid, bytes) {
+    let text = codec.text_lossy(bytes)
+    if oid == 21 or oid == 23 or oid == 20 or oid == 26 { return int(text) }
+    if oid == 700 or oid == 701 { return float(text) }
+    if oid == 16 { return text == "t" }
+    if oid == 17 {
+        // bytea in hex format: \xDEADBEEF
+        if string.starts_with(text, "\\x") { return codec.from_hex(string.slice(text, 2, len(text))) }
+        return bytes
+    }
+    return text
+}
+
+fn parse_row_description(p) {
+    let n = get16(p, 0)
+    let names = collections.list_builder()
+    let oids = collections.list_builder()
+    var off = 2
+    var i = 0
+    while i < n {
+        let r = read_cstr(p, off)
+        names.push(r[0])
+        oids.push(get32(p, r[1] + 6))
+        off = r[1] + 18
+        i = i + 1
+    }
+    return {"columns": names.to_list(), "oids": oids.to_list()}
+}
+
+fn parse_data_row(p, oids) {
+    let n = get16(p, 0)
+    let row = collections.list_builder()
+    var off = 2
+    var i = 0
+    while i < n {
+        let size = get32(p, off)
+        off = off + 4
+        if size < 0 {
+            row.push(null)
+        } else {
+            row.push(convert(oids[i], sub(p, off, off + size)))
+            off = off + size
+        }
+        i = i + 1
+    }
+    return row.to_list()
+}
+
+// the text of a CommandComplete tag -> affected row count (0 when the tag has none)
+fn tag_count(tag) {
+    let parts = string.split(tag, " ")
+    let last = parts[len(parts) - 1]
+    for ch in last {
+        if ch < "0" or ch > "9" { return 0 }
+    }
+    if len(last) == 0 or len(last) > 15 { return 0 }
+    return int(last)
+}
+
+// reads messages until ReadyForQuery; returns the list of results {"columns", "rows", "tag"}; the first error is thrown AFTER ReadyForQuery (connection stays in sync)
+fn collect(c) {
+    let results = collections.list_builder()
+    var columns = []
+    var oids = []
+    var rows = collections.list_builder()
+    var error = null
+    var done = false
+    while not done {
+        var m = null
+        try {
+            m = read_msg(c)
+        } catch e {
+            // the server sent a FATAL ErrorResponse and closed the connection: that is the cause worth reporting, not the closed connection
+            if error != null and is_dead(c) { throw error }
+            throw e
+        }
+        let t = m["t"]
+        if t == 84 {
+            let d = parse_row_description(m["p"])
+            columns = d["columns"]
+            oids = d["oids"]
+            rows = collections.list_builder()
+        } else if t == 68 {
+            if error == null { rows.push(parse_data_row(m["p"], oids)) }
+        } else if t == 67 {
+            let tag = read_cstr(m["p"], 0)[0]
+            if c["oids"] {
+                results.push({"columns": columns, "rows": rows.to_list(), "tag": tag, "oids": oids})
+            } else {
+                results.push({"columns": columns, "rows": rows.to_list(), "tag": tag})
+            }
+            columns = []
+            oids = []
+            rows = collections.list_builder()
+        } else if t == 69 {
+            if error == null { error = error_text(m["p"]) }
+            if error_fatal(m["p"]) {
+                c["last"].set(0, error_text(m["p"]))
+                mark_dead(c)
+            }
+        } else if t == 65 {
+            queue_note(c, m["p"])
+        } else if t == 90 {
+            c["tx"].set(0, m["p"][0])
+            done = true
+        }
+        // 1 2 3 n t I N S: ParseComplete, BindComplete, CloseComplete, NoData, ParameterDescription, EmptyQuery, Notice, ParameterStatus: ignored (a Notification, A, is queued)
+    }
+    if error != null { throw error }
+    return results.to_list()
+}
+
+fn simple(c, sql) {
+    send_bytes(c, simple_bytes(sql))
+    return collect(c)
+}
+
+fn has_nul(s) {
+    for ch in s {
+        if ch == "\u0000" { return true }
+    }
+    return false
+}
+
+fn is_bool(v) {
+    try {
+        let x: bool = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_int(v) {
+    try {
+        let x: int = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_float(v) { return v is float }
+
+fn is_str(v) {
+    try {
+        let x: str = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_list(v) {
+    try {
+        let x: list[any] = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_map(v) {
+    try {
+        let x: map[str, any] = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+// a parameter that carries its type: {"text": s, "oid": n}
+fn is_typed(v) {
+    return is_map(v) and collections.contains(v, "text") and collections.contains(v, "oid")
+}
+
+// the type of a parameter as psycopg declares it (connect option "typed_params"): int2 / int4 / int8 / numeric by size, float8, bool, bytea; text and NULL stay
+// undeclared (0: the server infers them).  Without the option every parameter is sent undeclared and the server infers all types from the statement.
+fn param_oid(v) {
+    if v == null { return 0 }
+    if is_typed(v) { return v["oid"] }
+    if is_bool(v) { return 16 }
+    if is_int(v) {
+        if v >= -32768 and v < 32768 { return 21 }
+        if v >= -2147483648 and v < 2147483648 { return 23 }
+        if v >= -9223372036854775808 and v < 9223372036854775808 { return 20 }
+        return 1700
+    }
+    if is_float(v) { return 701 }
+    if is_list(v) { return 17 }
+    return 0
+}
+
+// a parameter in text format as bytes, or null for SQL NULL.  A map {"text": s, "oid": n} sends the text s declared as type n (arrays: {"text": "{1,2}", "oid": 1007})
+fn param_bytes(v) {
+    if v == null { return null }
+    if is_typed(v) { return encoding.utf8(v["text"]) }
+    if is_bool(v) {
+        if v { return [116] }
+        return [102]
+    }
+    if is_int(v) or is_float(v) { return encoding.utf8(str(v)) }
+    if is_str(v) {
+        if has_nul(v) { throw "postgres: NUL in a text parameter" }
+        return encoding.utf8(v)
+    }
+    if is_list(v) {
+        for b in v {
+            if not is_int(b) or b < 0 or b > 255 { throw "postgres: a bytea parameter must be a list of ints 0..255" }
+        }
+        return encoding.utf8("\\x" + codec.hex(v))
+    }
+    throw "postgres: unsupported parameter type"
+}
+
+// the frontend messages of the extended protocol: Parse (unnamed statement), Bind (unnamed portal, text formats), Describe portal, Execute, Sync
+fn extended_bytes(sql, params, typed = false) {
+    if has_nul(sql) { throw "postgres: NUL in an SQL text" }
+    if len(params) > 65535 { throw "postgres: too many parameters" }
+    let out = collections.list_builder()
+    let declared = collections.list_builder()
+    declared.extend(be16(len(params)))
+    var any_type = false
+    for p in params {
+        var oid = 0
+        if typed or is_map(p) { oid = param_oid(p) }
+        if oid != 0 { any_type = true }
+        declared.extend(be32(oid))
+    }
+    var types = be16(0)
+    if any_type { types = declared.to_list() }
+    out.extend(message(80, [0] + cstr(sql) + types))
+    let bind = collections.list_builder()
+    bind.extend([0, 0])
+    bind.extend(be16(0))
+    bind.extend(be16(len(params)))
+    for p in params {
+        let pb = param_bytes(p)
+        if pb == null {
+            bind.extend(be32(4294967295))
+        } else {
+            bind.extend(be32(len(pb)))
+            bind.extend(pb)
+        }
+    }
+    bind.extend(be16(0))
+    out.extend(message(66, bind.to_list()))
+    out.extend(message(68, [80, 0]))
+    out.extend(message(69, [0] + be32(0)))
+    out.extend(message(83, []))
+    return out.to_list()
+}
+
+fn simple_bytes(sql) {
+    if has_nul(sql) { throw "postgres: NUL in an SQL text" }
+    return message(81, cstr(sql))
+}
+
+fn run_extended(c, sql, params) {
+    send_bytes(c, extended_bytes(sql, params, c["typed"]))
+    return collect(c)
+}
+
+fn query(c, sql, params) {
+    let r = run_extended(c, sql, params)
+    if len(r) == 0 { return {"columns": [], "rows": [], "tag": ""} }
+    return r[0]
+}
+
+fn exec(c, sql, params) {
+    let r = query(c, sql, params)
+    return {"tag": r["tag"], "affected": tag_count(r["tag"])}
+}
+
+fn query_maps(c, sql, params) {
+    let r = query(c, sql, params)
+    let out = collections.list_builder()
+    for row in r["rows"] {
+        var m = {}
+        var i = 0
+        while i < len(r["columns"]) {
+            m[r["columns"][i]] = row[i]
+            i = i + 1
+        }
+        out.push(m)
+    }
+    return out.to_list()
+}
+
+fn query_one(c, sql, params) {
+    let rows = query_maps(c, sql, params)
+    if len(rows) == 0 { return null }
+    return rows[0]
+}
+
+// ---------------------------------------------------------------- COPY
+// the messages after a COPY statement was sent until the answer that starts the data stream: `want` is 71 (CopyInResponse, FROM STDIN) or 72 (CopyOutResponse, TO STDOUT).
+// Anything else ends with ReadyForQuery and is an error: the statement's own, or "not a COPY ... STDIN/STDOUT" (the other direction is read to its end first).
+fn copy_start(c, sql, want) {
+    send_bytes(c, simple_bytes(sql))
+    var started = false
+    var closed = false
+    var error = null
+    var other = false
+    while not started and not closed {
+        let m = read_msg(c)
+        let t = m["t"]
+        if t == want {
+            started = true
+        } else if t == 71 or t == 72 {
+            other = true
+            // a COPY FROM STDIN waits for data that will never come: fail it (the server answers with an error and ReadyForQuery); COPY TO STDOUT streams on its own
+            if t == 71 { send_bytes(c, message(102, cstr("not the COPY direction the caller asked for"))) }
+        } else if t == 69 {
+            if error == null { error = error_text(m["p"]) }
+            if error_fatal(m["p"]) {
+                c["last"].set(0, error_text(m["p"]))
+                mark_dead(c)
+            }
+        } else if t == 65 {
+            queue_note(c, m["p"])
+        } else if t == 90 {
+            c["tx"].set(0, m["p"][0])
+            closed = true
+        }
+    }
+    if started { return null }
+    if error != null and not other { throw error }
+    if want == 71 { throw "postgres: the statement is not a COPY ... FROM STDIN" }
+    throw "postgres: the statement is not a COPY ... TO STDOUT"
+}
+
+fn copy_in(c, sql, data) {
+    copy_start(c, sql, 71)
+    let bytes = encoding.utf8(data)
+    var i = 0
+    let n = len(bytes)
+    while i < n {
+        var j = i + 65536
+        if j > n { j = n }
+        send_bytes(c, message(100, sub(bytes, i, j)))
+        i = j
+    }
+    send_bytes(c, message(99, []))
+    let done = collect(c)
+    var tag = ""
+    if len(done) > 0 { tag = done[len(done) - 1]["tag"] }
+    return {"tag": tag, "affected": tag_count(tag)}
+}
+
+fn copy_out(c, sql) {
+    copy_start(c, sql, 72)
+    let data = collections.list_builder()
+    var tag = ""
+    var error = null
+    var too_big = false
+    var done = false
+    while not done {
+        let m = read_msg(c)
+        let t = m["t"]
+        if t == 100 {
+            if data.len() + len(m["p"]) > c["max"] {
+                too_big = true
+            } else if not too_big {
+                data.extend(m["p"])
+            }
+        } else if t == 67 {
+            tag = read_cstr(m["p"], 0)[0]
+        } else if t == 69 {
+            if error == null { error = error_text(m["p"]) }
+            if error_fatal(m["p"]) {
+                c["last"].set(0, error_text(m["p"]))
+                mark_dead(c)
+            }
+        } else if t == 65 {
+            queue_note(c, m["p"])
+        } else if t == 90 {
+            c["tx"].set(0, m["p"][0])
+            done = true
+        }
+    }
+    if error != null { throw error }
+    if too_big { throw "postgres: the COPY output is larger than max_message" }
+    return {"data": codec.text_lossy(data.to_list()), "tag": tag, "affected": tag_count(tag)}
+}
+
+fn begin(c) { return simple(c, "begin") }
+fn commit(c) { return simple(c, "commit") }
+fn rollback(c) { return simple(c, "rollback") }
+
+// transaction status of the last ReadyForQuery: "I" idle, "T" in a transaction, "E" in a failed transaction
+fn status(c) {
+    return codec.ascii_char(c["tx"].get(0))
+}
+
+// ---------------------------------------------------------------- notifications and liveness
+// a NotificationResponse (pid, channel, payload) into the queue of the connection
+fn queue_note(c, p) {
+    let max = c["nmax"]
+    if max == 0 { return null }
+    let pid = get32(p, 0)
+    let a = read_cstr(p, 4)
+    let b = read_cstr(p, a[1])
+    let notes = c["notes"]
+    let flags = c["flags"]
+    if max > 0 and notes.len() - flags.get(1) >= max { flags.set(1, flags.get(1) + 1) }
+    notes.push({"channel": a[0], "payload": b[0], "pid": pid})
+    return null
+}
+
+// how many notifications are waiting in the queue
+fn notes_pending(c) {
+    return c["notes"].len() - c["flags"].get(1)
+}
+
+// the oldest queued notification, or null
+fn pop_note(c) {
+    let notes = c["notes"]
+    let flags = c["flags"]
+    let head = flags.get(1)
+    if head >= notes.len() { return null }
+    let n = notes.get(head)
+    if head + 1 >= notes.len() {
+        notes.clear()
+        flags.set(1, 0)
+    } else if head >= 1024 and head * 2 >= notes.len() {
+        // a listener that never catches up: forget the part that was read, so the queue does not grow for ever
+        let rest = collections.list_builder()
+        var i = head + 1
+        while i < notes.len() {
+            rest.push(notes.get(i))
+            i = i + 1
+        }
+        notes.clear()
+        notes.extend(rest.to_list())
+        flags.set(1, 0)
+    } else {
+        flags.set(1, head + 1)
+    }
+    return n
+}
+
+// a message that arrives while no statement is running: false when it means the session is over (FATAL ErrorResponse) or the stream is out of step
+fn async_message(c, m) {
+    let t = m["t"]
+    if t == 65 {
+        queue_note(c, m["p"])
+        return true
+    }
+    if t == 83 or t == 78 { return true }
+    if t == 69 {
+        if error_fatal(m["p"]) {
+            c["last"].set(0, error_text(m["p"]))
+            return false
+        }
+        return true
+    }
+    return false
+}
+
+// reads what is already there without waiting (poll with no wait, then one read per round), handles every complete message; false when the connection is dead
+fn pump(c) {
+    if is_dead(c) { return false }
+    try {
+        var go = true
+        while go {
+            let m = take_msg(c)
+            if m != null {
+                if not async_message(c, m) {
+                    mark_dead(c)
+                    return false
+                }
+            } else if len(net.poll([c["h"]], 0)) == 0 {
+                go = false
+            } else if fill(c) == 0 {
+                mark_dead(c)
+                return false
+            }
+        }
+    } catch e {
+        mark_dead(c)
+        return false
+    }
+    return true
+}
+
+// is an IDLE connection still usable?  Nothing is sent; whatever the server has already said is read (see the header).
+fn alive(c) {
+    return pump(c)
+}
+
+fn lost_text(c) {
+    let t = c["last"].get(0)
+    if t != "" { return t }
+    return "postgres: the connection is lost"
+}
+
+// the next notification: {"channel", "payload", "pid"}, or null after timeout_ms (null: without limit; 0: only what has arrived).  A notification that was read earlier is
+// returned even when the connection has died since; with an empty queue a dead connection throws (the program has to connect and LISTEN again)
+fn next_notification(c, timeout_ms) {
+    var deadline = 0.0
+    if timeout_ms != null { deadline = time.monotonic() + timeout_ms / 1000.0 }
+    var out = null
+    var done = false
+    while not done {
+        pump(c)
+        let n = pop_note(c)
+        if n != null {
+            out = n
+            done = true
+        } else if is_dead(c) {
+            throw lost_text(c)
+        } else {
+            var wait = null
+            if timeout_ms != null {
+                wait = int((deadline - time.monotonic()) * 1000.0)
+                if wait < 0 { wait = 0 }
+            }
+            // readable means data or the end of the stream: the next round of pump() reads it
+            if len(net.poll([c["h"]], wait)) == 0 { done = true }
+        }
+    }
+    return out
+}
+
+fn close(c) {
+    try {
+        send_bytes(c, message(88, []))
+    } catch e {
+    }
+    drop(c)
+    return null
+}

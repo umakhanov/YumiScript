@@ -1,0 +1,357 @@
+// Notes for lines that run and do something else than they seem to; hints.yus (notes_in) puts them beside its own, `yumiscript run`, `check`, `lint`, `build`, `test` and the editors show them.
+//
+//   * for a, b in LIST OF PAIRS: a is the place, b the pair
+//   * a function literal that gives nothing back: xs.keep(fn(x) { x > 1 })
+//   * a line that computes and forgets: a + b, x > 1
+//   * {a + 1} in an f-text: only ${...} is replaced
+//
+// A note needs evidence in the file itself; what is not certain stays silent.
+import "lexer.yus" as lexer
+import "parser.yus" as parser
+import "values.yus" as values
+import "analyzer_std.yus" as std_names
+import std.collections as collections
+import std.string as string
+
+let COUNTERS = ["i", "j", "k", "n", "at", "index", "number", "position", "place", "where", "row", "line", "no", "nr", "count", "_"]
+let BUILTINS = ["len", "range", "int", "float", "str", "abs", "min", "max", "sum", "round", "ord", "chr", "input"]
+let PLAIN = ["name", "literal", "index", "list", "map", "template", "choose", "member", "binary", "unary"]
+
+var notes = collections.list_builder()
+var given = {}           // name -> what gives it a value (a node, ["add", node], or null: something else)
+var times = {}           // name -> how often the file declares it
+var names = {}           // everything the file declares
+var methods = {}         // the names of the methods of the classes here
+var foreign = false      // objects of other files may have methods of any name
+
+fn has(table, key) { return collections.contains(table, key) }
+
+fn is_node(x) { return values.is_node(x) }
+
+// the nodes directly below a node, a list or a map of nodes
+fn inside_into(part, out) {
+    if values.is_list(part) {
+        for x in part { if is_node(x) { out.push(x) } else { inside_into(x, out) } }
+    } else if values.is_map(part) {
+        if is_node(part) { inside_into(part["args"], out) } else { for key, x in part { if is_node(x) { out.push(x) } else { inside_into(x, out) } } }
+    }
+}
+
+fn inside(part) {
+    let out = collections.list_builder()
+    inside_into(part, out)
+    return out.to_list()
+}
+
+fn everything(part) {
+    let out = collections.list_builder()
+    inside_into(part, out)
+    var i = 0
+    while i < out.len() {
+        inside_into(out.get(i), out)
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+fn add_note(node, text) { notes.push([node["line"], node["col"], text]) }
+
+fn count(name) { if has(times, name) { times[name] = times[name] + 1 } else { times[name] = 1 } }
+
+fn give(name, value) {
+    if not has(given, name) { given[name] = [] }
+    given[name] = given[name] + [value]
+}
+
+fn collect(node) {
+    let k = node["node"]
+    let a = node["args"]
+    if k == "declare" {
+        count(a[0])
+        give(a[0], a[1])
+    } else if k == "assign" {
+        var own = true       // not the one that belongs to xs.add(...)
+        if a[1]["node"] == "name" { own = a[1]["args"][0] != "\x01r" }
+        if own { give(a[0], null) }
+    } else if k == "index_assign" { give(a[0], null) } else if k == "fn" or k == "fn_defaults" {
+        names[a[0]] = true
+        for name, kind in a[1] { count(name) }
+    } else if k == "lambda" { for name, kind in a[0] { count(name) } } else if k == "for" {
+        count(a[0])
+        if len(a) > 3 { count(a[3]) }
+    } else if k == "change" {
+        let callee = a[1]["args"][0]
+        let target = callee["args"][0]
+        if target["node"] == "name" {
+            if callee["args"][1] == "add" and len(a[1]["args"][1]) == 1 { give(target["args"][0], ["add", a[1]["args"][1][0]]) } else { give(target["args"][0], null) }
+        }
+    } else if k == "enum" { names[a[0]] = true } else if k == "record" {
+        names[a[1]] = true
+        for method in a[6] {
+            methods[method[0]] = true
+            for name, kind in method[1] { count(name) }
+        }
+    } else if k == "try" { if a[1] != null { names[a[1]] = true } } else if k == "import" or k == "pkg_import" {
+        foreign = true
+        names[a[1]] = true
+    }
+}
+
+fn is_std(node) { return node["node"] == "name" and has(std_names.STD_MODULES, node["args"][0]) and not has(times, node["args"][0]) }
+
+fn is_two(node) { return (node["node"] == "list" or node["node"] == "tuple") and len(node["args"][0]) == 2 }
+
+// is this visibly a list of two-item lists?
+fn pairs(node, depth) {
+    let k = node["node"]
+    let a = node["args"]
+    if k == "list" {
+        for x in a[0] { if not is_two(x) { return false } }
+        return len(a[0]) > 0
+    }
+    if k == "name" {
+        if depth > 3 or not has(times, a[0]) or not has(given, a[0]) { return false }
+        if times[a[0]] != 1 { return false }
+        let all = given[a[0]]
+        for i, v in all {
+            if v == null { return false }
+            if i > 0 {
+                if is_node(v) { return false }
+                if not is_two(v[1]) { return false }
+            }
+        }
+        if not is_node(all[0]) { return false }
+        return pairs(all[0], depth + 1) or (len(all) > 1 and all[0]["node"] == "list" and len(all[0]["args"][0]) == 0)
+    }
+    if k != "call" and k != "named_call" { return false }
+    let f = a[0]
+    if f["node"] == "name" { return f["args"][0] == "\x01cut" and pairs(a[1][0], depth + 1) }
+    if f["node"] != "member" { return false }
+    if f["args"][1] == "items" { return true }
+    return (f["args"][1] == "sort" or f["args"][1] == "reverse" or f["args"][1] == "keep") and pairs(f["args"][0], depth + 1)
+}
+
+fn loop(node) {
+    let a = node["args"]
+    if len(a) < 4 { return null }
+    let second = a[0]
+    let first = a[3]
+    if has(COUNTERS, first) or not pairs(a[1], 0) { return null }
+    fn is_second(x) { return x["node"] == "name" and x["args"][0] == second }
+    // whoever takes the pair apart knows what it is
+    for n in everything(a[2]) {
+        let k = n["node"]
+        if (k == "index" or k == "member") and is_second(n["args"][0]) { return null }
+        if k == "call" and n["args"][0]["node"] == "name" {
+            let called = n["args"][0]["args"][0]
+            if called == "\x01unpack" or called == "len" { for x in n["args"][1] { if is_second(x) { return null } } }
+        }
+        if k == "for" and is_second(n["args"][1]) { return null }
+    }
+    add_note(node, "this is a list of pairs, so `" + first + "` is only the place 0, 1, 2 and `" + second + "` the whole pair. A map gives both: for " + first + ", " + second + " in m. To take a pair apart write let a, b = " + second)
+}
+
+fn returns(node) {
+    for n in inside(node) {
+        if n["node"] == "return" or n["node"] == "throw" { return true }
+        if n["node"] != "lambda" and returns(n) { return true }
+    }
+    return false
+}
+
+// fn(x) { x > 1 }: the only line is a value
+fn only_a_value(node) {
+    let body = node["args"][1]
+    if len(body) != 1 { return false }
+    return body[0]["node"] == "expr" and has(PLAIN, body[0]["args"][0]["node"])
+}
+
+fn nothing_back(node) {
+    var list = ""
+    for name, kind in node["args"][0] { if list == "" { list = name } else { list = list + ", " + name } }
+    add_note(node, "this function gives nothing back. Write fn(" + list + ") => ... for one value, or fn(" + list + ") { return ... }")
+}
+
+fn statements(nodes, probing) {
+    for n in nodes {
+        let k = n["node"]
+        let a = n["args"]
+        if k == "expr" {
+            if not (probing and len(nodes) == 1) { forgotten(a[0]) }
+            value(a[0], false)
+        } else if k == "if" {
+            value(a[0], true)
+            statements(a[1], false)
+            statements(a[2], false)
+        } else if k == "while" {
+            value(a[0], true)
+            statements(a[1], false)
+        } else if k == "for" {
+            loop(n)
+            value(a[1], true)
+            statements(a[2], false)
+        } else if k == "try" {
+            statements(a[0], true)
+            if a[2] != null { statements(a[2], false) }
+            if a[3] != null { statements(a[3], false) }
+        } else if k == "match" {
+            value(a[0], true)
+            for arm in a[1] {
+                if arm[0]["node"] == "cases" {
+                    for pattern in arm[0]["args"][0] { value(pattern, true) }
+                    if arm[0]["args"][1] != null { value(arm[0]["args"][1], true) }
+                } else { value(arm[0], true) }
+                statements(arm[1], false)
+            }
+            statements(a[2], false)
+        } else if k == "fn" or k == "fn_defaults" {
+            statements(a[2], false)
+            if k == "fn_defaults" { below(a[4]) }
+        } else if k == "record" {
+            for method in a[6] {
+                below(method[2])
+                if method[4] != null { statements(method[4], false) }
+            }
+            for one in a[7] { below([one[3]]) }
+        } else { below(n) }
+    }
+}
+
+// a + b, x > 1 and -x as a line of their own (`x == 1` is a rule of hints.yus)
+fn forgotten(node) {
+    if node["node"] == "unary" { return add_note(node, "this line works something out and forgets it. Keep it with let, or print it. The answer of a function is handed back with return.") }
+    if node["node"] != "binary" { return null }
+    let sign = node["args"][0]
+    if sign == "==" { return null }
+    // ready and print("go"): the right side works
+    if sign == "and" or sign == "or" { for n in everything(node) { if n["node"] == "call" or n["node"] == "named_call" or n["node"] == "change" { return null } } }
+    if has(["+", "-", "*", "/", "%", "**"], sign) { return add_note(node, "this line works something out and forgets it. Keep it with let, or print it. The answer of a function is handed back with return.") }
+    add_note(node, "this line asks something and forgets the answer. Use it in an if, or print it.")
+}
+
+fn below(part) { for n in inside(part) { value(n, true) } }
+
+fn value(node, used) {
+    let k = node["node"]
+    let a = node["args"]
+    if k == "lambda" {
+        // one without parameters is an action: fn() { xs.first() }
+        let action = len(a[0]) == 0
+        if not action and only_a_value(node) { nothing_back(node) } else { statements(a[1], action) }
+        return null
+    }
+    if (k == "call" or k == "named_call") and a[0]["node"] == "member" {
+        let method = a[0]["args"][1]
+        // keep, sort and map want an answer; xs.map(fn(x) { print(x) }) as a line of its own is a loop
+        if has(["keep", "sort", "map"], method) and not is_std(a[0]["args"][0]) and not has(methods, method) and not foreign and (used or method != "map") {
+            var asked = []
+            if len(a[1]) > 0 { asked = [a[1][0]] }
+            if k == "named_call" { if has(a[2], "key") { asked = asked + [a[2]["key"]] } }
+            for f in asked { if f["node"] == "lambda" { if not only_a_value(f) and not returns(f) { nothing_back(f) } } }
+        }
+    }
+    below(node)
+}
+
+// ---- {a + 1} in an f-text
+// is the text a value made of names of this program?  (a single name: single_names)
+fn is_value(text) {
+    var own = []
+    var program = []
+    try {
+        let lexed = lexer.lex("print((" + text + "))")
+        own = lexer.flat(lexed)
+        program = parser.parse(lexed)
+    } catch problem { return false }
+    var real = []
+    for n in program { if n["node"] != "std_import" { real = real + [n] } }
+    if len(real) != 1 { return false }
+    if real[0]["node"] != "expr" { return false }
+    if len(real[0]["args"][0]["args"][1]) != 1 { return false }
+    if real[0]["args"][0]["args"][1][0]["node"] == "tuple" { return false }      // x{2,3}
+    var kept = []
+    for t in own { if t[0] != "NL" and t[0] != "EOF" { kept = kept + [t] } }
+    if len(kept) < 7 { return false }        // print ( ( x ) ): one word or one number
+    for i in range(3, len(kept) - 2) {
+        let kind = kept[i][0]
+        let word = kept[i][1]
+        if kind == "STRING" or kind == "FSTRING" { return false }
+        if kind == "ID" and kept[i - 1][0] != "." {
+            let after = kept[i + 1][0]
+            if not has(names, word) and not (has(BUILTINS, word) and after == "(") and not (has(std_names.STD_MODULES, word) and after == ".") { return false }
+        }
+    }
+    return true
+}
+
+fn braces(node, piece) {
+    let cs = string.chars(piece)
+    var i = 0
+    while i < len(cs) {
+        var next = i + 1
+        if cs[i] == "{" and (i == 0 or (cs[i - 1] != "$" and cs[i - 1] != "{")) {
+            var j = i + 1
+            while j < len(cs) and cs[j] != "{" and cs[j] != "}" and cs[j] != "\n" { j = j + 1 }
+            if j < len(cs) and cs[j] == "}" {
+                next = j + 1
+                let content = string.slice(piece, i + 1, j)
+                if is_value(content) { add_note(node, "`{" + content + "}` stays as it is in this text. The value is written with a dollar: ${" + string.trim(content, " ") + "}") }
+            }
+        }
+        i = next
+    }
+}
+
+// {name} and {a + 1} in the f-texts of a program: `yumiscript check`, `lint` and the editor call it W302 (checks.yus).  [line, column, text]
+fn in_braces(tree) {
+    notes = collections.list_builder()
+    given = {}
+    times = {}
+    names = {}
+    methods = {}
+    foreign = false
+    let all = everything(tree)
+    for node in all { collect(node) }
+    for name, n in times { names[name] = true }
+    all_braces(all)
+    return notes.to_list()
+}
+
+fn all_braces(nodes) {
+    for node in nodes { if node["node"] == "template" { for piece in node["args"][0] { if values.is_str(piece) {
+        for name in single_names(piece) { add_note(node, of_name(name)) }
+        braces(node, piece)
+    } } } }
+}
+
+// the words for one name
+fn of_name(name) { return "`{" + name + "}` stays as it is in this text. The value is written with a dollar: $" + name + " or ${" + name + "}" }
+
+// is it one of these texts?
+fn is_brace_note(text) { return string.starts_with(text, "`{") and has(text, "}` stays as it is in this text. The value is written with a dollar: $") }
+
+// every declared {name}, once
+fn single_names(piece) {
+    var found = []
+    for part in string.split(piece, "{")[1:] {
+        let name = string.split(part, "}")[0]
+        if name != part and has(names, name) and not has(found, name) and not string.ends_with(string.split(piece, "{" + name + "}")[0], "$") and not string.ends_with(string.split(piece, "{" + name + "}")[0], "{") { found = found + [name] }
+    }
+    return found
+}
+
+// [line, column, text] for a program that parses
+fn of_tree(tree) {
+    notes = collections.list_builder()
+    given = {}
+    times = {}
+    names = {}
+    methods = {}
+    foreign = false
+    let all = everything(tree)
+    for node in all { collect(node) }
+    for name, n in times { names[name] = true }
+    statements(tree, false)
+    all_braces(all)
+    return notes.to_list()
+}

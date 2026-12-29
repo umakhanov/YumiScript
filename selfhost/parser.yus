@@ -1,0 +1,1234 @@
+// YumiScript parser written in YumiScript (self-hosting, stage 2).
+//
+// parse(tokens) takes the token list made by lexer.yus and returns the syntax tree of the program as plain
+// lists and maps, the same tree the reference parser (yumiscript_core/frontend.py) builds:
+//   a node is {"node": kind, "args": [...], "line": n, "col": n}
+//   a type is {"type": name, "args": [...]}  (names: int float str bool null any list map tuple set nominal union)
+//   parameters are maps name -> type or null; method tuples are lists [name, params, defaults, result, body or null]
+// A malformed program makes parse() throw {"detail": text, "line": n, "col": n}.
+//
+// Known differences from the reference (checked by tests/test_selfhost.py, which names them):
+//   - very deep nesting ends with the call-frame limit of the runtime, not with the host language's limit;
+//   - an identifier inside an f-string that starts with a non-ASCII character counts as a letter.
+import std.collections as collections
+import "analyzer_std.yus" as stdnames
+
+let PRIMITIVES = {"int": true, "float": true, "str": true, "bool": true, "null": true}
+let ARITY = {"list": 1, "map": 2, "tuple": 1, "set": 1}
+let PRECEDENCE = {"or": 1, "and": 2, "in": 4, "not in": 4, "==": 3, "!=": 3, "<": 4, ">": 4, "<=": 4, ">=": 4, "+": 5, "-": 5, "*": 6, "/": 6, "%": 6, "**": 8}
+
+var tokens = []
+var pos = 0
+var above = null            // what `super` is here: null nothing, false a variable, true the parent of the class, or the name of a class without a parent
+// nesting of expressions beyond this is refused (the same limit for `check` and `build`; the reference's own limit is a host artifact of 400..1600 levels)
+let MAX_NESTING = 1000
+var nesting = 0
+// a + b + ..., a.b.c...: every step is one more level of the tree, and the parts of the compiler behind this one go down the tree
+let MAX_STEPS = 5000
+var most_steps = MAX_STEPS
+let MAX_NULLS = 100           // a?.b?.c...: what follows is a branch inside of a branch
+let MAX_TYPES = 100
+var nulls = 0
+var types_open = 0
+var in_function = false
+var blocks_open = 0                      // how many { } of statements stand around the one that is read
+var nested_types = false                   // a class / struct / enum statement was parsed inside a function or a block (the native compiler hoists them)
+var loop_depth = 0
+var type_names = {}
+var bound = {}                              // the names that the file declares anywhere
+var modules = {}                            // the names of its imports so far
+var file_modules = {}                       // those of them that are files or packages: ALIAS.NAME can be a type
+var std_used = {}                           // std module names that it uses -> the first token
+var std_names = {}                          // the std modules whose names need no import (docs/yep/YEP-0013-imports.md)
+for name in stdnames.STD_MODULES {
+    // std.clib is asked for by its import line only: there the program leaves the safe ground
+    if name[0] != "_" and name != "clib" { std_names[name] = true }
+}
+
+fn failure(detail, token) {
+    throw {"detail": detail, "line": token[2], "col": token[3]}
+}
+
+fn current() { return tokens[pos] }
+
+fn kind() { return tokens[pos][0] }
+
+fn next_token() { return tokens[pos + 1] }
+
+fn take() {
+    let token = tokens[pos]
+    pos = pos + 1
+    return token
+}
+
+fn accept(wanted) {
+    if tokens[pos][0] == wanted { return take() }
+    return null
+}
+
+fn fail(detail) { failure(detail, tokens[pos]) }
+
+fn need(wanted) {
+    if tokens[pos][0] != wanted { fail("expected " + wanted + ", got " + tokens[pos][0]) }
+    return take()
+}
+
+fn bind() {
+    let token = need("ID")
+    bound[token[1]] = true
+    if token[1] == "super" { above = false }
+    return token
+}
+
+fn skip() {
+    while tokens[pos][0] == "NL" { pos = pos + 1 }
+}
+
+// The native compiler asks the same questions about every part of an expression (ir3.yus "WHAT IS KNOWN OF A LONG EXPRESSION").  A node with more than LONG nodes in it gets a number of its
+// own there, under "#long": what was answered for it once is remembered.  The other readers of the tree do not ask for it and get none.
+let LONG = 64
+var numbers_long = false
+var nodes_made = 0                  // nodes made so far
+var nodes_before = 0            // ... when the expression that is read began
+
+fn number_long(on) { numbers_long = on }
+
+fn node(node_kind, token, args) {
+    nodes_made = nodes_made + 1
+    if numbers_long and nodes_made - nodes_before > LONG { return {"node": node_kind, "args": args, "line": token[2], "col": token[3], "#long": nodes_made} }
+    return {"node": node_kind, "args": args, "line": token[2], "col": token[3]}
+}
+
+// A long list or map made of literals and of nothing else says so ("#table"): the native compiler does not look for names, calls and variables in it.
+fn listed(made) {
+    if not collections.contains(made, "#long") { return made }
+    if not holds_literals(made) { return made }
+    var table = made
+    table["#table"] = true
+    return table
+}
+
+fn only_literals(e) {
+    let kind = e["node"]
+    if kind == "literal" or collections.contains(e, "#table") { return true }
+    if kind == "unary" { return e["args"][0] == "-" and e["args"][1]["node"] == "literal" }
+    if (kind != "list" and kind != "map") or collections.contains(e, "#long") { return false }
+    return holds_literals(e)
+}
+
+fn holds_literals(e) {
+    for item in e["args"][0] {
+        if e["node"] == "list" { if not only_literals(item) { return false } } else if not only_literals(item[0]) or not only_literals(item[1]) { return false }
+    }
+    return true
+}
+
+// Python's str() of a token value, as the reference prints it in "unknown type"
+fn shown(token) {
+    if token[0] == "EOF" { return "None" }
+    return str(token[1])
+}
+
+fn word(name) { return tokens[pos][0] == "ID" and tokens[pos][1] == name }
+
+fn need_word(name) {
+    if not word(name) { fail("expected " + name) }
+    return take()
+}
+
+fn program(end) {
+    let out = collections.list_builder()
+    skip()
+    while kind() != end {
+        if kind() == "EOF" { fail("expected " + end) }
+        let made = statement()
+        if made["node"] == "group" { out.extend(made["args"][0]) } else { out.push(made) }
+        if kind() != end and kind() != "NL" { fail("expected newline or semicolon") }
+        skip()
+    }
+    if end == "EOF" {
+        // a std module that is used and not declared anywhere is imported (docs/yep/YEP-0013-imports.md)
+        var implied = []
+        for name in std_used {
+            if not collections.contains(bound, name) { implied = implied + [node("std_import", std_used[name], [name, name])] }
+        }
+        if len(implied) > 0 { return implied + out.take() }
+    }
+    return out.take()
+}
+
+fn block() {
+    need("{")
+    blocks_open = blocks_open + 1
+    not_deeper(blocks_open, MAX_NESTING)
+    let out = program("}")
+    blocks_open = blocks_open - 1
+    need("}")
+    return out
+}
+
+fn scoped_block(is_function) {
+    let saved_function = in_function
+    let saved_depth = loop_depth
+    if is_function {
+        in_function = true
+        loop_depth = 0
+    } else {
+        loop_depth = loop_depth + 1
+    }
+    try {
+        let out = block()
+        in_function = saved_function
+        loop_depth = saved_depth
+        return out
+    } catch problem {
+        in_function = saved_function
+        loop_depth = saved_depth
+        throw problem
+    }
+}
+
+fn type_spec() {
+    var members = []
+    types_open = types_open + 1
+    not_deeper(types_open, MAX_TYPES)
+    while true {
+        members = members + [type_atom()]
+        if accept("?") != null { members = members + [{"type": "null", "args": []}] }
+        if accept("|") == null { break }
+    }
+    types_open = types_open - 1
+    if len(members) == 1 { return members[0] }
+    return {"type": "union", "args": members}
+}
+
+// the rest of ALIAS.NAME, a class, interface or enum of an imported file (docs/yep/YEP-0021-types-of-other-files.md): one text with a point; else the name itself
+fn of_file(name) {
+    if collections.contains(file_modules, name) and accept(".") != null { return name + "." + need("ID")[1] }
+    return name
+}
+
+fn type_atom() {
+    let token = current()
+    let taken = take()
+    let name = shown(taken)
+    if token[0] == "ID" and collections.contains(type_names, name) and kind() != "[" {
+        return {"type": "nominal", "args": [name]}
+    }
+    if token[0] == "ID" and kind() == "." and collections.contains(file_modules, name) { return {"type": "nominal", "args": [of_file(name)]} }
+    let known = collections.contains(PRIMITIVES, name) or collections.contains(ARITY, name) or name == "any"
+    if (token[0] != "ID" and token[0] != "null") or not known {
+        failure("unknown type: " + name, token)
+    }
+    var args = []
+    if collections.contains(ARITY, name) and kind() != "[" {
+        // list, map, set, tuple alone: of anything
+        while len(args) < ARITY[name] { args = args + [{"type": "any", "args": []}] }
+        return {"type": name, "args": args}
+    }
+    if collections.contains(ARITY, name) {
+        need("[")
+        var i = 0
+        while i < ARITY[name] {
+            if i > 0 { need(",") }
+            args = args + [type_spec()]
+            i = i + 1
+        }
+        need("]")
+    }
+    return {"type": name, "args": args}
+}
+
+fn annotation() {
+    if accept(":") != null { return type_spec() }
+    return null
+}
+
+// the keyword-like word `word` after optional line breaks, or null (and nothing consumed)
+fn clause(name) {
+    let position = pos
+    skip()
+    if word(name) { return take() }
+    pos = position
+    return null
+}
+
+// returns [params, defaults]
+fn parameters() {
+    need("(")
+    var params = {}
+    var defaults = {}
+    var has_default = false
+    while kind() != ")" {
+        let token = bind()
+        let name = token[1]
+        if collections.contains(params, name) { failure("duplicate parameter " + name, token) }
+        params[name] = annotation()
+        if accept("=") != null {
+            defaults[name] = expr(0)
+            has_default = true
+        } else if has_default {
+            failure("required parameter after default parameter", token)
+        }
+        if accept(",") == null { break }
+    }
+    need(")")
+    return [params, defaults]
+}
+
+fn call_args(token, callee) {
+    let positional = collections.list_builder()
+    var named = {}
+    var has_named = false
+    while kind() != ")" {
+        if kind() == "ID" and next_token()[0] == "=" {
+            let key = take()
+            take()
+            if collections.contains(named, key[1]) { failure("duplicate argument " + key[1], key) }
+            named[key[1]] = expr(0)
+            has_named = true
+        } else {
+            if has_named { fail("positional argument after named argument") }
+            positional.push(expr(0))
+        }
+        if accept(",") == null { break }
+    }
+    need(")")
+    if has_named { return node("named_call", token, [callee, positional.to_list(), named]) }
+    return node("call", token, [callee, positional.to_list()])
+}
+
+fn reserved(name) {
+    return collections.contains(PRIMITIVES, name) or name == "list" or name == "map" or name == "any"
+}
+
+fn record(token, record_kind) {
+    let name = bind()[1]
+    if reserved(name) { failure("reserved type name", token) }
+    type_names[name] = true
+    var params = {}
+    var defaults = {}
+    if kind() == "(" {
+        let outer = above
+        let both = parameters()
+        above = outer
+        params = both[0]
+        defaults = both[1]
+    }
+    let outside = above
+    var parent = null
+    var interfaces = []
+    if word("extends") {
+        take()
+        parent = of_file(need("ID")[1])
+    }
+    if word("implements") {
+        take()
+        while true {
+            interfaces = interfaces + [of_file(need("ID")[1])]
+            if accept(",") == null { break }
+        }
+    }
+    if (record_kind == "interface" or record_kind == "struct") and (parent != null or len(interfaces) > 0) {
+        fail(record_kind + " cannot declare inheritance")
+    }
+    if record_kind == "interface" and len(params) > 0 { fail("interfaces cannot declare fields") }
+    var methods = []
+    var own = []
+    if record_kind != "struct" or kind() == "{" {
+        need("{")
+        skip()
+        while kind() != "}" {
+            if kind() == "let" or kind() == "var" {
+                // a field that the caller does not give (docs/yep/YEP-0026-classes.md): [name, can it change, contract, value]
+                if record_kind == "interface" { fail("interfaces cannot declare fields") }
+                if record_kind == "struct" and kind() == "var" { fail("a field of a struct cannot change: write let") }
+                let changes = take()[0] == "var"
+                let held = need("ID")
+                if held[1] == "self" { failure("duplicate or reserved field", held) }
+                let contract = annotation()
+                need("=")
+                own = own + [[held[1], changes, contract, expr(0)]]
+                if kind() != "}" {
+                    need("NL")
+                    skip()
+                }
+                continue
+            }
+            var abstract = record_kind == "interface"
+            if word("abstract") {
+                take()
+                abstract = true
+            }
+            need("fn")
+            let method = need("ID")
+            if outside != false { above = if parent != null { true } else { name } }
+            let both = parameters()
+            if collections.contains(both[0], "self") { failure("self is implicit", method) }
+            var result = null
+            if accept("->") != null { result = type_spec() }
+            var body = null
+            if not abstract { body = scoped_block(true) }
+            above = outside
+            methods = methods + [[method[1], both[0], both[1], result, body]]
+            if kind() != "}" {
+                need("NL")
+                skip()
+            }
+        }
+        take()
+    }
+    if blocks_open > 0 { nested_types = true }
+    return node("record", token, [record_kind, name, params, defaults, parent, interfaces, methods, own])
+}
+
+fn match_block(token) {
+    let subject = expr(0)
+    need("{")
+    skip()
+    let arms = collections.list_builder()
+    var fallback = []
+    while word("case") {
+        take()
+        let first = tokens[pos]
+        var pattern = expr(0)
+        // `case 1, 2 if CONDITION { ... }` (docs/yep/YEP-0029-several-values-in-a-case.md)
+        if tokens[pos][0] == "," or tokens[pos][0] == "if" {
+            var patterns = [pattern]
+            while accept(",") != null {
+                skip()
+                patterns = patterns + [expr(0)]
+            }
+            var condition = null
+            if accept("if") != null { condition = expr(0) }
+            pattern = node("cases", first, [patterns, condition])
+        }
+        arms.push([pattern, block()])
+        skip()
+    }
+    if accept("else") != null {
+        fallback = block()
+        skip()
+    }
+    need("}")
+    return node("match", token, [subject, arms.to_list(), fallback])
+}
+
+fn enum_declaration(token) {
+    let name = bind()[1]
+    if reserved(name) { fail("reserved type name") }
+    type_names[name] = true
+    need("{")
+    skip()
+    let names = collections.list_builder()
+    var known = {}
+    while kind() != "}" {
+        let item = need("ID")
+        if collections.contains(known, item[1]) { failure("duplicate enum member", item) }
+        known[item[1]] = true
+        names.push(item[1])
+        skip()
+        if accept(",") == null { break }
+        skip()
+    }
+    need("}")
+    if blocks_open > 0 { nested_types = true }
+    return node("enum", token, [name, names.to_list()])
+}
+
+fn ends_statement(token_kind) {
+    return token_kind == "NL" or token_kind == "}" or token_kind == "EOF"
+}
+
+fn statement() {
+    let t = current()
+    let k = t[0]
+    let following = next_token()
+    if k == "ID" and following[0] == "ID" and (t[1] == "class" or t[1] == "interface" or t[1] == "struct" or t[1] == "enum") {
+        take()
+        if t[1] != "enum" { return record(t, t[1]) }
+        return enum_declaration(t)
+    }
+    if word("abstract") and following[1] == "class" {
+        take()
+        need_word("class")
+        return record(t, "abstract")
+    }
+    if word("match") and (not collections.contains({"=": 1, "(": 1, "NL": 1, "EOF": 1, "}": 1}, following[0]) or following[0] == "(" and block_follows()) {
+        take()
+        return match_block(t)
+    }
+    if k == "ID" and t[1] == "import" and following[0] == "STRING" {
+        take()
+        let path = take()[1]
+        if kind() != "ID" or current()[1] != "as" { fail("expected as") }
+        take()
+        let alias = bind()[1]
+        modules[alias] = true
+        file_modules[alias] = true
+        return node("import", t, [path, alias])
+    }
+    if word("import") and following[0] == "ID" and (following[1] == "std" or following[1] == "pkg") {
+        take()
+        return imports(t)
+    }
+    if word("try") and following[0] == "{" {
+        take()
+        let body = block()
+        var handler = null
+        var final = null
+        var name = null
+        if clause("catch") != null {
+            // catch { ... }: a hidden name
+            if kind() == "{" { name = "\x01e" } else { name = bind()[1] }
+            handler = block()
+        }
+        if clause("finally") != null { final = block() }
+        if handler == null and final == null { fail("expected catch or finally") }
+        return node("try", t, [body, name, handler, final])
+    }
+    // (`throw (text)` too, unless the program has a function of this name)
+    if word("throw") and not collections.contains({"=": 1, "NL": 1, "EOF": 1, "}": 1}, following[0]) and not (following[0] == "(" and collections.contains(bound, "throw")) {
+        take()
+        return node("throw", t, [expr(0)])
+    }
+    if k == "let" or k == "var" {
+        take()
+        var names = [[bind()[1], annotation()]]
+        while accept(",") != null { names = names + [[bind()[1], annotation()]] }
+        need("=")
+        if len(names) == 1 { return node("declare", t, [names[0][0], expr(0), k == "var", names[0][1]]) }
+        let both = unpack(t, len(names))
+        var made = both[0]
+        var i = 0
+        while i < len(names) {
+            made = made + [node("declare", t, [names[i][0], both[1][i], k == "var", names[i][1]])]
+            i = i + 1
+        }
+        return node("group", t, [made])
+    }
+    if k == "fn" and following[0] == "ID" {
+        take()
+        let name = bind()[1]
+        let outer = above
+        let both = parameters()
+        var result = null
+        if accept("->") != null { result = type_spec() }
+        let body = scoped_block(true)
+        above = outer
+        if len(both[1]) > 0 { return node("fn_defaults", t, [name, both[0], body, result, both[1]]) }
+        return node("fn", t, [name, both[0], body, result])
+    }
+    if k == "if" {
+        take()
+        let condition = expr(0)
+        let yes = block()
+        var no = []
+        let old = pos
+        skip()
+        if accept("else") != null {
+            if kind() == "if" { no = [statement()] } else { no = block() }
+        } else {
+            pos = old
+        }
+        return node("if", t, [condition, yes, no])
+    }
+    if k == "while" {
+        take()
+        let condition = expr(0)
+        return node("while", t, [condition, scoped_block(false)])
+    }
+    if k == "for" {
+        take()
+        let name = bind()[1]
+        if accept(",") != null {
+            // for WHERE, WHAT in ...: [what, sequence, body, where] (docs/yep/YEP-0006-for-with-two-names.md)
+            let second = bind()
+            if second[1] == name { failure("duplicate loop variable " + name, second) }
+            need("in")
+            let items = expr(0)
+            return node("for", t, [second[1], items, scoped_block(false), name])
+        }
+        need("in")
+        let sequence = expr(0)
+        return node("for", t, [name, sequence, scoped_block(false)])
+    }
+    if k == "return" {
+        if not in_function { fail("return outside a function") }
+        take()
+        if ends_statement(kind()) { return node("return", t, [null]) }
+        return node("return", t, [expr(0)])
+    }
+    if k == "break" or k == "continue" {
+        if loop_depth == 0 { fail("loop control outside a loop") }
+        take()
+        return node(k, t, [])
+    }
+    if k == "ID" and following[0] == "=" {
+        let name = take()[1]
+        take()
+        return node("assign", t, [name, expr(0)])
+    }
+    let target = expr(0)
+    if kind() == "+=" or kind() == "-=" or kind() == "*=" or kind() == "/=" {
+        let op = take()[0][0]
+        return compound(t, target, op, expr(0))
+    }
+    if kind() == "," {
+        // a, b = b, a (docs/yep/YEP-0012-unpacking.md)
+        var targets = [target]
+        while accept(",") != null { targets = targets + [expr(0)] }
+        need("=")
+        for one in targets { assignment(t, one, null) }
+        let both = unpack(t, len(targets))
+        var made = both[0]
+        var i = 0
+        while i < len(targets) {
+            made = made + [assignment(t, targets[i], both[1][i])]
+            i = i + 1
+        }
+        return node("if", t, [node("literal", t, [true]), made, []])
+    }
+    if accept("=") != null {
+        assignment(t, target, null)
+        return assignment(t, target, expr(0))
+    }
+    return node("expr", t, [target])
+}
+
+// import std.json, std.files as f: the name of a module is its own when there is no `as` (docs/yep/YEP-0013-imports.md)
+fn imports(t) {
+    var out = []
+    while true {
+        let namespace = take()[1]
+        need(".")
+        let module = need("ID")
+        var alias = module[1]
+        var place = t
+        if word("as") {
+            take()
+            alias = bind()[1]
+            if len(out) > 0 { place = module }
+        } else { place = module }
+        bound[alias] = true
+        modules[alias] = true
+        if namespace == "pkg" { file_modules[alias] = true }
+        out = out + [node(namespace + "_import", place, [module[1], alias])]
+        if accept(",") == null { break }
+        if not word("std") and not word("pkg") { fail("expected std.NAME or pkg.NAME") }
+    }
+    if len(out) == 1 { return out[0] }
+    return node("group", t, [out])
+}
+
+fn hold(t, i, value) { return node("declare", t, ["\x01" + str(t[2]) + ":" + str(t[3]) + ":" + str(i), value, false, null]) }
+
+// what stands after `a, b =`: [the declarations of hidden names, an expression for each of the `count` names]
+fn unpack(t, count) {
+    var given = [expr(0)]
+    while accept(",") != null { given = given + [expr(0)] }
+    var parts = []
+    if len(given) == 1 {
+        let whole = hold(t, 0, hidden_call(t, "unpack", [given[0], node("literal", t, [count])]))
+        while len(parts) < count { parts = parts + [node("index", t, [node("name", t, [whole["args"][0]]), node("literal", t, [len(parts)])])] }
+        return [[whole], parts]
+    }
+    if len(given) != count { failure(str(count) + " names, but " + str(len(given)) + " values", t) }
+    var before = []
+    for i, value in given {
+        let held = hold(t, i, value)
+        before = before + [held]
+        parts = parts + [node("name", t, [held["args"][0]])]
+    }
+    return [before, parts]
+}
+
+fn hidden_call(t, name, args) { return node("call", t, [node("name", t, ["\x01" + name]), args]) }
+
+// TARGET = VALUE; the value null: only the check that it is a target
+fn assignment(t, target, value) {
+    var keys = []
+    var base = target
+    while base["node"] == "index" {
+        keys = [base["args"][1]] + keys
+        base = base["args"][0]
+    }
+    let place = base["args"]
+    if base["node"] == "member" {
+        if len(keys) > 0 { return node("field_index_assign", t, [place[0], place[1], keys, value]) }
+        return node("member_assign", t, [place[0], place[1], value])
+    }
+    if base["node"] != "name" { failure("assignment requires an indexed variable", t) }
+    if len(keys) > 0 { return node("index_assign", t, [place[0], keys, value]) }
+    return node("assign", t, [place[0], value])
+}
+
+// TARGET.add(...), .insert, .remove may change the target (docs/yep/YEP-0014-methods-of-values.md): [hidden declarations, the call, what assigns the changed value]
+fn changing(call) {
+    if call["node"] != "call" { return call }
+    let callee = call["args"][0]
+    if callee["node"] != "member" { return call }
+    let method = callee["args"][1]
+    if method != "add" and method != "insert" and method != "remove" { return call }
+    let target = callee["args"][0]
+    var base = target
+    while base["node"] == "index" { base = base["args"][0] }
+    if base["node"] != "name" and base["node"] != "member" { return call }
+    if target["node"] == "name" {
+        let name = target["args"][0]
+        if name == "self" or collections.contains(modules, name) or (collections.contains(std_used, name) and not collections.contains(bound, name)) { return call }
+    }
+    let t = [0, 0, call["line"], call["col"]]
+    let both = settle(t, target, not has_call(call["args"][1]))
+    let inner = {"node": "member", "args": [both[1], method], "line": callee["line"], "col": callee["col"]}
+    return node("change", t, [both[0], node("call", t, [inner, call["args"][1]]), assignment(t, both[1], node("name", t, ["\x01r"]))])
+}
+
+fn branch() {
+    need("{")
+    skip()
+    let value = expr(0)
+    skip()
+    if kind() != "}" { fail("a branch of an if that gives a value is one expression") }
+    take()
+    return value
+}
+
+// if C { A } else { B } as a value (docs/yep/YEP-0011-if-as-a-value.md)
+fn choice(t) {
+    let condition = expr(0)
+    let yes = branch()
+    skip()
+    if accept("else") == null { fail("an if that gives a value needs an else") }
+    if kind() == "if" {
+        let inner = take()
+        return node("choose", t, [condition, yes, choice(inner)])
+    }
+    return node("choose", t, [condition, yes, branch()])
+}
+
+// LEFT[index] or LEFT[from:to] (docs/yep/YEP-0010-slices.md)
+fn part_of(t, left) {
+    take()
+    var start = node("literal", t, [null])
+    if kind() != ":" { start = expr(0) }
+    if accept(":") == null {
+        need("]")
+        return node("index", t, [left, start])
+    }
+    var stop = node("literal", t, [null])
+    if kind() != "]" { stop = expr(0) }
+    need("]")
+    return hidden_call(t, "cut", [left, start, stop])
+}
+
+// is there a call anywhere in this expression?
+fn has_call(root) {
+    let work = collections.list_builder()
+    work.push(root)
+    while work.len() > 0 {
+        let x = work.pop()
+        if is_node(x) {
+            if x["node"] == "call" or x["node"] == "named_call" { return true }
+            work.push(x["args"])
+        } else if is_many(x) {
+            for item in x { work.push(item) }
+        } else if is_table(x) {
+            for key in x { work.push(x[key]) }
+        }
+    }
+    return false
+}
+
+fn is_table(v) {
+    try {
+        let x: map[any, any] = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn is_node(v) { return is_table(v) and collections.contains(v, "node") and collections.contains(v, "args") }
+
+fn is_many(v) {
+    try {
+        let x: list[any] = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+// A target whose parts are computed once: [the declarations of hidden names, the target made of them].  A hidden name starts with \x01, no program can write it; the parts that
+// nothing can change meanwhile (`calm`: what follows has no call) stay.
+var hidden = []
+
+fn once(part, t, calm) {
+    if part["node"] == "literal" { return part }
+    if part["node"] == "name" and (calm or part["args"][0] == "self") { return part }
+    let name = "\x01" + str(len(hidden))
+    hidden = hidden + [node("declare", t, [name, part, false, null])]
+    return {"node": "name", "args": [name], "line": part["line"], "col": part["col"]}
+}
+
+fn settle(t, target, calm) {
+    hidden = []
+    var keys = []
+    var base = target
+    while base["node"] == "index" {
+        keys = [base["args"][1]] + keys
+        base = base["args"][0]
+    }
+    if base["node"] == "member" {
+        base = {"node": "member", "args": [once(base["args"][0], t, calm), base["args"][1]], "line": base["line"], "col": base["col"]}
+    } else if base["node"] != "name" { failure("assignment requires an indexed variable", t) }
+    for key in keys { base = node("index", t, [base, once(key, t, calm)]) }
+    return [hidden, base]
+}
+
+// TARGET op= VALUE (docs/yep/YEP-0009-compound-assignment.md) as an ordinary assignment
+fn compound(t, target, op, value) {
+    let both = settle(t, target, not has_call(value))
+    let done = assignment(t, both[1], node("binary", t, [op, both[1], value]))
+    if len(both[0]) == 0 { return done }
+    return node("if", t, [node("literal", t, [true]), both[0] + [done], []])
+}
+
+fn is_word_char(c) {
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_" or c > "~"
+}
+
+fn is_start_char(c) { return is_word_char(c) and not (c >= "0" and c <= "9") }
+
+// the pieces of an f-string: text, for each $name a name node ("$$" is a text piece "$"), for each ${...} its expression
+fn template_parts(token) {
+    if len(token) < 5 { return text_parts(token[1], token) }
+    var parts = []
+    for piece in token[4] {
+        if is_text(piece) {
+            parts = parts + text_parts(piece, token)
+        } else {
+            let outer = tokens
+            let at = pos
+            tokens = piece
+            pos = 0
+            let value = expr(0)
+            if kind() == "FORMAT" {
+                let format = take()
+                parts = parts + [hidden_call(format, "form", [value, node("literal", format, [format[1]])])]
+            } else { parts = parts + [value] }
+            need("}")
+            tokens = outer
+            pos = at
+        }
+    }
+    return parts
+}
+
+fn is_text(v) {
+    try {
+        let x: str = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn text_parts(text, token) {
+    let n = len(text)
+    let parts = collections.list_builder()
+    var chunk = ""
+    var i = 0
+    while i < n {
+        let c = text[i]
+        if c == "$" and i + 1 < n and text[i + 1] == "$" {
+            parts.push(chunk)
+            parts.push("$")
+            chunk = ""
+            i = i + 2
+        } else if c == "$" and i + 1 < n and is_start_char(text[i + 1]) {
+            var end = i + 2
+            while end < n and is_word_char(text[end]) { end = end + 1 }
+            var name = ""
+            var j = i + 1
+            while j < end {
+                name = name + text[j]
+                j = j + 1
+            }
+            parts.push(chunk)
+            parts.push(node("name", token, [name]))
+            chunk = ""
+            i = end
+        } else {
+            chunk = chunk + c
+            i = i + 1
+        }
+    }
+    parts.push(chunk)
+    return parts.to_list()
+}
+
+// line ends where a map, a set or an expression cannot end yet: after `{`, `,`, `:` and a binary operator, before `,` and `}` (YEP-0003); a `;` still ends the statement
+fn skip_lines() {
+    while tokens[pos][0] == "NL" and tokens[pos][1] == "\n" { pos = pos + 1 }
+}
+
+fn items(end) {
+    // a builder, not `out = out + [x]`: literals of ten thousands of elements must parse in linear time
+    let out = collections.list_builder()
+    skip_lines()
+    if kind() != end {
+        while true {
+            out.push(expr(0))
+            skip_lines()
+            if accept(",") == null { break }
+            skip_lines()
+            if kind() == end { break }
+        }
+    }
+    need(end)
+    return out.to_list()
+}
+
+fn not_deeper(count, most) { if count > most { fail("maximum nesting or recursion depth exceeded") } }
+
+// `match (x) {`, as other languages write it, is no call of a function `match`: behind the value a block begins on the same line
+fn block_follows() {
+    var depth = 0
+    var i = pos + 1
+    while tokens[i][0] != "NL" and tokens[i][0] != "EOF" {
+        let k = tokens[i][0]
+        if k == "{" and depth == 0 { return collections.contains({")": 1, "]": 1, "ID": 1, "NUMBER": 1, "STRING": 1, "FSTRING": 1, "true": 1, "false": 1, "null": 1}, tokens[i - 1][0]) }
+        if k == "(" or k == "[" or k == "{" { depth = depth + 1 }
+        if k == ")" or k == "]" or k == "}" { depth = depth - 1 }
+        i = i + 1
+    }
+    return false
+}
+
+let CHAIN = {"<": 1, "<=": 1, ">": 1, ">=": 1, "==": 1}
+
+// do `?.` or `??` stand here?  Both characters without a space between them
+fn pair(second) {
+    if kind() != "?" { return false }
+    let here = tokens[pos]
+    let after = tokens[pos + 1]
+    return after[0] == second and after[2] == here[2] and after[3] == here[3] + 1
+}
+
+// VALUE ?? OTHER and VALUE?.NAME (docs/yep/YEP-0030-short-ways-with-null.md) are `if VALUE == null { ... } else { ... }`; what has a call in it is worked out once, under a hidden name
+fn calm_place(n) {
+    let k = n["node"]
+    if k == "name" { return true }
+    if k == "member" { return calm_place(n["args"][0]) }
+    if k == "index" { return calm_place(n["args"][0]) and (n["args"][1]["node"] == "literal" or n["args"][1]["node"] == "name") }
+    return false
+}
+
+fn is_null(t, value) { return node("binary", t, ["==", value, node("literal", t, [null])]) }
+
+fn once_held(t, value) { return if calm_place(value) { value } else { name_like(value, "\x01q" + str(t[2]) + ":" + str(t[3])) } }
+
+fn once_made(t, value, here, made) { return if calm_place(value) { made } else { node("once", t, [here["args"][0], value, made]) } }
+
+fn instead(left) {
+    take()
+    let t = take()
+    skip_lines()
+    let other = expr(5)
+    let here = once_held(t, left)
+    return once_made(t, left, here, node("choose", t, [is_null(t, here), other, here]))
+}
+
+// LEFT?.NAME and everything that follows in the same chain: nothing of it is worked out when LEFT is null
+fn maybe(start, left) {
+    take()
+    let dot = take()
+    let name = need("ID")[1]
+    let here = once_held(dot, left)
+    let rest = chain_of(start, node("member", dot, [here, name]))
+    return once_made(dot, left, here, node("choose", dot, [is_null(dot, here), node("literal", dot, [null]), rest]))
+}
+
+// LEFT?[KEY] and the rest of its chain: null when LEFT is null or has no such key or place; LEFT?[A:B]: null when LEFT is null
+fn maybe_part(start, left) {
+    take()
+    let t = tokens[pos]
+    let nothing = node("literal", t, [null])
+    let here = once_held(t, left)
+    let found = part_of(t, here)
+    if found["node"] != "index" { return once_made(t, left, here, node("choose", t, [is_null(t, here), nothing, chain_of(start, found)])) }
+    let key = found["args"][1]
+    let calm = key["node"] == "literal" or key["node"] == "name"
+    let name = if calm { key } else { name_like(key, "\x01j" + str(t[2]) + ":" + str(t[3])) }
+    let rest = chain_of(start, node("index", t, [here, name]))
+    var made = node("choose", t, [hidden_call(t, "gap", [here, name]), nothing, rest])
+    if not calm { made = node("choose", t, [is_null(t, here), nothing, node("once", t, [name["args"][0], key, made])]) }
+    return once_made(t, left, here, made)
+}
+
+// what stands behind a value: .NAME, (...), [...], ?.NAME, ?[KEY]
+fn chain_of(start, first) {
+    var left = first
+    var steps = 0
+    while true {
+        let op = kind()
+        steps = steps + 1
+        not_deeper(steps, most_steps)
+        if op == "." {
+            let dot = take()
+            left = node("member", dot, [left, need("ID")[1]])
+        } else if op == "(" {
+            take()
+            left = changing(call_args(start, left))
+        } else if op == "[" { left = part_of(start, left) } else if pair(".") or pair("[") {
+            nulls = nulls + 1
+            not_deeper(nulls, MAX_NULLS)
+            let made = if pair(".") { maybe(start, left) } else { maybe_part(start, left) }
+            nulls = nulls - 1
+            return made
+        } else { return left }
+    }
+}
+
+// A OP B OP C ...: a chain like 0 < x < 10 (docs/yep/YEP-0016-between.md), else the binary operators by their precedence
+fn comparison(t, left) {
+    let all_operands = collections.list_builder()
+    let all_starts = collections.list_builder()
+    let all_ops = collections.list_builder()
+    all_operands.push(left)
+    all_starts.push(t)
+    var chained = true
+    while true {
+        var op = kind()
+        if op == "not" { if next_token()[0] == "in" { op = "not in" } }
+        if not collections.contains(PRECEDENCE, op) { break }
+        if PRECEDENCE[op] != 3 and PRECEDENCE[op] != 4 { break }
+        if op == "not in" { take() }
+        take()
+        skip_lines()
+        all_starts.push(current())
+        all_ops.push(op)
+        not_deeper(all_ops.len(), MAX_NESTING)
+        if not collections.contains(CHAIN, op) { chained = false }
+        var right = expr(5)
+        while pair("?") { right = instead(right) }
+        all_operands.push(right)
+    }
+    var operands = all_operands.to_list()
+    var starts = all_starts.to_list()
+    var ops = all_ops.to_list()
+    if len(ops) > 1 and chained { return chain(t, operands[0], ops, operands, 0) }
+    for level in [4, 3] {
+        var nodes = [operands[0]]
+        var places = [starts[0]]
+        var left_ops = []
+        var i = 0
+        while i < len(ops) {
+            let last = len(nodes) - 1
+            if PRECEDENCE[ops[i]] == level { nodes[last] = node("binary", places[last], [ops[i], nodes[last], operands[i + 1]]) } else {
+                nodes = nodes + [operands[i + 1]]
+                places = places + [starts[i + 1]]
+                left_ops = left_ops + [ops[i]]
+            }
+            i = i + 1
+        }
+        operands = nodes
+        starts = places
+        ops = left_ops
+    }
+    return operands[0]
+}
+
+fn name_like(place, name) { return {"node": "name", "args": [name], "line": place["line"], "col": place["col"]} }
+
+// FIRST OP B OP C ...: every value is computed once, from the left, and nothing after the first false
+fn chain(t, first, ops, rest, depth) {
+    let behind = rest[depth + 1]
+    if depth == len(ops) - 1 { return node("binary", t, [ops[depth], first, behind]) }
+    let held = has_call(behind)
+    let name = "\x01b" + str(depth)
+    let before = "\x01a" + str(depth)
+    var here = first
+    var second = behind
+    if held {
+        if first["node"] != "literal" { here = name_like(first, before) }
+        second = name_like(behind, name)
+    }
+    var made = node("binary", t, ["and", node("binary", t, [ops[depth], here, second]), chain(t, second, ops, rest, depth + 1)])
+    if held {
+        made = node("once", t, [name, behind, made])
+        if first["node"] != "literal" { made = node("once", t, [before, first, made]) }
+    }
+    return made
+}
+
+fn expr(minimum) {
+    nesting = nesting + 1
+    not_deeper(nesting, MAX_NESTING)
+    let before = nodes_before
+    nodes_before = nodes_made
+    let value = expr_inner(minimum)
+    nodes_before = before
+    nesting = nesting - 1
+    return value
+}
+
+fn expr_inner(minimum) {
+    let t = take()
+    let k = t[0]
+    var left = null
+    if k == "NUMBER" or k == "STRING" {
+        left = node("literal", t, [t[1]])
+    } else if k == "true" {
+        left = node("literal", t, [true])
+    } else if k == "false" {
+        left = node("literal", t, [false])
+    } else if k == "null" {
+        left = node("literal", t, [null])
+    } else if k == "FSTRING" {
+        left = node("template", t, [template_parts(t)])
+    } else if k == "fn" {
+        let outer = above
+        let both = parameters()
+        var result = null
+        if accept("->") != null { result = type_spec() }
+        if kind() == "{" {
+            left = node("lambda", t, [both[0], scoped_block(true), result, both[1]])
+        } else {
+            need("=>")
+            let value = expr(0)
+            left = node("lambda", t, [both[0], [node("return", t, [value])], result, both[1]])
+        }
+        above = outer
+    } else if k == "if" {
+        left = choice(t)
+    } else if k == "ID" {
+        if t[1] == "super" and above != null and above != false and kind() == "." {
+            // super.NAME(...): the method that the class would have without its own (docs/yep/YEP-0026-classes.md)
+            if above != true { failure(above + " has no parent, so there is no super", t) }
+            let dot = take()
+            let name = need("ID")[1]
+            if kind() != "(" { failure("super is for calls: super." + name + "(...)", t) }
+            left = node("super", dot, [name, node("name", t, ["self"])])
+        } else { left = node("name", t, [t[1]]) }
+        if collections.contains(std_names, t[1]) { if not collections.contains(std_used, t[1]) { std_used[t[1]] = t } }
+    } else if k == "-" or k == "+" or k == "!" or k == "not" {
+        var power = 3
+        if k == "-" or k == "+" { power = 7 }
+        left = node("unary", t, [k, expr(power)])
+    } else if k == "(" {
+        if accept(")") != null {
+            left = node("tuple", t, [[]])
+        } else {
+            let first = expr(0)
+            if accept(",") != null {
+                left = node("tuple", t, [[first] + items(")")])
+            } else {
+                need(")")
+                left = first
+            }
+        }
+    } else if k == "@" {
+        need("{")
+        left = node("set", t, [items("}")])
+    } else if k == "[" {
+        left = listed(node("list", t, [items("]")]))
+    } else if k == "{" {
+        let pairs = collections.list_builder()
+        skip_lines()
+        if kind() != "}" {
+            while true {
+                let key = expr(0)
+                need(":")
+                skip_lines()
+                pairs.push([key, expr(0)])
+                skip_lines()
+                if accept(",") == null { break }
+                skip_lines()
+                if kind() == "}" { break }
+            }
+        }
+        need("}")
+        left = listed(node("map", t, [pairs.to_list()]))
+    } else {
+        failure("expected expression, got " + k, t)
+    }
+    var steps = 0
+    while true {
+        left = chain_of(t, left)
+        steps = steps + 1
+        not_deeper(steps, most_steps)
+        var op = kind()
+        if op == "?" and minimum <= 4 {
+            if pair("?") {
+                left = instead(left)
+                continue
+            }
+        }
+        if op == "not" {
+            if next_token()[0] == "in" { op = "not in" }
+        }
+        if op == "ID" and minimum <= 6 {
+            // a div b (docs/yep/YEP-0017-div.md): the word stands where only an operator can
+            if current()[1] == "div" {
+                take()
+                skip_lines()
+                left = hidden_call(t, "div", [left, expr(7)])
+                continue
+            }
+        }
+        if op == "ID" and minimum <= 4 {
+            // value is TYPE (docs/yep/YEP-0026-classes.md): a word only here, where no name can stand
+            if current()[1] == "is" {
+                let asks = take()
+                if collections.contains({"NUMBER": 1, "STRING": 1, "FSTRING": 1, "true": 1, "false": 1}, kind()) { failure("`is` asks for a type; two values are compared with ==", asks) }
+                left = node("is", asks, [left, type_spec()])
+                continue
+            }
+        }
+        var power = -1
+        if collections.contains(PRECEDENCE, op) { power = PRECEDENCE[op] }
+        if power < minimum { break }
+        if power == 3 or power == 4 {
+            left = comparison(t, left)
+            continue
+        }
+        take()
+        var tighter = power + 1
+        if op == "**" { tighter = power }
+        skip_lines()
+        let right = expr(tighter)
+        left = node("binary", t, [op, left, right])
+    }
+    return left
+}
+
+fn parse(token_list) { return parse_known(token_list, {}) }
+
+// for the formatter, which never goes down the tree: a list of numbers glued by + may be as long as it likes
+fn parse_shape(token_list) {
+    most_steps = 1000000000
+    try { return parse(token_list) } finally { most_steps = MAX_STEPS }
+}
+
+// `known`: names that the program has already (a session): they are never std modules
+fn parse_known(token_list, known) {
+    bound = known
+    modules = {}
+    file_modules = {}
+    std_used = {}
+    tokens = token_list
+    pos = 0
+    in_function = false
+    blocks_open = 0
+    above = null
+    nested_types = false
+    loop_depth = 0
+    nesting = 0
+    nulls = 0
+    types_open = 0
+    type_names = {}
+    return program("EOF")
+}

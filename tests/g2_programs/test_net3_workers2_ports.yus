@@ -1,0 +1,149 @@
+// Direct YumiScript ports of three more methods of tests/test_workers.py (Workers) on the NATIVE tools: `yumiscript run --workers 2 app.yus` of the fixture tests/fixtures/sessionapp
+// in production mode (as test_net3_workers_ports.yus), the workers are found in /proc, the shared directory of the group is read from the environment of a worker
+// (YUMI_SHARED_DIR) and has to be gone after SIGTERM.   Run: testrun --yus tests/g2_programs
+//  - test_login_in_one_worker_is_seen_by_the_others: a login (with rotation) answered by one worker is seen by the other one: 40 reads of /me with the cookie, 40 of /who reach both workers.
+//  - test_sigterm_stops_all_workers_and_removes_shared_files: SIGTERM to the supervisor ends every worker (none is left running, a zombie does not count) and removes the shared directory.
+//  - test_telegram_poller_refuses_to_start_in_a_worker: a bot program run as worker 1 of 2 (YUMI_WORKERS, YUMI_WORKER_INDEX, YUMI_SHARED_DIR) exits 1 with "cannot run inside --workers".
+// NOT MEASURED (a SKIP with the reason, never a pass): no /proc, no tools / compiler.
+import "../../selfhost/build/mtest.yus" as mt
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.files as files
+import std.http as http
+import std.json as json
+import std.process as process
+import std.string as string
+import std.system as system
+import std.time as time
+
+fn children_of(pid) {
+    try {
+        var out = []
+        for part in string.split(string.trim(files.read_text("/proc/" + str(pid) + "/task/" + str(pid) + "/children")), " ") { if tl.is_number(part) { out = out + [part] } }
+        return out
+    } catch e {
+        return []
+    }
+}
+
+fn start_two() {
+    if not files.exists("/proc/self/fd") { mt.skip("needs /proc: NOT MEASURED") }
+    tl.tools(["yumiscript", "yumic", "yumiscript-vm", "yumiscript-ypm", "yhp-sqlite"])
+    let d = tl.fresh("workers2-")
+    files.write_text(d + "/app.yus", files.read_text(pl.root() + "/tests/fixtures/sessionapp/app.yus"))
+    var env = tl.environment(d)
+    env["MODE"] = "production"
+    env["YUMI_HELPER_DIR"] = tl.tools_dir()
+    let h = tl.start([tl.tools_dir() + "/yumiscript", "run", "--workers", "2", "app.yus"], env, d, false)
+    let first = process.read_line(h, 1)
+    if first == null or not string.starts_with(string.trim(first), "http://") {
+        try { process.kill(h, 9) } catch e { }
+        mt.fail("the supervisor printed no URL: " + str(first))
+    }
+    return [h, process.pid(h), string.trim(first)]
+}
+
+fn stop(s) {
+    try { process.kill(s[0], 15) } catch e { }
+    try { process.wait(s[0], 25000) } catch e { try { process.kill(s[0], 9) } catch e2 { } }
+}
+
+fn sid_of(r) {
+    var c = ""
+    for k in r["headers"] { if string.lower(k) == "set-cookie" { c = r["headers"][k] } }
+    return string.split(string.split(c, "yumiscript_sid=")[1], ";")[0]
+}
+
+fn get(url, path, sid = null) {
+    var headers = null
+    if sid != null { headers = {"Cookie": "yumiscript_sid=" + sid} }
+    return http.request("GET", url + path, null, headers, 10)
+}
+
+fn test_login_in_one_worker_is_seen_by_the_others() {
+    let s = start_two()
+    try {
+        let url = s[2]
+        let login = http.request("POST", url + "/login", "{\"user\": \"ann\", \"rotate\": true}", {"Content-Type": "application/json"}, 10)
+        mt.assert_equal(login["status"], 200)
+        let sid = sid_of(login)
+        var i = 0
+        while i < 40 {
+            mt.assert_equal(json.parse(get(url, "/me", sid)["body"])["user"], "ann")
+            i = i + 1
+        }
+        var seen = []
+        i = 0
+        while i < 40 {
+            let w = json.parse(get(url, "/who")["body"])["worker"]
+            if not collections.contains(seen, w) { seen = seen + [w] }
+            i = i + 1
+        }
+        mt.assert_equal(len(seen), 2, "both workers answered: " + str(seen))
+        mt.assert_true(collections.contains(seen, "0") and collections.contains(seen, "1"), str(seen))
+    } catch e {
+        stop(s)
+        throw e
+    }
+    stop(s)
+}
+
+fn alive(pid) {
+    let stat = "/proc/" + pid + "/stat"
+    if not files.exists(stat) { return false }
+    try {
+        let parts = string.split(files.read_text(stat), ") ")
+        return string.slice(parts[len(parts) - 1], 0, 1) != "Z"
+    } catch e {
+        return false
+    }
+}
+
+fn test_sigterm_stops_all_workers_and_removes_shared_files() {
+    let s = start_two()
+    var shared = ""
+    try {
+        let kids = children_of(s[1])
+        mt.assert_equal(len(kids), 2, "workers: " + str(kids))
+        for part in string.split(files.read_text("/proc/" + kids[0] + "/environ"), "\u0000") {
+            if string.starts_with(part, "YUMI_SHARED_DIR=") { shared = string.slice(part, 16, len(part)) }
+        }
+        mt.assert_true(shared != "", "the workers have a shared directory")
+        mt.assert_true(files.exists(shared + "/state.sqlite") or files.exists(shared), "the shared directory exists while the group runs: " + shared)
+        try { process.kill(s[0], 15) } catch e { }
+        process.wait(s[0], 20000)
+        for pid in kids {
+            mt.assert_false(alive(pid), "worker " + pid + " is still running")
+        }
+        mt.assert_false(files.exists(shared + "/state.sqlite"), "the shared state file was removed")
+        mt.assert_false(files.exists(shared), "the shared directory was removed")
+    } catch e {
+        stop(s)
+        throw e
+    }
+}
+
+let BOT = "import std.telegram as tg\ntg.serve({\"start\": \"hi\"})\n"
+
+fn test_telegram_poller_refuses_to_start_in_a_worker() {
+    tl.tools(["yumiscript", "yumic", "yumiscript-vm", "yumiscript-ypm", "yhp-sqlite"])
+    let d = tl.fresh("workers2-bot")
+    files.write_text(d + "/bot.yus", BOT)
+    var env = tl.environment(d)
+    env["YUMI_WORKERS"] = "2"
+    env["YUMI_WORKER_INDEX"] = "1"
+    env["YUMI_SHARED_DIR"] = d
+    env["TELEGRAM_API_URL"] = "http://127.0.0.1:9"
+    env["TELEGRAM_BOT_TOKEN"] = "123456:fake-token"
+    env["BOT_TOKEN"] = "123456:fake-token"
+    env["YUMI_HELPER_DIR"] = tl.tools_dir()
+    let r = tl.run([tl.tools_dir() + "/yumiscript", "run", d + "/bot.yus"], env, d, 60000)
+    mt.assert_equal(r["code"], 1, r["out"] + r["err"])
+    mt.assert_true(collections.contains(r["out"] + r["err"], "cannot run inside --workers"), r["out"] + r["err"])
+}
+
+mt.test("test_login_in_one_worker_is_seen_by_the_others", test_login_in_one_worker_is_seen_by_the_others)
+mt.test("test_sigterm_stops_all_workers_and_removes_shared_files", test_sigterm_stops_all_workers_and_removes_shared_files)
+mt.test("test_telegram_poller_refuses_to_start_in_a_worker", test_telegram_poller_refuses_to_start_in_a_worker)
+system.exit(mt.run())

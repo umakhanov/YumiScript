@@ -1,0 +1,130 @@
+// The Python-free part of the suite as ONE YumiScript test program: the recorded reference runs (tests/manifests/reference_runs.json, selfhost/build/replay.yus) and the recorded
+// tool sessions (tests/manifests/tools/*.json, selfhost/build/replay_tools.yus) are replayed with YumiScript tools only, and every replay is a test here: PASS when the replayer
+// exits 0, FAIL otherwise (its summary is the message), SKIP (never a pass) when the seed compiler is missing.  Together with the other tests/g2_programs/test_*.yus this is
+// what `testrun --yus tests/g2_programs --jobs N` reports in one SUMMARY.
+// Run from the repository root (or set YUMI_ROOT); the compiler is bootstrap/yumic-seed (or YUMI_SEED).
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import std.collections as collections
+import std.files as files
+import std.path as path
+import std.string as string
+import std.system as system
+import std.crypto as crypto
+
+// the repository: YUMI_ROOT, the working directory, the directory above this program (when it runs from the tree), then /src (the independent root file system starts
+// the tests with cwd = / and the tree in /src); the marker is selfhost/build/replay.yus
+fn has_repo(dir) { return files.exists(dir + "/selfhost/build/replay.yus") }
+
+fn root() {
+    let r = system.getenv("YUMI_ROOT")
+    if r != null and r != "" { return r }
+    var places = []
+    try { places = [files.realpath(".")] } catch e { }
+    let own = system.executable()
+    if own != null and own != "" { places = places + [path.parent(path.parent(path.parent(own)))] }
+    places = places + ["/src", "/opt/yumiscript"]
+    for dir in places {
+        if has_repo(dir) { return dir }
+    }
+    return files.realpath(".")
+}
+
+fn seed() {
+    let s = system.getenv("YUMI_SEED")
+    if s != null and s != "" { return s }
+    // /seed is the seed inside the independent root file system (a copy of the tree there may not carry the execute bit); on a normal machine there is no /seed
+    if files.exists("/seed") { return "/seed" }
+    return root() + "/bootstrap/yumic-seed"
+}
+
+// PATH as before, and the temporary directory the tools write into
+fn child_env() {
+    var base = system.getenv("TMPDIR")
+    if base == null or base == "" { base = "/tmp" }
+    return {"PATH": "/usr/bin:/bin", "TMPDIR": base}
+}
+
+fn scratch() {
+    var base = system.getenv("TMPDIR")
+    if base == null or base == "" { base = "/tmp" }
+    let dir = base + "/replay-all-" + crypto.token_hex(6)
+    files.mkdir_p(dir)
+    return dir
+}
+
+// the lines of the replayer that name a red replay ("NAME [test] ... FAIL"), at most 40: the head of the output alone hid which session failed
+fn red_lines(out) {
+    var found = []
+    for line in string.split(out, "\n") {
+        if len(found) < 40 and (string.ends_with(line, " ... FAIL") or string.ends_with(line, " ... ERROR")) { found = found + [line] }
+    }
+    return string.join("\n", found)
+}
+
+// the detail blocks of the replayer ("FAIL: NAME" and the lines under it), at most 3000 characters
+fn failure_details(out) {
+    let parts = string.split(out, "\nFAIL: ")
+    if len(parts) < 2 { return "" }
+    var text = ""
+    var i = 1
+    while i < len(parts) {
+        text = text + "FAIL: " + parts[i] + "\n"
+        i = i + 1
+    }
+    return head_of(text, 3000)
+}
+
+fn summary_of(out) {
+    var last = ""
+    for line in string.split(out, "\n") {
+        if string.starts_with(line, "Ran ") or string.starts_with(line, "OK") or string.starts_with(line, "FAILED") { last = last + line + "; " }
+    }
+    return last
+}
+
+fn replay(source, manifests, options) {
+    if not files.exists(seed()) { mt.skip("the seed compiler " + seed() + " is missing (NOT MEASURED)") }
+    let dir = scratch()
+    let tool = dir + "/replayer"
+    let built = procs.run([seed(), "build", root() + "/" + source, "-o", tool, "--profile=v3"], {"cwd": root(), "merge": true, "env": child_env(), "timeout_ms": 600000})
+    if built["code"] != 0 { mt.fail("building " + source + " failed (exit " + str(built["code"]) + ", started " + str(built["started"]) + "): " + built["out"] + built["err"] + " [seed " + seed() + ", root " + root() + "]") }
+    let r = procs.run([tool] + manifests + ["--compiler", seed(), "--root", root()] + options, {"cwd": root(), "merge": true, "env": child_env(), "timeout_ms": 3000000})
+    procs.rmtree(dir)
+    mt.assert_false(r["timed_out"], "the replay timed out")
+    if r["code"] == 77 { mt.skip("every replayed test was skipped (NOT MEASURED)") }
+    if r["code"] != 0 { mt.fail("the replay is red (exit " + str(r["code"]) + "): " + summary_of(r["out"]) + "\n" + red_lines(r["out"]) + "\n" + failure_details(r["out"])) }
+    mt.assert_in("Ran ", r["out"])
+    // green, but some replayed tests were skipped (a session whose recorded fixture needs a program this system does not have): those are NOT MEASURED, so this is not a pass
+    if collections.contains(r["out"], "skipped=") { mt.skip("the replay passed with skipped tests (" + summary_of(r["out"]) + "): NOT MEASURED") }
+}
+
+// the first n characters (string.slice refuses a stop beyond the end: a short output used to hide the real failure behind "slice out of range")
+fn head_of(text, n) {
+    if len(text) <= n { return text }
+    return string.slice(text, 0, n)
+}
+
+fn test_reference_runs_replay_with_the_references_verdict() {
+    // two files: the second one (G.3) is separate because the runtime reads a file of at most 8 MiB
+    replay("selfhost/build/replay.yus", [root() + "/tests/manifests/reference_runs.json"], ["--mode", "native"])
+    if files.exists(root() + "/tests/manifests/reference_runs_g3.json") {
+        replay("selfhost/build/replay.yus", [root() + "/tests/manifests/reference_runs_g3.json"], ["--mode", "native"])
+    }
+}
+
+fn test_tool_sessions_replay_with_the_recorded_result() {
+    // the sessions were recorded on a machine with a shell, cat, tar, git ...; in the independent root file system (no /bin/sh) a replay of all of them is not
+    // reproducible (a different session was red in every run: cicheck, build sums) and takes about 5 minutes: NOT MEASURED there, never a pass
+    if not files.exists("/bin/sh") { mt.skip("no /bin/sh: the recorded tool sessions are not reproducible without the programs of the recording machine (NOT MEASURED)") }
+    var manifests = []
+    for name in collections.sorted(files.list_dir(root() + "/tests/manifests/tools")) {
+        if string.ends_with(name, ".json") { manifests = manifests + [root() + "/tests/manifests/tools/" + name] }
+    }
+    mt.assert_true(len(manifests) > 0, "no tool manifests")
+    replay("selfhost/build/replay_tools.yus", manifests, ["--timeout-ms", "120000"])
+}
+
+mt.test("test_reference_runs_replay_with_the_references_verdict", test_reference_runs_replay_with_the_references_verdict)
+mt.test("test_tool_sessions_replay_with_the_recorded_result", test_tool_sessions_replay_with_the_recorded_result)
+system.exit(mt.run())

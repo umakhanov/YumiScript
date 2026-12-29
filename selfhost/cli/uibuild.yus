@@ -1,0 +1,109 @@
+// Programs with an interface (std.ui): how `yumiscript` recognises them and what `yumiscript build --web | --desktop | --android` puts together.  The compiler (yumic) makes the
+// WebAssembly module or the native program; everything around it is written here, without any other tool.
+import "../build/zipwriter.yus" as bytes_of
+import std.files as files
+import std.string as string
+import std.encoding as encoding
+import std.path as path
+import std.json as json
+import std.collections as collections
+import "../lexer.yus" as lexer
+import "../parser.yus" as parser
+import "../std/_ui_page.yus" as ui_page
+import "../std/_ui_extras.yus" as extras
+import "wasm_host.yus" as wasm_host
+import "apk.yus" as apk
+
+let KINDS = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml", ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".wav": "audio/wav", ".mp4": "video/mp4", ".webm": "video/webm", ".woff2": "font/woff2", ".woff": "font/woff", ".ttf": "font/ttf"}
+
+// does the program import std.ui and call its `run`?  One with a mistake in it is taken by its text, so that the mistake is told like any other
+fn is_interface(text) {
+    if not collections.contains(text, "ui") { return false }
+    let looks_so = collections.contains("\n" + text, "\nui.run(")
+    var tokens = []
+    try { tokens = lexer.lex(text) } catch problem { return looks_so }
+    // the parser knows every way to write an import, and the modules that are used without one (docs/yep/YEP-0013-imports.md)
+    var name = ""
+    try {
+        for node in parser.parse(tokens) { if node["node"] == "std_import" and node["args"][0] == "ui" { name = node["args"][1] } }
+    } catch problem { return looks_so }
+    var i = 0
+    while i + 3 < len(tokens) {
+        if name != "" and tokens[i][1] == name and tokens[i + 1][0] == "." and tokens[i + 2][1] == "run" and tokens[i + 3][0] == "(" { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn assets_of(source) { return path.join(path.parent(source), "assets") }
+
+// the pictures and sounds of `assets`, {name: data address}
+fn _embedded(directory, inside, found) {
+    var out = found
+    if not files.exists(directory) { return out }
+    for name in files.list_dir(directory) {
+        let file = directory + "/" + name
+        if files.stat(file)["kind"] == "dir" { out = _embedded(file, inside + name + "/", out) } else {
+            let kind = string.lower(path.suffix(name))
+            if collections.contains(KINDS, kind) {
+                for c in name { if ord(c) < 32 or c == "<" or c == "\"" or c == "\\" { throw "a file of assets has a name that cannot be used: " + name } }
+                out[inside + name] = "data:" + KINDS[kind] + ";base64," + encoding.base64(bytes_of.read_whole(file))
+            }
+        }
+    }
+    return out
+}
+
+// one page with the program, its runtime and its pictures inside
+fn web_page(module, source, before = "") {
+    let data = json.encode(_embedded(assets_of(source), "", {}))
+    let code = encoding.base64(module)
+    return ui_page.html(wasm_host.TEXT + "\n" + before + "YumiScriptUI.wasm(\"" + code + "\"," + data + ").catch(YumiScriptUI.failed);", extras.scripts(extras.used(code), true))
+}
+
+fn suffix(options) {
+    if collections.contains(options, "--target=x86_64-windows") { return ".exe" }
+    return ""
+}
+
+// a Windows program that opens no console window beside its own: the subsystem field of the PE header, 3 (console) -> 2 (windows)
+fn windowed(program) {
+    let at = _u16(program, 60) + 4 + 20 + 68
+    if _u16(program, at) != 3 { throw "not a console program of yumic" }
+    var out = program
+    out[at] = 2
+    return out
+}
+
+// the same with the file of a program (the header lies in its first piece)
+fn make_windowed(file) {
+    var first = true
+    bytes_of.make(file, fn(add) => bytes_of.pieces(file, fn(piece, last) {
+        add(if first { windowed(piece) } else { piece })
+        first = false
+    }))
+}
+
+fn _u16(program, at) { return program[at] + program[at + 1] * 256 }
+
+fn copy_assets(source, target_directory) {
+    let from = assets_of(source)
+    let to = path.join(target_directory, "assets")
+    if files.exists(from) and files.realpath(path.parent(source)) != files.realpath(target_directory) { _copy(from, to) }
+}
+
+fn _copy(from, to) {
+    files.mkdir_p(to)
+    for name in files.list_dir(from) {
+        if files.stat(from + "/" + name)["kind"] == "dir" { _copy(from + "/" + name, to + "/" + name) } else { bytes_of.copy_file(from + "/" + name, to + "/" + name) }
+    }
+}
+
+// options: id, name, key (a file), version, code
+fn android_package(module, source, options) {
+    apk.check_id(options["id"])
+    let picture = path.join(assets_of(source), "icon.png")
+    var drawn = null
+    if files.exists(picture) { drawn = files.read_bytes(picture) }
+    return apk.build(options["id"], options["name"], options["code"], options["version"], web_page(module, source, "YumiScriptUI.android();"), drawn, apk.key_of(options["key"], options["name"]))
+}

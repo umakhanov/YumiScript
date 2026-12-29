@@ -1,0 +1,178 @@
+// Profile v3 runtime, part 13: standard input and unterminated output (std.io extras).
+//
+//   io.write(text)    -> null; the text goes to standard output as it is, without a newline (print always adds one).  Like print, the
+//                        write is a direct system call (nothing is buffered), so the order with print is the program order.
+//   io.read_line()    -> the next line of standard input without its "\n" (an "\r" before it stays, like Python's input()).  At end of
+//                        input it raises "std.io.read_line: EOF when reading a line" (the reference's text; it used to return null,
+//                        KL-21).  A last line without "\n" is returned; invalid UTF-8 is replaced by U+FFFD.  Input is read
+//                        through one 64 KiB buffer that lives as long as the program, so lines are not lost between calls.
+//   io.read_exact(n)  -> exactly n bytes of standard input as text (invalid UTF-8 replaced by U+FFFD), n in 0..64 MiB; shares the buffer
+//                        with read_line, so the two can be mixed (LSP: header lines, then a body of Content-Length bytes).  Input that
+//                        ends early is an error: "std.io.read_exact: unexpected end of stream after G of N bytes".
+
+var in_buf = 0
+var in_pos = 0
+var in_len = 0
+
+fn rt_io_write(text) {
+    if rt_tag(text) != T_STR { return rt_fail(rt_concat(rt_concat("std.io.write: ", rt_type_name(text)), " argument is not text")) }
+    rt_write(1, text)
+    return NULL
+}
+
+// std.io.write_err(text): text on standard error, no newline added (error messages of the command line tools)
+fn rt_io_write_err(text) {
+    if rt_tag(text) != T_STR { return rt_fail(rt_concat(rt_concat("std.io.write_err: ", rt_type_name(text)), " argument is not text")) }
+    rt_write(2, text)
+    return NULL
+}
+
+// A process that asks another one and waits for the short answer (a program and its helper) sleeps and is woken for every question, which costs more than the question.
+// So before a read of a pipe sleeps it looks a few times whether something has come: SPIN_LOOKS polls, some 30 microseconds.  Where that did not help the next waits
+// sleep at once, twice as many after each failure up to 63, so a program that waits for a person or for long work loses nothing.  Not with one core: there the other
+// process could not run meanwhile.  0 cores: the system does not say (macOS, Windows).
+let SPIN_LOOKS = 100
+var spin_box = 0                // the pollfd, or -1: never look
+var spin_rest = 0               // so many waits sleep at once
+var spin_step = 0
+
+fn rt_spin(fd) {
+    if spin_rest > 0 {
+        spin_rest = spin_rest - 1
+        return 0
+    }
+    if spin_box < 0 { return 0 }
+    if spin_box == 0 {
+        if rt_par_cores() == 3 {
+            spin_box = 0 - 1
+            return 0
+        }
+        spin_box = rt_blk_alloc_raw(8, 0)
+    }
+    var i = 0
+    while i < SPIN_LOOKS {
+        st(spin_box, 0, fd + shl(1, 32))
+        let r = sys(7, spin_box, 1, 0)
+        if r != 0 {
+            spin_step = 0
+            return r > 0
+        }
+        i = i + 1
+    }
+    if spin_step < 63 { spin_step = spin_step * 2 + 1 }
+    spin_rest = spin_step
+    return 0
+}
+
+// a program under `yumiscript run` waits for a line: Ctrl+C ends that with the place and the `finally` blocks (a read would begin again after the signal, a poll does not)
+fn rt_io_wait() {
+    let box = rt_blk_alloc_raw(8, 0)
+    var r = -4
+    // (0: nothing for a while: a signal that came just before the poll would wait with it)
+    while r == -4 or r == 0 {
+        rt_attn_stop()
+        st(box, 0, shl(1, 32))
+        r = sys(7, box, 1, 200)
+    }
+    rt_blk_free(box, 8)
+    return 0
+}
+
+// refill the buffer; 0 at end of input
+fn rt_io_fill() {
+    if in_buf == 0 { in_buf = rt_blk_alloc_raw(65536, 0) }
+    if rt_spin(0) == 0 and told_file != 0 and sys(-13) != 0 { rt_io_wait() }
+    var r = sys(0, 0, in_buf, 65536)
+    while r == -4 { r = sys(0, 0, in_buf, 65536) }
+    in_pos = 0
+    in_len = 0
+    if r <= 0 { return 0 }
+    in_len = r
+    return 1
+}
+
+fn rt_io_read_line() {
+    var acc = 0
+    var accn = 0
+    var room = 0
+    var seen = 0
+    var done = 0
+    var line = NULL
+    while done == 0 {
+        if in_pos >= in_len {
+            if rt_io_fill() == 0 {
+                done = 1
+                if seen == 1 and acc == 0 { line = rt_str_new(0) }
+                if acc != 0 {
+                    line = rt_text_lossy(acc, accn)
+                    rt_blk_free(acc, room)
+                    acc = 0
+                }
+            }
+        }
+        if done == 0 {
+            seen = 1
+            var i = in_pos
+            while i < in_len and ldb(in_buf, i) != 10 { i = i + 1 }
+            let n = i - in_pos
+            if i < in_len {
+                // a whole line (the rest of it) is here
+                if acc == 0 {
+                    line = rt_text_lossy(in_buf + in_pos, n)
+                } else {
+                    let all = rt_blk_alloc_raw(accn + n + 64, 0)
+                    memcpy(all, acc, accn)
+                    memcpy(all + accn, in_buf + in_pos, n)
+                    line = rt_text_lossy(all, accn + n)
+                    rt_blk_free(all, accn + n + 64)
+                    rt_blk_free(acc, room)
+                    acc = 0
+                }
+                in_pos = i + 1
+                done = 1
+            } else {
+                // the line goes on in the next block: keep what we have, in twice the room when it is full (a line of megabytes comes in many blocks)
+                if accn + n > room {
+                    let more = (accn + n) * 2 + 64
+                    let bigger = rt_blk_alloc_raw(more, 0)
+                    if acc != 0 {
+                        memcpy(bigger, acc, accn)
+                        rt_blk_free(acc, room)
+                    }
+                    acc = bigger
+                    room = more
+                }
+                memcpy(acc + accn, in_buf + in_pos, n)
+                accn = accn + n
+                in_pos = in_len
+            }
+        }
+    }
+    if line == NULL { return rt_fail("std.io.read_line: EOF when reading a line") }
+    return line
+}
+
+fn rt_io_read_exact(nv) {
+    let name = "std.io.read_exact"
+    let n = rt_small(nv)
+    if n < 0 or n > READ_LIMIT { return rt_fail(rt_concat(name, ": byte count must be an integer in 0..67108864")) }
+    let b = rt_bb_new()
+    var got = 0
+    while got < n {
+        if in_pos >= in_len {
+            if rt_io_fill() == 0 {
+                var m = rt_concat(name, ": unexpected end of stream after ")
+                m = rt_concat(m, rt_itos(got))
+                m = rt_concat(m, " of ")
+                m = rt_concat(m, rt_itos(n))
+                return rt_fail(rt_concat(m, " bytes"))
+            }
+        }
+        var take = in_len - in_pos
+        if take > n - got { take = n - got }
+        rt_bytes_put(b, in_buf + in_pos, take)
+        in_pos = in_pos + take
+        got = got + take
+    }
+    return rt_bb_text(b)
+}

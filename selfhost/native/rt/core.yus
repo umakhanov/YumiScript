@@ -1,0 +1,2247 @@
+// Profile v3 runtime, part 1: constants, errors, exit, integers, truthiness, equality and ordering.
+//
+// This file is YumiScript source in the RAW subset (see ir3.yus): an int is a machine word, `+ - *` wrap, comparisons are
+// signed, `band bor bxor shl shr sar wdiv wrem ld st ldb stb alloc sys memcpy unwind` are intrinsics.  Top level: `let`
+// constants, zero-initialised `var` globals and functions.  Functions named rt_* are called by compiled user code.
+//
+// Value words: small int (n << 1) | 1, null 0, false 2, true 4, objects = 8-aligned pointers to [header][...].
+// Header = tag | flags << 8 | count << 16.  Flags: 1 << 8 shared (copy on write), 1 << 9 ascii (strings).
+
+let NULL = 0
+let FALSE = 2
+let TRUE = 4
+let T_STR = 1
+let T_LIST = 2
+let T_MAP = 3
+let T_LB = 4
+let T_SB = 5
+let T_BB = 6
+let T_FLOAT = 7
+let T_BOOLS = 19         // a list of true and false with a bit for each (list.yus); only the code of one function knows it
+// what is added to the address of the items of a list in a form of its own (T_FLOATS, T_BOOLS): 0, and 2 ** 52 in a build with --check-elided (ir3.yus collect_runtime), no address then
+let APART = 0
+let T_FLOATS = 18        // a list whose items are all floats, kept as their 64 bits (list.yus): T_LIST + 16
+let T_BIGINT = 8
+let T_CLOS = 9          // function value: [header: tag | words << 16][np][nreq][meta][entry for nreq..np][captured cells...]
+let T_CELL = 12         // a captured variable: [header][value]
+let T_RANGE = 14        // range object: [header: 14 | 3 << 16][start][stop][step] (rt/range.yus)
+let T_OBJ = 13          // an instance of a class: [header: 13 | words << 16][class descriptor][field 0][field 1]...
+let MISSING = 6         // the word of an argument that was not passed (never a value: not odd, not 0 / 2 / 4, below 4096)
+let H_SHARED = 256
+let H_ASCII = 512
+let H_INEXACT = 16384          // of a list or a map: rt_written has met a number in it that no float holds (of a text this bit says something else: rt_with_pos)
+let H_NEG = 1024
+let SMALL_MAX = 4611686018427387903
+let SMALL_MIN = -4611686018427387904
+
+// The first global MUST be handler_top: the code generator keeps the exception handler chain there.
+var handler_top = 0
+// The SECOND global MUST be entry_sp: _start stores the initial stack pointer (argc, argv, envp) there (rt/sys.yus reads it).
+var entry_sp = 0
+var exc_value = 0
+var exc_user = 0
+var chr_table = 0
+var check_at = 0                // "FILE:LINE:COL: " of the call that is entering a function with contracts, or 0 (ir3.yus "CONTRACT POSITIONS")
+// the position table of runtime errors (codegen.yus emit_position_table, stored by _start): rows [return-address offset, packed module/line/column], sorted
+var pos_rows = 0
+var pos_dot = 0
+var pos_count = 0
+var pos_mods = 0
+var pos_base = 0
+var path_inner = 0               // rt_path_note: the function whose call is looked for
+var path_skip = 0
+var pos_fns = 0                 // rows [first instruction, name, length] of the functions of the program (codegen.yus add_function_names), sorted
+var pos_fn_count = 0
+var path_calls = 0              // who called the function that failed (rt_path_note): up to 10 entries [function, position, how often]
+var path_count = 0
+var path_more = 0
+var path_busy = 0
+var uncaught_at = 0             // the position text of a user throw that nothing catches (rt_throw_user), or 0
+var lib_name = 0                // "std.MODULE.fn: " while a library primitive that words its failures under that name runs (rt_lib_* wrappers), or 0: rt_fail puts it in front
+
+fn rt_exit(code) {
+    sys(60, code)
+    return 0
+}
+
+// write the bytes of the string object s to a file descriptor
+fn rt_write(fd, s) {
+    var left = shr(ld(s, 0), 16)
+    var p = s + 8
+    while left > 0 {
+        let w = sys(1, fd, p, left)
+        if w <= 0 { return rt_no_room(fd, 0 - w) }
+        p = p + w
+        left = left - w
+    }
+    return 0
+}
+
+// what a program says could not be written: the disk is full, /dev/full.  (32: whoever read it is gone, that ends a program without a word)
+fn rt_no_room(fd, number) {
+    if fd == 1 and number != 32 and number != 0 {
+        rt_tell("YumiScript error: standard output cannot be written: ")
+        rt_tell(rt_os_text(number))
+        rt_tell("\n")
+    }
+    return rt_exit(1)
+}
+
+fn rt_is_obj(w) {
+    if band(w, 1) == 1 { return 0 }
+    if w < 4096 { return 0 }
+    return 1
+}
+
+// What a value is.  A list that keeps its floats unboxed (T_FLOATS, list.yus) becomes an ordinary list when somebody asks: whoever then reads the items finds values.  The
+// functions that know the compact form look with rt_form first.
+fn rt_tag(w) {
+    if band(w, 1) == 1 { return 0 }
+    if w < 4096 { return 0 }
+    let t = band(ld(w, 0), 255)
+    if t == T_FLOATS { return rt_floats_open(w) }
+    return t
+}
+
+fn rt_form(w) {
+    if band(w, 1) == 1 or w < 4096 { return 0 }
+    return band(ld(w, 0), 255)
+}
+
+fn rt_bool(x) {
+    if x != 0 { return TRUE }
+    return FALSE
+}
+
+// ---------------------------------------------------------------------------------------------- errors
+
+// throw a runtime error whose value is the message (a string); catchable with try / catch.  Like the reference, the message starts with the position of the
+// innermost call site in user code ("FILE:LINE:COL: ", rt_pos_text) unless it has one already (flag 16384)
+fn rt_fail(msg) {
+    exc_user = 0
+    co_clear_kind()
+    var m = msg
+    if lib_name != 0 {
+        m = rt_concat(lib_name, msg)
+        lib_name = 0
+    }
+    return rt_throw(rt_with_pos(m, 0))
+}
+
+// a message that carries its position already (a contract error with the call site written by the compiler)
+fn rt_fail_plain(msg) {
+    exc_user = 0
+    co_clear_kind()
+    st(msg, 0, bor(ld(msg, 0), 16384))
+    return rt_throw(msg)
+}
+
+// RUNTIME-ERROR POSITIONS (ir3.yus): msg with the position of the innermost user call site (`skip` user frames further out) in front, marked 16384; msg itself when
+// it is marked already, when no user frame is found, or when a deeper handler (library code) or a try whose handler never reads the error catches it
+// 1 when the innermost handler is a try whose handler never reads the error (word 9 of its record, x86-64 only: the table exists only there)
+fn rt_quiet_handler() {
+    if pos_count == 0 or handler_top == 0 { return 0 }
+    return ld(handler_top, 0 - 72) == 1
+}
+
+fn rt_with_pos(msg, skip) {
+    if pos_count == 0 or rt_tag(msg) != T_STR { return msg }
+    if rt_quiet_handler() { return msg }
+    if band(ld(msg, 0), 16384) != 0 { return msg }
+    let at = rt_pos_text(skip)
+    if at == 0 { return msg }
+    let m = rt_concat(at, msg)
+    st(m, 0, bor(ld(m, 0), 16384))
+    return m
+}
+
+// a value has no such method: the error stands at the dot of the call, not at its beginning (ir3.yus THE PLACE OF THE DOT)
+fn rt_fail_dot(msg) {
+    if lib_name != 0 { return rt_fail(msg) }
+    pos_dot = 1
+    let m = rt_with_pos(msg, 0)
+    pos_dot = 0
+    return rt_fail(m)
+}
+
+fn rt_pos_find(off) {
+    var lo = 0
+    var hi = pos_count - 1
+    while lo <= hi {
+        let mid = shr(lo + hi, 1)
+        let o = ld(pos_rows + mid * 16, 0)
+        if o == off { return ld(pos_rows + mid * 16, 8) }
+        if o < off { lo = mid + 1 } else { hi = mid - 1 }
+    }
+    return 0
+}
+
+// rt_pos_text without the handler checks (the throw site of a user exception)
+fn rt_pos_text_any(skip) {
+    let saved = handler_top
+    handler_top = 0
+    let t = rt_pos_text(skip)
+    handler_top = saved
+    return t
+}
+
+// walk the frame pointers (each frame: [saved rbp][return address]) to the call made by an instruction of a user module
+fn rt_pos_text(skip) {
+    var f = fp()
+    var prev = 0
+    var depth = 0
+    var left = skip
+    while f != 0 and depth < 4000000 {
+        if band(f, 7) != 0 { return 0 }
+        if prev != 0 and f <= prev { return 0 }
+        var note = rt_pos_find(ld(f, 8) - pos_base)
+        if note != 0 {
+            // (a short function that stands in this one counts too: inline.yus)
+            while left > 0 and shr(note, 52) != 0 {
+                note = ld(pos_fns + (pos_fn_count + shr(note, 52) - 1) * 24, 0)
+                left = left - 1
+            }
+            if left == 0 {
+                // (a `finally` lets the error through: the handler behind it counts)
+                var h = handler_top
+                while h != 0 and ld(h, 0 - 72) == 2 { h = ld(h, 0) }
+                if h != 0 {
+                    if h < f { return 0 }
+                    if ld(h, 0 - 72) == 1 { return 0 }
+                }
+                if pos_dot == 1 {
+                    let dot = rt_pos_find(band(note, 4503599627370495))
+                    if dot != 0 { note = dot }
+                }
+                return rt_pos_format(note)
+            }
+            left = left - 1
+        }
+        prev = f
+        f = ld(f, 0)
+        depth = depth + 1
+    }
+    return 0
+}
+
+fn rt_pos_format(note) {
+    let m = band(shr(note, 40), 4095) - 1
+    let line = band(shr(note, 20), 1048575)
+    let col = band(note, 1048575)
+    let ent = pos_mods + m * 16
+    let n = ld(ent, 8)
+    if n == 0 { return 0 }
+    var s = rt_str_from(pos_mods + ld(ent, 0), n)
+    s = rt_concat(s, ":")
+    s = rt_concat(s, rt_itos(line))
+    s = rt_concat(s, ":")
+    s = rt_concat(s, rt_itos(col))
+    return rt_concat(s, ": ")
+}
+
+// a thrown text of the form "std.NAME.fn: detail" is the failure of a library function written in YumiScript (selfhost/std, compiled with the program): the reference
+// reports its own library failures without "uncaught exception: ", so these texts are reported the same way
+fn rt_is_std_failure(v) {
+    if rt_tag(v) != T_STR { return 0 }
+    if band(ld(v, 0), 4096) != 0 { return 1 }
+    let n = shr(ld(v, 0), 16)
+    if n < 8 or ldb(v + 8, 0) != 115 or ldb(v + 8, 1) != 116 or ldb(v + 8, 2) != 100 or ldb(v + 8, 3) != 46 { return 0 }
+    var i = 4
+    var dots = 0
+    while i < n and i < 64 {
+        let c = ldb(v + 8, i)
+        if c == 58 { return dots >= 1 and i + 1 < n and ldb(v + 8, i + 1) == 32 }
+        if c == 46 { dots = dots + 1 } else if not ((c >= 97 and c <= 122) or c == 95 or (c >= 48 and c <= 57)) { return 0 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn rt_throw_user(v) {
+    exc_user = 1
+    co_clear_kind()
+    // a fresh "std.NAME.fn: ..." text thrown by the program itself (the throw is an instruction of a user module: its return address is in the position
+    // table) is a user exception like any other, as in the reference (no call-site position when caught, "uncaught exception: " when not); only the
+    // throws of the library written in YumiScript (no position rows) and texts that are library failures already (mark 4096) are library failures
+    var std_fail = rt_is_std_failure(v)
+    if std_fail and pos_count != 0 and band(ld(v, 0), 4096) == 0 and rt_pos_find(ld(fp(), 8) - pos_base) != 0 { std_fail = 0 }
+    // a throw that nothing catches is reported at the position of the throw (the reference: "YumiScript error: FILE:L:C: uncaught exception: ...")
+    // (a try / finally may let it through: the position is taken now unless a handler that never reads the error catches it)
+    uncaught_at = 0
+    if pos_count != 0 and std_fail == 0 and rt_quiet_handler() == 0 { uncaught_at = rt_pos_text_any(0) }
+    if std_fail {
+        // the failure of a library function written in YumiScript: the reference puts the user's call site in front (the 4096 mark stays)
+        exc_user = 0
+        let w = rt_with_pos(v, 0)
+        if w != v { st(w, 0, bor(ld(w, 0), 4096)) }
+        return rt_throw(w)
+    }
+    return rt_throw(v)
+}
+
+fn rt_throw(v) {
+    check_at = 0
+    lib_name = 0
+    if pos_count != 0 { rt_path_due(v) }
+    exc_value = v
+    if handler_top == 0 { rt_uncaught(v) }
+    unwind(handler_top)
+    return 0
+}
+
+// ---- A PROGRAM THAT `yumiscript run` BUILT AND STARTED (selfhost/cli/yumiscript.yus run_built).  It finds YUMI_TOLD=FILE in its environment and takes it out, so that the programs it starts do
+// not have it.  The last words about an error then go into FILE, and the command shows them with the line of code and a hint; and Ctrl+C ends a loop with the place where it stood.
+var told_file = 0
+var told_name = 0
+var told_fd = 0
+
+fn rt_begin() {
+    var e = entry_sp + 8 * (ld(entry_sp, 0) + 2)
+    while ld(e, 0) != 0 {
+        let p = ld(e, 0)
+        // "YUMI_TOL" "D="
+        if ld(p, 0) == 5498706438271096153 { if ldb(p, 8) == 68 and ldb(p, 9) == 61 { return rt_begin_told(e, p + 10) } }
+        e = e + 8
+    }
+    return 0
+}
+
+// the word is for this program alone: the programs that it starts do not get it
+fn rt_begin_told(entry, file) {
+    var e = entry
+    while ld(e, 0) != 0 {
+        st(e, 0, ld(e, 8))
+        e = e + 8
+    }
+    // FILE, a new line, the program as the person named it
+    var end = file
+    while ldb(end, 0) != 0 and ldb(end, 0) != 10 { end = end + 1 }
+    if ldb(end, 0) == 10 {
+        stb(end, 0, 0)
+        told_name = end + 1
+        // the name that `ps` and `top` show: a program in memory has none (only Linux has such programs)
+        var last = told_name
+        var c = told_name
+        while ldb(c, 0) != 0 {
+            if ldb(c, 0) == 47 { last = c + 1 }
+            c = c + 1
+        }
+        if c > last and band(ld(file, 0), 281474976710655) == 52104118038575 {
+            let comm = rt_cpath("/proc/self/comm")
+            let fd = sys(2, comm, 1, 0)
+            rt_cpath_free(comm, "/proc/self/comm")
+            if fd >= 0 {
+                sys(1, fd, last, c - last)
+                sys(3, fd)
+            }
+        }
+    }
+    if ldb(file, 0) == 0 { return 0 }
+    told_file = file
+    let handler = sys(-8)
+    if handler == 0 { return 0 }
+    let act = alloc(32)
+    // a program in the background of a script ignores Ctrl+C: that stays (macOS, without a restorer, is not asked)
+    st(act, 0, 0)
+    if sys(-9) != 0 { sys(13, 2, 0, act, 8) }
+    if ld(act, 0) == 1 { return 0 }
+    st(act, 0, handler)
+    st(act, 8, 335544320)        // SA_RESTORER | SA_RESTART
+    st(act, 16, sys(-9))
+    st(act, 24, 0)
+    sys(13, 2, act, 0, 8)
+    return 0
+}
+
+fn rt_tell(text) {
+    if told_file != 0 and told_fd == 0 {
+        // (kept one higher: the number is 0 in a program without a standard input)
+        told_fd = sys(2, told_file, 577, 384) + 1        // write, create, from the beginning
+        if told_fd <= 0 { told_fd = 3 }
+    }
+    if told_fd > 0 { return rt_write(told_fd - 1, text) }
+    return rt_write(2, text)
+}
+
+// the program watches Ctrl+C itself (std.signal.watch) and ends in its own way: the command that started it must not hurry it.  An empty first line of the file says so
+fn rt_tell_own() {
+    if told_file == 0 or told_fd != 0 { return 0 }
+    return rt_tell("\n")
+}
+
+// a worker of std.parallel ends without a word, the program that waits for it speaks
+fn rt_tell_nothing(act) {
+    if told_file != 0 { sys(13, 2, act, 0, 8) }
+    told_file = 0
+    return 0
+}
+
+// a loop round saw that Ctrl+C was pressed (rt_attn_poll)
+fn rt_stopped() {
+    // Ctrl+C a second time, while the `finally` blocks run
+    if told_end != 0 { return rt_exit(told_end) }
+    let handlers = handler_top
+    handler_top = 0
+    let at = rt_pos_text_any(0)
+    rt_tell("YumiScript error: ")
+    if at != 0 { rt_tell(at) }
+    rt_tell("stopped with Ctrl+C\n")
+    path_busy = 1
+    if path_calls == 0 { path_calls = rt_blk_alloc(240, 0) }
+    path_count = 0
+    path_more = 0
+    rt_path_note(at)
+    rt_path_write()
+    path_busy = 0
+    handler_top = handlers
+    return rt_end_through(130)
+}
+
+// the program ends with this status, and nothing catches that, but its `finally` blocks run (rt/coro.yus rt_final_again comes back here)
+var told_end = 0
+fn rt_end_through(status) {
+    told_end = status
+    var h = handler_top
+    while h != 0 and ld(h, 0 - 72) != 2 { h = ld(h, 0) }
+    if h == 0 { return rt_exit(status) }
+    handler_top = h
+    exc_value = NULL
+    unwind(h)
+    return 0
+}
+
+fn rt_uncaught(v) {
+    if told_end != 0 { return rt_exit(told_end) }
+    let text = rt_display(v)
+    rt_tell("YumiScript error: ")
+    if exc_user == 1 {
+        if uncaught_at != 0 { rt_tell(uncaught_at) }
+        rt_tell("uncaught exception: ")
+    }
+    rt_tell(text)
+    rt_tell("\n")
+    rt_path_write()
+    rt_exit(1)
+    return 0
+}
+
+// ---- WHO CALLED THE FUNCTION THAT FAILED (docs/yep/YEP-0024-who-called.md): "  NAME called at FILE:LINE:COL" for every call that was open, the innermost first.  Nothing is
+// written down while a program runs well: when an error leaves that nothing catches, the frames are walked as for the position of the error (rt_pos_text).
+
+// the stack is full (codegen.yus l_recursion)
+fn rt_deep() {
+    rt_tell("YumiScript error: maximum nesting or recursion depth exceeded\n")
+    path_busy = 1
+    if path_calls == 0 { path_calls = rt_blk_alloc(240, 0) }
+    path_count = 0
+    path_more = 0
+    rt_path_note(0)
+    rt_path_write()
+    path_busy = 0
+    return rt_end_through(1)
+}
+
+// an error leaves: does nothing catch it?  (a `finally` lets it through; what is thrown again after it keeps the path of the first time)
+fn rt_path_due(v) {
+    var h = handler_top
+    while h != 0 {
+        if ld(h, 0 - 72) != 2 { return 0 }
+        h = ld(h, 0)
+    }
+    if path_busy == 1 or (path_calls != 0 and exc_value == v) { return 0 }
+    path_busy = 1
+    path_count = 0
+    path_more = 0
+    if path_calls == 0 { path_calls = rt_blk_alloc(240, 0) }
+    var at = uncaught_at
+    if exc_user == 0 {
+        at = 0
+        if rt_tag(v) == T_STR { at = v }
+    }
+    rt_path_note(at)
+    path_busy = 0
+    return 0
+}
+
+// the row of the function that the instruction belongs to, or -1: none of the program
+fn rt_path_function(off) {
+    var lo = 0
+    var hi = pos_fn_count - 1
+    while lo <= hi {
+        let mid = shr(lo + hi, 1)
+        if ld(pos_fns + mid * 24, 0) < off { lo = mid + 1 } else { hi = mid - 1 }
+    }
+    if hi < 0 { return -1 }
+    if ld(pos_fns + hi * 24, 8) == 0 { return -1 }
+    return hi
+}
+
+// `at`: the text that begins with the position of the error, or 0.  A contract is told at the place of the call: then the calls count from there on
+fn rt_path_note(at) {
+    path_inner = -1
+    path_skip = 0
+    if at != 0 { path_skip = rt_path_walk(at) }
+    path_inner = -1
+    rt_path_walk(0)
+    return 0
+}
+
+// goes through the open calls, the innermost first.  `at` 0: writes them down; else which of the first three is the place that the error names (0: none)
+fn rt_path_walk(at) {
+    var f = fp()
+    var prev = 0
+    var seen = 0
+    while f != 0 and f > prev and band(f, 7) == 0 {
+        let off = ld(f, 8) - pos_base
+        var note = rt_pos_find(off)
+        if note != 0 {
+            let here = rt_path_function(off)
+            if here >= 0 {
+                // the function that runs in this frame may be the body of a short one that stands in it (inline.yus): then the note has its number, and its row the place of the call
+                while note != 0 {
+                    let number = shr(note, 52)
+                    var function = here
+                    var next = 0
+                    if number != 0 {
+                        function = pos_fn_count + number - 1
+                        next = ld(pos_fns + function * 24, 0)
+                    }
+                    if at != 0 {
+                        let place = rt_pos_format(note)
+                        if place != 0 { if rt_starts_with(at, place) == TRUE { return seen } }
+                        seen = seen + 1
+                        if seen == 3 { return 0 }
+                    } else { rt_path_step(function, band(note, 4503599627370495)) }
+                    note = next
+                }
+            }
+        }
+        prev = f
+        f = ld(f, 0)
+    }
+    return 0
+}
+
+fn rt_path_step(function, note) {
+    if path_skip > 0 {
+        path_skip = path_skip - 1
+        return 0
+    }
+    if path_inner >= 0 { if ld(pos_fns + path_inner * 24, 16) > 0 { rt_path_add(path_inner, note) } }
+    path_inner = function
+    return 0
+}
+
+// the same call again (recursion) is counted; of a longer path the first eight and the last one stay
+fn rt_path_add(function, note) {
+    if path_count > 0 {
+        let last = path_calls + (path_count - 1) * 24
+        // (a function that calls itself may stand in itself, inline.yus: the same name is the same function)
+        if ld(pos_fns + ld(last, 0) * 24, 8) == ld(pos_fns + function * 24, 8) and ld(last, 8) == note {
+            st(last, 16, ld(last, 16) + 1)
+            return 0
+        }
+    }
+    if path_count == 10 {
+        path_more = path_more + ld(path_calls, 208)
+        memcpy(path_calls + 192, path_calls + 216, 24)
+        path_count = 9
+    }
+    let entry = path_calls + path_count * 24
+    st(entry, 0, function)
+    st(entry, 8, note)
+    st(entry, 16, 1)
+    path_count = path_count + 1
+    return 0
+}
+
+fn rt_path_write() {
+    if path_calls == 0 { return 0 }
+    var i = 0
+    while i < path_count {
+        let entry = path_calls + i * 24
+        let often = ld(entry, 16)
+        if i == 8 and path_more > 0 {
+            rt_tell(rt_concat(rt_concat("  ... ", rt_itos(path_more + often)), " more calls\n"))
+        } else {
+            let row = pos_fns + ld(entry, 0) * 24
+            var line = rt_concat("  ", rt_str_from(pos_fns + ld(row, 8), ld(row, 16)))
+            line = rt_concat(line, " called at ")
+            let place = rt_pos_format(ld(entry, 8))
+            line = rt_concat(line, rt_str_from(place + 8, shr(ld(place, 0), 16) - 2))
+            if often > 1 { line = rt_concat(rt_concat(line, " ("), rt_concat(rt_itos(often), " times)")) }
+            rt_tell(rt_concat(line, "\n"))
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn rt_overflow() { return rt_fail("integer overflow") }
+
+fn rt_type_name(v) {
+    if band(v, 1) == 1 { return "int" }
+    if v == 0 { return "NoneType" }
+    if v == FALSE or v == TRUE { return "bool" }
+    let t = rt_tag(v)
+    if t == T_STR {
+        if band(ld(v, 0), 8192) != 0 { return "Dec" }
+        return "str"
+    }
+    if t == T_LIST {
+        if band(ld(v, 0), 1024) != 0 { return "tuple" }
+        return "list"
+    }
+    if t == T_MAP {
+        if band(ld(v, 0), 2048) != 0 { return "frozenset" }
+        return "dict"
+    }
+    if t == T_LB { return "list_builder" }
+    if t == T_SB { return "string_builder" }
+    if t == T_FLOAT { return "float" }
+    if t == T_BIGINT { return "int" }
+    if t == T_CLOS { return "Function" }
+    if t == T_RANGE { return "range" }
+    if t == T_OBJ {
+        if sar(ld(ld(ld(v, 8), 24), 8), 1) == 2 { return "EnumItem" }
+        if sar(ld(ld(ld(v, 8), 24), 8), 1) == 6 { return "EnumType" }
+        return "Instance"
+    }
+    return "byte_buffer"
+}
+
+fn rt_quote(s) { return rt_concat(rt_concat("'", s), "'") }
+
+fn rt_op_fail(op, a, b) {
+    var m = rt_concat("unsupported operand type(s) for ", op)
+    m = rt_concat(m, ": ")
+    m = rt_concat(m, rt_quote(rt_type_name(a)))
+    m = rt_concat(m, " and ")
+    m = rt_concat(m, rt_quote(rt_type_name(b)))
+    return rt_fail(m)
+}
+
+// ---------------------------------------------------------------------------------------------- numbers
+
+// 1 for int and bool (bool behaves as 0 / 1 in arithmetic and ordering, like the reference)
+fn rt_isnum(v) {
+    if band(v, 1) == 1 { return 1 }
+    if v == FALSE or v == TRUE { return 1 }
+    return 0
+}
+
+fn rt_numval(v) {
+    if band(v, 1) == 1 { return sar(v, 1) }
+    if v == TRUE { return 1 }
+    return 0
+}
+
+fn rt_tagint(x) {
+    if x > SMALL_MAX or x < SMALL_MIN { return rt_big_from_word(x) }
+    return shl(x, 1) + 1
+}
+
+fn rt_check_int(v) {
+    if band(v, 1) == 1 { return v }
+    if v == FALSE or v == TRUE { return rt_tagint(rt_numval(v)) }
+    return rt_fail("expected an integer")
+}
+
+// input(prompt): the prompt as print would show it (no newline), then a line of standard input without its newline; end of input is an error
+fn rt_input(prompt) {
+    if prompt != MISSING { rt_io_write(rt_str(prompt)) }
+    // io.read_line raises its own text at the end of input: look for a byte first, so that the text is the reference's one for input()
+    if in_pos >= in_len {
+        if rt_io_fill() == 0 { return rt_fail("EOF when reading a line") }
+    }
+    return rt_io_read_line()
+}
+
+// the bounds and the step of range(): an int (a bool counts), else the text of the reference
+fn rt_range_int(v) {
+    if band(v, 1) == 1 { return v }
+    if v == FALSE or v == TRUE { return rt_tagint(rt_numval(v)) }
+    if rt_tag(v) == T_BIGINT { return rt_fail("range takes numbers below 2 ** 62 in a built program") }
+    return rt_fail(rt_concat(rt_concat("'", rt_type_name(v)), "' object cannot be interpreted as an integer"))
+}
+
+fn rt_range_step(v) {
+    let s = rt_range_int(v)
+    if s == 1 { return rt_fail("range() arg 3 must not be zero") }
+    return s
+}
+
+fn rt_add(a, b) {
+    if band(band(a, b), 1) == 1 {
+        let s = a + (b - 1)
+        if band(bxor(a, s), bxor(b - 1, s)) < 0 { return rt_big_add(a, b) }
+        return s
+    }
+    return rt_add_slow(a, b)
+}
+
+fn rt_add_slow(a, b) {
+    if rt_form(a) == T_FLOAT and rt_form(b) == T_FLOAT { return fl_box(fadd(ld(a, 8), ld(b, 8))) }
+    if rt_any_whole(a) == 1 and rt_any_whole(b) == 1 { return rt_big_add(a, b) }
+    if rt_dec_any(a, b) == 1 { return rt_dec_arith(1, a, b) }
+    let ta = rt_tag(a)
+    let tb = rt_tag(b)
+    if ta == T_STR and tb == T_STR { return rt_concat(a, b) }
+    if ta == T_LIST and tb == T_LIST and band(ld(a, 0), 1024) == band(ld(b, 0), 1024) {
+        let joined = rt_list_concat(a, b)
+        st(joined, 0, bor(ld(joined, 0), band(ld(a, 0), 1024)))
+        return joined
+    }
+    if rt_nk(a) != 0 and rt_nk(b) != 0 { return rt_arith(1, a, b) }
+    if rt_value_kind(a) == 3 and rt_value_kind(b) == 3 { return rt_map_join(rt_map_copy(a), b) }
+    if ta == T_STR or ta == T_LIST {
+        var m = rt_concat("can only concatenate ", rt_type_name(a))
+        m = rt_concat(m, " (not \"")
+        m = rt_concat(m, rt_type_name(b))
+        m = rt_concat(m, "\") to ")
+        return rt_fail(rt_concat(m, rt_type_name(a)))
+    }
+    return rt_op_fail("+", a, b)
+}
+
+fn rt_sub(a, b) {
+    if band(band(a, b), 1) == 1 {
+        let s = a - (b - 1)
+        if band(bxor(a, b - 1), bxor(a, s)) < 0 { return rt_big_sub(a, b) }
+        return s
+    }
+    if rt_form(a) == T_FLOAT and rt_form(b) == T_FLOAT { return fl_box(fsub(ld(a, 8), ld(b, 8))) }
+    if rt_any_whole(a) == 1 and rt_any_whole(b) == 1 { return rt_big_sub(a, b) }
+    if rt_is_set(a) == 1 and rt_is_set(b) == 1 { return rt_set_diff(a, b) }
+    return rt_arith(2, a, b)
+}
+
+fn rt_mul(a, b) {
+    if band(band(a, b), 1) == 1 {
+        let x = sar(a, 1)
+        let y = sar(b, 1)
+        if x == 0 or y == 0 { return 1 }
+        let p = x * y
+        if wdiv(p, x) != y { return rt_big_mul(a, b) }
+        return rt_tagint(p)
+    }
+    if rt_form(a) == T_FLOAT and rt_form(b) == T_FLOAT { return fl_box(fmul(ld(a, 8), ld(b, 8))) }
+    if rt_any_whole(a) == 1 and rt_any_whole(b) == 1 { return rt_big_mul(a, b) }
+    return rt_arith(3, a, b)
+}
+
+// Python semantics: the result has the sign of the divisor
+fn rt_mod(a, b) {
+    if band(band(a, b), 1) == 1 {
+        let x = sar(a, 1)
+        let y = sar(b, 1)
+        if y == 0 { return rt_fail("integer modulo by zero") }
+        var r = wrem(x, y)
+        if r != 0 and bxor(r, y) < 0 { r = r + y }
+        return shl(r, 1) + 1
+    }
+    if rt_any_whole(a) == 1 and rt_any_whole(b) == 1 { return rt_big_mod(a, b) }
+    return rt_arith(4, a, b)
+}
+
+// int(a / b) for two ints: the quotient truncated toward zero
+// int(a / b): a zero divisor fails at the division's position (rt_arith words it like the reference)
+fn rt_idiv_zero(a, b) {
+    if band(band(a, b), 1) == 1 {
+        if b == 1 { return rt_arith(5, a, b) }
+        return 0
+    }
+    // anything else: the division itself (its failures: a zero divisor, an operand that is not a number); the result is computed again by rt_idiv
+    return rt_arith(5, a, b)
+}
+
+fn rt_idiv(a, b) {
+    if band(band(a, b), 1) == 1 {
+        let x = sar(a, 1)
+        let y = sar(b, 1)
+        if y == 0 { return rt_fail("division by zero") }
+        if x < 9007199254740992 and x > -9007199254740992 and y < 9007199254740992 and y > -9007199254740992 { return rt_tagint(wdiv(x, y)) }
+    }
+    return rt_int(rt_arith(5, a, b))
+}
+
+fn rt_neg(a) {
+    if rt_dec_is(a) == 1 { return rt_dec_neg(a) }
+    if rt_nk(a) != 0 { return rt_num_neg(a) }
+    return rt_fail(rt_concat("bad operand type for unary -: ", rt_quote(rt_type_name(a))))
+}
+
+// a variable that is declared below the function that names it (ir3.yus later_binding)
+fn rt_later(v, name) {
+    if v == MISSING { return rt_fail(rt_concat("unknown name: ", name)) }
+    return v
+}
+
+fn rt_pos(a) {
+    if a == TRUE or a == FALSE { return rt_tagint(rt_numval(a)) }
+    if rt_dec_is(a) == 1 or rt_nk(a) != 0 { return a }
+    return rt_fail(rt_concat("bad operand type for unary +: ", rt_quote(rt_type_name(a))))
+}
+
+fn rt_abs(a) {
+    if rt_dec_is(a) == 1 { return rt_dec_abs(a) }
+    if rt_nk(a) != 0 { return rt_num_abs(a) }
+    return rt_fail(rt_concat("bad operand type for abs(): ", rt_quote(rt_type_name(a))))
+}
+
+// ---------------------------------------------------------------------------------------------- truthiness
+
+fn rt_truthy(v) {
+    if band(v, 1) == 1 { return v != 1 }
+    if v < 4096 { return v == TRUE }
+    let t = band(ld(v, 0), 255)
+    if t == T_STR {
+        if band(ld(v, 0), 8192) != 0 { return rt_dec_nonzero(v) }
+        return shr(ld(v, 0), 16) != 0
+    }
+    if t == T_MAP { return ld(v, 8) != 0 }
+    if t == T_FLOAT { return band(ld(v, 8), 9223372036854775807) != 0 }
+    if t == T_BIGINT { return 1 }
+    if t == T_CLOS { return 1 }
+    if t == T_OBJ { return 1 }
+    if t == T_RANGE { return rt_range_nonempty(v) }
+    return ld(v, 8) != 0
+}
+
+fn rt_not(v) {
+    if rt_truthy(v) == 1 { return FALSE }
+    return TRUE
+}
+
+// ---------------------------------------------------------------------------------------------- equality and order
+
+// raw 0 / 1: structural equality like the reference (1 == true, lists and maps compare by content)
+fn rt_equal(a, b) {
+    if a == b { return 1 }
+    if rt_isnum(a) == 1 and rt_isnum(b) == 1 { return rt_numval(a) == rt_numval(b) }
+    if rt_nk(a) != 0 and rt_nk(b) != 0 { return rt_num_cmp(a, b) == 0 }
+    if rt_dec_any(a, b) == 1 { return rt_dec_eq(a, b) }
+    if rt_is_obj(a) == 0 or rt_is_obj(b) == 0 { return 0 }
+    var ta = band(ld(a, 0), 255)
+    var tb = band(ld(b, 0), 255)
+    if ta == T_FLOATS and tb == T_FLOATS { return rt_floats_eq(a, b) }
+    if ta == T_FLOATS { ta = rt_tag(a) }
+    if tb == T_FLOATS { tb = rt_tag(b) }
+    if ta != tb { return 0 }
+    if ta == T_STR { return rt_str_eq(a, b) }
+    if ta == T_LIST {
+        if band(ld(a, 0), 1024) != band(ld(b, 0), 1024) { return 0 }
+        return rt_list_eq(a, b)
+    }
+    if ta == T_MAP {
+        if band(ld(a, 0), 2048) != band(ld(b, 0), 2048) { return 0 }
+        return rt_map_eq(a, b)
+    }
+    if ta == T_CLOS { return rt_clos_eq(a, b) }
+    if ta == T_RANGE { return rt_range_eq(a, b) }
+    if ta == T_OBJ { return rt_struct_eq(a, b, 0) }
+    return 0
+}
+
+fn rt_eq(a, b) {
+    if a == b {
+        if a < 4096 or band(a, 1) == 1 { return TRUE }
+        if band(ld(a, 0), 255) != T_FLOAT { return TRUE }
+        return rt_bool(rt_num_cmp(a, b) == 0)
+    }
+    if band(band(a, b), 1) == 1 { return FALSE }
+    // two texts, the usual case
+    if a >= 4096 and b >= 4096 and band(bor(a, b), 1) == 0 {
+        let h = ld(a, 0)
+        let k = ld(b, 0)
+        if band(h, 8447) == T_STR and band(k, 8447) == T_STR {
+            if shr(bxor(h, k), 16) != 0 { return FALSE }
+            if rt_str_eq(a, b) == 1 { return TRUE }
+            return FALSE
+        }
+    }
+    return rt_bool(rt_equal(a, b))
+}
+
+fn rt_ne(a, b) {
+    if a == b {
+        if a < 4096 or band(a, 1) == 1 { return FALSE }
+        if band(ld(a, 0), 255) != T_FLOAT { return FALSE }
+        return rt_bool(rt_num_cmp(a, b) != 0)
+    }
+    if band(band(a, b), 1) == 1 { return TRUE }
+    if a >= 4096 and b >= 4096 and band(bor(a, b), 1) == 0 {
+        let h = ld(a, 0)
+        let k = ld(b, 0)
+        if band(h, 8447) == T_STR and band(k, 8447) == T_STR {
+            if shr(bxor(h, k), 16) != 0 { return TRUE }
+            if rt_str_eq(a, b) == 1 { return FALSE }
+            return TRUE
+        }
+    }
+    return rt_bool(rt_equal(a, b) == 0)
+}
+
+fn rt_cmp_fail(op, a, b) {
+    var m = rt_concat("'", op)
+    m = rt_concat(m, "' not supported between instances of ")
+    m = rt_concat(m, rt_quote(rt_type_name(a)))
+    m = rt_concat(m, " and ")
+    m = rt_concat(m, rt_quote(rt_type_name(b)))
+    return rt_fail(m)
+}
+
+// -1, 0, 1 (ints, bools, floats, strings, lists), 2 when a nan makes the order undefined; anything else is a type error naming the operator
+fn rt_compare(a, b, op) {
+    if rt_isnum(a) == 1 and rt_isnum(b) == 1 {
+        let x = rt_numval(a)
+        let y = rt_numval(b)
+        if x < y { return -1 }
+        if x > y { return 1 }
+        return 0
+    }
+    if rt_nk(a) != 0 and rt_nk(b) != 0 { return rt_num_cmp(a, b) }
+    if rt_dec_any(a, b) == 1 { return rt_dec_order(a, b, op) }
+    let ta = rt_tag(a)
+    let tb = rt_tag(b)
+    if ta == T_STR and tb == T_STR { return rt_str_cmp(a, b) }
+    if ta == T_LIST and tb == T_LIST and band(ld(a, 0), 1024) == band(ld(b, 0), 1024) { return rt_list_cmp(a, b, op) }
+    if ta == T_MAP and tb == T_MAP and rt_is_set(a) == 1 and rt_is_set(b) == 1 { return rt_set_cmp(a, b, op) }
+    return rt_cmp_fail(op, a, b)
+}
+
+fn rt_lt(a, b) {
+    if band(band(a, b), 1) == 1 { return rt_bool(a < b) }
+    return rt_bool(rt_compare(a, b, "<") < 0)
+}
+
+fn rt_le(a, b) {
+    if band(band(a, b), 1) == 1 { return rt_bool(a <= b) }
+    return rt_bool(rt_compare(a, b, "<=") <= 0)
+}
+
+fn rt_gt(a, b) {
+    if band(band(a, b), 1) == 1 { return rt_bool(a > b) }
+    return rt_bool(rt_compare(a, b, ">") == 1)
+}
+
+fn rt_ge(a, b) {
+    if band(band(a, b), 1) == 1 { return rt_bool(a >= b) }
+    let c = rt_compare(a, b, ">=")
+    return rt_bool(c == 0 or c == 1)
+}
+
+fn rt_min2(a, b) {
+    if rt_compare(b, a, "<") < 0 { return rt_share(b) }
+    return rt_share(a)
+}
+
+fn rt_max2(a, b) {
+    if rt_compare(b, a, ">") == 1 { return rt_share(b) }
+    return rt_share(a)
+}
+
+// (the value stays in the list too: whoever changes it afterwards needs a copy)
+fn rt_minl(xs) {
+    let it = rt_iter(xs)
+    let n = ld(it, 8)
+    if n == 0 { return rt_fail("min() iterable argument is empty") }
+    let d = ld(it, 24)
+    var best = ld(d, 0)
+    var i = 1
+    while i < n {
+        best = rt_min2(best, ld(d, i * 8))
+        i = i + 1
+    }
+    return rt_share(best)
+}
+
+fn rt_maxl(xs) {
+    let it = rt_iter(xs)
+    let n = ld(it, 8)
+    if n == 0 { return rt_fail("max() iterable argument is empty") }
+    let d = ld(it, 24)
+    var best = ld(d, 0)
+    var i = 1
+    while i < n {
+        best = rt_max2(best, ld(d, i * 8))
+        i = i + 1
+    }
+    return rt_share(best)
+}
+
+fn rt_sys_exit(code) {
+    rt_exit(rt_numval(rt_check_int(code)))
+    return 0
+}
+
+// ---------------------------------------------------------------------------------------------- annotations
+
+fn rt_kind(v) {
+    if v == 0 { return "null" }
+    return rt_type_name(v)
+}
+
+// codes: 0 any, 1 int, 2 str, 3 bool, 4 list, 5 map, 6 null
+fn rt_matches(v, code) {
+    if code == 0 { return 1 }
+    if code == 1 { return band(v, 1) or rt_tag(v) == T_BIGINT }
+    // a decimal value is a string object with flag 8192 (rt/decimal.yus): not a str (the reference: "incompatible value of type Dec")
+    if code == 2 { return rt_tag(v) == T_STR and band(ld(v, 0), 8192) == 0 }
+    if code == 3 { return v == TRUE or v == FALSE }
+    if code == 4 and rt_form(v) == T_FLOATS { return 1 }
+    if code == 4 { return rt_tag(v) == T_LIST and band(ld(v, 0), 1024) == 0 }
+    if code == 5 { return rt_tag(v) == T_MAP and band(ld(v, 0), 2048) == 0 }
+    if code == 8 { return rt_tag(v) == T_MAP and band(ld(v, 0), 2048) != 0 }
+    if code == 9 { return rt_tag(v) == T_LIST and band(ld(v, 0), 1024) != 0 }
+    if code == 7 { return rt_tag(v) == T_FLOAT }
+    if code >= 10000000000000 {
+        var rest = code - 10000000000000
+        while rest > 0 {
+            if rt_matches(v, wrem(rest, 1000)) { return 1 }
+            rest = wdiv(rest, 1000)
+        }
+        return 0
+    }
+    if code >= 100 { return rt_belongs(v, code - 100) }
+    return v == 0
+}
+
+// the value, or an error "NAME expects TYPE, incompatible value of type KIND"; lists check their elements, maps their keys and values
+// the failure "NAME expects SPEC, incompatible value of type KIND", after the position `at` ("FILE:LINE:COL: ") when it is not 0
+// at: the position text written by the compiler, 1 (find the innermost user call site), 0 (a parameter / result check: the caller's call site, one user frame out)
+fn rt_check_fail(v, name, spec, at) {
+    // a type test (`try { let x: int = v } catch e { return false }`): nobody reads the text, none is built
+    if rt_quiet_handler() {
+        exc_user = 0
+        co_clear_kind()
+        return rt_throw(spec)
+    }
+    var m = rt_concat(name, " expects ")
+    m = rt_concat(m, spec)
+    m = rt_concat(m, ", incompatible value of type ")
+    return rt_check_told(rt_concat(m, rt_kind(v)), at)
+}
+
+fn rt_check_told(m, at) {
+    if at == 0 or at == 1 {
+        exc_user = 0
+        co_clear_kind()
+        var skip = 0
+        if at == 0 { skip = 1 }
+        let told = rt_with_pos(m, skip)
+        // a handler of the library stands before the program: the mark lets rt_throw_user add the place when the library throws it on (as in rt_arity_error)
+        if told == m { st(m, 0, bor(ld(m, 0), 4096)) }
+        return rt_throw(told)
+    }
+    return rt_fail_plain(rt_concat(at, m))
+}
+
+// WHOLE NUMBERS FOR FLOAT (docs/yep/YEP-0027-whole-numbers-for-float.md).  A place that says `float` makes the float of the same value from a whole number: rt_check and rt_check_tree
+// give back what the place takes, so whoever asks them stores that and not the value it had.
+
+fn rt_any_whole(v) {
+    if band(v, 1) == 1 { return 1 }
+    return rt_tag(v) == T_BIGINT
+}
+
+// the float object of the same value, or 0 when no float has it
+fn rt_exact_float(v) {
+    if band(v, 1) == 1 {
+        let n = sar(v, 1)
+        let bits = i2f(n)
+        if f2i(bits) != n { return 0 }
+        return fl_box(bits)
+    }
+    let h = ld(v, 0)
+    var bits = fl_from_mag(v + 8, shr(h, 16), 0)
+    if bits >= F_INF { return 0 }
+    if band(h, H_NEG) != 0 { bits = bor(bits, F_SIGN) }
+    if rt_eq(fl_big_from_bits(bits), v) != TRUE { return 0 }
+    return fl_box(bits)
+}
+
+fn rt_check_inexact(v, name, at) {
+    if rt_quiet_handler() {
+        exc_user = 0
+        co_clear_kind()
+        return rt_throw(name)
+    }
+    var m = rt_concat(name, ": ")
+    m = rt_concat(m, rt_str(v))
+    return rt_check_told(rt_concat(m, " does not fit exactly into a float; float(...) rounds it"), at)
+}
+
+// the bits of a float object, in a build with --check-floats: the compiler was sure that it is one
+fn rt_float_word(v) {
+    if rt_form(v) != T_FLOAT { return rt_fail("internal error: the bits of a float are read from another value") }
+    return ld(v, 8)
+}
+
+// CHECKS THAT WERE LEFT OUT (yumic build --check-elided, a test of the compiler).  The compiler leaves a check out when it knows that it holds.  Such a build makes it all the same, and
+// one that does not hold is an error of the compiler: it ends the program at once, no `catch` of the program gets it.  Status 70.
+fn rt_elided(what) {
+    var text = "?"
+    if what == 1 { text = "the place of an item that was worked out before" }
+    if what == 2 { text = "a place inside of a list" }
+    if what == 3 { text = "a list that was looked at before a loop" }
+    if what == 4 { text = "a small whole number" }
+    if what == 5 { text = "a number below another one" }
+    if what == 6 { text = "a float in a list of floats" }
+    if what == 7 { text = "a list of true and false" }
+    if what == 8 { text = "an object of a class" }
+    if what == 9 { text = "a value that others hold too" }
+    if what == 10 { text = "room on the stack" }
+    rt_write(2, "YumiScript: ")
+    let at = rt_pos_text(0)
+    if at != 0 { rt_write(2, at) }
+    rt_write(2, "internal error: a check was left out that was needed: ")
+    rt_write(2, text)
+    rt_write(2, "\n")
+    rt_exit(70)
+    return 0
+}
+
+// op: 0 ==, 1 !=, 2 <, 3 >=
+fn rt_must(op, a, b, what) {
+    if op == 0 and a == b or op == 1 and a != b or op == 2 and a < b or op == 3 and a >= b { return 0 }
+    return rt_elided(what)
+}
+
+fn rt_must_small(v) {
+    if band(v, 1) == 1 { return 0 }
+    return rt_elided(4)
+}
+
+fn rt_must_class(v, id) {
+    if rt_belongs(v, id) == 1 { return 0 }
+    return rt_elided(8)
+}
+
+fn rt_must_shared(v) {
+    if band(v, 1) == 1 or v < 4096 { return 0 }
+    let h = ld(v, 0)
+    let t = band(h, 255)
+    if t != T_LIST and t != T_MAP and t != T_FLOATS or band(h, 256) != 0 { return 0 }
+    return rt_elided(9)
+}
+
+fn rt_must_bools(v) {
+    if rt_form(v) == T_BOOLS { return 0 }
+    return rt_elided(7)
+}
+
+// item k of l is a float, when there is one
+fn rt_must_float_item(l, k) {
+    if rt_floats_at(l, k) != 0 { return 0 }
+    if rt_form(rt_index(l, k)) == T_FLOAT { return 0 }
+    return rt_elided(6)
+}
+
+// v did not fit: what a place makes of it (`floats`: does it take a float?), or the failure
+fn rt_check_other(v, name, spec, floats, at) {
+    if floats == 1 and rt_any_whole(v) {
+        let made = rt_exact_float(v)
+        if made != 0 { return made }
+        return rt_check_inexact(v, name, at)
+    }
+    if band(v, 1) == 0 and v >= 4096 {
+        if rt_marked_inexact(v) == 1 {
+            let number = rt_inexact_in(v)
+            if number != 0 { return rt_check_inexact(number, name, at) }
+        }
+    }
+    return rt_check_fail(v, name, spec, at)
+}
+
+// a list or a map that rt_written has marked
+fn rt_marked_inexact(v) {
+    if band(v, 1) == 1 or v < 4096 { return 0 }
+    let h = ld(v, 0)
+    return band(h, 255 + 1024 + H_INEXACT) == T_LIST + H_INEXACT or band(h, 255 + 2048 + H_INEXACT) == T_MAP + H_INEXACT
+}
+
+// the number in it that no float holds, 0 when there is none.  The way to it is marked: when something in v has the mark the number is in there, and another one here has no place for a
+// float at all
+fn rt_inexact_in(v) {
+    var number = 0
+    var i = 0
+    while i < ld(v, 8) {
+        var item = 0
+        if band(ld(v, 0), 255) == T_MAP { item = ld(ld(v, 24) + i * 24, 8) } else { item = ld(ld(v, 24), i * 8) }
+        if rt_marked_inexact(item) == 1 { return rt_inexact_in(item) }
+        if number == 0 { if rt_any_whole(item) { if rt_exact_float(item) == 0 { number = item } } }
+        i = i + 1
+    }
+    return number
+}
+
+// does the type code (or one of a union) stand for a float?
+fn rt_code_floats(code) {
+    if code == 7 { return 1 }
+    if code < 10000000000000 { return 0 }
+    var rest = code - 10000000000000
+    while rest > 0 {
+        if wrem(rest, 1000) == 7 { return 1 }
+        rest = wdiv(rest, 1000)
+    }
+    return 0
+}
+
+fn rt_tree_floats(t, k) {
+    if rt_tree_tok(t, k) != 9999 { return rt_tree_tok(t, k) == 7 }
+    let n = rt_tree_tok(t, k + 1)
+    var j = k + 2
+    var i = 0
+    while i < n {
+        if rt_tree_tok(t, j) == 7 { return 1 }
+        j = rt_tree_skip(t, j)
+        i = i + 1
+    }
+    return 0
+}
+
+// A list or a map that is written at the place that takes it, `f([1, 2])`: a new one with floats where the place asks for them.  `tree`: the contract in the tokens of rt_check_tree.
+// `shape`: which of the lists and maps in it are written there too (ir3.yus written_shape), nothing else in it is ever converted.  One with a number that no float holds goes on
+// marked, and what is in it on the way to the number too: the place says so when its turn comes.
+fn rt_written(v, tree, shape) {
+    let made = rt_written_part(v, tree, 0, shape)
+    if made == MISSING { return v }
+    if made != 0 { return made }
+    let told = rt_unshare(rt_share(v))
+    st(told, 0, bor(ld(told, 0), H_INEXACT))
+    return told
+}
+
+// eight digits of a shape
+fn rt_shape_number(shape, at) { return rt_tree_tok(shape + at, 0) * 10000 + rt_tree_tok(shape + at, 1) }
+
+// the shape of an item: from where its number stands in `shape`, 0 when the item is not written there.  `at`: where the next place stands
+fn rt_shape_next(shape, at, i) {
+    let size = shr(ld(shape, 0), 16)
+    if size < 2 { return size * shape }
+    if at >= size { return 0 }
+    if rt_shape_number(shape, at) != i { return 0 }
+    return rt_str_from(shape + 8 + at + 16, rt_shape_number(shape, at + 8))
+}
+
+// what the place at token j of the tree makes of v: MISSING when it does not take it, 0 when a number is in the way that no float holds.  `shape`: 0 when v is not written here
+fn rt_written_part(v, tree, j, shape) {
+    if rt_tree_match(v, tree, j) == 1 { return v }
+    if rt_any_whole(v) {
+        if rt_tree_floats(tree, j) == 0 { return MISSING }
+        return rt_exact_float(v)
+    }
+    if shape == 0 or band(v, 1) == 1 or v < 4096 { return MISSING }
+    let form = rt_tag(v)
+    if form != T_LIST and form != T_MAP { return MISSING }
+    let count = ld(v, 8)
+    var n = 1
+    var k = j
+    if rt_tree_tok(tree, j) == 9999 {
+        n = rt_tree_tok(tree, j + 1)
+        k = j + 2
+    }
+    var m = 0
+    while m < n {
+        let c = rt_tree_tok(tree, k)
+        var made = 0
+        var item = k + 1
+        if c == 4 and form == T_LIST and band(ld(v, 0), 1024) == 0 { made = rt_list_new(count) }
+        if c == 5 and form == T_MAP and band(ld(v, 0), 2048) == 0 {
+            item = rt_tree_skip(tree, k + 1)
+            made = rt_map_copy(v)
+            var i = 0
+            while i < count {
+                if rt_tree_match(ld(ld(v, 24) + i * 24, 0), tree, k + 1) == 0 { made = 0 }
+                i = i + 1
+            }
+        }
+        if made != 0 {
+            // (a key that is written twice: the places are not those of the text any more)
+            var known = shape
+            if shr(ld(shape, 0), 16) > 1 { if rt_shape_number(shape, 0) != count { known = "" } }
+            let size = shr(ld(known, 0), 16)
+            var at = 8
+            var fits = 1
+            var i = 0
+            while i < count {
+                var from = ld(v, 24) + i * 8
+                if form == T_MAP { from = ld(v, 24) + i * 24 + 8 }
+                let inner = rt_shape_next(known, at, i)
+                if inner != 0 and size > 1 { at = at + 16 + rt_shape_number(known, at + 8) }
+                let one = rt_written_part(ld(from, 0), tree, item, inner)
+                if one == 0 and ld(from, 0) != 0 {
+                    if band(ld(from, 0), 1) == 0 { if rt_tag(ld(from, 0)) == T_LIST or rt_tag(ld(from, 0)) == T_MAP { st(ld(from, 0), 0, bor(ld(ld(from, 0), 0), H_INEXACT)) } }
+                    return 0
+                }
+                if one == MISSING { fits = 0 } else if form == T_MAP { st(ld(made, 24) + i * 24, 8, one) } else { st(ld(made, 24), i * 8, one) }
+                i = i + 1
+            }
+            if fits == 1 { return made }
+        }
+        k = rt_tree_skip(tree, k)
+        m = m + 1
+    }
+    return MISSING
+}
+
+// the same for argument i (from 0) of the function value f: its meta text has "\x04", four digits of i, four of the length of the tokens and the tokens for every such parameter
+fn rt_written_for(f, i, v, shape) {
+    let meta = ld(f, 24)
+    let p = meta + 8
+    let n = shr(ld(meta, 0), 16)
+    var at = 0
+    while at < n {
+        if ldb(p, at) == 4 {
+            // (tokens are read from the text that starts 8 bytes in front of them)
+            let size = rt_tree_tok(p + at - 7, 1)
+            if rt_tree_tok(p + at - 7, 0) == i { return rt_written(v, rt_str_from(p + at + 9, size), shape) }
+            at = at + 9 + size
+        } else { at = at + 1 }
+    }
+    return v
+}
+
+// is it this type code, or a union with it?
+fn rt_code_has(code, one) {
+    if code < 10000000000000 { return code == one }
+    var rest = code - 10000000000000
+    while rest > 0 {
+        if wrem(rest, 1000) == one { return 1 }
+        rest = wdiv(rest, 1000)
+    }
+    return 0
+}
+
+// a type code in the tokens of rt_check_tree; a union is a code in base 1000
+fn rt_code_tokens(code) {
+    if code < 10000000000000 { return rt_four(code) }
+    var text = ""
+    var count = 0
+    var rest = code - 10000000000000
+    while rest > 0 {
+        text = rt_concat(text, rt_four(wrem(rest, 1000)))
+        count = count + 1
+        rest = wdiv(rest, 1000)
+    }
+    return rt_concat(rt_concat("9999", rt_four(count)), text)
+}
+
+fn rt_four(n) {
+    var text = rt_itos(n)
+    while shr(ld(text, 0), 16) < 4 { text = rt_concat("0", text) }
+    return text
+}
+
+// the same for the field `name` of the object o
+fn rt_written_field(o, name, v, shape) {
+    if rt_inst(o) == 0 { return v }
+    let members = ld(ld(ld(o, 8), 24), 16)
+    let e = rt_map_find(members, name, rt_hash(name))
+    if e < 0 { return v }
+    let ent = ld(ld(members, 24) + e * 24, 8)
+    if ld(ent, 8) < 6 { return v }
+    let data = ld(ent, 24)
+    if ld(data, 16) == 0 { return v }
+    let code = sar(ld(data, 24), 1)
+    if code == -1 { return rt_written(v, ld(data, 32), shape) }
+    let element = sar(ld(data, 32), 1)
+    if rt_code_floats(element) == 0 { return v }
+    // (list[float] and map[str, float] have no tokens of their own; beside null or a text they are in a union, and there is one of them)
+    if rt_code_has(code, 5) == 1 { return rt_written(v, rt_concat(rt_concat("0005", rt_code_tokens(sar(ld(data, 40), 1))), rt_code_tokens(element)), shape) }
+    return rt_written(v, rt_concat("0004", rt_code_tokens(element)), shape)
+}
+
+// token k (4 decimal digits) of a nested contract (ir3.yus "NESTED CONTRACTS")
+fn rt_tree_tok(t, k) {
+    let p = t + 8 + k * 4
+    return (ldb(p, 0) - 48) * 1000 + (ldb(p, 1) - 48) * 100 + (ldb(p, 2) - 48) * 10 + (ldb(p, 3) - 48)
+}
+
+// the token after the subtree that starts at token k
+fn rt_tree_skip(t, k) {
+    let c = rt_tree_tok(t, k)
+    if c == 9999 {
+        let n = rt_tree_tok(t, k + 1)
+        var j = k + 2
+        var i = 0
+        while i < n {
+            j = rt_tree_skip(t, j)
+            i = i + 1
+        }
+        return j
+    }
+    if c == 4 or c == 8 or c == 9 { return rt_tree_skip(t, k + 1) }
+    if c == 5 { return rt_tree_skip(t, rt_tree_skip(t, k + 1)) }
+    return k + 1
+}
+
+// 1 when v satisfies the subtree at token k, else 0
+fn rt_tree_match(v, t, k) {
+    let c = rt_tree_tok(t, k)
+    if c == 9999 {
+        let n = rt_tree_tok(t, k + 1)
+        var j = k + 2
+        var i = 0
+        while i < n {
+            if rt_tree_match(v, t, j) == 1 { return 1 }
+            j = rt_tree_skip(t, j)
+            i = i + 1
+        }
+        return 0
+    }
+    if rt_matches(v, c) == 0 { return 0 }
+    if c == 4 and rt_form(v) == T_FLOATS {
+        if ld(v, 8) == 0 { return 1 }
+        return rt_tree_match(rt_floats_item(v), t, k + 1)
+    }
+    if (c == 4 or c == 9) and rt_tree_tok(t, k + 1) != 0 {
+        var i = 0
+        while i < ld(v, 8) {
+            if rt_tree_match(ld(ld(v, 24), i * 8), t, k + 1) == 0 { return 0 }
+            i = i + 1
+        }
+    }
+    if c == 8 and rt_tree_tok(t, k + 1) != 0 {
+        var i = 0
+        while i < ld(v, 8) {
+            if rt_tree_match(ld(ld(v, 24) + i * 24, 0), t, k + 1) == 0 { return 0 }
+            i = i + 1
+        }
+    }
+    if c == 5 {
+        let vk = rt_tree_skip(t, k + 1)
+        var i = 0
+        while i < ld(v, 8) {
+            let ent = ld(v, 24) + i * 24
+            if rt_tree_match(ld(ent, 0), t, k + 1) == 0 or rt_tree_match(ld(ent, 8), t, vk) == 0 { return 0 }
+            i = i + 1
+        }
+    }
+    return 1
+}
+
+// the value, or the contract failure: a check against a nested annotation (`map[str, list[int]]`)
+fn rt_check_tree(v, name, spec, tree, at) {
+    if rt_tree_match(v, tree, 0) == 0 { return rt_check_other(v, name, spec, rt_tree_floats(tree, 0), at) }
+    return v
+}
+
+fn rt_check(v, name, spec, code, element, key, at) {
+    // list[int] with small ints, the usual case: the lowest bit of every item, looked at in one go
+    if code == 4 and element == 1 and band(v, 1) == 0 and v >= 4096 {
+        if band(ld(v, 0), 1279) == T_LIST {
+            var p = ld(v, 24)
+            let end = p + ld(v, 8) * 8
+            var all = 1
+            while p + 8 < end {
+                all = band(all, band(ld(p, 0), ld(p, 8)))
+                p = p + 16
+            }
+            if p < end { all = band(all, ld(p, 0)) }
+            if all == 1 { return v }
+        }
+    }
+    if rt_fits(v, code, element, key) == 0 { return rt_check_other(v, name, spec, rt_code_floats(code), at) }
+    return v
+}
+
+// would the contract take an item of a list that keeps its floats unboxed?  One stands for all
+fn rt_floats_item(v) { return fl_box(ld(ld(v, 24) - APART, 0)) }
+
+fn rt_fits(v, code, element, key) {
+    if rt_form(v) == T_FLOATS {
+        if rt_matches(v, code) == 0 { return 0 }
+        if code == 0 or element == 0 or element == 7 or ld(v, 8) == 0 { return 1 }
+        return rt_matches(rt_floats_item(v), element)
+    }
+    var ok = rt_matches(v, code)
+    var shape = code
+    if code == 8 { shape = 8 }
+    if ok == 1 and code >= 10000000000000 {
+        // a union: the contents are checked by the one list / map member
+        if rt_tag(v) == T_LIST { shape = 4 }
+        if rt_tag(v) == T_MAP {
+            shape = 5
+            if band(ld(v, 0), 2048) != 0 { shape = 8 }
+        }
+    }
+    // a list or a tuple (same layout): every element
+    if ok == 1 and (shape == 4 or shape == 9) and element != 0 {
+        var i = 0
+        while i < ld(v, 8) {
+            if rt_matches(ld(ld(v, 24), i * 8), element) == 0 { ok = 0 }
+            i = i + 1
+        }
+    }
+    if ok == 1 and shape == 8 and element != 0 {
+        var i = 0
+        while i < ld(v, 8) {
+            if rt_matches(ld(ld(v, 24) + i * 24, 0), element) == 0 { ok = 0 }
+            i = i + 1
+        }
+    }
+    if ok == 1 and shape == 5 {
+        var i = 0
+        while i < ld(v, 8) {
+            let ent = ld(v, 24) + i * 24
+            if rt_matches(ld(ent, 0), key) == 0 or rt_matches(ld(ent, 8), element) == 0 { ok = 0 }
+            i = i + 1
+        }
+    }
+    return ok
+}
+
+// value is TYPE, case KIND: would the contract take it?
+fn rt_is(v, code, element, key) {
+    if code == 1 and band(v, 1) == 1 { return TRUE }
+    return rt_bool(rt_fits(v, code, element, key))
+}
+
+fn rt_is_tree(v, tree) { return rt_bool(rt_tree_match(v, tree, 0)) }
+
+// ---------------------------------------------------------------------------------------------- memory
+// Allocation (alloc -> rt_alloc), blocks (rt_blk_alloc, rt_blk_alloc_raw, rt_blk_free, rt_class_size), the garbage collector and the
+// memory statistics live in rt/mem.yus.
+
+// ---------------------------------------------------------------------------------------------- function values (closures)
+//
+// A function value is [header: 9 | words << 16][np][nreq][meta][entry for nreq .. np arguments][captured cell pointers...]; np / nreq / entries are
+// raw words, meta is a static string "name param1 param2 ...".  Every entry is a function `(env, a1 .. ak)` where env is the closure itself; the
+// entry for k == np is the function proper, the others fill the missing arguments with MISSING (the callee substitutes its default values).
+// A captured variable lives in a cell [header 12][value] shared by every closure that sees it and by the frame that declared it.
+
+fn rt_clos_new(np, nreq, meta, ncap) {
+    let words = 3 + (np - nreq + 1) + ncap
+    let o = alloc(8 + words * 8)
+    st(o, 0, bor(T_CLOS, shl(words, 16)))
+    st(o, 8, np)
+    st(o, 16, nreq)
+    st(o, 24, meta)
+    return o
+}
+
+fn rt_cell_new(v) {
+    let c = alloc(16)
+    st(c, 0, T_CELL)
+    st(c, 8, v)
+    return c
+}
+
+// a captured variable that was read before its declaration ran (a nested function called too early)
+fn rt_cell_unset(name) {
+    return rt_fail(rt_concat("unknown name: ", name))
+}
+
+// the value of a cell that may still be unset (a nested function declared before its statement ran)
+fn rt_cell_read(c, name) {
+    let v = ld(c, 8)
+    if v == MISSING { return rt_cell_unset(name) }
+    return v
+}
+
+// the k-th word (separated by spaces) of the closure's meta string; 0 is the function name
+fn rt_clos_token(meta, k) {
+    let n = shr(ld(meta, 0), 16)
+    let p = meta + 8
+    var i = 0
+    var tok = 0
+    var start = 0
+    while i <= n {
+        if i == n or ldb(p, i) == 32 {
+            if tok == k { return rt_str_from(p + start, i - start) }
+            tok = tok + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return meta
+}
+
+// std._fn.params(f): [[name, type or null, required, number of its class (std._cls) or null], ...] of a function; the types stand in the meta text of the closures of a program that imports std._fn (ir3 typed_meta)
+fn rt_fn_params(f) {
+    if rt_tag(f) != T_CLOS { return rt_fail("value is not callable") }
+    let meta = ld(f, 24)
+    let p = meta + 8
+    let n = shr(ld(meta, 0), 16)
+    if ldb(p, 0) == 1 { return rt_fail("value is not callable") }       // a class
+    let np = ld(f, 8)
+    let out = rt_list_new(np)
+    var at = 0
+    while at < n and ldb(p, at) != 2 { at = at + 1 }
+    var i = 0
+    while i < np {
+        let row = rt_list_new(4)
+        st(ld(out, 24), i * 8, row)
+        st(ld(row, 24), 0, rt_clos_token(meta, i + 1))
+        var end = at + 1
+        while end < n and ldb(p, end) != 2 { end = end + 1 }
+        var stop = at + 1
+        while stop < end and ldb(p, stop) != 3 { stop = stop + 1 }
+        if stop > at + 1 { st(ld(row, 24), 8, rt_str_from(p + at + 1, stop - at - 1)) }
+        if stop < end {
+            var id = 0
+            stop = stop + 1
+            while stop < end {
+                id = id * 10 + ldb(p, stop) - 48
+                stop = stop + 1
+            }
+            st(ld(row, 24), 24, id * 2 + 1)
+        }
+        at = end
+        if i < ld(f, 16) { st(ld(row, 24), 16, TRUE) } else { st(ld(row, 24), 16, FALSE) }
+        i = i + 1
+    }
+    return out
+}
+
+// std._fn.missing(): the word of an argument that was not passed, so that the callee evaluates its default value.  Only as an argument of a call (std.web does that).
+fn rt_fn_missing() { return MISSING }
+
+// std._cls: what json.parse(text, CLASS) knows of the classes of the program (ir3 note_class): [info, maker, items of an enum] under the number of the class
+var cls_rows = 0
+
+fn rt_cls_note(count, id, row, maker) {
+    if cls_rows == 0 { cls_rows = rt_list_new(count) }
+    st(ld(row, 24), 8, maker)
+    st(ld(cls_rows, 24), id * 8, row)
+    return 0
+}
+
+// the number of a class, when `v` is a class of the program, else null
+fn rt_cls_of(v) {
+    if band(v, 1) == 1 or v < 4096 { return 0 }
+    let id = rt_class_number(v)
+    if id == 0 or cls_rows == 0 { return 0 }
+    if ld(ld(cls_rows, 24), id * 8) == 0 { return 0 }
+    return id * 2 + 1
+}
+
+fn rt_cls_row(id) {
+    if band(id, 1) == 0 or cls_rows == 0 { return 0 }
+    return ld(ld(cls_rows, 24), sar(id, 1) * 8)
+}
+
+fn rt_row_item(row, i) { return ld(ld(row, 24), i * 8) }
+
+// the reference's CHECK_CALL: f must be a function value (checked before the arguments are evaluated); the arity is rt_clos_entry's
+fn rt_clos_check(f) {
+    if band(f, 1) == 1 or f < 4096 { return rt_fail("value is not callable") }
+    if band(ld(f, 0), 255) != T_CLOS { return rt_fail("value is not callable") }
+    return 0
+}
+
+// A worker can catch an arity error on a separate stack before there is a
+// user frame. Preserve its runtime origin across the library rethrow so that
+// rt_throw_user can attach the caller's position. Only tag fresh messages.
+fn rt_arity_error(msg) {
+    st(msg, 0, bor(ld(msg, 0), 4096))
+    return rt_fail(msg)
+}
+
+// the code address to call f with exactly n arguments; errors like the reference
+fn rt_clos_entry(f, n) {
+    if band(f, 1) == 1 or f < 4096 { return rt_fail("value is not callable") }
+    if band(ld(f, 0), 255) != T_CLOS { return rt_fail("value is not callable") }
+    let np = ld(f, 8)
+    let nreq = ld(f, 16)
+    if n >= nreq and n <= np { return ld(f, 32 + (n - nreq) * 8) }
+    var fname = rt_clos_token(ld(f, 24), 0)
+    var ctor = 0
+    if ldb(fname + 8, 0) == 1 {
+        ctor = 1
+        fname = rt_str_from(fname + 9, shr(ld(fname, 0), 16) - 1)
+    }
+    if n > np {
+        if ctor == 1 { return rt_arity_error(rt_concat(fname, ": too many constructor arguments")) }
+        var m = rt_concat(fname, " expects at most ")
+        m = rt_concat(m, rt_itos(np))
+        return rt_arity_error(rt_concat(m, " arguments"))
+    }
+    if n < nreq {
+        var m = rt_concat(fname, ": missing argument ")
+        return rt_arity_error(rt_concat(m, rt_clos_token(ld(f, 24), n + 1)))
+    }
+    return ld(f, 32 + (n - nreq) * 8)
+}
+
+// the same function created in the same environment: identical words (entries, meta, captured cells)
+fn rt_clos_eq(a, b) {
+    let words = shr(ld(a, 0), 16)
+    if words != shr(ld(b, 0), 16) { return 0 }
+    var i = 1
+    while i <= words {
+        if ld(a, i * 8) != ld(b, i * 8) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// ---------------------------------------------------------------------------------------------- classes (see ir3.yus "classes")
+//
+// descriptor = list [name, kind (0 class / abstract, 1 struct), members]; members: name -> field [index, owner, annotation, code, element, key]
+// or method [function value, owner] (tagged ints).  A method's function value holds its entries twice: the first `np - nreq + 1` take the receiver as
+// their first argument, the second set (rt_bind) takes a bound-method closure.
+
+var mcall_env = 0
+
+// is v an instance of class number `id` (or of a class that extends / implements it)?
+fn rt_belongs(v, id) {
+    if band(v, 1) == 1 or v < 4096 { return 0 }
+    if band(ld(v, 0), 255) != T_OBJ { return 0 }
+    let lineage = ld(ld(ld(v, 8), 24), 24)
+    let n = ld(lineage, 8)
+    var i = 0
+    while i < n {
+        if sar(ld(ld(lineage, 24), i * 8), 1) == id { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// `case C` for the class number `id`: an object of it, or the class itself
+fn rt_case_class(v, id) {
+    if rt_belongs(v, id) == 1 { return TRUE }
+    return rt_bool(rt_class_number(v) == id)
+}
+
+// the number of the class that the function value f constructs, or 0
+fn rt_class_number(f) {
+    if rt_tag(f) != T_CLOS { return 0 }
+    let meta = ld(f, 24)
+    if shr(ld(meta, 0), 16) == 0 { return 0 }
+    if ldb(meta + 8, 0) != 1 { return 0 }
+    return sar(ld(f, 32 + (ld(f, 8) - ld(f, 16) + 1) * 8), 1)
+}
+
+// `case P` for a value P
+fn rt_case(v, p) {
+    let id = rt_class_number(p)
+    if id != 0 { return rt_case_class(v, id) }
+    return rt_eq(v, p)
+}
+
+fn rt_inst(o) {
+    if band(o, 1) == 1 or o < 4096 { return 0 }
+    if band(ld(o, 0), 255) != T_OBJ { return 0 }
+    let kind = sar(ld(ld(ld(o, 8), 24), 8), 1)
+    return kind != 2 and kind != 6
+}
+
+fn rt_obj_new(desc, n) {
+    let o = alloc(16 + n * 8)
+    st(o, 0, bor(T_OBJ, shl(n + 1, 16)))
+    st(o, 8, desc)
+    return o
+}
+
+// A FIELD THAT ONLY HOLDS FLOATS keeps the 64 bits themselves (ir3.yus "FIELDS THAT ONLY EVER HOLD FLOATS"); the fifth word of the descriptor has a bit for each
+fn rt_slot_bits(o, i) { return band(shr(sar(ld(ld(ld(o, 8), 24), 32), 1), i), 1) }
+
+// ---- A STRUCT IS A VALUE (docs/yep/YEP-0026-classes.md): two of the same struct are equal when their fields are, and equal ones have the same hash
+fn rt_is_struct(v) {
+    if band(v, 1) == 1 or v < 4096 { return 0 }
+    if band(ld(v, 0), 255) != T_OBJ { return 0 }
+    return ld(ld(ld(v, 8), 24), 8) == 3
+}
+
+// how: 0 as `==`, 1 as keys of a map
+fn rt_struct_eq(a, b, how) {
+    if rt_is_struct(a) == 0 or rt_is_struct(b) == 0 { return 0 }
+    if ld(a, 8) != ld(b, 8) { return 0 }
+    let n = shr(ld(a, 0), 16) - 1
+    var i = 0
+    while i < n {
+        let x = rt_slot_get(a, i)
+        let y = rt_slot_get(b, i)
+        if how == 1 { if rt_key_eq(x, y) == 0 { return 0 } } else { if rt_equal(x, y) == 0 { return 0 } }
+        i = i + 1
+    }
+    return 1
+}
+
+fn rt_struct_hash(v) {
+    var h = 5381
+    let n = shr(ld(v, 0), 16) - 1
+    var i = 0
+    while i < n {
+        h = bxor(h * 1000003, rt_hash(rt_slot_get(v, i)))
+        i = i + 1
+    }
+    return h
+}
+
+// Point(1, 2): what a caller gives, as it is written; `...` stands for private fields
+fn rt_disp_struct(b, v) {
+    let data = ld(ld(v, 8), 24)
+    rt_disp_lit(b, ld(data, 0))
+    rt_bytes_byte(b, 40)
+    let members = ld(data, 16)
+    var n = sar(ld(data, 40), 1)
+    if n < 0 { n = 0 }
+    var i = 0
+    var shown = 0
+    var hidden = 0
+    while i < n {
+        let ent = ld(members, 24) + i * 24
+        if ldb(ld(ent, 0) + 8, 0) == 95 { hidden = 1 } else {
+            if shown > 0 { rt_disp_lit(b, ", ") }
+            shown = shown + 1
+            rt_disp_into(b, rt_slot_get(v, sar(ld(ld(ld(ent, 8), 24), 0), 1)))
+        }
+        i = i + 1
+    }
+    if hidden == 1 {
+        if shown > 0 { rt_disp_lit(b, ", ") }
+        rt_disp_lit(b, "...")
+    }
+    return rt_bytes_byte(b, 41)
+}
+
+fn rt_slot_get(o, i) {
+    let w = ld(o, 16 + i * 8)
+    if i < 62 { if rt_slot_bits(o, i) == 1 { return fl_box(w) } }
+    return w
+}
+
+fn rt_slot_set(o, i, v) {
+    var w = v
+    if i < 62 {
+        if rt_slot_bits(o, i) == 1 {
+            // (the compiler lets nothing else come here)
+            if rt_form(v) != T_FLOAT { return rt_fail("internal error: a field of floats gets another value") }
+            w = ld(v, 8)
+        }
+    }
+    st(o, 16 + i * 8, w)
+    return 0
+}
+
+fn rt_member_fail(name, caller, owner) {
+    if ldb(name + 8, 0) == 95 and caller != owner { return rt_fail(rt_concat("private member: ", name)) }
+    return 0
+}
+
+// how a message calls a value that has no methods
+fn rt_type_label(v) {
+    if band(v, 1) == 1 or rt_tag(v) == T_BIGINT { return "an int" }
+    if v == NULL { return "null" }
+    if v == TRUE or v == FALSE { return "a bool" }
+    let t = rt_tag(v)
+    if t == T_FLOAT { return "a float" }
+    if t == T_LIST { return "a tuple" }
+    if t == T_MAP { return "a set" }
+    if t == T_STR { return "a decimal" }
+    if t == T_CLOS { return "a function" }
+    return "this value"
+}
+
+// `x.name` or `x.name()` of a value that has nothing behind a dot: whether a call follows is not known here
+fn rt_has_no(o, name) {
+    if rt_inst(o) == 1 { return rt_fail_dot(rt_concat("unknown member: ", name)) }
+    if rt_is_enum(o) == 1 { return rt_fail_dot(rt_concat("unknown enum member: ", name)) }
+    var m = rt_concat(rt_concat(rt_type_label(o), " has no "), rt_quote(name))
+    if o == NULL { m = rt_concat(m, ": the value is missing (a function without return, or nothing was found)") }
+    return rt_fail_dot(m)
+}
+
+// the entry of member `name` of an instance: a field [index, owner, ...] or a method [function value, owner]; fails like the reference
+fn rt_member_find(o, name) {
+    if rt_inst(o) == 0 {
+        // a growth buffer has its builtin methods only: any other name is "unknown list_builder method: NAME" (yumiscript_core/buffers.py Buffer.member)
+        let t = rt_tag(o)
+        if t == T_LB or t == T_SB or t == T_BB or rt_value_kind(o) != 0 { return rt_no_method(o, name) }
+        return rt_has_no(o, name)
+    }
+    let members = ld(ld(ld(o, 8), 24), 16)
+    let e = rt_map_find(members, name, rt_hash(name))
+    if e < 0 { return rt_fail(rt_concat("unknown member: ", name)) }
+    return ld(ld(members, 24) + e * 24, 8)
+}
+
+fn rt_bind(o, f) {
+    let np = ld(f, 8)
+    let nreq = ld(f, 16)
+    let n = np - nreq + 1
+    let b = rt_clos_new(np, nreq, ld(f, 24), 1)
+    var i = 0
+    while i < n {
+        st(b, 32 + i * 8, ld(f, 32 + (n + i) * 8))
+        i = i + 1
+    }
+    st(b, 32 + n * 8, o)
+    return b
+}
+
+// PLACES THAT REMEMBER A CLASS.  Every OBJECT.NAME of a program has a few words of its own (the globals from number `k` on): the class descriptor that it saw last and where NAME is in
+// its objects.  The same class again needs no search.  Whether the place may use a private name is decided the first time and does not change.
+fn rt_cell(k) { return sys(-1, 1) + k * 8 }
+
+fn rt_field_get(o, name, caller, k) {
+    let c = rt_cell(k)
+    if rt_form(o) == T_OBJ { if ld(o, 8) == ld(c, 0) { return ld(o + ld(c, 8), 0) } }
+    let v = rt_member_get(o, name, caller)
+    if rt_form(o) == T_OBJ and rt_is_item(o, name) == 0 and rt_is_enum(o) == 0 {
+        let ent = rt_member_find(o, name)
+        if ld(ent, 8) != 2 and rt_slot_bits(o, sar(ld(ld(ent, 24), 0), 1)) == 0 {
+            st(c, 0, ld(o, 8))
+            st(c, 8, 16 + sar(ld(ld(ent, 24), 0), 1) * 8)
+        }
+    }
+    return v
+}
+
+// o, an object of class number `id` or of one that extends it (the place remembers the class that it saw last); how: 0 its member is read, 1 written, 2 called
+fn rt_object_of(o, name, caller, k, id, how) {
+    let c = rt_cell(k)
+    if rt_form(o) == T_OBJ {
+        if ld(o, 8) == ld(c, 0) { return o }
+        if rt_belongs(o, id) == 1 {
+            st(c, 0, ld(o, 8))
+            return o
+        }
+    }
+    if how == 0 { rt_member_get(o, name, caller) }
+    if how == 1 { rt_field_data(o, name, caller) }
+    if how == 2 { rt_method_lookup(o, name, caller) }
+    return rt_fail(rt_concat("internal error: a member of another class: ", name))
+}
+
+// the address of a field, for a place in the program that reads it (rt_field_at) or gives it a value that needs no check (rt_field_spot)
+fn rt_field_at(o, name, caller, k) {
+    let c = rt_cell(k)
+    if rt_form(o) == T_OBJ { if ld(o, 8) == ld(c, 0) { return o + ld(c, 8) } }
+    let ent = rt_member_find(o, name)
+    let data = ld(ent, 24)
+    rt_member_fail(name, caller, sar(ld(data, 8), 1))
+    let at = 16 + sar(ld(data, 0), 1) * 8
+    st(c, 0, ld(o, 8))
+    st(c, 8, at)
+    return o + at
+}
+
+fn rt_field_spot(o, name, caller, k) {
+    let c = rt_cell(k)
+    if rt_form(o) == T_OBJ { if ld(o, 8) == ld(c, 0) { return o + ld(c, 8) } }
+    let at = 16 + sar(ld(rt_field_data(o, name, caller), 0), 1) * 8
+    st(c, 0, ld(o, 8))
+    st(c, 8, at)
+    return o + at
+}
+
+// what a field with a contract takes: `data` is its row in the descriptor.  (Code -1: a nested annotation, the element word holds its tokens, ir3.yus "NESTED CONTRACTS")
+fn rt_field_taken(data, name, v, at) {
+    if sar(ld(data, 24), 1) == -1 { return rt_check_tree(v, name, ld(data, 16), ld(data, 32), at) }
+    return rt_check(v, name, ld(data, 16), sar(ld(data, 24), 1), sar(ld(data, 32), 1), sar(ld(data, 40), 1), at)
+}
+
+// the third word: 0, or the contract of the field
+fn rt_field_set(o, name, v, caller, at, k) {
+    let c = rt_cell(k)
+    if rt_form(o) == T_OBJ {
+        if ld(o, 8) == ld(c, 0) {
+            let data = ld(c, 16)
+            if data != 0 {
+                st(o + ld(c, 8), 0, rt_field_taken(data, name, v, at))
+                return 0
+            }
+            st(o + ld(c, 8), 0, v)
+            return 0
+        }
+    }
+    rt_member_set(o, name, v, caller, at)
+    let data = ld(rt_member_find(o, name), 24)
+    if rt_slot_bits(o, sar(ld(data, 0), 1)) == 1 { return 0 }
+    st(c, 0, ld(o, 8))
+    st(c, 8, 16 + sar(ld(data, 0), 1) * 8)
+    if ld(data, 16) != 0 { st(c, 16, data) } else { st(c, 16, 0) }
+    return 0
+}
+
+// rt_method_lookup of a place; `env`: the number of the global mcall_env, for the code generator
+fn rt_method_find(o, name, caller, k, env) {
+    let c = rt_cell(k)
+    if rt_form(o) == T_OBJ {
+        if ld(o, 8) == ld(c, 0) {
+            mcall_env = o
+            return ld(c, 8)
+        }
+    }
+    if rt_is_enum(o) == 1 { return rt_enum_member(o, name) }
+    let f = rt_method_lookup(o, name, caller)
+    if mcall_env == o and rt_form(o) == T_OBJ {
+        st(c, 0, ld(o, 8))
+        st(c, 8, f)
+    }
+    return f
+}
+
+// AN ENUM AS A VALUE (`let s = Status`): an object of a kind of its own (6) with one field, the list of its members
+fn rt_enum_new(name, items) {
+    let desc = rt_list_new(5)
+    let d = ld(desc, 24)
+    st(d, 0, name)
+    st(d, 8, 13)
+    st(d, 16, rt_map_new())
+    st(d, 24, rt_list_new(0))
+    st(d, 32, 1)
+    let o = rt_obj_new(desc, 1)
+    st(o, 16, items)
+    return o
+}
+
+fn rt_is_enum(o) {
+    if rt_form(o) != T_OBJ { return 0 }
+    return sar(ld(ld(ld(o, 8), 24), 8), 1) == 6
+}
+
+fn rt_enum_member(o, name) {
+    let items = ld(o, 16)
+    var i = 0
+    while i < ld(items, 8) {
+        let one = ld(ld(items, 24), i * 8)
+        if rt_equal(ld(one, 16), name) == 1 { return one }
+        i = i + 1
+    }
+    return rt_fail(rt_concat("unknown enum member: ", name))
+}
+
+// the member `name` of a member of an enum: its name as a text (docs/yep/YEP-0031-enums-in-loops.md)
+fn rt_is_item(o, name) {
+    if rt_form(o) != T_OBJ { return 0 }
+    if sar(ld(ld(ld(o, 8), 24), 8), 1) != 2 { return 0 }
+    return rt_equal(name, "name")
+}
+
+fn rt_member_get(o, name, caller) {
+    if rt_value_kind(o) == 1 {
+        let part = rt_error_part(o, name)
+        if part != 0 { return part }
+    }
+    if rt_is_item(o, name) == 1 { return ld(o, 16) }
+    if rt_is_enum(o) == 1 { return rt_enum_member(o, name) }
+    let ent = rt_member_find(o, name)
+    let data = ld(ent, 24)
+    rt_member_fail(name, caller, sar(ld(data, 8), 1))
+    if ld(ent, 8) == 2 { return rt_bind(o, ld(data, 0)) }
+    return rt_slot_get(o, sar(ld(data, 0), 1))
+}
+
+// the data of the field `name` of o when it may be assigned (the checks of rt_member_set)
+fn rt_field_data(o, name, caller) {
+    if rt_inst(o) == 0 { return rt_fail("field assignment requires an object") }
+    let members = ld(ld(ld(o, 8), 24), 16)
+    let e = rt_map_find(members, name, rt_hash(name))
+    var ent = 0
+    if e >= 0 { ent = ld(ld(members, 24) + e * 24, 8) }
+    if e < 0 or ld(ent, 8) < 6 or ld(ld(ld(o, 8), 24), 8) == 3 { return rt_fail(rt_concat("field cannot be assigned: ", name)) }
+    rt_member_fail(name, caller, sar(ld(ld(ent, 24), 8), 1))
+    if ld(ent, 8) == 7 { return rt_fail(rt_concat("field cannot be assigned: ", name)) }     // `let` in the body of the class
+    return ld(ent, 24)
+}
+
+// the container in the field, held by nothing else (OBJECT.FIELD[KEY] = VALUE and OBJECT.FIELD.add(VALUE) change it)
+fn rt_field_own(o, name, caller) {
+    let i = sar(ld(rt_field_data(o, name, caller), 0), 1)
+    if rt_slot_bits(o, i) == 1 { return rt_slot_get(o, i) }
+    let slot = o + 16 + i * 8
+    let v = ld(slot, 0)
+    let u = rt_unshare(v)
+    if u != v { st(slot, 0, u) }
+    return u
+}
+
+// CONTRACTS OF A CHANGE IN PLACE.  What a container holds fits its contract already, so only what comes in is checked: a change of one item costs the same however large the
+// container is.  c: the container with the contract; keys: where in it (0: nowhere deeper); op 0: the last key gets v, 1: v is added to the list, 2: v is inserted at the last key,
+// 3: the items of the list v are added.
+fn rt_field_put1(o, field, caller, c, k, v, op, at) {
+    let d = rt_field_data(o, field, caller)
+    if ld(d, 16) == 0 { return 0 }
+    if sar(ld(d, 24), 1) == -1 { return rt_put_check1(c, k, v, op, field, ld(d, 16), -1, ld(d, 32), 0, at) }
+    return rt_put_check1(c, k, v, op, field, ld(d, 16), sar(ld(d, 24), 1), sar(ld(d, 32), 1), sar(ld(d, 40), 1), at)
+}
+
+fn rt_field_put(o, field, caller, c, keys, v, op, at) {
+    let d = rt_field_data(o, field, caller)
+    if ld(d, 16) == 0 { return 0 }
+    if sar(ld(d, 24), 1) == -1 { return rt_put_check(c, keys, v, op, field, ld(d, 16), -1, ld(d, 32), 0, at) }
+    return rt_put_check(c, keys, v, op, field, ld(d, 16), sar(ld(d, 24), 1), sar(ld(d, 32), 1), sar(ld(d, 40), 1), at)
+}
+
+fn rt_put_check1(c, k, v, op, name, spec, code, element, key, at) {
+    if code != -1 {
+        if rt_form(c) == T_FLOATS and rt_floats_fit(v) == 1 and (element == 0 or element == 7) { return 0 }
+        let t = rt_tag(c)
+        if t == T_LIST and (element == 0 or rt_matches(v, element) == 1) { return 0 }
+        if t == T_MAP and rt_matches(k, key) == 1 and rt_matches(v, element) == 1 { return 0 }
+    }
+    let keys = rt_list_new(0)
+    if band(op, 1) == 0 { rt_list_add(keys, k) }
+    return rt_put_check(c, keys, v, op, name, spec, code, element, key, at)
+}
+
+fn rt_put_check(c, keys, v, op, name, spec, code, element, key, at) {
+    rt_tag(keys)          // (a key that is a float made a list of bits of it: below they are values)
+    let small = rt_put_small(c, keys, 0, v, op)
+    if code == -1 {
+        // a union of containers (9999 first) says nothing about one item alone
+        if rt_tree_tok(element, 0) != 9999 { if rt_tree_match(small, element, 0) != 0 { return 0 } }
+    } else {
+        if rt_fits(small, code, element, key) == 1 { return 0 }
+    }
+    // the same change of a copy: it may fail for another reason (a position out of range), and only the whole can tell for a union
+    let copy = rt_unshare(rt_share(c))
+    var d = copy
+    var i = 0
+    while i < ld(keys, 8) - (band(op, 1) == 0) {
+        d = rt_child_w(d, ld(ld(keys, 24), i * 8))
+        i = i + 1
+    }
+    if op == 3 {
+        rt_list_grow(d, v)
+    } else if op == 1 {
+        if rt_value_kind(d) == 2 { rt_list_add(d, v) }
+    } else if op == 2 {
+        if rt_value_kind(d) == 2 { rt_list_insert(d, ld(ld(keys, 24), i * 8), v) }
+    } else { rt_index_set(d, ld(ld(keys, 24), i * 8), v) }
+    if code == -1 { return rt_check_tree(copy, name, spec, element, at) }
+    return rt_check(copy, name, spec, code, element, key, at)
+}
+
+// the container with only the item that the change brings
+fn rt_put_small(c, keys, i, v, op) {
+    let n = ld(keys, 8)
+    var item = v
+    var k = 0
+    if i < n {
+        k = ld(ld(keys, 24), i * 8)
+        if i < n - (band(op, 1) == 0) { item = rt_put_small(rt_index(c, k), keys, i + 1, v, op) }
+        if rt_tag(c) == T_MAP {
+            let m = rt_map_new()
+            rt_map_put(m, k, item)
+            return m
+        }
+    } else if op == 3 { return v }
+    let l = rt_list_new(1)
+    st(ld(l, 24), 0, item)
+    return l
+}
+
+// NAME = NAME + VALUE of a variable with a contract: only VALUE is checked when the list grows in place
+fn rt_add_checked(a, b, name, spec, code, element, key, at) {
+    if rt_value_kind(a) == 2 and rt_value_kind(b) == 2 {
+        if band(ld(a, 0), 256) == 0 {
+            if code == -1 {
+                if rt_tree_tok(element, 0) != 9999 { if rt_tree_match(b, element, 0) != 0 { return rt_add_own(a, b) } }
+            } else { if rt_fits(b, code, element, key) == 1 { return rt_add_own(a, b) } }
+        }
+    }
+    let r = rt_add(a, b)
+    if code == -1 { return rt_check_tree(r, name, spec, element, at) }
+    return rt_check(r, name, spec, code, element, key, at)
+}
+
+// c[k] = c[k] + b where c has a contract: a list grows in place when the new items fit
+fn rt_item_grow1(c, k, b, name, spec, code, element, key, at) {
+    if rt_can_put(c) == 0 { return rt_item_grow(c, k, b) }
+    let a = rt_child_w(c, k)
+    if rt_value_kind(a) == 2 and rt_value_kind(b) == 2 {
+        let keys = rt_list_new(0)
+        rt_list_add(keys, k)
+        rt_put_check(c, keys, b, 3, name, spec, code, element, key, at)
+        rt_list_grow(a, b)
+        return 0
+    }
+    let r = rt_add(a, b)
+    rt_put_check1(c, k, r, 0, name, spec, code, element, key, at)
+    rt_index_set(c, k, r)
+    return 0
+}
+
+fn rt_field_item_grow(o, field, caller, k, b, at) {
+    let d = rt_field_data(o, field, caller)
+    let c = rt_field_own(o, field, caller)
+    if ld(d, 16) == 0 { return rt_item_grow(c, k, b) }
+    if sar(ld(d, 24), 1) == -1 { return rt_item_grow1(c, k, b, field, ld(d, 16), -1, ld(d, 32), 0, at) }
+    return rt_item_grow1(c, k, b, field, ld(d, 16), sar(ld(d, 24), 1), sar(ld(d, 32), 1), sar(ld(d, 40), 1), at)
+}
+
+// OBJECT.FIELD = OBJECT.FIELD + VALUE
+fn rt_field_grown(slot, b, field, d, at) {
+    var element = ld(d, 32)
+    let code = sar(ld(d, 24), 1)
+    if code != -1 { element = sar(element, 1) }
+    st(slot, 0, rt_add_checked(ld(slot, 0), b, field, ld(d, 16), code, element, sar(ld(d, 40), 1), at))
+    return 0
+}
+
+fn rt_field_grow(o, field, caller, b, at, k) {
+    let c = rt_cell(k)
+    if rt_form(o) == T_OBJ {
+        if ld(o, 8) == ld(c, 0) {
+            let place = o + ld(c, 8)
+            let known = ld(c, 16)
+            if known == 0 { st(place, 0, rt_add_own(ld(place, 0), b)) } else { rt_field_grown(place, b, field, known, at) }
+            return 0
+        }
+    }
+    let d = rt_field_data(o, field, caller)
+    let slot = o + 16 + sar(ld(d, 0), 1) * 8
+    let a = ld(slot, 0)
+    if ld(d, 16) == 0 {
+        st(c, 0, ld(o, 8))
+        st(c, 8, slot - o)
+        st(slot, 0, rt_add_own(a, b))
+        return 0
+    }
+    rt_field_grown(slot, b, field, d, at)
+    st(c, 0, ld(o, 8))
+    st(c, 8, slot - o)
+    st(c, 16, d)
+    return 0
+}
+
+fn rt_member_set(o, name, v, caller, at) {
+    if rt_inst(o) == 0 { return rt_fail("field assignment requires an object") }
+    let data = rt_field_data(o, name, caller)
+    if ld(data, 16) != 0 { return rt_slot_set(o, sar(ld(data, 0), 1), rt_field_taken(data, name, v, at)) }
+    return rt_slot_set(o, sar(ld(data, 0), 1), v)
+}
+
+// o.name(...) with n arguments: the code address to call with (receiver, arguments...); a field that holds a function is called with itself first
+fn rt_method_entry(o, name, n, caller) {
+    let ent = rt_member_find(o, name)
+    let data = ld(ent, 24)
+    rt_member_fail(name, caller, sar(ld(data, 8), 1))
+    if ld(ent, 8) == 2 {
+        mcall_env = o
+        return rt_clos_entry(ld(data, 0), n)
+    }
+    let f = rt_slot_get(o, sar(ld(data, 0), 1))
+    mcall_env = f
+    return rt_clos_entry(f, n)
+}
+
+// o.name as the function a call runs (rt_method_entry in two steps: the lookup fails at the member's position, rt_clos_entry_n at the call's)
+fn rt_method_lookup(o, name, caller) {
+    let ent = rt_member_find(o, name)
+    let data = ld(ent, 24)
+    rt_member_fail(name, caller, sar(ld(data, 8), 1))
+    if ld(ent, 8) == 2 {
+        mcall_env = o
+        return ld(data, 0)
+    }
+    let f = rt_slot_get(o, sar(ld(data, 0), 1))
+    mcall_env = f
+    return f
+}
+
+// rt_clos_entry with n a raw count passed as an immediate
+fn rt_clos_entry_n(f, n) { return rt_clos_entry(f, n) }
+
+fn rt_take_env() {
+    let o = mcall_env
+    mcall_env = 0
+    return o
+}

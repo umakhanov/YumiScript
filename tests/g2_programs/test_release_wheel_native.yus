@@ -1,0 +1,468 @@
+// Port of tests/test_release_wheel.py (and the wheel cases of test_native_zip_deflate.py / test_zipreader_yumiscript.py): `release wheel` / `release zip --wheel` / `release
+// zipcheck` of the NATIVE release tool (selfhost/build/release.yus built by the tree's compiler).  The wheel is read with the YumiScript ZIP reader (selfhost/build/zipreader.yus:
+// central directory, local headers, CRC and size of every member); the RECORD rows are checked here with std.crypto (SHA-256, urlsafe base64 without padding), not with the
+// tool's own check.  The oracle values that the Python methods take from setuptools rules and pyproject.toml (the members, the [project] fields, the PEP 440 spelling) were
+// recorded by devtools/record_wheel_oracle.py into tests/manifests/snippets/wheel_oracle.json.  Not ported: the pip install of the wheel (pip is Python), and
+// test_zipreader_yumiscript test_a_changed_source_file_is_reported_as_different (rewriting the 13 MB tree zip as byte lists runs out of memory in the native runtime).
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/zipreader.yus" as zr
+import "../../selfhost/build/zipwriter.yus" as zw
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.json as json
+import std.regex as regex
+import std.string as string
+import std.system as system
+
+var DIR = ""
+var ORACLE = null
+var WHEEL = ""
+
+fn dir() {
+    if DIR == "" { DIR = pl.scratch("wheel-native") }
+    return DIR
+}
+
+fn oracle() {
+    if ORACLE == null { ORACLE = json.parse(files.read_text(pl.root() + "/tests/manifests/snippets/wheel_oracle.json")) }
+    return ORACLE
+}
+
+fn release_tool() { return pl.build_program(dir(), "selfhost/build/release.yus", "release") }
+
+// {code, out, err} of the native release tool; like tests/release_support.py, `zip` and `wheel` write STORED members (--store) unless deflate is true
+fn release(args, cwd = "", deflate = false) {
+    var options = {"env": {"PATH": "/usr/bin:/bin"}, "timeout_ms": 900000}
+    if cwd != "" { options["cwd"] = cwd }
+    var argv = args
+    if len(args) > 0 and (args[0] == "zip" or args[0] == "wheel") and not deflate {
+        argv = [args[0], "--store"]
+        var i = 1
+        while i < len(args) {
+            argv = argv + [args[i]]
+            i = i + 1
+        }
+    }
+    return procs.run([release_tool()] + argv, options)
+}
+
+fn both(r) { return r["out"] + r["err"] }
+
+// the wheel of the repository tree, built once
+fn wheel() {
+    if WHEEL != "" and files.exists(WHEEL) { return WHEEL }
+    let out = dir() + "/" + oracle()["name"]
+    let made = release(["wheel", "-o", out, "--root", pl.root()])
+    mt.assert_equal(made["code"], 0, both(made))
+    WHEEL = out
+    return out
+}
+
+let HEX = {"0": 0, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9, "a": 10, "b": 11, "c": 12, "d": 13, "e": 14, "f": 15}
+
+fn hex_value(c) { return HEX[c] }
+
+fn hex_bytes(hex) {
+    var out = []
+    var i = 0
+    while i < len(hex) {
+        out = out + [hex_value(string.slice(hex, i, i + 1)) * 16 + hex_value(string.slice(hex, i + 1, i + 2))]
+        i = i + 2
+    }
+    return out
+}
+
+// "sha256=" + urlsafe base64 of the digest without "=" (the RECORD spelling of PEP 376 / 427)
+fn record_digest(data) {
+    let b64 = encoding.base64(hex_bytes(crypto.sha256_bytes(data)))
+    return "sha256=" + string.replace(string.replace(string.replace(b64, "+", "-", -1), "/", "_", -1), "=", "", -1)
+}
+
+fn zf_u16(d, at) { return d[at] + d[at + 1] * 256 }
+
+// members of a ZIP read back: [name, bytes, member] in the order of the central directory; zr.extract checks the local header, size and CRC of each
+fn read_zip(path) {
+    let data = zw.read_whole(path)
+    var out = []
+    for m in zr.parse(data) { out = out + [[m["name"], zr.extract(data, m), m]] }
+    return {"data": data, "members": out}
+}
+
+fn names_of(z) {
+    var out = []
+    for e in z["members"] { out = out + [e[0]] }
+    return out
+}
+
+
+fn zf_u32(b, i) { return b[i] + b[i + 1] * 256 + b[i + 2] * 65536 + b[i + 3] * 16777216 }
+
+// bytes [offset, offset + n) of a file of any size, read in pieces of at most 8 MiB
+fn file_bytes(path, offset, n) {
+    let out = collections.list_builder()
+    out.reserve(n)
+    var at = offset
+    while at < offset + n {
+        var k = offset + n - at
+        if k > 8388608 { k = 8388608 }
+        let piece = files.read_chunk(path, at, k)
+        if len(piece) == 0 { break }
+        out.extend(piece)
+        at = at + len(piece)
+    }
+    return out.take()
+}
+
+// the checks of zipreader.check, done from the file: end record, central directory, every local header against its central entry,
+// stored size and CRC-32 of every member; returns {problems, lines, names, last_mode, wanted (the bytes of the member `want`)}
+fn check_zip_file(path, want) {
+    var lines = []
+    let size = files.size(path)
+    var tail_at = size - 65557
+    if tail_at < 0 { tail_at = 0 }
+    let tail = file_bytes(path, tail_at, size - tail_at)
+    var e = len(tail) - 22
+    while e >= 0 and zf_u32(tail, e) != 101010256 { e = e - 1 }
+    if e < 0 { return {"problems": 1, "lines": ["no end of central directory record"], "names": [], "last_mode": -1, "wanted": []} }
+    let count = zf_u16(tail, e + 10)
+    let cd_size = zf_u32(tail, e + 12)
+    let cd_at = zf_u32(tail, e + 16)
+    let cd = file_bytes(path, cd_at, cd_size)
+    var names = []
+    var wanted = []
+    var last_mode = -1
+    var i = 0
+    var k = 0
+    while k < count {
+        if i + 46 > len(cd) or zf_u32(cd, i) != 33639248 {
+            lines = lines + ["central entry " + str(k) + ": bad signature"]
+            break
+        }
+        let method = zf_u16(cd, i + 10)
+        let crc = zf_u32(cd, i + 16)
+        let csize = zf_u32(cd, i + 20)
+        let usize = zf_u32(cd, i + 24)
+        let nlen = zf_u16(cd, i + 28)
+        let elen = zf_u16(cd, i + 30)
+        let clen = zf_u16(cd, i + 32)
+        let mode = int(zf_u32(cd, i + 38) / 65536)
+        let off = zf_u32(cd, i + 42)
+        var raw = []
+        var j = 0
+        while j < nlen {
+            raw = append(raw, cd[i + 46 + j])
+            j = j + 1
+        }
+        let name = encoding.text(raw)
+        names = append(names, name)
+        last_mode = mode
+        let local = file_bytes(path, off, 30 + nlen)
+        if zf_u32(local, 0) != 67324752 { lines = lines + [name + ": bad local header signature"] }
+        else {
+            if zf_u16(local, 8) != method or zf_u32(local, 14) != crc or zf_u32(local, 18) != csize or zf_u32(local, 22) != usize or zf_u16(local, 26) != nlen {
+                lines = lines + [name + ": local header differs from the central directory"]
+            }
+            var lraw = []
+            j = 0
+            while j < nlen {
+                lraw = append(lraw, local[30 + j])
+                j = j + 1
+            }
+            if lraw != raw { lines = lines + [name + ": local name differs"] }
+            if method != 0 { lines = lines + [name + ": not stored (method " + str(method) + ")"] }
+            else if csize != usize { lines = lines + [name + ": stored sizes differ"] }
+            else {
+                let data = file_bytes(path, off + 30 + nlen + zf_u16(local, 28), csize)
+                if len(data) != csize { lines = lines + [name + ": truncated"] }
+                else if zw.crc32(data) != crc { lines = lines + [name + ": CRC mismatch"] }
+                if name == want { wanted = data }
+            }
+        }
+        i = i + 46 + nlen + elen + clen
+        k = k + 1
+    }
+    if len(names) != count { lines = lines + ["central directory holds " + str(len(names)) + " of " + str(count) + " entries"] }
+    return {"problems": len(lines), "lines": lines, "names": names, "last_mode": last_mode, "wanted": wanted}
+}
+
+fn member(z, name) {
+    for e in z["members"] {
+        if e[0] == name { return e[1] }
+    }
+    mt.fail("no member " + name)
+}
+
+fn text_of(z, name) { return encoding.text(member(z, name)) }
+
+// the header fields of an email-style text (METADATA, WHEEL): [[key, value], ...] until the first empty line
+fn headers(text) {
+    var out = []
+    for line in string.split(text, "\n") {
+        if line == "" { return out }
+        let parts = string.split(line, ": ", 1)
+        if len(parts) == 2 { out = out + [[parts[0], parts[1]]] }
+    }
+    return out
+}
+
+fn header(fields, key) {
+    for f in fields {
+        if f[0] == key { return f[1] }
+    }
+    return null
+}
+
+fn header_all(fields, key) {
+    var out = []
+    for f in fields {
+        if f[0] == key { out = out + [f[1]] }
+    }
+    return out
+}
+
+fn starts(text, prefix) { return string.starts_with(text, prefix) }
+
+fn test_zip_record_and_members() {
+    let o = oracle()
+    let dist = o["dist"]
+    let z = read_zip(wheel())
+    let report = zr.check(z["data"], null, {})
+    mt.assert_equal(report["problems"], 0, string.join("\n", report["lines"]))
+    let names = names_of(z)
+    var seen = {}
+    for n in names {
+        mt.assert_false(collections.contains(seen, n), "duplicate member " + n)
+        seen[n] = true
+    }
+    var outside = []
+    for n in names {
+        if not starts(n, dist) { outside = outside + [n] }
+    }
+    mt.assert_equal(outside, o["members"], "the members outside the dist-info are the setuptools members")
+    mt.assert_equal(names[len(names) - 1], dist + "RECORD")
+    // stored, 2026-01-01 00:00:00, made on Unix, regular file 0644 (the date and time from the local header of each member)
+    let dos_date = (2026 - 1980) * 512 + 1 * 32 + 1
+    for e in z["members"] {
+        let m = e[2]
+        mt.assert_equal(m["method"], 0, e[0] + ": stored")
+        mt.assert_true(m["made_by"] >= 768 and m["made_by"] < 1024, e[0] + ": made on Unix (" + str(m["made_by"]) + ")")
+        mt.assert_equal(m["mode"], 33188, e[0] + ": mode 0100644")
+        mt.assert_equal(zf_u16(z["data"], m["offset"] + 10), 0, e[0] + ": time 00:00:00")
+        mt.assert_equal(zf_u16(z["data"], m["offset"] + 12), dos_date, e[0] + ": date 2026-01-01")
+    }
+    for n in o["members"] { mt.assert_equal(member(z, n), files.read_bytes(pl.root() + "/" + n), n) }
+    var rows = []
+    for line in string.split(text_of(z, dist + "RECORD"), "\n") {
+        if line != "" { rows = rows + [string.split(line, ",")] }
+    }
+    var row_names = []
+    for r in rows { row_names = row_names + [r[0]] }
+    mt.assert_equal(row_names, names, "RECORD names every member in order")
+    for r in rows {
+        mt.assert_equal(len(r), 3, "RECORD row " + r[0])
+        if r[0] == dist + "RECORD" {
+            mt.assert_equal([r[1], r[2]], ["", ""], "RECORD itself is unhashed")
+        } else {
+            let data = member(z, r[0])
+            mt.assert_equal([r[1], r[2]], [record_digest(data), str(len(data))], r[0])
+        }
+    }
+    mt.assert_equal(member(z, dist + "licenses/LICENSE"), files.read_bytes(pl.root() + "/LICENSE"))
+    let w = headers(text_of(z, dist + "WHEEL"))
+    mt.assert_equal([header(w, "Wheel-Version"), header(w, "Root-Is-Purelib"), header(w, "Tag")], ["1.0", "true", "py3-none-any"])
+    let meta_text = text_of(z, dist + "METADATA")
+    let meta = headers(meta_text)
+    let p = o["project"]
+    mt.assert_equal([header(meta, "Metadata-Version"), header(meta, "Name"), header(meta, "Version"), header(meta, "Summary"), header(meta, "Requires-Python")],
+                    ["2.4", p["name"], o["wheel_version"], p["description"], p["requires-python"]])
+    mt.assert_equal(collections.sorted(header_all(meta, "Provides-Extra")), o["extras"])
+    mt.assert_equal(len(header_all(meta, "Requires-Dist")), o["requires_dist"])
+    mt.assert_in("Requires-Dist: uvicorn<1,>=0.30; extra == \"web\"", meta_text)
+    mt.assert_equal(text_of(z, dist + "entry_points.txt"), "[console_scripts]\nyumiscript = yumiscript:main\n")
+    mt.assert_equal(text_of(z, dist + "top_level.txt"), "yumiscript\nyumiscript_core\n")
+}
+
+fn test_deterministic_across_runs() {
+    let again_dir = dir() + "/again"
+    files.mkdir_p(again_dir)
+    let again = again_dir + "/" + oracle()["name"]
+    mt.assert_equal(release(["wheel", "-o", again, "--root", pl.root()], again_dir)["code"], 0)
+    mt.assert_equal(crypto.sha256_file(again), crypto.sha256_file(wheel()))
+}
+
+var TREES = 0
+
+// the small tree of WheelRefusals.tree
+fn tree(pyproject = null, version = null) {
+    TREES = TREES + 1
+    let base = dir() + "/tree" + str(TREES)
+    files.mkdir_p(base + "/yumiscript_core")
+    files.write_text(base + "/yumiscript.py", "x = 1\n")
+    files.write_text(base + "/yumiscript_core/__init__.py", "")
+    files.write_text(base + "/yumiscript_core/.hidden.py", "")
+    var v = "1.2.3"
+    if version != null { v = version }
+    files.write_text(base + "/yumiscript_core/version.py", "VERSION = \"" + v + "\"\n")
+    var text = "[project]\nname = \"demo-pkg\"\nversion = \"1.2.3\"\n\n[tool.setuptools]\npy-modules = [\"yumiscript\"]\npackages = [\"yumiscript_core\"]\n"
+    if pyproject != null { text = pyproject }
+    files.write_text(base + "/pyproject.toml", text)
+    return base
+}
+
+fn test_a_small_tree_makes_the_wheel_of_its_name_and_skips_dotfiles() {
+    let base = tree()
+    let out = base + "/demo_pkg-1.2.3-py3-none-any.whl"
+    let done = release(["wheel", "-o", out, "--root", base])
+    mt.assert_equal(done["code"], 0, both(done))
+    let z = read_zip(out)
+    mt.assert_equal(names_of(z), ["yumiscript.py", "yumiscript_core/__init__.py", "yumiscript_core/version.py", "demo_pkg-1.2.3.dist-info/METADATA", "demo_pkg-1.2.3.dist-info/WHEEL", "demo_pkg-1.2.3.dist-info/top_level.txt", "demo_pkg-1.2.3.dist-info/RECORD"])
+    mt.assert_equal(text_of(z, "demo_pkg-1.2.3.dist-info/METADATA"), "Metadata-Version: 2.4\nName: demo-pkg\nVersion: 1.2.3\n")
+}
+
+fn test_a_pre_release_version_is_spelled_as_pep_440_in_the_name_and_the_metadata() {
+    for pair in [["0.6.0-dev.4", "0.6.0.dev4"], ["1.0.0-rc.1", "1.0.0rc1"], ["2.0.0", "2.0.0"], ["1.0-devx", "1.0-devx"]] {
+        let version = pair[0]
+        let spelled = pair[1]
+        let pyproject = "[project]\nname = \"demo-pkg\"\nversion = \"" + version + "\"\n\n[tool.setuptools]\npy-modules = [\"yumiscript\"]\npackages = [\"yumiscript_core\"]\n"
+        let base = tree(pyproject, version)
+        let out = base + "/demo_pkg-" + spelled + "-py3-none-any.whl"
+        let done = release(["wheel", "-o", out, "--root", base])
+        mt.assert_equal(done["code"], 0, version + both(done))
+        let z = read_zip(out)
+        mt.assert_equal(text_of(z, "demo_pkg-" + spelled + ".dist-info/METADATA"), "Metadata-Version: 2.4\nName: demo-pkg\nVersion: " + spelled + "\n")
+        if spelled != version {
+            mt.assert_equal(release(["wheel", "-o", base + "/demo_pkg-" + version + "-py3-none-any.whl", "--root", base])["code"], 2, version)
+        }
+    }
+}
+
+fn test_wrong_file_name_is_a_usage_error() {
+    let base = tree()
+    let done = release(["wheel", "-o", base + "/other-1.0-py3-none-any.whl", "--root", base])
+    mt.assert_equal(done["code"], 2)
+    mt.assert_in("expected wheel demo_pkg-1.2.3-py3-none-any.whl", done["err"])
+}
+
+fn test_version_differing_from_version_py_is_refused() {
+    let base = tree(null, "9.9.9")
+    let done = release(["wheel", "-o", base + "/demo_pkg-1.2.3-py3-none-any.whl", "--root", base])
+    mt.assert_equal(done["code"], 1)
+    mt.assert_in("differs from VERSION 9.9.9", done["err"])
+}
+
+fn test_unsupported_input_is_refused_not_dropped() {
+    let cases = [["[project]\nname = \"d\"\nversion = \"1.2.3\"\nreadme = \"README.md\"\n[tool.setuptools]\npackages = [\"yumiscript_core\"]\n", "key \"readme\""], ["[project]\nname = \"d\"\nversion = \"1.2.3\"\ndependencies = [\n  \"a\",\n]\n[tool.setuptools]\npackages = [\"yumiscript_core\"]\n", "multi-line arrays"], ["[project]\nname = \"d\"\nversion = \"1.2.3\"\n[tool.setuptools]\npackages = [\"yumiscript_core\"]\n[tool.other]\nx = \"y\"\n", "table [tool.other]"], ["[project]\nname = \"d\"\nversion = \"1.2.3\"\n[tool.setuptools]\n", "no py-modules"]]
+    for c in cases {
+        let base = tree(c[0])
+        let done = release(["wheel", "-o", base + "/d-1.2.3-py3-none-any.whl", "--root", base])
+        mt.assert_equal(done["code"], 1, c[1] + ": " + both(done))
+        mt.assert_in(c[1], done["err"])
+    }
+}
+
+fn test_usage() {
+    for args in [["wheel"], ["wheel", "--root", "."], ["zip", "-o", "x.zip", "--wheel"]] {
+        mt.assert_equal(release(args, dir())["code"], 2, string.join(" ", args))
+    }
+}
+
+fn test_the_wheel_is_the_last_member_with_its_bytes() {
+    let o = oracle()
+    let tmp = dir() + "/zipwheel"
+    files.mkdir_p(tmp)
+    let out = tmp + "/with.zip"
+    let done = release(["zip", "-o", out, "--root", pl.root(), "--wheel", wheel()])
+    mt.assert_equal(done["code"], 0, both(done))
+    // the STORED zip of the whole tree is ~140 MB: a byte list costs 8 bytes per byte in the native runtime, so the archive is checked
+    // member by member from the file (central directory, local header, sizes, CRC of every member) instead of loaded whole
+    let z = check_zip_file(out, "yumiscript/dist/" + o["name"])
+    mt.assert_equal(z["problems"], 0, string.join("\n", z["lines"]))
+    let names = z["names"]
+    mt.assert_equal(names[len(names) - 1], "yumiscript/dist/" + o["name"])
+    mt.assert_equal(z["wanted"], files.read_bytes(wheel()))
+    mt.assert_equal(z["last_mode"], 33188, "mode 0100644")
+    files.write_text(tmp + "/other.whl", "x")
+    mt.assert_equal(release(["zip", "-o", tmp + "/w.zip", "--root", pl.root(), "--wheel", tmp + "/other.whl"])["code"], 2)
+    mt.assert_equal(release(["zip", "-o", tmp + "/w.zip", "--root", pl.root(), "--wheel", tmp + "/" + o["name"]])["code"], 3)
+}
+
+// test_native_zip_deflate.DeflatedWheel.test_members_record_and_install (without the pip install): the deflated wheel holds the members of the stored one, some deflated,
+// every RECORD row right
+fn test_members_record_and_install() {
+    let o = oracle()
+    let ddir = dir() + "/deflated"
+    files.mkdir_p(ddir)
+    let deflated = ddir + "/" + o["name"]
+    let done = release(["wheel", "-o", deflated, "--root", pl.root()], "", true)
+    mt.assert_equal(done["code"], 0, both(done))
+    mt.assert_in("deflated)", done["out"])
+    let z = read_zip(deflated)
+    let s = read_zip(wheel())
+    mt.assert_equal(zr.check(z["data"], null, {})["problems"], 0)
+    mt.assert_equal(names_of(z), names_of(s))
+    var any_deflated = false
+    for e in z["members"] {
+        if e[2]["method"] == 8 { any_deflated = true }
+    }
+    mt.assert_true(any_deflated, "a member is deflated")
+    let dist = o["dist"]
+    for line in string.split(text_of(z, dist + "RECORD"), "\n") {
+        if line == "" or starts(line, dist + "RECORD,") { continue }
+        let r = string.split(line, ",")
+        let data = member(z, r[0])
+        mt.assert_equal([r[1], r[2]], [record_digest(data), str(len(data))], r[0])
+        mt.assert_equal(data, member(s, r[0]), r[0] + ": the same bytes as the stored wheel")
+    }
+    // the Python method's last assertion: the deflated wheel is smaller than 0.6 of the stored one
+    mt.assert_true(files.size(deflated) * 10 < files.size(wheel()) * 6, "deflated " + str(files.size(deflated)) + " vs stored " + str(files.size(wheel())))
+}
+
+// test_zipreader_yumiscript.Wheels.test_record_is_checked: the wheel passes zipcheck; with WHEEL changed and RECORD left as it was it fails naming WHEEL; with a member that RECORD
+// does not list it fails naming it
+fn rewrite(z, path, change, extra) {
+    var entries = []
+    for e in z["members"] {
+        var data = e[1]
+        if e[0] == change[0] { data = encoding.utf8(string.replace(encoding.text(data), change[1], change[2], -1)) }
+        entries = entries + [[e[0], "", e[2]["mode"], data]]
+    }
+    zw.write_deflated(path, entries + extra)
+}
+
+fn test_record_is_checked() {
+    let o = oracle()
+    let ok = release(["zipcheck", wheel()])
+    mt.assert_equal(ok["code"], 0, both(ok))
+    let z = read_zip(wheel())
+    let bad_dir = dir() + "/bad"
+    files.mkdir_p(bad_dir)
+    let bad = bad_dir + "/" + o["name"]
+    rewrite(z, bad, [o["dist"] + "WHEEL", "true", "false"], [])
+    let r1 = release(["zipcheck", bad])
+    mt.assert_equal(r1["code"], 1, both(r1))
+    mt.assert_true(len(regex.find("WHEEL\\s+RECORD hash of .*/WHEEL does not match", both(r1))) > 0, both(r1))
+    let extra_dir = dir() + "/x"
+    files.mkdir_p(extra_dir)
+    let extra = extra_dir + "/" + o["name"]
+    rewrite(z, extra, ["", "", ""], [["yumiscript_core/sneaky.py", "", 33188, encoding.utf8("print(1)\n")]])
+    let r2 = release(["zipcheck", extra])
+    mt.assert_equal(r2["code"], 1, both(r2))
+    mt.assert_in("yumiscript_core/sneaky.py is not listed in RECORD", both(r2))
+}
+
+mt.test("test_zip_record_and_members", test_zip_record_and_members)
+mt.test("test_deterministic_across_runs", test_deterministic_across_runs)
+mt.test("test_a_small_tree_makes_the_wheel_of_its_name_and_skips_dotfiles", test_a_small_tree_makes_the_wheel_of_its_name_and_skips_dotfiles)
+mt.test("test_a_pre_release_version_is_spelled_as_pep_440_in_the_name_and_the_metadata", test_a_pre_release_version_is_spelled_as_pep_440_in_the_name_and_the_metadata)
+mt.test("test_wrong_file_name_is_a_usage_error", test_wrong_file_name_is_a_usage_error)
+mt.test("test_version_differing_from_version_py_is_refused", test_version_differing_from_version_py_is_refused)
+mt.test("test_unsupported_input_is_refused_not_dropped", test_unsupported_input_is_refused_not_dropped)
+mt.test("test_usage", test_usage)
+mt.test("test_the_wheel_is_the_last_member_with_its_bytes", test_the_wheel_is_the_last_member_with_its_bytes)
+mt.test("test_members_record_and_install", test_members_record_and_install)
+mt.test("test_record_is_checked", test_record_is_checked)
+system.exit(mt.run())

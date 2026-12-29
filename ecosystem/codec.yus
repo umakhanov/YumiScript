@@ -1,0 +1,243 @@
+// ecosystem/codec: hex, base64 (standard and URL-safe) and a byte xor over BYTE LISTS, v3 subset.  These are plain encodings, not cryptography: the cryptography of the
+// applications is std.crypto (hmac_sha256, pbkdf2_hmac_sha256, random_bytes, equal, sha256_bytes).  Checked against Python's binascii / base64 in tests/apps/test_codec.py.
+//   codec.hex(bytes) -> lower-case text          codec.from_hex(text) -> bytes, or null for odd length / a non-hex character
+//   codec.b64(bytes) -> text with "=" padding    codec.b64_decode(text) -> bytes, or null (bad length, alphabet or padding)
+//   codec.b64url(bytes) -> text without padding  codec.b64url_decode(text) -> bytes, or null
+//   codec.xor_bytes(a, b) -> bytes (same length, throws otherwise)
+//   codec.valid_utf8(bytes) -> true when the bytes are strict UTF-8 (no overlongs, no surrogates, nothing above U+10FFFF)
+//   codec.text_strict(bytes) -> text, or null for invalid UTF-8     codec.text_lossy(bytes) -> text, every invalid byte replaced with U+FFFD (what CPython's errors="replace" gives per byte)
+// std.encoding.text RAISES on invalid UTF-8 (like CPython), so every conversion of bytes that came from outside (a socket, a pipe, a file, stdin) goes through text_strict or
+// text_lossy, the only two places of the ecosystem that may call it on such bytes.  Binary keys are byte lists: std.crypto.hmac_sha256 takes them as they are.
+import std.collections as collections
+import std.encoding as encoding
+import std.string as string
+
+let HEXDIGITS = "0123456789abcdef"
+let B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn hex(bytes) {
+    let sb = collections.string_builder()
+    for b in bytes {
+        sb.push(string.slice(HEXDIGITS, int(b / 16), int(b / 16) + 1))
+        sb.push(string.slice(HEXDIGITS, b % 16, b % 16 + 1))
+    }
+    return sb.to_string()
+}
+
+fn hexval(c) {
+    let at = string.split(HEXDIGITS, string.lower(c))
+    if len(at) < 2 { return -1 }
+    return len(at[0])
+}
+
+fn from_hex(s) {
+    if len(s) % 2 != 0 { return null }
+    let out = collections.list_builder()
+    var i = 0
+    while i + 1 < len(s) {
+        let hi = hexval(s[i])
+        let lo = hexval(s[i + 1])
+        if hi < 0 or lo < 0 { return null }
+        out.push(hi * 16 + lo)
+        i = i + 2
+    }
+    return out.to_list()
+}
+
+fn b64(bytes) {
+    let sb = collections.string_builder()
+    var i = 0
+    let n = len(bytes)
+    while i < n {
+        let b0 = bytes[i]
+        var b1 = 0
+        var b2 = 0
+        if i + 1 < n { b1 = bytes[i + 1] }
+        if i + 2 < n { b2 = bytes[i + 2] }
+        let v = b0 * 65536 + b1 * 256 + b2
+        sb.push(string.slice(B64, int(v / 262144) % 64, int(v / 262144) % 64 + 1))
+        sb.push(string.slice(B64, int(v / 4096) % 64, int(v / 4096) % 64 + 1))
+        if i + 1 < n { sb.push(string.slice(B64, int(v / 64) % 64, int(v / 64) % 64 + 1)) } else { sb.push("=") }
+        if i + 2 < n { sb.push(string.slice(B64, v % 64, v % 64 + 1)) } else { sb.push("=") }
+        i = i + 3
+    }
+    return sb.to_string()
+}
+
+fn b64val(c) {
+    let at = string.split(B64, c)
+    if len(at) != 2 or len(c) != 1 { return -1 }
+    return len(at[0])
+}
+
+fn b64_decode(s) {
+    if len(s) % 4 != 0 { return null }
+    let out = collections.list_builder()
+    var i = 0
+    while i < len(s) {
+        let c2 = s[i + 2]
+        let c3 = s[i + 3]
+        let v0 = b64val(s[i])
+        let v1 = b64val(s[i + 1])
+        var v2 = 0
+        var v3 = 0
+        var pad2 = false
+        var pad3 = false
+        if c2 == "=" { pad2 = true } else { v2 = b64val(c2) }
+        if c3 == "=" { pad3 = true } else { v3 = b64val(c3) }
+        if v0 < 0 or v1 < 0 or v2 < 0 or v3 < 0 { return null }
+        if (pad2 and not pad3) or ((pad2 or pad3) and i + 4 != len(s)) { return null }
+        let v = v0 * 262144 + v1 * 4096 + v2 * 64 + v3
+        out.push(int(v / 65536))
+        if not pad2 { out.push(int(v / 256) % 256) }
+        if not pad3 { out.push(v % 256) }
+        i = i + 4
+    }
+    return out.to_list()
+}
+
+fn b64url(bytes) {
+    var s = b64(bytes)
+    s = string.replace(s, "+", "-")
+    s = string.replace(s, "/", "_")
+    s = string.replace(s, "=", "")
+    return s
+}
+
+fn b64url_decode(s) {
+    if len(string.split(s, "+")) > 1 or len(string.split(s, "/")) > 1 { return null }
+    var t = string.replace(s, "-", "+")
+    t = string.replace(t, "_", "/")
+    if len(string.split(t, "=")) > 1 { return null }
+    let rem = len(t) % 4
+    if rem == 1 { return null }
+    if rem == 2 { t = t + "==" }
+    if rem == 3 { t = t + "=" }
+    return b64_decode(t)
+}
+
+// xor of two nibbles, the table of all 16 x 16 pairs (built once, at load)
+fn build_xor_table() {
+    let t = collections.list_builder()
+    var x = 0
+    while x < 16 {
+        var y = 0
+        while y < 16 {
+            var out = 0
+            var bit = 1
+            var p = x
+            var q = y
+            var i = 0
+            while i < 4 {
+                if (p % 2) != (q % 2) { out = out + bit }
+                p = int(p / 2)
+                q = int(q / 2)
+                bit = bit * 2
+                i = i + 1
+            }
+            t.push(out)
+            y = y + 1
+        }
+        x = x + 1
+    }
+    return t.to_list()
+}
+
+let XOR4 = build_xor_table()
+
+// xor of two bytes (two table lookups: the high and the low nibble)
+fn xor8(a, b) {
+    return XOR4[int(a / 16) * 16 + int(b / 16)] * 16 + XOR4[(a % 16) * 16 + (b % 16)]
+}
+
+fn xor_bytes(a, b) {
+    if len(a) != len(b) { throw "codec.xor_bytes: lengths differ" }
+    let out = collections.list_builder()
+    var i = 0
+    while i < len(a) {
+        out.push(xor8(a[i], b[i]))
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+fn is_cont(b) {
+    return b >= 128 and b <= 191
+}
+
+// length of the valid UTF-8 sequence at bytes[i], or 0 when the byte there starts none
+fn seq_len(bytes, i) {
+    let n = len(bytes)
+    let b = bytes[i]
+    if b < 128 { return 1 }
+    if b >= 194 and b <= 223 {
+        if i + 1 < n and is_cont(bytes[i + 1]) { return 2 }
+        return 0
+    }
+    if b >= 224 and b <= 239 {
+        if i + 2 >= n or not is_cont(bytes[i + 1]) or not is_cont(bytes[i + 2]) { return 0 }
+        if b == 224 and bytes[i + 1] < 160 { return 0 }
+        if b == 237 and bytes[i + 1] > 159 { return 0 }
+        return 3
+    }
+    if b >= 240 and b <= 244 {
+        if i + 3 >= n or not is_cont(bytes[i + 1]) or not is_cont(bytes[i + 2]) or not is_cont(bytes[i + 3]) { return 0 }
+        if b == 240 and bytes[i + 1] < 144 { return 0 }
+        if b == 244 and bytes[i + 1] > 143 { return 0 }
+        return 4
+    }
+    return 0
+}
+
+fn valid_utf8(bytes) {
+    let n = len(bytes)
+    var i = 0
+    while i < n {
+        let k = seq_len(bytes, i)
+        if k == 0 { return false }
+        i = i + k
+    }
+    return true
+}
+
+// the native decoder first (fast, it is the common case); only a failure sends the bytes through the YumiScript scan
+fn text_strict(bytes) {
+    try {
+        return encoding.text(bytes)
+    } catch e {
+        return null
+    }
+}
+
+fn text_lossy(bytes) {
+    try {
+        return encoding.text(bytes)
+    } catch e {
+    }
+    let n = len(bytes)
+    let out = collections.list_builder()
+    var i = 0
+    while i < n {
+        let k = seq_len(bytes, i)
+        if k == 0 {
+            out.push(239)
+            out.push(191)
+            out.push(189)
+            i = i + 1
+        } else {
+            var j = 0
+            while j < k {
+                out.push(bytes[i + j])
+                j = j + 1
+            }
+            i = i + k
+        }
+    }
+    return encoding.text(out.to_list())
+}
+
+// the character of one byte below 128 (used for status bytes and unreserved characters, never for data from outside); a larger byte gives "?"
+fn ascii_char(b) {
+    if b > 127 or b < 0 { return "?" }
+    return string.slice(encoding.text([b]), 0, 1)
+}

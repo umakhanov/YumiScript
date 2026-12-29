@@ -1,0 +1,157 @@
+// Probe for std.net.listen options (reuse_port), std.net.peer and std.signal (selfhost/native/rt/net.yus, signal.yus).
+// usage: g7_probe server NAME REUSE [PORT]   accept loop on net.poll with SIGTERM / SIGINT watched; each connection gets one line "NAME PEER"
+//        g7_probe api                         deterministic single-process checks, one result per line
+import std.net as net
+import std.signal as signal
+import std.process as process
+import std.cli as cli
+import std.files as files
+import std.string as string
+
+fn attempt(label, id, a, b) {
+    try {
+        if id == 1 { return str(net.listen("127.0.0.1", 0, 16, a)) }
+        if id == 2 { return str(net.peer(a)) }
+        if id == 3 { return str(signal.watch(a)) }
+        if id == 4 { return str(signal.read(a)) }
+        if id == 5 { return str(signal.close(a)) }
+    } catch e {
+        return "ERR " + str(e)
+    }
+    return "?"
+}
+
+fn show(label, value) {
+    print(label, value)
+}
+
+fn mask_of(text) {
+    for line in string.split(text, "\n") {
+        if string.starts_with(line, "SigBlk:") { return string.trim(string.split(line, ":")[1]) }
+    }
+    return "?"
+}
+
+fn run_server(name, reuse, port) {
+    var options = null
+    if reuse == "1" { options = {"reuse_port": true} }
+    let l = net.listen("127.0.0.1", port, 128, options)
+    // the signals are watched before the port is announced: a test that signals as soon as it reads the port line cannot win the race
+    let s = signal.watch(["TERM", "INT"])
+    print("port", net.local_port(l))
+    var running = true
+    var served = 0
+    while running {
+        let ready = net.poll([l, s], 1000)
+        for h in ready {
+            if h == s {
+                let which = signal.read(s)
+                if which != null {
+                    print("signal", which)
+                    running = false
+                }
+            } else {
+                let c = net.accept_some(l)
+                if c != null {
+                    net.send(c, name + " " + net.peer(c) + "\n")
+                    net.close(c)
+                    served = served + 1
+                }
+            }
+        }
+    }
+    net.close(l)
+    signal.close(s)
+    print("served", served)
+}
+
+fn run_api() {
+    // reuse_port
+    show("listen-null", attempt("l", 1, null, 0) != "?")
+    show("listen-reuse", attempt("l", 1, {"reuse_port": true}, 0) != "?")
+    show("listen-reuse-false", attempt("l", 1, {"reuse_port": false}, 0) != "?")
+    show("listen-empty-map", attempt("l", 1, {}, 0) != "?")
+    show("listen-bad-type", attempt("l", 1, 5, 0))
+    show("listen-bad-option", attempt("l", 1, {"reuse_addr": true}, 0))
+    show("listen-bad-value", attempt("l", 1, {"reuse_port": 1}, 0))
+    // peer
+    let l = net.listen("127.0.0.1", 0, 16, {"reuse_port": true})
+    let port = net.local_port(l)
+    let client = net.connect("127.0.0.1", port)
+    var c = net.accept_some(l)
+    var tries = 0
+    while c == null and tries < 50 {
+        net.poll([l], 100)
+        c = net.accept_some(l)
+        tries = tries + 1
+    }
+    let there = net.peer(c)
+    let here = net.peer(client)
+    show("peer-of-accepted-is-client", there == "127.0.0.1:" + str(net.local_port(client)))
+    show("peer-of-client-is-server", here == "127.0.0.1:" + str(port))
+    show("peer-listener", attempt("p", 2, l, 0))
+    show("peer-bad", attempt("p", 2, 12345, 0))
+    net.close(c)
+    show("peer-closed", attempt("p", 2, c, 0))
+    // signals
+    show("watch-empty", attempt("w", 3, [], 0))
+    show("watch-type", attempt("w", 3, "TERM", 0))
+    show("watch-item", attempt("w", 3, [1], 0))
+    show("watch-unknown", attempt("w", 3, ["KILL"], 0))
+    show("watch-unknown2", attempt("w", 3, ["TERM", "STOP"], 0))
+    let before = mask_of(files.read_text("/proc/self/status"))
+    show("mask-before", before)
+    let w = signal.watch(["SIGUSR1", "TERM"])
+    show("mask-blocked", mask_of(files.read_text("/proc/self/status")))
+    show("nothing-pending", signal.read(w))
+    show("poll-idle", net.poll([w], 50))
+    let pid = string.split(files.read_text("/proc/self/stat"), " ")[0]
+    // a signal sent by a child (its parent is this process); the child itself must not inherit the blocked mask
+    // (only shell built-ins: the line of /proc/self/status is found by `read` and `case`, not by grep, so a root file system with a shell and no coreutils runs it)
+    let r = process.run(["/bin/sh", "-c", "while read -r l; do case \"$l\" in SigBlk:*) echo \"$l\";; esac; done < /proc/self/status; kill -USR1 " + pid + "; kill -TERM " + pid])
+    show("child-mask", string.trim(r["stdout"]))
+    show("poll-ready", net.poll([w], 2000) == [w])
+    var got = []
+    var more = signal.read(w)
+    while more != null {
+        got = got + [more]
+        more = signal.read(w)
+    }
+    show("read-names", sorted_names(got))
+    show("drained", signal.read(w))
+    show("poll-idle-again", net.poll([w], 20))
+    show("read-bad", attempt("r", 4, l, 0))
+    show("close", attempt("c", 5, w, 0))
+    show("mask-after-close", mask_of(files.read_text("/proc/self/status")))
+    show("close-again", attempt("c", 5, w, 0))
+    show("read-closed", attempt("r", 4, w, 0))
+    // two watchers: closing one keeps the signals of the other blocked
+    let a = signal.watch(["USR2"])
+    let b = signal.watch(["USR2", "HUP"])
+    show("two-watchers", mask_of(files.read_text("/proc/self/status")))
+    signal.close(b)
+    show("after-first-close", mask_of(files.read_text("/proc/self/status")))
+    net.close(a)
+    show("after-second-close", mask_of(files.read_text("/proc/self/status")))
+    net.close(client)
+    net.close(l)
+}
+
+fn sorted_names(names) {
+    var out = []
+    for want in ["TERM", "USR1"] {
+        for n in names {
+            if n == want { out = out + [n] }
+        }
+    }
+    return str(out) + " of " + str(len(names))
+}
+
+let a = cli.args()
+if len(a) >= 1 and a[0] == "server" {
+    var port = 0
+    if len(a) >= 4 { port = int(a[3]) }
+    run_server(a[1], a[2], port)
+} else {
+    run_api()
+}

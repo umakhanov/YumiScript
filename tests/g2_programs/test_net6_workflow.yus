@@ -1,0 +1,168 @@
+// tests/test_workflow.py without Python (G.3), the three methods that run `yumiscript run` / `yumiscript dev` servers: device sessions with deploy / restart / rollback, `dev` reload after a saved
+// source file, and `run --vm` of the installed api template.  The NATIVE `yumiscript` of this tree (templates from yumiscript_core/templates) is driven the way the Python test drives the reference:
+// every assertion of the three methods is made; the answers (statuses, bodies, the "1/1 passed" lines, the "restarting" line) are those the Python test asserts on the reference.
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "cliruns_lib.yus" as cl
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.http as http
+import std.process as process
+import std.string as string
+import std.system as system
+import std.time as time
+
+var SERIAL = 0
+var BUF = ""
+
+fn now_ms() { return int(time.monotonic() * 1000) }
+
+fn base_env(db) {
+    return {"PATH": "/usr/bin:/bin", "HOME": pl.scratch("net6home"), "YUMI_PORT": "0", "YUMI_NOTES_DB": db, "YUMI_TEMPLATES": pl.root() + "/yumiscript_core/templates", "YUMI_HELPER_DIR": cl.tools(), "YUMI_HOME": cl.tools(), "PYTHONDONTWRITEBYTECODE": "1"}
+}
+
+fn fresh() {
+    SERIAL = SERIAL + 1
+    let d = pl.scratch("net6wf") + "/s" + str(SERIAL)
+    files.mkdir_p(d)
+    return d
+}
+
+// cli(*args, cwd=...): the code must be 0
+fn cli(args, cwd) {
+    let r = procs.run([cl.tools() + "/yumiscript"] + args, {"env": base_env(cwd + "/none.sqlite"), "cwd": cwd, "timeout_ms": 120000})
+    mt.assert_equal(r["code"], 0, "yumiscript " + string.join(" ", args) + ": " + r["err"] + r["out"])
+    return r
+}
+
+// a running server: {"p": process, "buf": text read}; read_line waits for the next stdout line
+fn serve(cwd, db, args) {
+    let p = process.spawn([cl.tools() + "/yumiscript"] + args, {"stdin": "null", "stdout": "pipe", "stderr": "pipe", "env": base_env(db), "cwd": cwd, "die_with_parent": true})
+    BUF = ""
+    return {"p": p}
+}
+
+fn rest(parts) {
+    var out = []
+    var i = 1
+    while i < len(parts) {
+        out = out + [parts[i]]
+        i = i + 1
+    }
+    return out
+}
+
+fn read_line(s, wait_ms) {
+    let begin = now_ms()
+    while not collections.contains(BUF, "\n") {
+        if now_ms() - begin > wait_ms { mt.fail("no line from the server in " + str(wait_ms) + " ms: " + BUF) }
+        let chunk = process.read_some(s["p"], 65536, 1)
+        if chunk == null { mt.fail("the server ended: " + BUF) }
+        if len(chunk) > 0 { BUF = BUF + encoding.text(chunk) } else { time.sleep(0.02) }
+    }
+    let parts = string.split(BUF, "\n")
+    BUF = string.join("\n", rest(parts))
+    return string.trim(parts[0])
+}
+
+fn address(s) {
+    let a = read_line(s, 60000)
+    mt.assert_true(string.starts_with(a, "http://127.0.0.1:"), a)
+    return a
+}
+
+fn stop(s) {
+    try { process.kill(s["p"], 15) } catch e { }
+    try { process.wait(s["p"]) } catch e { }
+}
+
+// fetch(url, title=None): a GET, or a form POST of title
+fn fetch(url, title = null) {
+    if title == null { return http.request("GET", url, "", {}, 10) }
+    return http.request("POST", url, "title=" + http.quote(title), {"Content-Type": "application/x-www-form-urlencoded"}, 10)
+}
+
+fn text_of(url, title = null) {
+    let r = fetch(url, title)
+    mt.assert_equal(r["status"], 200, url)
+    return r["body"]
+}
+
+// a note that was kept sends the browser on to the page with the notes, so that a reload does not keep it twice; the page behind it
+fn page_after_note(url, title) {
+    let kept = fetch(url + "/notes", title)
+    mt.assert_equal(kept["status"], 303, kept["body"])
+    mt.assert_equal(kept["headers"]["Location"], "/")
+    return text_of(url + "/")
+}
+
+fn test_device_sessions_deploy_restart_and_rollback() {
+    pl.need_sqlite3()
+    let base = fresh()
+    let releases = base + "/live"
+    let database = base + "/data.sqlite"
+    cli(["init", "notes", "--template", "notes"], base)
+    let project = base + "/notes"
+    mt.assert_in("1/1 passed", cli(["test"], project)["out"])
+    let key = "hello <world>"
+    var s = serve(project, database, ["run"])
+    let url = address(s)
+    mt.assert_equal(text_of(url + "/health"), "ok")
+    mt.assert_in("hello &lt;world&gt;", page_after_note(url, key))
+    mt.assert_equal(fetch(url + "/notes", "")["status"], 400)
+    mt.assert_equal(http.request("POST", url + "/notes", "{\"title\":5}", {"Content-Type": "application/json"}, 10)["status"], 415)
+    stop(s)
+    cli(["deploy", "--to", releases], project)
+    let routes = project + "/src/notes.yus"
+    files.write_text(routes, string.replace(files.read_text(routes), "Заметки", "Shared Notes v2"))
+    mt.assert_in("1/1 passed", cli(["test"], project + "/src")["out"])
+    cli(["deploy", "--to", releases], project)
+    s = serve(base, database, ["run", "--release", releases])
+    var u2 = address(s)
+    mt.assert_in("Shared Notes v2", text_of(u2))
+    mt.assert_in("hello &lt;world&gt;", text_of(u2))
+    stop(s)
+    cli(["rollback", "--to", releases], base)
+    s = serve(base, database, ["run", "--release", releases])
+    u2 = address(s)
+    mt.assert_in("Заметки", text_of(u2))
+    mt.assert_in("hello &lt;world&gt;", text_of(u2))
+    stop(s)
+    let found = procs.run(["find", releases, "-name", "*.sqlite"], {"env": {"PATH": "/usr/bin:/bin"}})
+    mt.assert_equal(string.trim(found["out"]), "")
+}
+
+fn test_dev_reloads_after_save() {
+    pl.need_sqlite3()
+    let tmp = fresh()
+    let project = tmp + "/notes"
+    cli(["init", project, "--template", "notes"], tmp)
+    var s = serve(project, tmp + "/db.sqlite", ["dev"])
+    var url = address(s)
+    mt.assert_in("first note", page_after_note(url, "first note"))
+    let routes = project + "/src/notes.yus"
+    files.write_text(routes, string.replace(files.read_text(routes), "Заметки", "Reloaded notes"))
+    mt.assert_in("restarting", read_line(s, 60000))
+    url = read_line(s, 60000)
+    mt.assert_in("Reloaded notes", text_of(url))
+    mt.assert_in("first note", text_of(url))
+    stop(s)
+}
+
+fn test_vm_runs_installed_api_callbacks() {
+    pl.need_sqlite3()
+    let tmp = fresh()
+    let project = tmp + "/api"
+    cli(["init", project, "--template", "api"], tmp)
+    let s = serve(project, tmp + "/unused.db", ["run", "--vm"])
+    let url = address(s)
+    mt.assert_in("\"YumiScript\"", text_of(url + "/hello/YumiScript"))
+    stop(s)
+}
+
+mt.test("test_device_sessions_deploy_restart_and_rollback", test_device_sessions_deploy_restart_and_rollback)
+mt.test("test_dev_reloads_after_save", test_dev_reloads_after_save)
+mt.test("test_vm_runs_installed_api_callbacks", test_vm_runs_installed_api_callbacks)
+system.exit(mt.run())

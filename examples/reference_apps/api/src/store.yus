@@ -1,0 +1,190 @@
+// Bookmarks API data access: users, API tokens, bookmarks and their tags.  Every function takes the database handle.
+// Every query that touches a token or a bookmark names its owner, so what belongs to somebody else is "not found", never "forbidden" (no way to probe other people's ids).
+import std.database as database
+import std.time as time
+import std.datetime as datetime
+
+fn now() {
+    return int(time.unix())
+}
+
+fn iso(ts) {
+    return datetime.utc(ts)
+}
+
+fn like_escape(text) {
+    var t = text.replace("\\", "\\\\")
+    t = t.replace("%", "\\%")
+    return t.replace("_", "\\_")
+}
+
+fn unique_violation(problem) {
+    return "UNIQUE" in str(problem)
+}
+
+// ---------------------------------------------------------------- users and tokens
+fn user_by_name(db, username) {
+    let rows = database.query(db, "SELECT id, username, pass_record FROM users WHERE username = ?", [username])
+    if len(rows) == 0 { return null }
+    return rows[0]
+}
+
+// the id of the new user, or null when the name is taken (the UNIQUE index decides, so two parallel registrations cannot both win)
+fn create_user(db, username, record) {
+    try {
+        return database.insert(db, "users", {"username": username, "pass_record": record, "created_at": now()})
+    } catch problem {
+        if unique_violation(problem) { return null }
+        throw problem
+    }
+}
+
+fn count_tokens(db, user_id) {
+    return database.query(db, "SELECT COUNT(*) AS n FROM tokens WHERE user_id = ? AND expires_at > ?", [user_id, now()])[0]["n"]
+}
+
+fn create_token(db, user_id, name, hash, days) {
+    let ts = now()
+    let id = database.insert(db, "tokens", {"user_id": user_id, "name": name, "token_hash": hash, "created_at": ts, "last_used_at": 0, "expires_at": ts + days * 86400})
+    return {"id": id, "name": name, "created_at": iso(ts), "expires_at": iso(ts + days * 86400)}
+}
+
+fn list_tokens(db, user_id) {
+    var out = []
+    for t in database.query(db, "SELECT id, name, created_at, last_used_at, expires_at FROM tokens WHERE user_id = ? ORDER BY id", [user_id]) {
+        var used = null
+        if t["last_used_at"] > 0 { used = iso(t["last_used_at"]) }
+        out = out + [{"id": t["id"], "name": t["name"], "created_at": iso(t["created_at"]), "last_used_at": used, "expires_at": iso(t["expires_at"]), "expired": t["expires_at"] <= now()}]
+    }
+    return out
+}
+
+fn delete_token(db, user_id, id) {
+    return database.execute(db, "DELETE FROM tokens WHERE id = ? AND user_id = ?", [id, user_id]) == 1
+}
+
+// the owner of a token (by the hash of it): {"id", "username", "token_id"} or null when unknown or expired; last_used_at is refreshed at most once a minute
+fn token_owner(db, hash) {
+    let ts = now()
+    let rows = database.query(db, "SELECT t.id AS token_id, u.id AS id, u.username AS username, t.last_used_at AS used FROM tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = ? AND t.expires_at > ?", [hash, ts])
+    if len(rows) == 0 { return null }
+    let row = rows[0]
+    if row["used"] < ts - 60 { database.execute(db, "UPDATE tokens SET last_used_at = ? WHERE id = ?", [ts, row["token_id"]]) }
+    return {"id": row["id"], "username": row["username"], "token_id": row["token_id"]}
+}
+
+// ---------------------------------------------------------------- bookmarks
+fn tags_of(db, ids) {
+    var by = {}
+    if len(ids) == 0 { return by }
+    var marks = []
+    for id in ids { marks = marks + ["?"] }
+    for row in database.query(db, "SELECT bookmark_id, tag FROM tags WHERE bookmark_id IN (" + marks.join(",") + ") ORDER BY tag", ids) {
+        let key = str(row["bookmark_id"])
+        var have = []
+        if key in by { have = by[key] }
+        by[key] = have + [row["tag"]]
+    }
+    return by
+}
+
+fn shown(row, tags) {
+    var mine = []
+    if str(row["id"]) in tags { mine = tags[str(row["id"])] }
+    return {"id": row["id"], "url": row["url"], "title": row["title"], "notes": row["notes"], "tags": mine, "created_at": iso(row["created_at"]), "updated_at": iso(row["updated_at"])}
+}
+
+fn count_bookmarks(db, user_id) {
+    return database.query(db, "SELECT COUNT(*) AS n FROM bookmarks WHERE user_id = ?", [user_id])[0]["n"]
+}
+
+fn put_tags(tx, id, tags) {
+    database.execute(tx, "DELETE FROM tags WHERE bookmark_id = ?", [id])
+    for tag in tags { database.insert(tx, "tags", {"bookmark_id": id, "tag": tag}) }
+    return null
+}
+
+fn insert_tx(tx, user_id, v) {
+    let ts = now()
+    let id = database.insert(tx, "bookmarks", {"user_id": user_id, "url": v["url"], "title": v["title"], "notes": v["notes"], "created_at": ts, "updated_at": ts})
+    put_tags(tx, id, v["tags"])
+    return id
+}
+
+// the id of the new bookmark, or null when this user already has that URL
+fn create_bookmark(db, user_id, v) {
+    try {
+        return database.atomic(db, fn(tx) => insert_tx(tx, user_id, v))
+    } catch problem {
+        if unique_violation(problem) { return null }
+        throw problem
+    }
+}
+
+fn get_bookmark(db, user_id, id) {
+    let rows = database.query(db, "SELECT id, url, title, notes, created_at, updated_at FROM bookmarks WHERE id = ? AND user_id = ?", [id, user_id])
+    if len(rows) == 0 { return null }
+    return shown(rows[0], tags_of(db, [id]))
+}
+
+fn bookmark_filter(user_id, q, tag) {
+    var where = "user_id = ?"
+    var params = [user_id]
+    if q != "" {
+        where = where + " AND (title LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\' OR notes LIKE ? ESCAPE '\\')"
+        let pattern = "%" + like_escape(q) + "%"
+        params = params + [pattern, pattern, pattern]
+    }
+    if tag != "" {
+        where = where + " AND EXISTS (SELECT 1 FROM tags WHERE tags.bookmark_id = bookmarks.id AND tags.tag = ?)"
+        params = params + [tag]
+    }
+    return [where, params]
+}
+
+fn count_matching(db, user_id, q, tag) {
+    let f = bookmark_filter(user_id, q, tag)
+    return database.query(db, "SELECT COUNT(*) AS n FROM bookmarks WHERE " + f[0], f[1])[0]["n"]
+}
+
+fn list_bookmarks(db, user_id, q, tag, limit, offset) {
+    let f = bookmark_filter(user_id, q, tag)
+    let rows = database.query(db, "SELECT id, url, title, notes, created_at, updated_at FROM bookmarks WHERE " + f[0] + " ORDER BY id DESC LIMIT ? OFFSET ?", f[1] + [limit, offset])
+    var ids = []
+    for r in rows { ids = ids + [r["id"]] }
+    let tags = tags_of(db, ids)
+    var out = []
+    for r in rows { out = out + [shown(r, tags)] }
+    return out
+}
+
+fn update_tx(tx, user_id, id, changes) {
+    let rows = database.query(tx, "SELECT url, title, notes FROM bookmarks WHERE id = ? AND user_id = ?", [id, user_id])
+    if len(rows) == 0 { return false }
+    var row = rows[0]
+    for key in ["url", "title", "notes"] {
+        if key in changes { row[key] = changes[key] }
+    }
+    database.execute(tx, "UPDATE bookmarks SET url = ?, title = ?, notes = ?, updated_at = ? WHERE id = ? AND user_id = ?", [row["url"], row["title"], row["notes"], now(), id, user_id])
+    if "tags" in changes { put_tags(tx, id, changes["tags"]) }
+    return true
+}
+
+// "ok", "missing" (not yours or not there) or "duplicate" (another bookmark of yours has that URL)
+fn update_bookmark(db, user_id, id, changes) {
+    try {
+        if database.atomic(db, fn(tx) => update_tx(tx, user_id, id, changes)) { return "ok" }
+        return "missing"
+    } catch problem {
+        if unique_violation(problem) { return "duplicate" }
+        throw problem
+    }
+}
+
+fn delete_bookmark(db, user_id, id) {
+    return database.execute(db, "DELETE FROM bookmarks WHERE id = ? AND user_id = ?", [id, user_id]) == 1
+}
+
+fn tag_counts(db, user_id) {
+    return database.query(db, "SELECT tags.tag AS tag, COUNT(*) AS count FROM tags JOIN bookmarks ON bookmarks.id = tags.bookmark_id WHERE bookmarks.user_id = ? GROUP BY tags.tag ORDER BY count DESC, tag ASC", [user_id])
+}

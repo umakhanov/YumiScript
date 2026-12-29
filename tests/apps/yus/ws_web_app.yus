@@ -1,0 +1,107 @@
+// Test application of stage H3 for WebSockets in std.web (subprotocols, permessage-deflate, many connections).
+//   argv: PORT [key=value ...]   keys: max_connections (1..7680), deflate (0/1: the app-wide default of ws_defaults), protocols (comma list, app-wide default),
+//                                required (0/1), threshold, level, ratio
+//   prints http://127.0.0.1:PORT (the first line).
+//   GET /health                 -> "ok"
+//   GET /bcast?text=T           -> broadcasts T to every socket of /room, answers the number of sockets that got it
+//   GET /bcastgen?n=N           -> broadcasts N bytes of repetitive JSON text to /room
+//   GET /count                  -> the number of sockets in /room
+//   WS /echo                    -> takes the app-wide defaults: text is echoed; "!info" -> JSON {"protocol", "compressed"}; "!close CODE REASON" -> ws_close with a reason;
+//                                  "!gen N" -> N bytes of repetitive JSON; "!bye" -> ws_close(conn, 4001)
+//   WS /strict                  -> its own options: subprotocols ["chat.v2", "chat.v1"] required, deflate on (threshold 64); the handler answers conn["protocol"] first
+//   WS /room                    -> joins the hub; "!count" answers the member count, anything else is broadcast to the others (the sender gets "sent N")
+import std.web as web
+import std.cli as cli
+import std.string as string
+import std.json as json
+
+let args = cli.args()
+let app = web.app()
+var defaults = {}
+var max_conn = 0
+var i = 1
+while i < len(args) {
+    let kv = string.split(args[i], "=", 1)
+    let k = kv[0]
+    let v = kv[1]
+    if k == "max_connections" {
+        max_conn = int(v)
+    } else if k == "deflate" {
+        defaults["deflate"] = v == "1"
+    } else if k == "protocols" {
+        defaults["subprotocols"] = string.split(v, ",")
+    } else if k == "required" {
+        defaults["subprotocol_required"] = v == "1"
+    } else if k == "threshold" {
+        defaults["deflate_threshold"] = int(v)
+    } else if k == "level" {
+        defaults["deflate_level"] = int(v)
+    } else if k == "ratio" {
+        defaults["deflate_max_ratio"] = int(v)
+    }
+    i = i + 1
+}
+if max_conn > 0 { web.max_connections(app, max_conn) }
+if len(defaults) > 0 { web.ws_defaults(app, defaults) }
+let room = web.hub()
+
+fn generated(n) {
+    let block = "{\"id\":1234567,\"name\":\"user-1234567\",\"tags\":[\"alpha\",\"beta\",\"gamma\"],\"ok\":true},"
+    let times = int(n / len(block)) + 1
+    return string.slice(block * times, 0, n)
+}
+
+fn echo(conn) {
+    while web.ws_open(conn) {
+        let m = web.ws_receive(conn)
+        if m == null { return null }
+        if m == "!info" {
+            web.ws_send(conn, json.encode({"protocol": web.ws_protocol(conn), "compressed": web.ws_compressed(conn)}))
+        } else if string.starts_with(m, "!close ") {
+            let parts = string.split(m, " ", 2)
+            var reason = ""
+            if len(parts) > 2 { reason = parts[2] }
+            web.ws_close(conn, int(parts[1]), reason)
+        } else if string.starts_with(m, "!gen ") {
+            web.ws_send(conn, generated(int(string.slice(m, 5, len(m)))))
+        } else if m == "!bye" {
+            web.ws_close(conn, 4001)
+        } else {
+            web.ws_send(conn, m)
+        }
+    }
+}
+
+fn strict(conn) {
+    web.ws_send(conn, "protocol=" + str(conn["protocol"]) + " compressed=" + str(conn["compressed"]))
+    while web.ws_open(conn) {
+        let m = web.ws_receive(conn)
+        if m == null { return null }
+        web.ws_send(conn, m)
+    }
+}
+
+fn members(conn) {
+    web.ws_join(room, conn)
+    web.ws_send(conn, "joined")
+    while web.ws_open(conn) {
+        let m = web.ws_receive(conn)
+        if m == null { break }
+        if m == "!count" {
+            web.ws_send(conn, str(web.ws_count(room)))
+        } else {
+            let n = web.ws_broadcast(room, m, conn)
+            web.ws_send(conn, "sent " + str(n))
+        }
+    }
+    web.ws_leave(room, conn)
+}
+
+web.route(app, "GET", "/health", fn(req) => web.text("ok"))
+web.route(app, "GET", "/bcast", fn(req) => web.text(str(web.ws_broadcast(room, req["query"]["text"][0]))))
+web.route(app, "GET", "/bcastgen", fn(req) => web.text(str(web.ws_broadcast(room, generated(int(req["query"]["n"][0]))))))
+web.route(app, "GET", "/count", fn(req) => web.text(str(web.ws_count(room))))
+web.websocket(app, "/echo", echo)
+web.websocket(app, "/strict", strict, {"subprotocols": ["chat.v2", "chat.v1"], "subprotocol_required": true, "deflate": true, "deflate_threshold": 64})
+web.websocket(app, "/room", members)
+web.serve(app, int(args[0]))

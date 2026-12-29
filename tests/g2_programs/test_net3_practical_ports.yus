@@ -1,0 +1,420 @@
+// Direct YumiScript ports of tests/test_practical.py (PracticalTests): the installed application templates (`yumiscript init NAME --template NAME`) run by the NATIVE `yumiscript` of this tree
+// against loopback servers.  The Python test's fake Telegram server (a ThreadingHTTPServer) is the YumiScript program tests/fixtures/faketelegram/app.yus (same replies, the same call
+// log, read through GET /calls); a failure of 0 (a dropped connection) cannot be made by a web app, so the failing getUpdates of the port answers 429 as the Python list does second.
+//  - test_long_polling_and_restart, test_webhook_secret_with_vm, test_fullstack_deploy_panel_bot_and_rollback, test_website_persistence_and_http_methods,
+//    test_crud_and_parallel_production_clients, test_http_json_client_and_reload_revision, test_media_and_local_upload, test_site_script_updates_visible_state
+//    (test_site_answers_its_script_and_a_form_without_it is the part of the last one that needs no browser)
+// The production (Uvicorn) mode of the Python test is not offered by the native std.web (the Python test too uses dev mode when YUMI_TEST_EXE is set).
+// The Python assertions on `yumiscript_core` objects (Bot.call, request_json, backup_sql) are made with std.telegram, std.http and std.sqlite.
+// NOT MEASURED (a SKIP with the reason, never a pass): no /proc, no tools / compiler; the test of the script needs a Chromium (YUMI_TEST_CHROME).
+import "../../selfhost/build/mtest.yus" as mt
+import "apiruns_lib.yus" as lib
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import "cdp_lib.yus" as cdp
+import "../../ecosystem/codec.yus" as codec
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.http as http
+import std.json as json
+import std.process as process
+import std.sqlite as sqlite
+import std.string as string
+import std.system as system
+import std.telegram as tg
+import std.threading as threading
+import std.time as time
+
+let TOKEN = "123:local_test_only"
+let ADMIN = "local_test_admin_1234567890"
+
+fn setup(name) {
+    tl.tools(["yumiscript", "yumic", "yumiscript-vm", "yumiscript-ypm", "yhp-sqlite"])
+    return files.realpath(tl.fresh(name))
+}
+
+fn env_of(d, extra = null) {
+    var env = tl.environment(d + "/tmp")
+    files.mkdir_p(d + "/tmp")
+    env["YUMI_HELPER_DIR"] = tl.tools_dir()
+    env["YUMI_TEMPLATES"] = pl.root() + "/yumiscript_core/templates"
+    env["YUMI_PORT"] = "0"
+    if extra != null {
+        for k in extra { env[k] = extra[k] }
+    }
+    return env
+}
+
+fn cli(d, cwd, args, extra = null) {
+    return tl.run([tl.tools_dir() + "/yumiscript"] + args, env_of(d, extra), cwd, 300000)
+}
+
+fn scaffold(d, name) {
+    let r = cli(d, d, ["init", name, "--template", name])
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+    let project = d + "/" + name
+    let t = cli(d, project, ["test"])
+    mt.assert_equal(t["code"], 0, t["out"] + t["err"])
+    mt.assert_true(files.exists(project + "/env.example"))
+    return project
+}
+
+// a server or bot process: [handle, first stdout line]
+fn start_proc(d, cwd, args, extra, wants_url = true) {
+    let h = tl.start([tl.tools_dir() + "/yumiscript"] + args, env_of(d, extra), cwd, true)
+    var first = ""
+    if wants_url {
+        let line = process.read_line(h, 1)
+        if line == null or not string.starts_with(string.trim(line), "http://") {
+            try { process.kill(h, 9) } catch e { }
+            mt.fail("no URL printed: " + str(line))
+        }
+        first = string.trim(line)
+    }
+    return [h, first]
+}
+
+fn stop(s) {
+    try { process.kill(s[0], 15) } catch e { }
+    try { process.wait(s[0], 20000) } catch e { try { process.kill(s[0], 9) } catch e2 { } }
+}
+
+fn hdr(r, name) {
+    for k in r["headers"] { if string.lower(k) == string.lower(name) { return r["headers"][k] } }
+    return null
+}
+
+fn req(url, method = "GET", body = null, token = null, extra = null) {
+    var headers = {}
+    if extra != null {
+        for k in extra { headers[k] = extra[k] }
+    }
+    if token != null { headers["Authorization"] = "Bearer " + token }
+    var data = body
+    if body != null and not (type_is_text(body)) {
+        headers["Content-Type"] = "application/json"
+        data = json.encode(body)
+    }
+    return http.request(method, url, data, headers, 8)
+}
+
+fn type_is_text(v) {
+    try { string.starts_with(v, ""); return true } catch e { return false }
+}
+
+fn update(number, text = null, callback = null, chat = 7) {
+    let sender = {"id": chat, "first_name": "Test"}
+    let msg = {"chat": {"id": chat}, "from": sender, "message_id": number}
+    if callback != null {
+        return {"update_id": number, "callback_query": {"id": "q", "from": sender, "message": msg, "data": callback}}
+    }
+    var m = {"chat": {"id": chat}, "from": sender, "message_id": number, "text": text}
+    return {"update_id": number, "message": m}
+}
+
+// the fake Telegram of tests/fixtures/faketelegram: [process, url]
+fn fake(d, updates, failures = []) {
+    let fx = pl.root() + "/tests/fixtures/faketelegram/app.yus"
+    files.write_text(d + "/fake_tg.yus", files.read_text(fx))
+    return start_proc(d, d, ["run", "fake_tg.yus"], {"UPDATES": json.encode(updates), "FAILURES": json.encode(failures), "TOKEN": TOKEN})
+}
+
+fn calls_of(f) {
+    return json.parse(req(f[1] + "/calls")["body"])
+}
+
+fn has_call(f, method, key = null, value = null) {
+    for c in calls_of(f) {
+        if c["method"] == method {
+            if key == null { return true }
+            if collections.get(c["data"], key, null) == value { return true }
+        }
+    }
+    return false
+}
+
+fn wait_until(f, method, key, value) {
+    var n = 0
+    while n < 400 {
+        if has_call(f, method, key, value) { return }
+        time.sleep(0.025)
+        n = n + 1
+    }
+    mt.fail("the call " + method + " " + str(key) + "=" + str(value) + " never came: " + json.encode(calls_of(f)))
+}
+
+fn test_long_polling_and_restart() {
+    let d = setup("prac-poll")
+    let project = scaffold(d, "telegram")
+    let f = fake(d, [update(8, "/start"), update(9, null, "name"), update(10, "Ada"), update(11, "/profile")], [0 + 429])
+    try {
+        let env = {"TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_API_URL": f[1], "YUMI_DB": d + "/bot.sqlite"}
+        let first = start_proc(d, project, ["run"], env, false)
+        try {
+            wait_until(f, "getUpdates", "offset", 12)
+            wait_until(f, "sendMessage", "text", "Ada")
+        } finally { stop(first) }
+        mt.assert_true(has_call(f, "answerCallbackQuery"))
+        req(f[1] + "/reset", "POST", "")
+        let second = start_proc(d, project, ["run"], env, false)
+        try {
+            var n = 0
+            while len(calls_of(f)) == 0 and n < 400 { time.sleep(0.025); n = n + 1 }
+            time.sleep(0.5)
+            let cs = calls_of(f)
+            mt.assert_equal(cs[0]["data"]["offset"], 12)
+            mt.assert_false(has_call(f, "sendMessage"))
+        } finally { stop(second) }
+        // an API error: the code is kept and the token is not part of the text
+        let b = tg.bot(TOKEN, f[1])
+        let text = mt.assert_raises(fn() => tg.call(b, "badMethod"))
+        mt.assert_true(collections.contains(text, "400"), text)
+        mt.assert_false(collections.contains(text, TOKEN), text)
+    } finally { stop(f) }
+}
+
+fn test_webhook_secret_with_vm() {
+    let d = setup("prac-hook")
+    files.write_text(d + "/webhook.yus", files.read_text(pl.root() + "/tests/fixtures/webhookbot/app.yus"))
+    let f = fake(d, [])
+    try {
+        let s = start_proc(d, d, ["run", "--vm", "webhook.yus"], {"TK": TOKEN, "EP": f[1]})
+        try {
+            let url = s[1]
+            mt.assert_equal(req(url + "/hook", "POST", update(1, "/start"))["status"], 403)
+            mt.assert_false(has_call(f, "sendMessage"))
+            mt.assert_equal(req(url + "/hook", "POST", update(1, "/start"), null, {"X-Telegram-Bot-Api-Secret-Token": "test_secret"})["status"], 200)
+            mt.assert_true(has_call(f, "sendMessage", "text", "hello"))
+        } finally { stop(s) }
+    } finally { stop(f) }
+}
+
+fn test_fullstack_deploy_panel_bot_and_rollback() {
+    let d = setup("prac-full")
+    let project = scaffold(d, "fullstack")
+    let db = d + "/community.db"
+    let dest = d + "/releases"
+    let dep = cli(d, project, ["deploy", "--to", dest])
+    mt.assert_equal(dep["code"], 0, dep["out"] + dep["err"])
+    let f = fake(d, [update(1, "/subscribe")])
+    try {
+        let env = {"TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_API_URL": f[1], "YUMI_ADMIN_TOKEN": ADMIN, "YUMI_DB": db}
+        var botenv = {"YUMI_ROLE": "bot"}
+        for k in env { botenv[k] = env[k] }
+        let bot = start_proc(d, project, ["run"], botenv, false)
+        try { wait_until(f, "getUpdates", "offset", 2) } finally { stop(bot) }
+        let form = {"Content-Type": "application/x-www-form-urlencoded"}
+        let panel = start_proc(d, d, ["run", "--release", dest], env)
+        try {
+            let url = panel[1]
+            mt.assert_equal(req(url)["status"], 401)
+            mt.assert_true(collections.contains(req(url)["body"], "Войти"))
+            let login = http.request("POST", url + "/login", "token=" + ADMIN, form, 8)
+            mt.assert_true(login["status"] == 302 or login["status"] == 303, str(login["status"]))
+            let cookie = string.split(hdr(login, "Set-Cookie"), ";")[0]
+            let jar = {"Cookie": cookie}
+            mt.assert_true(collections.contains(http.request("GET", url + "/", null, jar, 8)["body"], "Активных подписок: 1"))
+            let forged = http.request("POST", url + "/settings", "title=forged", {"Content-Type": form["Content-Type"], "Cookie": cookie, "Origin": "http://elsewhere.test"}, 8)
+            mt.assert_equal(forged["status"], 403)
+            mt.assert_equal(req(url + "/notify", "POST", {"chat": 99, "text": "Hi"}, ADMIN)["status"], 403)
+            mt.assert_equal(req(url + "/notify", "POST", {"chat": 7, "text": "Hi"}, ADMIN)["status"], 200)
+            mt.assert_equal(req(url + "/settings", "POST", {"title": "New title"}, ADMIN)["status"], 200)
+            mt.assert_true(collections.contains(req(url + "/audit", "GET", null, ADMIN)["body"], "notification"))
+        } finally { stop(panel) }
+        let entry = project + "/src/main.yus"
+        files.write_text(entry, string.replace(files.read_text(entry), "Активных подписок", "Пользователей"))
+        mt.assert_equal(cli(d, project, ["deploy", "--to", dest])["code"], 0)
+        mt.assert_equal(cli(d, project, ["rollback", "--to", dest])["code"], 0)
+        let again = start_proc(d, d, ["run", "--release", dest], env)
+        try {
+            let page = req(again[1] + "/", "GET", null, ADMIN)["body"]
+            mt.assert_true(collections.contains(page, "New title"))
+            mt.assert_true(collections.contains(page, "Активных подписок: 1"))
+        } finally { stop(again) }
+        let rows = sqlite.query(db, "SELECT COUNT(*) AS n FROM activity", [])
+        mt.assert_equal(rows[0]["n"], 2)
+    } finally { stop(f) }
+}
+
+fn test_website_persistence_and_http_methods() {
+    let d = setup("prac-site")
+    let project = scaffold(d, "website")
+    let extra = {"YUMI_NOTES_DB": d + "/website.db"}
+    let s = start_proc(d, project, ["run"], extra)
+    try {
+        let url = s[1]
+        let form = {"Content-Type": "application/x-www-form-urlencoded"}
+        mt.assert_equal(http.request("POST", url + "/ideas", "title=%3Chello%3E", form, 8)["status"], 201)
+        let head = req(url, "HEAD")
+        mt.assert_equal(head["status"], 200)
+        mt.assert_equal(head["body"], "")
+        mt.assert_true(collections.contains(hdr(req(url, "OPTIONS"), "Allow"), "HEAD"))
+        mt.assert_equal(req(url + "/ideas", "POST", {}, null, {"Origin": "http://elsewhere.test"})["status"], 403)
+    } finally { stop(s) }
+    let s2 = start_proc(d, project, ["run"], extra)
+    try {
+        mt.assert_true(collections.contains(req(s2[1])["body"], "&lt;hello&gt;"))
+    } finally { stop(s2) }
+}
+
+fn test_crud_and_parallel_production_clients() {
+    let d = setup("prac-api")
+    let project = scaffold(d, "api")
+    let s = start_proc(d, project, ["run"], {"YUMI_API_TOKEN": ADMIN, "YUMI_DB": d + "/api.db"})
+    try {
+        let url = s[1]
+        var n = 0
+        var ok = false
+        while not ok and n < 100 {
+            try { mt.assert_equal(req(url + "/health")["status"], 200); ok = true } catch e { time.sleep(0.05); n = n + 1 }
+        }
+        mt.assert_true(ok, "the server never answered")
+        mt.assert_equal(req(url + "/items")["status"], 401)
+        mt.assert_equal(req(url + "/items", "POST", {"title": 5}, ADMIN)["status"], 400)
+        fn make(x) { return req(url + "/items", "POST", {"title": "item" + str(x)}, ADMIN)["status"] }
+        let statuses = threading.map(make, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], workers = 4)
+        var want = []
+        for i in statuses { want = want + [201] }
+        mt.assert_equal(statuses, want)
+        mt.assert_equal(len(json.parse(req(url + "/items", "GET", null, ADMIN)["body"])), 12)
+        mt.assert_equal(req(url + "/items/1", "PATCH", {"title": "edited"}, ADMIN)["status"], 200)
+        mt.assert_equal(req(url + "/items/1", "DELETE", null, ADMIN)["status"], 204)
+        mt.assert_equal(req(url + "/items/1", "GET", null, ADMIN)["status"], 404)
+    } finally { stop(s) }
+}
+
+fn test_http_json_client_and_reload_revision() {
+    let d = setup("prac-reload")
+    let project = scaffold(d, "website")
+    let extra = {"YUMI_DEV_RELOAD": "1", "YUMI_NOTES_DB": d + "/web.db"}
+    let s = start_proc(d, project, ["run"], extra)
+    var revision = ""
+    try {
+        let r = req(s[1] + "/__yumiscript_reload")
+        mt.assert_equal(r["status"], 200)
+        revision = r["body"]
+        let page = req(s[1])["body"]
+        mt.assert_true(collections.contains(page, revision))
+        mt.assert_true(collections.contains(page, "location.reload()"))
+    } finally { stop(s) }
+    let s2 = start_proc(d, project, ["run"], extra)
+    try {
+        mt.assert_true(req(s2[1] + "/__yumiscript_reload")["body"] != revision)
+    } finally { stop(s2) }
+    let api = scaffold(d, "api")
+    let s3 = start_proc(d, api, ["run"], {"YUMI_DB": d + "/unused.db"})
+    try {
+        let r = http.request("GET", s3[1] + "/hello/YumiScript?x=1&x=2", null, null, 2)
+        mt.assert_equal(json.parse(r["body"]), {"hello": "YumiScript"})
+    } finally { stop(s3) }
+}
+
+fn test_media_and_local_upload() {
+    let d = setup("prac-media")
+    let f = fake(d, [])
+    try {
+        let b = tg.bot(TOKEN, f[1])
+        files.write_text(d + "/sample.txt", "fixture bytes")
+        tg.upload(b, 7, "document", d + "/sample.txt", "Caption")
+        tg.media(b, 7, "photo", "file-id")
+        let cs = calls_of(f)
+        mt.assert_equal(cs[0]["method"], "sendDocument")
+        let part = cs[0]["data"]["files"]["document"][0]
+        mt.assert_equal(part["filename"], "sample.txt")
+        mt.assert_equal(part["data"], [102, 105, 120, 116, 117, 114, 101, 32, 98, 121, 116, 101, 115])
+        mt.assert_equal(cs[0]["data"]["fields"]["caption"], ["Caption"])
+        mt.assert_equal(cs[1]["data"]["photo"], "file-id")
+    } finally { stop(f) }
+}
+
+// what the script of the page relies on, asked without a browser: the page names its parts and allows exactly its own script, the server answers a form of the script with one piece of the
+// page and a form without a script with the whole page, and the text of a visitor stays text in all of them
+fn test_site_answers_its_script_and_a_form_without_it() {
+    let d = setup("prac-piece")
+    let project = scaffold(d, "website")
+    let s = start_proc(d, project, ["run"], {"YUMI_NOTES_DB": d + "/ui.db"})
+    try {
+        let url = s[1]
+        let answer = req(url)
+        let page = answer["body"]
+        for part in ["id=\"theme\"", "id=\"idea\"", "id=\"status\"", "id=\"list\"", "name=\"title\"", "action=\"/ideas\"", "method=\"post\""] { mt.assert_in(part, page) }
+        // the last script of the page is its own (web.page); the policy allows it by its hash and no other one
+        let scripts = string.split(page, "<script>")
+        let script = string.split(scripts[len(scripts) - 1], "</script>")[0]
+        let policy = hdr(answer, "Content-Security-Policy")
+        mt.assert_in("'sha256-" + encoding.base64(codec.from_hex(crypto.sha256(script))) + "'", policy)
+        mt.assert_false(collections.contains(policy, "unsafe-inline"), policy)
+        // the choice of the look is kept by the script: it is read before the page is drawn and written by the button
+        for word in ["localStorage", "dataset.theme"] { mt.assert_in(word, page) }
+        let form = {"Content-Type": "application/x-www-form-urlencoded"}
+        let asked = {"Content-Type": form["Content-Type"], "YumiScript-Piece": "1"}
+        let piece = http.request("POST", url + "/ideas", "title=%3Cuser%20idea%3E", asked, 8)
+        mt.assert_equal(piece["status"], 201)
+        let data = json.parse(piece["body"])
+        mt.assert_in("&lt;user idea&gt;", data["piece"])
+        mt.assert_false(collections.contains(data["piece"], "<user"), data["piece"])
+        mt.assert_false(collections.contains(data["piece"], "<html"), data["piece"])
+        mt.assert_in("записана", piece["body"])
+        // a mistake is a text that the script shows; nothing is written
+        for title in ["", "x" * 181] {
+            let wrong = http.request("POST", url + "/ideas", "title=" + title, asked, 8)
+            mt.assert_equal(wrong["status"], 400)
+            mt.assert_true(len(wrong["body"]) > 0)
+        }
+        let whole = http.request("POST", url + "/ideas", "title=%3Cno%20script%3E", form, 8)
+        mt.assert_equal(whole["status"], 201)
+        mt.assert_in("<html", whole["body"])
+        let after = req(url)["body"]
+        for text in ["&lt;user idea&gt;", "&lt;no script&gt;"] {
+            mt.assert_in(text, whole["body"])
+            mt.assert_in(text, after)
+        }
+        mt.assert_equal(sqlite.query(d + "/ui.db", "SELECT COUNT(*) AS n FROM ideas", [])[0]["n"], 2)
+    } finally { stop(s) }
+}
+
+// the script itself in a real browser, as in tests/test_practical.py (before J-11 it ran in Node with a hand-made document)
+fn test_site_script_updates_visible_state() {
+    if not cdp.has_browser() { mt.skip("no Chrome/Chromium executable (YUMI_TEST_CHROME): NOT MEASURED") }
+    let d = setup("prac-script")
+    let project = scaffold(d, "website")
+    let s = start_proc(d, project, ["run"], {"YUMI_NOTES_DB": d + "/ui.db"})
+    try {
+        let url = s[1]
+        let page = cdp.new_page({"color_scheme": "light"})
+        // a violation of the content policy is no exception of the page: it is counted by its own event
+        cdp.init_script(page, "window.__refused = []; document.addEventListener('securitypolicyviolation', (e) => window.__refused.push(e.violatedDirective))")
+        cdp.goto(page, url)
+        cdp.click(page, "#theme")
+        mt.assert_equal(cdp.evaluate(page, "document.documentElement.dataset.theme"), "dark")
+        cdp.reload(page)
+        mt.assert_equal(cdp.evaluate(page, "document.documentElement.dataset.theme"), "dark", "the look is kept")
+        cdp.fill(page, "#title", "<user idea>")
+        cdp.click(page, "#idea button")
+        cdp.wait_for(page, "document.querySelector('#status').textContent.length > 0", 10000)
+        mt.assert_equal(cdp.evaluate(page, "document.querySelector('#list li').textContent"), "<user idea>")
+        mt.assert_equal(cdp.count(page, "#list li:first-child *"), 0, "text, not markup")
+        mt.assert_equal(cdp.input_value(page, "#title"), "")
+        mt.assert_equal(cdp.page_errors(page), [])
+        mt.assert_equal(cdp.evaluate(page, "window.__refused"), [])
+        cdp.close_page(page)
+        mt.assert_true(collections.contains(req(url)["body"], "&lt;user idea&gt;"))
+    } finally { stop(s) }
+}
+
+let child = lib.helpers()
+if child >= 0 { system.exit(child) }
+mt.test("test_long_polling_and_restart", test_long_polling_and_restart)
+mt.test("test_webhook_secret_with_vm", test_webhook_secret_with_vm)
+mt.test("test_fullstack_deploy_panel_bot_and_rollback", test_fullstack_deploy_panel_bot_and_rollback)
+mt.test("test_website_persistence_and_http_methods", test_website_persistence_and_http_methods)
+mt.test("test_crud_and_parallel_production_clients", test_crud_and_parallel_production_clients)
+mt.test("test_http_json_client_and_reload_revision", test_http_json_client_and_reload_revision)
+mt.test("test_media_and_local_upload", test_media_and_local_upload)
+mt.test("test_site_answers_its_script_and_a_form_without_it", test_site_answers_its_script_and_a_form_without_it)
+mt.test("test_site_script_updates_visible_state", test_site_script_updates_visible_state)
+let code = mt.run()
+cdp.stop()
+system.exit(code)

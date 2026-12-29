@@ -1,0 +1,2674 @@
+// std.telegram in YumiScript for native programs: the bot framework of the reference (yumiscript_core/apps_telegram.py) over ecosystem/http (the Bot API calls) and the
+// SQLite helper (the durable state), long polling only.
+//
+// Provided (same names, argument checks, handler dispatch, groups, filters, dialogue steps, idempotent delivery and send limiter as the reference): bot, command, text,
+// message, callback, before, on_error, limits, stop, once, run, poll, call, send, reply, edit, delete, answer, media, upload, inline, keyboard, is_private, is_group, is_admin,
+// match, has, from_users, all_of, any_of, negate, step_handler, step, goto, form, finish, state, set_state, webhook, serve, and (phase 11) the Mini App side: sign_init_data,
+// verify_init_data, session_token, check_session, auth_store (memory or SQLite file), revoke_session, revoke_user_sessions, web_app_button, set_menu_button.
+// Every public name of the reference is provided.
+//
+// Without a reference: payment with Telegram Stars (sell, sell_link, on_order, on_paid, on_refund, refund, payments, check_payments, cancel_subscription, pay_support), several pictures and
+// films in one message (album, disk_file), every other kind of update (on), the test environment of Telegram (TELEGRAM_TEST=1).  Checked against the pages of core.telegram.org and an
+// imitator; no real payment has been made.
+//
+// Differences from the reference (explicit, none silent):
+//   * green threads, not OS threads: with limits(workers = N) the chats of a batch run at the same time as green threads (a handler that waits lets the others run), one chat in
+//     order, the offset is committed once for the batch; with workers = 1 the updates are handled one after another; 16 is what a bot has when nothing is said;
+//   * bot.run: SIGTERM / SIGINT stop the poller like the reference (a std.signal watcher: a signal during the long poll ends the request and run returns; a signal
+//     during a handler lets it finish, its offset is committed and run returns before the next update); a signal during the rate limiter's or a retry's sleep is seen
+//     when that wait ends (the reference interrupts the sleep); outside run (bot.poll) a signal keeps its default action, as in the reference;
+//   * the in-memory "seen" table drops its oldest entries by first insertion (the reference by last use);
+//   * Python's own error texts of a wrong argument type (for example a command key that is not text, a file path that is a number) are the runtime's texts;
+//   * int() of the auth_date field of initData takes digits, a sign and blanks (Python also takes underscores and non-ASCII digits); urlsplit of a Mini App button URL is a plain split
+//     (scheme, host name, user information): a URL that Python's urlsplit rejects with ValueError (a bad IPv6 bracket) is refused with the button's own error;
+//   * upload reads the whole file before checking its size (the reference reads at most 4 MiB + 1 byte);
+//   * an HTTPS endpoint needs the yhp-tls helper (see ecosystem/telegram); the loopback HTTP endpoint of the simulator needs nothing.  The real Bot API has not been contacted.
+import std._par as par
+import std.string as string
+import std.collections as collections
+import std.time as time
+import std.system as system
+import std.io as io
+import std.json as jsonlib
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.coro as coro
+import std.signal as signal
+import std.net as net
+import "_py.yus" as py
+import "regex.yus" as regex
+import "web.yus" as web
+import "_sqlite_client.yus" as sqlclient
+import "../../ecosystem/http/http.yus" as http
+import "../../ecosystem/api/wire.yus" as wire
+import "../../ecosystem/api/forms.yus" as forms
+import "../../ecosystem/codec.yus" as codec
+
+let _FSM_TTL = 86400
+let _FSM_MAX = 16384
+let _SEEN_KEEP = 604800
+let _MEMORY_SEEN = 20000
+let _MAX_BODY = 4194304
+let _MAX_UPLOAD = 52428800
+let _MAX_PHOTO = 10485760
+// every kind of update there is; Telegram sends those that getUpdates names, and three of them only then
+let _KINDS = ["message", "callback_query", "edited_message", "channel_post", "edited_channel_post", "business_connection", "business_message", "edited_business_message", "deleted_business_messages",
+    "message_reaction", "message_reaction_count", "inline_query", "chosen_inline_result", "shipping_query", "pre_checkout_query", "purchased_paid_media", "poll", "poll_answer", "my_chat_member",
+    "chat_member", "chat_join_request", "chat_boost", "removed_chat_boost", "guest_message", "widget_query", "shared_widget_query", "managed_bot", "subscription", "stopped_message_generation"]
+// those of them that are a message themselves
+let _MESSAGES = ["edited_message", "channel_post", "edited_channel_post", "business_message", "edited_business_message", "guest_message"]
+let _SENDS = {"photo": "sendPhoto", "video": "sendVideo", "document": "sendDocument", "voice": "sendVoice", "audio": "sendAudio", "animation": "sendAnimation", "video_note": "sendVideoNote", "sticker": "sendSticker"}
+let _MEDIA_KINDS = ["photo", "document", "video", "voice", "audio", "sticker", "location", "contact", "animation"]
+let _SAFE_RETRY = ["getMe", "getFile", "getChat", "getChatMember", "getWebhookInfo", "setWebhook", "deleteWebhook", "answerCallbackQuery", "deleteMessage", "editMessageText", "editMessageReplyMarkup", "setMyCommands", "sendChatAction", "answerPreCheckoutQuery", "createInvoiceLink", "getStarTransactions"]
+var _tg_watch = null      // the std.signal watcher of a running bot.run (null otherwise)
+var _tg_by_signal = false // bot.run was stopped by SIGINT / SIGTERM
+var _tg_running = 0       // how many bots of this program run: a signal ends all of them
+let _UNLIMITED = ["getMe", "getUpdates", "getFile", "getChat", "getChatMember", "getWebhookInfo", "setWebhook", "deleteWebhook", "answerCallbackQuery", "setMyCommands", "answerPreCheckoutQuery", "createInvoiceLink", "getStarTransactions", "refundStarPayment", "editUserStarSubscription"]
+
+// the state of every bot, keyed by the bot's number (YumiScript maps are values: state lives in module variables, never in a field)
+var _bot_counter = 0
+var _FSM = {}
+var _STATES = {}
+var _SEEN = {}
+var _SEEN_OLD = {}           // the updates before those of _SEEN
+var _SEEN_COUNT = {}
+var _ONCES = {}
+var _ONCES_OLD = {}
+var _ONCE_COUNT = {}
+var _HOOKED = {}             // the updates of a webhook that are being handled
+var _MOVED = {}              // the number of a group -> its number since it became a supergroup
+var _CHATS = {}
+var _OVERALL = {}
+var _USERNAME = {}
+var _DB = {}
+
+// what on_paid brings: a bot that sells nothing does not carry std.database
+class _Money(took, gave_back, asked, answer, due, begin) { }
+
+class _Bot(id, token, endpoint, database, admins, handlers, middleware, identity, offset = 0, workers = 16, grace = 10, error_handler = null, per_chat = 1.0, burst = 3, total = 30.0, stopping = false, running = false, kinds = [], store = null, paid = null, refunded = null, order = null, looked = 0.0, way = "", money = null) {
+    fn tg_kind() { return "bot" }
+    fn set_offset(n) { self.offset = n }
+    fn set_workers(n) { self.workers = n }
+    fn set_grace(n) { self.grace = n }
+    fn set_error_handler(f) { self.error_handler = f }
+    fn set_rates(per_chat, burst, total) {
+        self.per_chat = per_chat
+        self.burst = burst
+        self.total = total
+    }
+    fn set_stopping(flag) { self.stopping = flag }
+    fn set_running(flag) { self.running = flag }
+    fn want(kind) { if not (kind in self.kinds) { self.kinds = self.kinds + [kind] } }
+    fn set_money(m) { self.money = m }
+    fn set_paid(store, f) {
+        self.store = store
+        self.paid = f
+    }
+    fn set_refunded(f) { self.refunded = f }
+    fn set_order(f) { self.order = f }
+    fn set_looked(at) { self.looked = at }
+    fn add_handler(entry) { self.handlers.push(entry) }
+    fn handler_list() { return self.handlers.to_list() }
+    fn add_middleware(f) { self.middleware.push(f) }
+    fn middleware_list() { return self.middleware.to_list() }
+}
+
+fn _fail(text) {
+    throw native_failure(text)
+}
+
+fn _kind(v) {
+    try { return v.tg_kind() } catch problem { return "" }
+}
+
+fn _callable(v) {
+    if v == null { return false }
+    return not (py.is_str(v) or py.is_int(v) or py.is_float(v) or py.is_bool(v) or py.is_list(v) or py.is_map(v) or py.is_tuple(v) or py.is_set(v))
+}
+
+// Python truthiness
+fn _t(v) {
+    if v == null { return false }
+    if py.is_bool(v) { return v }
+    if py.is_int(v) { return v != 0 }
+    if py.is_float(v) { return v != 0.0 }
+    if py.is_str(v) or py.is_list(v) or py.is_map(v) or py.is_tuple(v) or py.is_set(v) { return len(v) > 0 }
+    return true
+}
+
+// dict.get(key)
+fn _g(m, key) {
+    if py.is_map(m) and py.has(m, key) { return m[key] }
+    return null
+}
+
+fn _name_ok(text) {
+    if not py.is_str(text) or len(text) == 0 { return false }
+    let chars = string.chars(text)
+    let first = ord(chars[0])
+    if not ((first >= 97 and first <= 122) or (first >= 65 and first <= 90)) { return false }
+    for c in chars {
+        let o = ord(c)
+        if not ((o >= 97 and o <= 122) or (o >= 65 and o <= 90) or (o >= 48 and o <= 57) or o == 95) { return false }
+    }
+    return true
+}
+
+fn _token_ok(text) {
+    if not py.is_str(text) { return false }
+    let parts = string.split(text, ":", 1)
+    if len(parts) != 2 or len(parts[0]) == 0 or len(parts[1]) == 0 { return false }
+    for c in parts[0] { if ord(c) < 48 or ord(c) > 57 { return false } }
+    for c in parts[1] {
+        let o = ord(c)
+        if not ((o >= 97 and o <= 122) or (o >= 65 and o <= 90) or (o >= 48 and o <= 57) or o == 95 or o == 45) { return false }
+    }
+    return true
+}
+
+// urlsplit(endpoint): the official URL, or http on a loopback host without credentials, path, query or fragment
+fn _endpoint_ok(endpoint) {
+    var trimmed = endpoint
+    while string.ends_with(trimmed, "/") { trimmed = string.slice(trimmed, 0, len(trimmed) - 1) }
+    if trimmed == "https://api.telegram.org" { return true }
+    if not string.starts_with(endpoint, "http://") { return false }
+    var rest = string.slice(endpoint, 7, len(endpoint))
+    for c in ["#", "?"] { if len(string.split(rest, c, 1)) == 2 { return false } }
+    var slash = string.split(rest, "/", 1)
+    if len(slash) == 2 and string.trim(slash[1], "/") != "" { return false }
+    let netloc = slash[0]
+    if len(string.split(netloc, "@", 1)) == 2 { return false }
+    var host = netloc
+    if string.starts_with(netloc, "[") {
+        let close = string.split(netloc, "]", 1)
+        host = string.slice(close[0], 1, len(close[0]))
+    } else {
+        host = string.split(netloc, ":", 1)[0]
+    }
+    return host == "127.0.0.1" or host == "::1" or host == "localhost"
+}
+
+// ---------------------------------------------------------------- the state database
+// a system without SQLite: the person can do something about it, so the message says what
+fn _db_failed(problem) {
+    if len(string.split(str(problem), "not found")) > 1 { _fail(str(problem)) }
+    _fail("Telegram state database operation failed")
+}
+
+fn _db_open(b) {
+    if py.has(_DB, b.id) { return _DB[b.id] }
+    var db = null
+    try {
+        db = sqlclient.open(b.database)
+        sqlclient.query(db, "PRAGMA busy_timeout=5000", [])
+    } catch problem {
+        _db_failed(problem)
+    }
+    _DB[b.id] = db
+    return db
+}
+
+// the helper connection of a bot whose poller ended is closed (its process and two pipes would otherwise stay until the program ends); the next use opens it again
+fn _db_close(b) {
+    if not py.has(_DB, b.id) { return null }
+    let db = _DB[b.id]
+    var kept = {}
+    for k in _DB { if k != b.id { kept[k] = _DB[k] } }
+    _DB = kept
+    try { sqlclient.close(db) } catch problem { }
+    return null
+}
+
+// one statement at a time on the helper connection: the chats of a batch run as green threads and the helper's answers would interleave
+var _db_busy = false
+var _deep = 0
+
+// a worker of parallel.map has none of the green threads that held these when it began
+fn _in_a_worker() {
+    if _deep != par.deep() {
+        _deep = par.deep()
+        _db_busy = false
+        _AS_BUSY = {}
+    }
+}
+
+fn _dbq(b, sql, params) {
+    _in_a_worker()
+    while _db_busy { time.sleep(0.0005) }
+    _db_busy = true
+    var out = null
+    try {
+        out = sqlclient.steady(fn() => _db_open(b), fn() => _db_close(b), fn(db) => sqlclient.query(db, sql, params))["rows"]
+    } catch problem {
+        _db_busy = false
+        if py.is_str(problem) and string.starts_with(problem, "sqlite") { _db_failed(problem) }
+        throw problem
+    }
+    _db_busy = false
+    return out
+}
+
+fn _dbx(b, sql, params) {
+    _in_a_worker()
+    while _db_busy { time.sleep(0.0005) }
+    _db_busy = true
+    var out = null
+    try {
+        out = sqlclient.steady(fn() => _db_open(b), fn() => _db_close(b), fn(db) => sqlclient.exec(db, sql, params))
+    } catch problem {
+        _db_busy = false
+        if py.is_str(problem) and string.starts_with(problem, "sqlite") { _db_failed(problem) }
+        throw problem
+    }
+    _db_busy = false
+    return out
+}
+
+// ---------------------------------------------------------------- the constructor
+fn bot(token = null, endpoint = null, database = null, admins = null) {
+    var url = endpoint
+    if not _t(url) {
+        url = system.getenv("TELEGRAM_API_URL")
+        if not _t(url) { url = "https://api.telegram.org" }
+    }
+    var key = token
+    if key == null or key == "" {
+        key = system.getenv("TELEGRAM_BOT_TOKEN")
+        if key == null { key = "" }
+    }
+    if not _token_ok(key) { _fail("set a valid TELEGRAM_BOT_TOKEN") }
+    if not py.is_str(url) or not _endpoint_ok(url) { _fail("Telegram API endpoint must be official HTTPS or loopback HTTP") }
+    var ids = admins
+    let env_ids = system.getenv("TELEGRAM_ADMIN_IDS")
+    if ids == null and _t(env_ids) {
+        ids = []
+        for piece in string.split(env_ids, ",") {
+            if string.trim(piece) != "" {
+                var digits = string.trim(piece)
+                var sign = 1
+                if string.starts_with(digits, "-") {
+                    sign = -1
+                    digits = string.slice(digits, 1, len(digits))
+                } else if string.starts_with(digits, "+") {
+                    digits = string.slice(digits, 1, len(digits))
+                }
+                var fine = len(digits) > 0
+                for c in digits { if ord(c) < 48 or ord(c) > 57 { fine = false } }
+                if not fine { _fail("TELEGRAM_ADMIN_IDS must be comma-separated integers") }
+                ids = ids + [sign * int(digits)]
+            }
+        }
+    }
+    if ids != null {
+        var good = py.is_list(ids)
+        if good { for x in ids { if not py.is_int(x) { good = false } } }
+        if not good { _fail("admin IDs must be a list of integers") }
+    }
+    if ids == null { ids = [] }
+    var clean = url
+    while string.ends_with(clean, "/") { clean = string.slice(clean, 0, len(clean) - 1) }
+    _bot_counter = _bot_counter + 1
+    let id = str(_bot_counter)
+    let identity = string.split(key, ":", 1)[0]
+    let b = _Bot(id, key, clean, database, ids, collections.list_builder(), collections.list_builder(), identity, way = if system.getenv("TELEGRAM_TEST") == "1" { "test/" } else { "" })
+    _FSM[id] = {}
+    _STATES[id] = {}
+    _SEEN[id] = {}
+    _SEEN_OLD[id] = {}
+    _SEEN_COUNT[id] = 0
+    _ONCES[id] = {}
+    _ONCES_OLD[id] = {}
+    _HOOKED[id] = {}
+    _MOVED[id] = {}
+    _ONCE_COUNT[id] = 0
+    _CHATS[id] = {}
+    _configure_limiter(b)
+    if database != null {
+        _dbx(b, "CREATE TABLE IF NOT EXISTS telegram_state (bot TEXT, chat INTEGER, user INTEGER, value TEXT, PRIMARY KEY(bot,chat,user))", [])
+        _dbx(b, "CREATE TABLE IF NOT EXISTS telegram_offset (bot TEXT PRIMARY KEY, next INTEGER)", [])
+        _dbx(b, "CREATE TABLE IF NOT EXISTS telegram_seen (bot TEXT, update_id INTEGER, status TEXT, at REAL, PRIMARY KEY(bot,update_id))", [])
+        _dbx(b, "CREATE TABLE IF NOT EXISTS telegram_once (bot TEXT, key TEXT, at REAL, PRIMARY KEY(bot,key))", [])
+        _dbx(b, "CREATE TABLE IF NOT EXISTS telegram_fsm (bot TEXT, chat INTEGER, user INTEGER, value TEXT, at REAL, PRIMARY KEY(bot,chat,user))", [])
+        _dbx(b, "DELETE FROM telegram_seen WHERE at < ?", [time.unix() - _SEEN_KEEP])
+        let rows = _dbq(b, "SELECT next FROM telegram_offset WHERE bot=?", [identity])
+        if len(rows) > 0 { b.set_offset(rows[0][0]) }
+    }
+    return b
+}
+
+// ---------------------------------------------------------------- the send limiter (token buckets)
+fn _configure_limiter(b) {
+    _CHATS[b.id] = {}
+    if b.total > 0.0 {
+        var burst = int(b.total)
+        if burst < 1 { burst = 1 }
+        _OVERALL[b.id] = [float(burst), time.monotonic(), float(burst)]
+    } else {
+        _OVERALL[b.id] = null
+    }
+}
+
+// Bucket.take(): [tokens, stamp, burst] -> wait seconds (the bucket is updated in place by the caller)
+fn _take(entry, rate, now) {
+    var tokens = entry[0] + (now - entry[1]) * rate
+    if tokens > entry[2] { tokens = entry[2] }
+    tokens = tokens - 1.0
+    var wait = 0.0
+    if tokens < 0.0 { wait = (0.0 - tokens) / rate }
+    return [[tokens, now, entry[2]], wait]
+}
+
+fn _wait_time(b, chat) {
+    var delay = 0.0
+    let now = time.monotonic()
+    if _OVERALL[b.id] != null {
+        let taken = _take(_OVERALL[b.id], b.total, now)
+        _OVERALL[b.id] = taken[0]
+        delay = taken[1]
+    }
+    if b.per_chat > 0.0 and chat != null {
+        if len(_CHATS[b.id]) > 10000 {
+            var kept = {}
+            for k in _CHATS[b.id] { if now - _CHATS[b.id][k][1] < 60.0 { kept[k] = _CHATS[b.id][k] } }
+            _CHATS[b.id] = kept
+        }
+        let key = str(chat)
+        var entry = [float(b.burst), now, float(b.burst)]
+        if py.has(_CHATS[b.id], key) { entry = _CHATS[b.id][key] }
+        let taken = _take(entry, b.per_chat, now)
+        _CHATS[b.id][key] = taken[0]
+        if taken[1] > delay { delay = taken[1] }
+    }
+    return delay
+}
+
+// ---------------------------------------------------------------- Bot API calls
+// the failures inside the library are maps {"tg_error": true, "code": code, "retry": seconds}; the public functions turn them into text
+// unsent: there was no connection, so Telegram has heard nothing.  moved: the new number of the group
+fn _error(code, retry, words = "", unsent = false, moved = null) {
+    return {"tg_error": true, "code": code, "retry": retry, "words": words, "unsent": unsent, "moved": moved}
+}
+
+fn _is_error(v) {
+    return py.is_map(v) and py.has(v, "tg_error")
+}
+
+// no connection has come about: the name was not found, nobody listens at the port, no handshake
+fn _unsent(text) {
+    for start in ["std.net.connect", "cannot resolve", "http: tls helper: ERR", "http: tls helper: null", "std.api.connect"] { if string.starts_with(text, start) { return true } }
+    return false
+}
+
+// what Telegram said, in one line and without the key and the address of the bot
+fn _said_by(b, words) {
+    if not py.is_str(words) { return "" }
+    var text = string.trim(string.replace(string.replace(string.replace(words, b.token, "***"), b.endpoint, "***"), "\n", " "))
+    return if len(text) > 300 { string.slice(text, 0, 300) } else { text }
+}
+
+fn _request_once(b, method, data, timeout, upload = null) {
+    var answer = null
+    if upload == null {
+        let body = jsonlib.encode(data)
+        if len(body) > _MAX_BODY { _fail("Telegram request exceeds size limit") }
+        var interrupt = null
+        if method == "getUpdates" { interrupt = _tg_watch }     // only the long poll is cut short by a signal; a handler's own calls finish
+        try {
+            answer = http.request("POST", b.endpoint + "/bot" + b.token + "/" + b.way + method, {"Content-Type": "application/json"}, body, {"timeout_ms": int(timeout * 1000.0), "max_body": _MAX_BODY + 1, "interrupt": interrupt})
+        } catch problem {
+            if py.is_str(problem) and problem == "http: interrupted by a signal" { throw {"tg_interrupted": true} }
+            if py.is_str(problem) and string.starts_with(problem, "http: response body larger") { throw _error("response too large", 0) }
+            throw _error("connection", 0, "", _unsent(str(problem)))
+        }
+    } else {
+        // the files are read while they are sent: a film of 50 MB does not stand in memory
+        var given = {}
+        for one in upload { given[one[0]] = {"path": one[2], "name": one[1], "mime": "application/octet-stream"} }
+        let form = forms.multipart(data, given)
+        var line = null
+        try {
+            line = wire.open("POST", b.endpoint + "/bot" + b.token + "/" + b.way + method, {"Content-Type": form["type"]}, form["body"], timeout)
+            answer = {"status": line.status, "body": line.text(_MAX_BODY)}
+        } catch problem { throw _error("connection", 0, "", _unsent(str(problem))) } finally { if line != null { line.close() } }
+    }
+    var payload = null
+    try {
+        payload = jsonlib.parse(answer["body"])
+    } catch problem {
+        if answer["status"] >= 400 { throw _error(answer["status"], 0) }
+        throw _error("invalid response", 0)
+    }
+    if not py.is_map(payload) { throw _error("invalid response", 0) }
+    if answer["status"] < 400 and _g(payload, "ok") == true and py.has(payload, "result") { return payload["result"] }
+    let parameters = _g(payload, "parameters")
+    var retry = 1
+    if py.is_map(parameters) { retry = py.lookup(parameters, "retry_after", 1) }
+    var delay = 1
+    if py.is_int(retry) and retry > delay { delay = retry }
+    var failure = answer["status"]
+    if py.has(payload, "error_code") { failure = payload["error_code"] }
+    if not py.is_int(failure) { failure = answer["status"] }
+    throw _error(failure, delay, _said_by(b, _g(payload, "description")), false, _g(parameters, "migrate_to_chat_id"))
+}
+
+fn _call_raw(b, method, params, timeout, upload = null) {
+    var chat = null
+    if params != null and py.has(params, "chat_id") { chat = params["chat_id"] }
+    var limited = true
+    for name in _UNLIMITED { if name == method { limited = false } }
+    if limited {
+        var key = null
+        if py.is_int(chat) or py.is_str(chat) { key = chat }
+        let delay = _wait_time(b, key)
+        if delay > 0.0 {
+            var shown = delay
+            if shown > 60.0 { shown = 60.0 }
+            time.sleep(shown)
+        }
+    }
+    var data = {}
+    if params != null { data = params }
+    if chat != null and str(chat) in _MOVED[b.id] { data["chat_id"] = _MOVED[b.id][str(chat)] }
+    var attempt = 0
+    var away = 0.5
+    while attempt < 3 {
+        var failed = null
+        var result = null
+        try {
+            result = _request_once(b, method, data, timeout, upload)
+        } catch problem {
+            if not _is_error(problem) { throw problem }
+            failed = problem
+        }
+        if failed == null { return result }
+        let last = attempt == 2
+        var safe = false
+        for name in _SAFE_RETRY { if name == method { safe = true } }
+        if py.is_int(failed["moved"]) and chat != null and data["chat_id"] != failed["moved"] {
+            // the group has become a supergroup: nothing was done yet, the new number is taken from now on
+            _MOVED[b.id][str(chat)] = failed["moved"]
+            data["chat_id"] = failed["moved"]
+            continue
+        }
+        if failed["unsent"] and method != "getUpdates" and away < 5.0 and not b.stopping {
+            // nothing was sent, so nothing can come twice: it is tried again for about eight seconds
+            time.sleep(away)
+            away = away * 2.0
+            continue
+        }
+        if failed["code"] == 429 and failed["retry"] <= 60 and not last {
+            time.sleep(float(failed["retry"]))
+        } else if safe and not last and (failed["code"] == "connection" or (py.is_int(failed["code"]) and failed["code"] >= 500 and failed["code"] <= 599)) {
+            time.sleep(0.5 * float(attempt + 1))
+        } else {
+            throw failed
+        }
+        attempt = attempt + 1
+    }
+    return null
+}
+
+fn _tg_text(failure) {
+    return "Telegram API error (" + str(failure["code"]) + ")" + (if failure["words"] == "" { "" } else { ": " + failure["words"] })
+}
+
+fn _call(b, method, params, timeout, upload = null) {
+    try {
+        return _call_raw(b, method, params, timeout, upload)
+    } catch problem {
+        if _is_error(problem) { _fail(_tg_text(problem)) }
+        throw problem
+    }
+}
+
+fn _need_bot(b) {
+    if _kind(b) != "bot" { _fail("expected a Telegram bot") }
+}
+
+fn call(b, method, params = null, timeout = 15) {
+    _need_bot(b)
+    if not py.is_str(method) or not _name_ok(method) { _fail("invalid Telegram method name") }
+    if params != null and not py.is_map(params) { _fail("Telegram parameters must be a map") }
+    if not (py.is_int(timeout) or py.is_float(timeout)) or timeout < 1 or timeout > 120 { _fail("Telegram HTTP timeout must be 1–120 seconds") }
+    // Telegram keeps the kinds of updates of the last time when nothing is said, and then a payment would never come
+    if method == "setWebhook" and len(b.kinds) > 0 and params != null and not py.has(params, "allowed_updates") {
+        var more = params
+        more["allowed_updates"] = _wanted(b)
+        return _call(b, method, more, timeout)
+    }
+    return _call(b, method, params, timeout)
+}
+
+fn _money_due(b) {
+    if b.money == null { return null }
+    let due = b.money.due
+    due(b)
+}
+
+fn _wanted(b) { return ["message", "callback_query"] + b.kinds.keep(fn(k) => k != "message" and k != "callback_query") }
+
+// ---------------------------------------------------------------- the context of an update and the dispatch
+fn _words(text) {
+    return string.split(text)
+}
+
+fn _context(b, update) {
+    var callback = _g(update, "callback_query")
+    var cb = {}
+    if _t(callback) { cb = callback }
+    var message = _g(update, "message")
+    if not _t(message) { message = _g(cb, "message") }
+    if not _t(message) { message = {} }
+    var sender = _g(cb, "from")
+    if not _t(sender) { sender = _g(message, "from") }
+    if not _t(sender) { sender = {} }
+    var chat_info = _g(message, "chat")
+    if not _t(chat_info) { chat_info = {} }
+    // the other kinds: who and where stand in the update itself
+    var other = null
+    if not _t(message) and not _t(callback) {
+        for kind in b.kinds { if _t(_g(update, kind)) { other = update[kind] } }
+        if other != null {
+            for name in ["from", "user"] { if not _t(sender) and _t(_g(other, name)) { sender = other[name] } }
+            if _t(_g(other, "chat")) { chat_info = other["chat"] } else if _t(_g(_g(other, "message"), "chat")) { chat_info = other["message"]["chat"] }
+            for name in _MESSAGES { if _t(_g(update, name)) { message = other } }
+        }
+    }
+    let chat = _g(chat_info, "id")
+    let user = _g(sender, "id")
+    var text = _g(message, "text")
+    if not _t(text) { text = "" }
+    var command = ""
+    if string.starts_with(text, "/") {
+        command = string.lower(string.slice(_words(text)[0], 1, len(_words(text)[0])))
+    }
+    if len(string.split(command, "@", 1)) == 2 {
+        let parts = string.split(command, "@", 1)
+        command = parts[0]
+        if not py.has(_USERNAME, b.id) {
+            let me = _call(b, "getMe", null, 15)
+            _USERNAME[b.id] = string.lower(me["username"])
+        }
+        if parts[1] != _USERNAME[b.id] { return null }
+    }
+    var kind = _g(chat_info, "type")
+    if kind == null { kind = "" }
+    var args = []
+    if command != "" {
+        var all = _words(text)
+        var i = 1
+        while i < len(all) {
+            args = args + [all[i]]
+            i = i + 1
+        }
+    }
+    var admin = false
+    if user != null { for a in b.admins { if a == user { admin = true } } }
+    return {"bot": b, "update": update, "chat": chat, "user": user, "text": text, "message_id": _g(message, "message_id") ?? _g(other, "message_id"), "command": command, "callback_id": _g(cb, "id"), "data": _g(cb, "data"), "admin": admin, "sender": sender, "message": message, "chat_type": kind, "args": args}
+}
+
+fn _dispatch(b, update) {
+    if not py.is_map(update) or not py.has(update, "update_id") or not py.is_int(update["update_id"]) { _fail("invalid Telegram update") }
+    let ctx = _context(b, update)
+    if ctx == null { return null }
+    let callback = _g(update, "callback_query")
+    let asked = if b.paid == null { null } else { _g(update, "pre_checkout_query") }
+    if b.paid != null {
+        // money that has come is taken whatever a middleware thinks of its owner
+        let message = _g(update, "message")
+        if _t(_g(message, "successful_payment")) {
+            let took = b.money.took
+            return took(b, message, message["successful_payment"])
+        }
+        if _t(_g(message, "refunded_payment")) {
+            let back = b.money.gave_back
+            return back(b, message["refunded_payment"]["telegram_payment_charge_id"], message)
+        }
+    }
+    for f in b.middleware_list() {
+        if f(ctx) == false {
+            if _t(asked) {
+                let say = b.money.answer
+                say(b, asked, false)
+            }
+            return null
+        }
+    }
+    if _t(asked) {
+        let buy = b.money.asked
+        return buy(b, asked)
+    }
+    let text = ctx["text"]
+    let command = ctx["command"]
+    // an edited message and a post of a channel are for telegram.on alone
+    let ordinary = _t(_g(update, "message"))
+    var step = null
+    var groups = []
+    for h in b.handler_list() {
+        var seen = false
+        for g in groups { if g == h[4] { seen = true } }
+        if not seen { groups = groups + [h[4]] }
+    }
+    for group in collections.sorted(groups) {
+        var done = false
+        for h in b.handler_list() {
+            if not done and h[4] == group {
+                var matches = false
+                var skip = false
+                if h[0] == "step" {
+                    if _t(callback) or not ordinary { skip = true }
+                    if not skip {
+                        if step == null {
+                            let entry = _fsm_load(ctx)
+                            step = ""
+                            if entry != null and _t(_g(entry, "step")) { step = entry["step"] }
+                        }
+                        matches = step == h[1]
+                    }
+                } else if h[0] == "command" {
+                    matches = ordinary and not _t(callback) and command == h[1]
+                } else if h[0] == "callback" {
+                    matches = _t(callback) and (h[1] == null or ctx["data"] == h[1])
+                } else if h[0] == "text" {
+                    matches = ordinary and not _t(callback) and _t(text)
+                } else if h[0] == "on" {
+                    matches = _t(_g(update, h[1]))
+                } else if h[0] == "message" {
+                    matches = ordinary and not _t(callback)
+                }
+                if not skip and matches and (h[3] == null or h[3](ctx)) {
+                    h[2](ctx)
+                    done = true
+                }
+            }
+        }
+    }
+    return null
+}
+
+// ---------------------------------------------------------------- idempotent delivery
+fn _claim(b, update_id) {
+    if b.database == null {
+        let key = str(update_id)
+        let status = if py.has(_SEEN[b.id], key) { _SEEN[b.id][key] } else if py.has(_SEEN_OLD[b.id], key) { _SEEN_OLD[b.id][key] } else { "" }
+        return not (status == "done" or status == "failed")
+    }
+    let rows = _dbq(b, "SELECT status FROM telegram_seen WHERE bot=? AND update_id=?", [b.identity, update_id])
+    if len(rows) > 0 and (rows[0][0] == "done" or rows[0][0] == "failed") { return false }
+    _dbx(b, "INSERT INTO telegram_seen VALUES (?,?,?,?) ON CONFLICT(bot,update_id) DO UPDATE SET status='processing'", [b.identity, update_id, "processing", time.unix()])
+    return true
+}
+
+fn _finish_update(b, update_id, status) {
+    if b.database == null {
+        let key = str(update_id)
+        if not py.has(_SEEN[b.id], key) {
+            // at least the last _MEMORY_SEEN updates are remembered, at most twice as many: a full table takes the place of the older one, and no update pays for a walk over all
+            if _SEEN_COUNT[b.id] >= _MEMORY_SEEN {
+                _SEEN_OLD[b.id] = _SEEN[b.id]
+                _SEEN[b.id] = {}
+                _SEEN_COUNT[b.id] = 0
+            }
+            _SEEN_COUNT[b.id] = _SEEN_COUNT[b.id] + 1
+        }
+        _SEEN[b.id][key] = status
+        return null
+    }
+    _dbx(b, "UPDATE telegram_seen SET status=?, at=? WHERE bot=? AND update_id=?", [status, time.unix(), b.identity, update_id])
+    return null
+}
+
+fn _failure_text(problem) {
+    if _is_error(problem) { return _tg_text(problem) }
+    if py.is_map(problem) and py.has(problem, "web_internal") { return problem["web_internal"] }
+    return str(problem)
+}
+
+fn _log_error(name, text) {
+    var shown = text
+    if len(shown) > 500 { shown = string.slice(shown, 0, 500) }
+    io.write_err(jsonlib.encode({"level": "error", "message": name + ": " + shown}) + "\n")
+}
+
+fn _report(b, update, text) {
+    _log_error("telegram update " + str(_g(update, "update_id")), text)
+    let handler = b.error_handler
+    if handler != null {
+        try {
+            var ctx = _context(b, update)
+            if ctx == null { ctx = {"bot": b, "update": update} }
+            var shown = text
+            if shown == "" { shown = "Exception" }
+            handler(ctx, shown)
+        } catch inner {
+            _log_error("telegram on_error", _failure_text(inner))
+        }
+    }
+    return null
+}
+
+fn _handle(b, update) {
+    let update_id = update["update_id"]
+    if not _claim(b, update_id) { return false }
+    var failed = null
+    try {
+        _dispatch(b, update)
+    } catch problem {
+        // a payment that could not be written down: Telegram has to send it again
+        if py.is_map(problem) and py.has(problem, "tg_again") { throw problem }
+        failed = _failure_text(problem)
+    }
+    if failed != null {
+        _finish_update(b, update_id, "failed")
+        _report(b, update, failed)
+        return true
+    }
+    _finish_update(b, update_id, "done")
+    return true
+}
+
+fn _commit_offset(b, next_offset) {
+    if next_offset <= b.offset { return null }
+    if b.database != null { _dbx(b, "INSERT INTO telegram_offset VALUES (?,?) ON CONFLICT(bot) DO UPDATE SET next=excluded.next", [b.identity, next_offset]) }
+    b.set_offset(next_offset)
+    return null
+}
+
+// The updates that are being handled.  Those of one chat stand in one row and go in order, the rows go side by side, at most `workers` of them (a question before a payment never waits: Telegram
+// gives ten seconds).  While they run Telegram is asked for what is new, so a chat with a long answer holds up nobody; the offset moves behind the first ones that are finished.
+// Telegram shows no more than a hundred that are not confirmed.  When as many as that wait, a bot with a database writes them into the table telegram_waiting and confirms them: then it sees
+// the next ones, and after a stop or a fall it goes on with those of the table
+class _Batch(rows, order, known, done, busy, kept, active = 0, started = 0, trouble = null, work = {}, ended = 0) {
+    fn begun(update) { self.work[str(update["update_id"])] = update }
+    fn over(update) {
+        self.work.remove(str(update["update_id"]))
+        self.ended += 1
+    }
+    fn add(key, update) {
+        let id = str(update["update_id"])
+        if id in self.known { return null }
+        self.known[id] = update
+        self.order.add(update["update_id"])
+        self.rows[key] = (if key in self.rows { self.rows[key] } else { [] }) + [update]
+        self.started += 1
+    }
+    fn next(key) {
+        if self.trouble != null or not (key in self.rows) { return null }
+        let update = self.rows[key][0]
+        let rest = self.rows[key][1:]
+        if len(rest) == 0 { self.rows.remove(key) } else { self.rows[key] = rest }
+        return update
+    }
+    fn begin(key) {
+        self.busy[key] = true
+        self.active += 1
+    }
+    fn end(key) {
+        self.busy.remove(key)
+        self.active -= 1
+    }
+    fn finish(update) {
+        let id = str(update["update_id"])
+        if id in self.known { self.done[id] = true }
+    }
+    fn unfinished() {
+        var out = []
+        for id in self.order { if str(id) not in self.done { out.add(self.known[str(id)]) } }
+        return out
+    }
+    fn keep(update) {
+        self.kept[str(update["update_id"])] = true
+        self.done[str(update["update_id"])] = true
+    }
+    fn is_done(update) { return str(update["update_id"]) in self.done }
+    fn was_kept(update) { return str(update["update_id"]) in self.kept }
+    fn forget(update) { self.kept.remove(str(update["update_id"])) }
+    fn fail(problem) { self.trouble = problem }
+    fn idle() { return self.rows.keys().keep(fn(key) => not (key in self.busy)) }
+    // the number behind the finished ones at the beginning, or null
+    fn behind() {
+        var n = 0
+        while n < len(self.order) and str(self.order[n]) in self.done { n = n + 1 }
+        if n == 0 { return null }
+        for id in self.order[0:n] {
+            self.known.remove(str(id))
+            self.done.remove(str(id))
+        }
+        let last = self.order[n - 1]
+        self.order = self.order[n:]
+        return last + 1
+    }
+}
+
+fn _row(b, batch, key) {
+    while true {
+        let update = if b.stopping { null } else { batch.next(key) }
+        if update == null { break }
+        batch.begun(update)
+        try {
+            _handle(b, update)
+            batch.finish(update)
+            if batch.was_kept(update) {
+                _inbox(b, "DELETE FROM telegram_waiting WHERE bot = ? AND id = ?", [b.identity, update["update_id"]])
+                batch.forget(update)
+            }
+        } catch problem {
+            batch.fail(problem)
+        }
+        batch.over(update)
+        // now one message of every other chat: a hundred from one person do not stand before the first of the next
+        if key in batch.rows { time.sleep(0) }
+    }
+    batch.end(key)
+}
+
+fn _row_of(b, update) {
+    if _t(_g(update, "pre_checkout_query")) { return "p" + str(update["update_id"]) }
+    if b.workers == 1 { return "one" }
+    for name in _wanted(b) {
+        let body = _g(update, name)
+        if _t(body) {
+            let chat = _g(_g(body, "chat") ?? _g(_g(body, "message"), "chat"), "id")
+            if chat != null { return "c" + str(chat) }
+        }
+    }
+    return "u" + str(update["update_id"])
+}
+
+// the database of on_paid, or that of the bot; without one there is no such table
+fn _inbox(b, sql, params) {
+    if b.store == null and b.database == null { return [] }
+    if b.store != null { return if string.starts_with(sql, "SELECT") { b.store.db_query(sql, params).map(fn(row) => [row["body"]]) } else { b.store.db_execute(sql, params) } }
+    return if string.starts_with(sql, "SELECT") { _dbq(b, sql, params) } else { _dbx(b, sql, params) }
+}
+
+fn _keep_waiting(b, batch) {
+    for update in batch.unfinished() {
+        _inbox(b, "INSERT INTO telegram_waiting (bot, id, body) VALUES (?, ?, ?) ON CONFLICT (bot, id) DO NOTHING", [b.identity, update["update_id"], jsonlib.encode(update)])
+        // while it was written its handler may have come to the end
+        if batch.is_done(update) { _inbox(b, "DELETE FROM telegram_waiting WHERE bot = ? AND id = ?", [b.identity, update["update_id"]]) } else { batch.keep(update) }
+    }
+}
+
+fn _left_over(b) {
+    if b.store == null and b.database == null { return [] }
+    _inbox(b, "CREATE TABLE IF NOT EXISTS telegram_waiting (bot TEXT NOT NULL, id BIGINT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (bot, id))", [])
+    return _inbox(b, "SELECT body FROM telegram_waiting WHERE bot = ? ORDER BY id", [b.identity]).map(fn(row) => jsonlib.parse(row[0]))
+}
+
+// an answer that asking again does not change: the bot was deleted, its key is wrong, a second copy of it runs
+fn _is_final(problem) {
+    if not _is_error(problem) { return false }
+    let code = problem["code"]
+    let passes = code == "connection" or code == "payment" or code == 429 or (py.is_int(code) and code >= 500 and code <= 599)
+    return not passes or (code == 429 and problem["retry"] > 3600)
+}
+
+fn _together(b, fresh, old = []) {
+    let batch = _Batch({}, [], {}, {}, {}, {})
+    for update in old {
+        batch.add(_row_of(b, update), update)
+        batch.keep(update)
+    }
+    for update in fresh { batch.add(_row_of(b, update), update) }
+    var asked = time.monotonic()
+    var crowd = len(fresh) == 100
+    var moved = asked           // when the offset has moved for the last time
+    var ended = 0
+    var quiet = asked           // when a function has come to its end for the last time
+    var told = false
+    var refused = null          // a final answer to getUpdates: what has begun is finished, then the bot ends with it
+    while true {
+        for key in batch.idle() {
+            if not b.stopping and batch.trouble == null and (batch.active < b.workers or string.starts_with(key, "p")) {
+                batch.begin(key)
+                var started = false
+                try {
+                    coro.start(fn() {
+                        _row(b, batch, key)
+                        coro.exit()
+                    })
+                    started = true
+                } catch problem { started = false }
+                if not started { _row(b, batch, key) }
+            }
+        }
+        let next = batch.behind()
+        let now = time.monotonic()
+        if next != null {
+            _commit_offset(b, next)
+            moved = now
+        }
+        if batch.ended != ended or len(batch.idle()) == 0 {
+            ended = batch.ended
+            quiet = now
+        } else if not told and now - quiet > 30.0 {
+            told = true
+            io.write_err("Telegram: " + str(b.workers) + " function(s) of the bot have been at work for 30 seconds and the other chats wait for them. telegram.limits(bot, workers = 64) lets more of them run (up to 64); what comes later, a reminder, belongs into tasks.every\n")
+        }
+        if batch.active == 0 and (b.stopping or batch.trouble != null or len(batch.idle()) == 0) { break }
+        time.sleep(0.0005)
+        _tg_signalled(b)
+        if not b.stopping and batch.trouble == null and len(batch.order) >= 50 and len(batch.kept) < 10000 and (b.store != null or b.database != null) {
+            try {
+                _keep_waiting(b, batch)
+                let behind = batch.behind()
+                if behind != null { _commit_offset(b, behind) }
+            } catch problem { _log_error("telegram: the waiting messages", _failure_text(problem)) }
+        }
+        if not b.stopping and batch.trouble == null and b.store == null and b.database == null and len(batch.order) >= 100 and now - moved > 2.0 {
+            // no database, and a hundred stand behind a function that waits: Telegram shows no more until it is confirmed.  Only what is at work now is confirmed before its end
+            for update in batch.work.values() { if not batch.is_done(update) { batch.keep(update) } }
+            let behind = batch.behind()
+            if behind != null { _commit_offset(b, behind) }
+            moved = now
+        }
+        if not b.stopping and batch.trouble == null and refused == null and len(batch.order) < 100 and time.monotonic() - asked >= (if crowd { 0.05 } else { 1.0 }) {
+            // the same question again confirms nothing: the answer holds those in work and the new ones
+            var more = []
+            try { more = _call_raw(b, "getUpdates", {"offset": b.offset, "timeout": 0, "allowed_updates": _wanted(b)}, 10) } catch problem {
+                if _is_final(problem) { refused = problem }
+            }
+            if py.is_list(more) { for update in more { if py.is_map(update) and py.is_int(_g(update, "update_id")) and update["update_id"] >= b.offset { batch.add(_row_of(b, update), update) } } }
+            crowd = py.is_list(more) and len(more) == 100
+            asked = time.monotonic()
+        }
+    }
+    let next = batch.behind()
+    if next != null { _commit_offset(b, next) }
+    if batch.trouble != null { throw if py.is_map(batch.trouble) and py.has(batch.trouble, "tg_again") { _error("payment", 0) } else { batch.trouble } }
+    if refused != null { throw refused }
+    return batch.started
+}
+
+fn _poll(b, timeout) {
+    if not py.is_int(timeout) or timeout < 0 or timeout > 50 { _fail("long polling timeout must be 0–50 seconds") }
+    _money_due(b)
+    let wanted = {"offset": b.offset, "timeout": timeout, "allowed_updates": _wanted(b)}
+    var updates = null
+    try { updates = _call_raw(b, "getUpdates", wanted, timeout + 10) } catch problem {
+        // a hundred long messages with their answers can be more than _MAX_BODY.  Asked for again they would be so again and the bot would stand still: a few of them at a time
+        if not py.is_map(problem) or _g(problem, "code") != "response too large" { throw problem }
+        updates = _call_raw(b, "getUpdates", {"offset": b.offset, "timeout": timeout, "allowed_updates": wanted["allowed_updates"], "limit": 5}, timeout + 10)
+    }
+    var good = py.is_list(updates)
+    if good { for u in updates { if not py.is_map(u) or not py.has(u, "update_id") or not py.is_int(u["update_id"]) { good = false } } }
+    if not good { throw _error("invalid update batch", 0) }
+    // After a quiet week Telegram chooses the next number at random.  When it is lower, Telegram finds that more than ten below the end were asked for, forgets the question and gives what it has;
+    // it does so in no other case.  Then the count begins with these
+    if len(updates) > 0 {
+        var highest = updates[0]["update_id"]
+        var lowest = highest
+        for u in updates {
+            highest = max(highest, u["update_id"])
+            lowest = min(lowest, u["update_id"])
+        }
+        if highest < b.offset - 10 { b.set_offset(lowest) }
+    }
+    var fresh = []
+    for u in updates {
+        if u["update_id"] >= b.offset {
+            // insertion into ascending update_id order (stable, like sorted(key=update_id))
+            var placed = []
+            var done = false
+            for v in fresh {
+                if not done and u["update_id"] < v["update_id"] {
+                    placed = placed + [u]
+                    done = true
+                }
+                placed = placed + [v]
+            }
+            if not done { placed = placed + [u] }
+            fresh = placed
+        }
+    }
+    if b.workers == 1 and b.paid == null {
+        for update in fresh {
+            _handle(b, update)
+            _commit_offset(b, update["update_id"] + 1)
+            _tg_signalled(b)
+            if b.stopping { break }
+        }
+    } else if len(fresh) > 0 { return len(updates) - len(fresh) + _together(b, fresh) }
+    return len(updates)
+}
+
+fn poll(b, timeout = 25) {
+    _need_bot(b)
+    try {
+        return _poll(b, timeout)
+    } catch problem {
+        if _is_error(problem) { _fail(_tg_text(problem)) }
+        throw problem
+    }
+}
+
+// a pending SIGINT / SIGTERM of the running bot.run sets stopping (the reference's stop handler)
+fn _tg_signalled(b) {
+    // it stays unread until the last bot has ended: every bot of the program sees it
+    if _tg_watch != null and (_tg_by_signal or len(net.poll([_tg_watch], 0)) > 0) {
+        _tg_by_signal = true
+        b.set_stopping(true)
+    }
+    return b.stopping
+}
+
+fn run(b, timeout = 25, max_polls = null) {
+    _need_bot(b)
+    if max_polls != null and (not py.is_int(max_polls) or max_polls < 1) { _fail("max_polls must be a positive integer") }
+    if b.running { _fail("Telegram poller already running") }
+    if _env_workers() > 1 { _fail("bot.run (Telegram long polling) cannot run inside --workers: several copies would compete for the same Telegram updates. Run the bot as its own process (for example YUMI_ROLE=bot) and keep only web code in the workers.") }
+    b.set_running(true)
+    b.set_stopping(false)
+    if b.paid != null {
+        let begin = b.money.begin
+        begin(b)
+    }
+    if _tg_watch == null {
+        _tg_by_signal = false
+        _tg_watch = signal.watch(["INT", "TERM"])
+    }
+    _tg_running = _tg_running + 1
+    var delay = 1
+    var polls = 0
+    var looked = false
+    var failure = null
+    while (max_polls == null or polls < max_polls) and not _tg_signalled(b) and failure == null {
+        var problem = null
+        try {
+            if not looked {
+                let old = _left_over(b)
+                if len(old) > 0 { _together(b, [], old) }
+                looked = true
+            }
+            _poll(b, timeout)
+        } catch caught {
+            problem = caught
+        }
+        if problem != null and py.is_map(problem) and py.has(problem, "tg_interrupted") {
+            b.set_stopping(true)
+        } else if problem == null {
+            delay = 1
+            polls = polls + 1
+        } else if not _is_error(problem) {
+            failure = problem
+        } else if _is_final(problem) {
+            failure = problem
+        } else {
+            var pause = delay
+            if problem["code"] == 429 and problem["retry"] > pause { pause = problem["retry"] }
+            io.write_err("Telegram: transient API error; retrying\n")
+            time.sleep(float(pause))
+            delay = delay * 2
+            if delay > 60 { delay = 60 }
+        }
+    }
+    b.set_running(false)
+    _db_close(b)
+    _tg_running = _tg_running - 1
+    if _tg_watch != null and _tg_running == 0 {
+        // stopped by a signal: the program is ending, and the watcher stays open until it does.  The same SIGTERM often comes twice (to the process group and
+        // passed on by `yumiscript run`, or from a supervisor that signals every process); a copy after close would meet the default action and end the program
+        // with 143 instead of the normal end the reference (one process) gives
+        if not _tg_by_signal { signal.close(_tg_watch) }
+        _tg_watch = null
+    }
+    if failure != null {
+        if _is_error(failure) { _fail(_tg_text(failure)) }
+        throw failure
+    }
+    return null
+}
+
+fn _env_workers() {
+    let v = system.getenv("YUMI_WORKERS")
+    if v == null or v == "" { return 1 }
+    for c in v { if ord(c) < 48 or ord(c) > 57 { return 1 } }
+    return int(v)
+}
+
+// ---------------------------------------------------------------- handlers, filters
+fn _register(b, kind, key, f, predicate, group) {
+    _need_bot(b)
+    if not _callable(f) or (predicate != null and not _callable(predicate)) { _fail("expected a Telegram handler and optional filter") }
+    if not py.is_int(group) or group < -100 or group > 100 { _fail("handler group must be an integer from -100 to 100") }
+    b.add_handler([kind, key, f, predicate, group])
+    return null
+}
+
+fn command(b, key, f, pred = null, group = 0) {
+    return _register(b, "command", string.lower(key), f, pred, group)
+}
+
+fn text(b, f, pred = null, group = 0) {
+    return _register(b, "text", null, f, pred, group)
+}
+
+fn message(b, f, pred = null, group = 0) {
+    return _register(b, "message", null, f, pred, group)
+}
+
+fn callback(b, key, f, pred = null, group = 0) {
+    return _register(b, "callback", key, f, pred, group)
+}
+
+// every other kind of update: on(bot, "my_chat_member", fn(ctx) { ... }).  The update is ctx["update"]["my_chat_member"], ctx["user"] and ctx["chat"] where it has them; Telegram is asked for it by itself
+fn on(b, kind, f, pred = null, group = 0) {
+    _need_bot(b)
+    if not (kind in _KINDS) { _fail("telegram.on: there is no kind of update " + py.repr(kind) + ", the kinds are: " + string.join(", ", _KINDS)) }
+    _register(b, "on", kind, f, pred, group)
+    b.want(kind)
+}
+
+fn step_handler(b, name, f, pred = null, group = 0) {
+    if not _name_ok(name) { _fail("step name must be letters, digits and _") }
+    return _register(b, "step", name, f, pred, group)
+}
+
+fn before(b, handler) {
+    _need_bot(b)
+    if not _callable(handler) { _fail("expected Telegram middleware") }
+    b.add_middleware(handler)
+    return null
+}
+
+fn is_private(ctx) {
+    return _g(ctx, "chat_type") == "private"
+}
+
+fn is_group(ctx) {
+    let kind = _g(ctx, "chat_type")
+    return kind == "group" or kind == "supergroup"
+}
+
+fn is_admin(ctx) {
+    return ctx["admin"]
+}
+
+fn match(pattern, flags = "") {
+    if not py.is_str(pattern) or len(pattern) > 500 { _fail("expected a regular expression up to 500 characters") }
+    var source = pattern
+    var caseless = false
+    for c in flags { if c == "i" { caseless = true } }
+    if caseless { source = "(?i)" + pattern }
+    try {
+        regex.has(source, "")
+    } catch problem {
+        _fail("invalid regular expression")
+    }
+    fn test(ctx) {
+        var subject = _g(ctx, "text")
+        if not _t(subject) { subject = "" }
+        return regex.has(source, subject)
+    }
+    return test
+}
+
+fn has(kind) {
+    var known = false
+    for k in _MEDIA_KINDS { if k == kind { known = true } }
+    if not known { _fail("filter has() expects one of: " + string.join(", ", collections.sorted(_MEDIA_KINDS))) }
+    fn test(ctx) {
+        let message = _g(ctx, "message")
+        return py.is_map(message) and py.has(message, kind)
+    }
+    return test
+}
+
+fn from_users(ids) {
+    var good = py.is_list(ids)
+    if good { for x in ids { if not py.is_int(x) { good = false } } }
+    if not good { _fail("expected a list of user IDs") }
+    fn test(ctx) {
+        let user = _g(ctx, "user")
+        for x in ids { if x == user { return true } }
+        return false
+    }
+    return test
+}
+
+fn all_of(filters) {
+    var good = py.is_list(filters)
+    if good { for f in filters { if not _callable(f) { good = false } } }
+    if not good { _fail("expected a list of filters") }
+    fn test(ctx) {
+        for f in filters { if not _t(f(ctx)) { return false } }
+        return true
+    }
+    return test
+}
+
+fn any_of(filters) {
+    var good = py.is_list(filters)
+    if good { for f in filters { if not _callable(f) { good = false } } }
+    if not good { _fail("expected a list of filters") }
+    fn test(ctx) {
+        for f in filters { if _t(f(ctx)) { return true } }
+        return false
+    }
+    return test
+}
+
+fn negate(f) {
+    if not _callable(f) { _fail("expected a filter") }
+    fn test(ctx) { return not _t(f(ctx)) }
+    return test
+}
+
+// ---------------------------------------------------------------- limits, errors, shutdown
+fn limits(b, per_chat = 1.0, burst = 3, total = 30.0, workers = null, grace = null) {
+    _need_bot(b)
+    for pair in [["per_chat", per_chat], ["total", total]] {
+        let v = pair[1]
+        if not (py.is_int(v) or py.is_float(v)) or v < 0 or v > 1000 { _fail(pair[0] + " must be a rate from 0 to 1000") }
+    }
+    if not py.is_int(burst) or burst < 1 or burst > 1000 { _fail("burst must be 1..1000") }
+    b.set_rates(float(per_chat), burst, float(total))
+    _configure_limiter(b)
+    if workers != null {
+        if not py.is_int(workers) or workers < 1 or workers > 64 { _fail("workers must be 1..64") }
+        b.set_workers(workers)
+    }
+    if grace != null {
+        if not (py.is_int(grace) or py.is_float(grace)) or grace < 0 or grace > 300 { _fail("grace must be 0..300 seconds") }
+        b.set_grace(grace)
+    }
+    return null
+}
+
+fn on_error(b, f) {
+    _need_bot(b)
+    if not _callable(f) { _fail("expected an error handler fn(ctx, message)") }
+    b.set_error_handler(f)
+    return null
+}
+
+fn stop(b) {
+    _need_bot(b)
+    b.set_stopping(true)
+    return null
+}
+
+fn once(ctx, key) {
+    let b = ctx["bot"]
+    if not py.is_str(key) or len(key) < 1 or len(key) > 200 { _fail("once() needs a text key up to 200 characters") }
+    if b.database == null {
+        if py.has(_ONCES[b.id], key) or py.has(_ONCES_OLD[b.id], key) { return false }
+        // two tables, like _SEEN
+        if _ONCE_COUNT[b.id] >= _MEMORY_SEEN {
+            _ONCES_OLD[b.id] = _ONCES[b.id]
+            _ONCES[b.id] = {}
+            _ONCE_COUNT[b.id] = 0
+        }
+        _ONCES[b.id][key] = true
+        _ONCE_COUNT[b.id] = _ONCE_COUNT[b.id] + 1
+        return true
+    }
+    // one statement: of two programs that ask at once only one hears "true"
+    return _dbx(b, "INSERT OR IGNORE INTO telegram_once VALUES (?,?,?)", [b.identity, key, time.unix()])["changes"] == 1
+}
+
+// ---------------------------------------------------------------- dialogue steps (FSM) and per-user state
+fn _pair(ctx) {
+    let chat = _g(ctx, "chat")
+    let user = _g(ctx, "user")
+    if not py.is_int(chat) or not py.is_int(user) { return null }
+    return [chat, user]
+}
+
+fn _fsm_key(ctx) {
+    let pair = _pair(ctx)
+    if pair == null { _fail("dialogue steps need a chat and sender") }
+    return pair
+}
+
+fn _fsm_load(ctx) {
+    let b = ctx["bot"]
+    let pair = _fsm_key(ctx)
+    let key = str(pair[0]) + "|" + str(pair[1])
+    var entry = null
+    if b.database == null {
+        if py.has(_FSM[b.id], key) { entry = _FSM[b.id][key] }
+    } else {
+        let rows = _dbq(b, "SELECT value, at FROM telegram_fsm WHERE bot=? AND chat=? AND user=?", [b.identity, pair[0], pair[1]])
+        if len(rows) > 0 {
+            entry = jsonlib.parse(rows[0][0])
+            entry["at"] = rows[0][1]
+        }
+    }
+    if entry != null and time.unix() - py.lookup(entry, "at", 0) > _FSM_TTL {
+        _fsm_clear(ctx)
+        return null
+    }
+    return entry
+}
+
+// without a database 10,000 dialogues are remembered; then the quarter that has been silent the longest is forgotten
+fn _younger(all) {
+    let until = collections.sorted(all.values().map(fn(one) => one["at"]))[int(len(all) / 4)]
+    var kept = {}
+    for key in all { if all[key]["at"] > until { kept[key] = all[key] } }
+    return kept
+}
+
+fn _fsm_store(ctx, entry) {
+    let b = ctx["bot"]
+    let pair = _fsm_key(ctx)
+    let key = str(pair[0]) + "|" + str(pair[1])
+    let payload = jsonlib.encode({"step": entry["step"], "data": entry["data"]})
+    if len(payload) > _FSM_MAX { _fail("dialogue data is too large") }
+    if b.database == null {
+        if len(_FSM[b.id]) >= 10000 and not py.has(_FSM[b.id], key) { _FSM[b.id] = _younger(_FSM[b.id]) }
+        _FSM[b.id][key] = {"step": entry["step"], "data": entry["data"], "at": time.unix()}
+        return null
+    }
+    _dbx(b, "INSERT INTO telegram_fsm VALUES (?,?,?,?,?) ON CONFLICT(bot,chat,user) DO UPDATE SET value=excluded.value, at=excluded.at", [b.identity, pair[0], pair[1], payload, time.unix()])
+    return null
+}
+
+fn _without(m, key) {
+    var kept = {}
+    for k in m { if k != key { kept[k] = m[k] } }
+    return kept
+}
+
+fn _fsm_clear(ctx) {
+    let b = ctx["bot"]
+    let pair = _fsm_key(ctx)
+    let key = str(pair[0]) + "|" + str(pair[1])
+    if b.database == null {
+        _FSM[b.id] = _without(_FSM[b.id], key)
+    } else {
+        _dbx(b, "DELETE FROM telegram_fsm WHERE bot=? AND chat=? AND user=?", [b.identity, pair[0], pair[1]])
+    }
+    return null
+}
+
+fn step(ctx) {
+    let entry = _fsm_load(ctx)
+    if entry == null { return null }
+    return entry["step"]
+}
+
+fn goto(ctx, name, data = null) {
+    if not _name_ok(name) { _fail("step name must be letters, digits and _") }
+    if data != null and not py.is_map(data) { _fail("step data must be a map") }
+    var entry = _fsm_load(ctx)
+    if entry == null { entry = {"step": "", "data": {}} }
+    var merged = {}
+    let old = py.lookup(entry, "data", {})
+    for k in old { merged[k] = old[k] }
+    if data != null { for k in data { merged[k] = data[k] } }
+    _fsm_store(ctx, {"step": name, "data": merged})
+    return null
+}
+
+fn form(ctx) {
+    let entry = _fsm_load(ctx)
+    if entry == null { return {} }
+    return entry["data"]
+}
+
+fn finish(ctx) {
+    _fsm_clear(ctx)
+    return null
+}
+
+fn _state(ctx, value, write) {
+    let b = ctx["bot"]
+    let pair = _pair(ctx)
+    if pair == null { _fail("state requires a chat and sender") }
+    let key = str(pair[0]) + "|" + str(pair[1])
+    if b.database == null {
+        if write and value == null {
+            _STATES[b.id] = _without(_STATES[b.id], key)
+        } else if write {
+            if len(_STATES[b.id]) >= 100000 and not py.has(_STATES[b.id], key) { _fail("Telegram in-memory state limit reached: telegram.bot(database = \"bot.db\") keeps the states in a file") }
+            _STATES[b.id][key] = [value]
+        } else {
+            if py.has(_STATES[b.id], key) { return _STATES[b.id][key][0] }
+            return null
+        }
+        return null
+    }
+    if write and value == null {
+        _dbx(b, "DELETE FROM telegram_state WHERE bot=? AND chat=? AND user=?", [b.identity, pair[0], pair[1]])
+    } else if write {
+        _dbx(b, "INSERT INTO telegram_state VALUES (?,?,?,?) ON CONFLICT(bot,chat,user) DO UPDATE SET value=excluded.value", [b.identity, pair[0], pair[1], jsonlib.encode(value)])
+    } else {
+        let rows = _dbq(b, "SELECT value FROM telegram_state WHERE bot=? AND chat=? AND user=?", [b.identity, pair[0], pair[1]])
+        if len(rows) > 0 { return jsonlib.parse(rows[0][0]) }
+    }
+    return null
+}
+
+fn state(ctx, value = null) {
+    return _state(ctx, value, false)
+}
+
+fn set_state(ctx, value) {
+    return _state(ctx, value, true)
+}
+
+// ---------------------------------------------------------------- sending
+// send(bot, chat, "text"): chat is a number, or "@name" of a channel or a group.  A text of more than 4096 letters goes in several messages, the buttons stand under the last one, which is the answer.
+// html = true: <b>, <i>, <a href>, <code>, <pre>, <blockquote>; what a person wrote goes through html.escape first
+fn send(b, chat, text, markup = null, html = false) {
+    _need_bot(b)
+    if not py.is_int(chat) and not (py.is_str(chat) and string.starts_with(chat, "@")) { _fail("Telegram reply requires a chat ID") }
+    return _write(b, {"chat_id": chat}, text, markup, html)
+}
+
+fn _write(b, place, text, markup, html) {
+    let parts = if html { [text] } else { _parts(text) }
+    var sent = null
+    for i, part in parts {
+        var data = place
+        data["text"] = part
+        if html { data["parse_mode"] = "HTML" }
+        if markup != null and i == len(parts) - 1 { data["reply_markup"] = markup }
+        sent = _call(b, "sendMessage", data, 15)
+    }
+    return sent
+}
+
+// Telegram counts in UTF-16: a letter behind U+FFFF, most of the emoji, is two.  The cut is at a line, else at a word, else where 4096 are full
+fn _parts(text) {
+    if not py.is_str(text) or len(text) <= 2048 { return [text] }
+    let letters = string.chars(text)
+    let all = len(letters)
+    var out = []
+    var from = 0
+    while from < all {
+        var size = 0
+        var i = from
+        var line = -1
+        var word = -1
+        while i < all {
+            size = size + (if ord(letters[i]) > 65535 { 2 } else { 1 })
+            if size > 4096 { break }
+            if letters[i] == "\n" { line = i } else if letters[i] == " " { word = i }
+            i = i + 1
+        }
+        var end = i
+        let half = from + int((i - from) / 2)
+        if i < all and letters[i] != "\n" and letters[i] != " " { end = if line > half { line } else if word > half { word } else { i } }
+        let part = string.slice(text, from, end)
+        if string.trim(part) != "" { out.add(part) }
+        from = if end < all and (letters[end] == "\n" or letters[end] == " ") { end + 1 } else { end }
+    }
+    return if len(out) == 0 { [text] } else { out }
+}
+
+// a link that a person wrote would be a link of the bot
+fn _no_strange_links(ctx, text) {
+    let who = _g(ctx, "sender")
+    let message = _g(ctx, "message")
+    let command = string.split(str(_g(ctx, "text") ?? ""), " ", 1)
+    for given in [_g(ctx, "text"), if len(command) == 2 { command[1] } else { null }, _g(message, "caption"), _g(ctx, "data"), _g(who, "first_name"), _g(who, "last_name")] {
+        if py.is_str(given) and "<a" in string.lower(given) and string.trim(given) in text { _fail("telegram: html = true, and a link that the person wrote stands in the text as it is. Put it in with html.escape(...)") }
+    }
+}
+
+// where an answer belongs: the chat, its topic, the business account
+fn _answer_place(ctx) {
+    var place = {"chat_id": ctx["chat"]}
+    let message = _g(ctx, "message")
+    if _g(message, "is_topic_message") == true and _g(message, "message_thread_id") != null { place["message_thread_id"] = message["message_thread_id"] }
+    if _g(message, "business_connection_id") != null { place["business_connection_id"] = message["business_connection_id"] }
+    return place
+}
+
+fn reply(ctx, text, markup = null, html = false) {
+    if not py.is_int(ctx["chat"]) { _fail("Telegram reply requires a chat ID") }
+    if html and py.is_str(text) { _no_strange_links(ctx, text) }
+    return _write(ctx["bot"], _answer_place(ctx), text, markup, html)
+}
+
+// the message under whose button the person pressed; message = what reply or send gave: a message of the bot itself, for an answer that grows
+fn edit(ctx, text, markup = null, html = false, message = null) {
+    if html and py.is_str(text) { _no_strange_links(ctx, text) }
+    var data = _message_place(ctx, message)
+    data["text"] = text
+    if html { data["parse_mode"] = "HTML" }
+    if markup != null { data["reply_markup"] = markup }
+    try { return _call_raw(ctx["bot"], "editMessageText", data, 15) } catch problem {
+        // it says so already: a second press, the last piece of an answer
+        if _is_error(problem) and "message is not modified" in problem["words"] { return {"message_id": _g(data, "message_id"), "chat": {"id": _g(data, "chat_id")}, "text": text} }
+        if _is_error(problem) { _fail(_tg_text(problem)) }
+        throw problem
+    }
+}
+
+fn _message_place(ctx, message) {
+    if message != null {
+        if not py.is_map(message) or _g(message, "message_id") == null { _fail("telegram: message is what telegram.reply or telegram.send gave") }
+        var place = {"chat_id": _g(_g(message, "chat"), "id") ?? ctx["chat"], "message_id": message["message_id"]}
+        if _g(message, "business_connection_id") != null { place["business_connection_id"] = message["business_connection_id"] }
+        return place
+    }
+    let under = _g(_g(_g(ctx, "update"), "callback_query"), "inline_message_id")
+    if ctx["message_id"] == null and under != null { return {"inline_message_id": under} }
+    var place = {"chat_id": ctx["chat"], "message_id": ctx["message_id"]}
+    let business = _g(_g(ctx, "message"), "business_connection_id")
+    if business != null { place["business_connection_id"] = business }
+    return place
+}
+
+fn delete(ctx, message = null) {
+    let place = _message_place(ctx, message)
+    return _call(ctx["bot"], "deleteMessage", {"chat_id": _g(place, "chat_id"), "message_id": _g(place, "message_id")}, 15)
+}
+
+// alert = true: a window that the person closes.  A press that Telegram has forgotten (the bot was away) cannot be answered any more; the work of the button goes on
+fn answer(ctx, text = "", alert = false) {
+    var data = {"callback_query_id": ctx["callback_id"], "text": text}
+    if alert { data["show_alert"] = true }
+    try { return _call_raw(ctx["bot"], "answerCallbackQuery", data, 15) } catch problem {
+        if _is_error(problem) and "query is too old" in problem["words"] { return false }
+        if _is_error(problem) { _fail(_tg_text(problem)) }
+        throw problem
+    }
+}
+
+// a Bot API server of one's own reads "file:///..." from its disk, and "attach://" names another file of the same message: a text of a visitor must do neither
+fn _names_a_disk(file) {
+    let start = string.lower(string.trim(file))
+    return string.starts_with(start, "file:") or string.starts_with(start, "attach:")
+}
+
+fn media(b, chat, kind, file, caption = "") {
+    _need_bot(b)
+    let method = if py.is_str(kind) { _SENDS.get(kind, "") } else { "" }
+    if method == "" or not py.is_str(file) { _fail("expected photo, video or document with a Telegram file ID or URL") }
+    if _names_a_disk(file) { _fail("expected photo, video or document with a Telegram file ID or URL") }
+    var data = {"chat_id": chat}
+    data[kind] = file
+    data["caption"] = caption
+    return _call(b, method, data, 15)
+}
+
+fn inline(rows) {
+    if not py.is_list(rows) { return {"inline_keyboard": rows} }
+    var out = []
+    for row in rows {
+        // a button that stands alone is a row
+        let buttons = if py.is_map(row) { [row] } else { row }
+        if py.is_list(buttons) {
+            for one in buttons {
+                let data = _g(one, "callback_data")
+                if py.is_str(data) and len(encoding.utf8(data)) > 64 { _fail("telegram.inline: callback_data " + py.repr(data) + " is " + str(len(encoding.utf8(data))) + " bytes long, Telegram takes 64: put a number there and keep the rest in your program") }
+            }
+        }
+        out.add(buttons)
+    }
+    return {"inline_keyboard": out}
+}
+
+fn keyboard(rows) {
+    return {"keyboard": if py.is_list(rows) { rows.map(fn(row) => if py.is_list(row) { row } else { [row] }) } else { rows }, "resize_keyboard": true}
+}
+
+// ---------------------------------------------------------------- upload, Mini App buttons
+fn upload(b, chat, kind, path, caption = "") {
+    _need_bot(b)
+    let method = if py.is_str(kind) { _SENDS.get(kind, "") } else { "" }
+    if method == "" or not py.is_int(chat) or not py.is_str(caption) { _fail("expected chat id, media kind, local file and caption") }
+    if not py.is_str(path) { _fail("expected chat id, media kind, local file and caption") }
+    var size = 0
+    try {
+        let known = files.stat(path)
+        if known["kind"] != "file" { throw "not a file" }
+        size = known["size"]
+        files.read_chunk(path, 0, 1)
+    } catch problem {
+        _fail("unable to open Telegram upload file")
+    }
+    if size > _MAX_UPLOAD { _fail("Telegram upload exceeds size limit") }
+    return _call(b, method, {"chat_id": chat, "caption": caption}, 120, [[kind, _file_name(path), path]])
+}
+
+// a file that somebody sent, by its file_id: fetch(bot, ctx["message"]["photo"].last()["file_id"], "data/in.jpg") writes it and answers its size in bytes.
+// Telegram gives a bot files up to 20 MB; most: less than that.  What it is only the file itself says: open a picture with std.image before it is kept
+fn fetch(b, file_id, path, most = 20971520) {
+    _need_bot(b)
+    if not py.is_str(file_id) or file_id == "" or not py.is_str(path) or path == "" { _fail("telegram.fetch: expected the bot, a file_id and the name of the new file") }
+    if not py.is_int(most) or most < 1 or most > 20971520 { _fail("telegram.fetch: `most` is 1 to 20971520 bytes") }
+    let known = _call(b, "getFile", {"file_id": file_id}, 15)
+    let place = _g(known, "file_path")
+    if not py.is_str(place) or not regex.whole("[A-Za-z0-9_./-]{1,300}", place) or ".." in place { _fail("telegram.fetch: Telegram named no file") }
+    let size = _g(known, "file_size")
+    if py.is_int(size) and size > most { _fail("telegram.fetch: the file is larger than " + str(most) + " bytes") }
+    var got = 0
+    var line = null
+    var why = ""
+    // beside its place until it is whole: what stood there stays when Telegram breaks off
+    let part = path + ".part"
+    try {
+        line = wire.open("GET", b.endpoint + "/file/bot" + b.token + "/" + b.way + place, {}, null, 120)
+        if line.status != 200 { why = "HTTP " + str(line.status) } else {
+            files.write_bytes(part, [])
+            var piece = line.read()
+            while piece != null and why == "" {
+                got = got + len(piece)
+                if got > most { why = "the file is larger than " + str(most) + " bytes" } else {
+                    files.append_bytes(part, piece)
+                    piece = line.read()
+                }
+            }
+        }
+    } catch problem { why = "the connection was lost" } finally { if line != null { line.close() } }
+    // the address has the token in it, so it stands in no message
+    if why != "" {
+        if files.exists(part) { files.remove(part) }
+        _fail("telegram.fetch: " + why)
+    }
+    files.rename(part, path)
+    return got
+}
+
+fn _file_name(path) {
+    var name = path
+    let slash = string.split(path, "/")
+    name = slash[len(slash) - 1]
+    var safe = ""
+    for c in name {
+        let o = ord(c)
+        if (o >= 97 and o <= 122) or (o >= 65 and o <= 90) or (o >= 48 and o <= 57) or o == 46 or o == 95 or o == 45 { safe = safe + c } else { safe = safe + "_" }
+    }
+    if len(safe) > 120 { safe = string.slice(safe, 0, 120) }
+    return safe
+}
+
+// ---------------------------------------------------------------- several pictures and films in one message
+class _Disk(path) { fn tg_kind() { return "disk" } }
+
+// a file of this computer for album.  It is said by name, so that a text of a visitor never names a file of the server
+fn disk_file(path) {
+    if not py.is_str(path) or path == "" { _fail("telegram.disk_file: expected the name of a file") }
+    return _Disk(path)
+}
+
+let _ENDINGS = {"jpg": "photo", "jpeg": "photo", "png": "photo", "webp": "photo", "mp4": "video", "mov": "video", "m4v": "video", "webm": "video", "mp3": "audio", "m4a": "audio"}
+
+fn _entry(one, number) {
+    let place = "telegram.album: file " + str(number + 1) + ": "
+    var kind = ""
+    var file = one
+    var words = ""
+    if py.is_map(one) {
+        for name in one {
+            if name == "caption" { words = one[name] } else if name in ["photo", "video", "document", "audio"] and kind == "" {
+                kind = name
+                file = one[name]
+            } else { _fail(place + "expected {\"photo\": ..., \"caption\": ...}, with photo, video, document or audio") }
+        }
+        if kind == "" { _fail(place + "expected photo, video, document or audio") }
+    }
+    let disk = _kind(file) == "disk"
+    if not disk and (not py.is_str(file) or file == "" or _names_a_disk(file)) { _fail(place + "expected an https address, a file ID or telegram.disk_file(\"name\")") }
+    if not py.is_str(words) or len(words) > 1024 { _fail(place + "a caption is a text of up to 1024 letters") }
+    let name = if disk { file.path } else { string.split(string.split(file, "?", 1)[0], "#", 1)[0] }
+    if kind == "" {
+        let parts = string.split(name, ".")
+        kind = if disk or string.starts_with(file, "http") { py.lookup(_ENDINGS, string.lower(parts[len(parts) - 1]), "document") } else { "photo" }
+    }
+    var size = 0
+    if disk {
+        try {
+            let known = files.stat(name)
+            if known["kind"] != "file" { throw "not a file" }
+            size = known["size"]
+        } catch problem { _fail(place + "\"" + name + "\" cannot be read") }
+        if size == 0 { _fail(place + "\"" + name + "\" is empty") }
+        if size > (if kind == "photo" { _MAX_PHOTO } else { _MAX_UPLOAD }) { _fail(place + "\"" + name + "\" is larger than Telegram takes: " + (if kind == "photo" { "10 MB for a photo ({\"document\": ...} takes 50)" } else { "50 MB" })) }
+    }
+    return {"kind": kind, "file": file, "disk": disk, "name": name, "caption": words, "size": size}
+}
+
+// album(bot, chat, ["https://...", file_id, telegram.disk_file("out/a.jpg"), {"video": ..., "caption": "..."}], caption = "under the first").  Ten are one message for Telegram, more of them
+// go one after the other.  The answer is the list of the messages
+fn album(b, chat, items, caption = "") {
+    _need_bot(b)
+    if not py.is_int(chat) and not py.is_str(chat) { _fail("telegram.album: expected the ID of a chat") }
+    if not py.is_list(items) or len(items) == 0 or len(items) > 100 { _fail("telegram.album: expected a list of 1 to 100 files") }
+    var all = []
+    for i, one in items { all.add(_entry(one, i)) }
+    if caption != "" {
+        if not py.is_str(caption) or len(caption) > 1024 { _fail("telegram.album: a caption is a text of up to 1024 letters") }
+        var first = all[0]
+        if first["caption"] == "" { first["caption"] = caption }
+        all[0] = first
+    }
+    for kind in ["document", "audio"] {
+        let n = len(all.keep(fn(one) => one["kind"] == kind))
+        if n > 0 and n < len(all) { _fail("telegram.album: Telegram does not show " + kind + "s together with other files in one message; send them apart") }
+    }
+    var groups = [[]]
+    var size = 0
+    for i, one in all {
+        let now = groups[len(groups) - 1]
+        // eleven are nine and two: a lonely last picture looks like a mistake
+        let full = len(now) == 10 or len(now) == 9 and len(all) - i == 2 and size + one["size"] <= _MAX_UPLOAD
+        if len(now) > 0 and (full or size + one["size"] > _MAX_UPLOAD) {
+            groups.add([])
+            size = 0
+        }
+        size = size + one["size"]
+        groups[len(groups) - 1] = groups[len(groups) - 1] + [one]
+    }
+    var sent = []
+    for group in groups { sent = sent + _send_group(b, chat, group) }
+    return sent
+}
+
+fn _send_group(b, chat, group) {
+    var uploads = []
+    var media = []
+    for i, one in group {
+        var entry = {"type": one["kind"], "media": one["file"]}
+        if one["disk"] {
+            let field = "file" + str(i)
+            entry["media"] = "attach://" + field
+            uploads.add([field, _file_name(one["name"]), one["name"]])
+        }
+        if one["caption"] != "" { entry["caption"] = one["caption"] }
+        if one["kind"] == "video" { entry["supports_streaming"] = true }
+        media.add(entry)
+    }
+    if len(group) == 1 {
+        let one = media[0]
+        var data = {"chat_id": chat}
+        data[one["type"]] = one["media"]
+        for name in ["caption", "supports_streaming"] { if name in one { data[name] = if len(uploads) > 0 and one[name] == true { "true" } else { one[name] } } }
+        return [_ask(b, "send the file", "send" + string.upper(one["type"][0:1]) + one["type"][1:], data, 120, uploads)]
+    }
+    return _ask(b, "send the album", "sendMediaGroup", {"chat_id": chat, "media": if len(uploads) > 0 { jsonlib.encode(media) } else { media }}, 120, uploads)
+}
+
+// a call whose failure says what Telegram said
+fn _ask(b, what, method, data, timeout = 15, uploads = []) {
+    try { return _call_raw(b, method, data, timeout, if len(uploads) > 0 { uploads } else { null }) } catch problem {
+        if _is_error(problem) { _fail("Telegram did not " + what + ": " + (if problem["words"] != "" { problem["words"] } else { str(problem["code"]) })) }
+        throw problem
+    }
+}
+
+// ---------------------------------------------------------------- payment with Telegram Stars
+//
+//   telegram.command(bot, "buy", fn(ctx) => telegram.sell(ctx, "100 credits", 50, "credits:100"))
+//   telegram.on_paid(bot, db, fn(payment) {
+//       database.execute(db, "UPDATE people SET credits = credits + 100 WHERE id = ?", [payment["user"]])
+//       return "Thank you! 100 credits are yours"
+//   })
+//   telegram.pay_support(bot, "Something is wrong with a payment? Write to @name")
+//
+// Once and only once: a payment is first written into the table telegram_payments of db (its number is the key), and only then Telegram is told that it has come.  The function runs in the
+// transaction that marks it as done, so the credits and the mark are there together or not at all: after a repeated update, a restart in between, with two processes.  A function that fails is
+// called again, after half a minute and then less and less often, and check_payments (at every start) asks Telegram for payments that came while the bot was away.
+// So the function only writes into the database; the text it returns is sent when all is written.
+fn _bill(where, title, stars, order, text, picture) {
+    if not py.is_str(title) or len(string.trim(title)) < 1 or len(title) > 32 { _fail("telegram." + where + ": the title is a text of 1 to 32 letters") }
+    if not py.is_int(stars) or stars < 1 { _fail("telegram." + where + ": the price is a whole number of stars, from 1") }
+    if not py.is_str(order) or order == "" or len(encoding.utf8(order)) > 128 { _fail("telegram." + where + ": the order is your own text that says what is bought, for example \"credits:100\", of up to 128 bytes") }
+    let words = if text == "" { title } else { text }
+    if not py.is_str(words) or len(words) > 255 { _fail("telegram." + where + ": the text is up to 255 letters") }
+    var data = {"title": title, "description": words, "payload": order, "provider_token": "", "currency": "XTR", "prices": [{"label": title, "amount": stars}]}
+    if picture != "" {
+        if not py.is_str(picture) or not string.starts_with(picture, "https://") { _fail("telegram." + where + ": the picture is an https address") }
+        data["photo_url"] = picture
+    }
+    return data
+}
+
+// a bill in the chat.  monthly = true: a subscription, Telegram takes the stars every 30 days until the person ends it
+fn sell(ctx, title, stars, order, text = "", picture = "", monthly = false) {
+    if not py.is_map(ctx) or _kind(_g(ctx, "bot")) != "bot" or _g(ctx, "chat") == null { _fail("telegram.sell: expected the ctx of a message; without one: telegram.sell_link(bot, ...)") }
+    let b = ctx["bot"]
+    if monthly {
+        let address = sell_link(b, title, stars, order, text, picture, true)
+        return send(b, ctx["chat"], if text == "" { title } else { title + "\n\n" + text }, inline([[{"text": "\u2b50 " + str(stars), "url": address}]]))
+    }
+    var data = _bill("sell", title, stars, order, text, picture)
+    for name, value in _answer_place(ctx) { data[name] = value }
+    return _ask(b, "send the bill", "sendInvoice", data)
+}
+
+// the address of a bill, for a button or for Telegram.WebApp.openInvoice of a Mini App.  Whoever pays is payment["user"]
+fn sell_link(b, title, stars, order, text = "", picture = "", monthly = false) {
+    _need_bot(b)
+    var data = _bill("sell_link", title, stars, order, text, picture)
+    if monthly {
+        if stars > 10000 { _fail("telegram.sell_link: a subscription costs at most 10000 stars") }
+        data["subscription_period"] = 2592000
+    }
+    return _ask(b, "make the bill", "createInvoiceLink", data)
+}
+
+// before the money: on_order(bot, fn(order) => ...) with order["user"], ["stars"], ["order"], ["name"].  A text is a refusal, shown to the person; false too.  Eight seconds, then it is refused
+fn on_order(b, f) {
+    _need_bot(b)
+    if not _callable(f) { _fail("telegram.on_order: expected a function fn(order)") }
+    b.set_order(f)
+}
+
+fn on_paid(b, db, f) {
+    _need_bot(b)
+    if not _callable(f) { _fail("telegram.on_paid: expected the database and a function: telegram.on_paid(bot, database.open(\"data.db\"), fn(payment) { ... })") }
+    var good = false
+    try { good = db.db_kind() == "database" } catch problem { good = false }
+    if not good { _fail("telegram.on_paid: expected the database: telegram.on_paid(bot, database.open(\"data.db\"), fn(payment) { ... })") }
+    // two programs that begin at once: PostgreSQL refuses the second one, though it says IF NOT EXISTS
+    for try_again in [true, false] {
+        try {
+            db.db_execute("CREATE TABLE IF NOT EXISTS telegram_payments (id TEXT PRIMARY KEY, bot TEXT NOT NULL, person BIGINT NOT NULL, chat BIGINT NOT NULL, stars BIGINT NOT NULL, bought TEXT NOT NULL, state TEXT NOT NULL, lasts BIGINT, renewal BIGINT NOT NULL, at BIGINT NOT NULL, tries BIGINT NOT NULL, again BIGINT NOT NULL)", [])
+            db.db_execute("CREATE TABLE IF NOT EXISTS telegram_stars (bot TEXT PRIMARY KEY, since BIGINT NOT NULL, seen BIGINT NOT NULL)", [])
+            break
+        } catch problem {
+            if not try_again { throw problem }
+            time.sleep(0.3)
+        }
+    }
+    b.set_paid(db, f)
+    b.set_money(_Money(_took, _gave_back, _asked_to_buy, _answer_order, _due, _begin_sales))
+    b.want("pre_checkout_query")
+}
+
+// stars went back: take away what they had bought.  Once, in the transaction that marks it, like on_paid
+fn on_refund(b, f) {
+    _need_bot(b)
+    if not _callable(f) { _fail("telegram.on_refund: expected a function fn(payment)") }
+    if b.paid == null { _fail("telegram.on_refund: telegram.on_paid(bot, db, ...) comes first") }
+    b.set_refunded(f)
+}
+
+// the answer to /paysupport and /support, which Telegram requires of every bot that sells
+fn pay_support(b, text) {
+    _need_bot(b)
+    if not py.is_str(text) or string.trim(text) == "" { _fail("telegram.pay_support: expected a text that says where to write about a payment") }
+    _register(b, "command", "paysupport", fn(ctx) => reply(ctx, text), null, 0)
+    // /support too, when the program has no other answer to it
+    _register(b, "command", "support", fn(ctx) => reply(ctx, text), fn(ctx) => len(b.handler_list().keep(fn(h) => h[0] == "command" and h[1] == "support")) == 1, 0)
+}
+
+fn _begin_sales(b) {
+    _no_support(b)
+    try { check_payments(b) } catch problem { _log_error("telegram.check_payments", _failure_text(problem)) }
+}
+
+fn _no_support(b) {
+    for h in b.handler_list() { if h[0] == "command" and h[1] == "paysupport" { return null } }
+    io.write_err("Telegram requires that a bot that sells answers /paysupport: telegram.pay_support(bot, \"where to write about a payment\"), and /terms for the rules of the sale\n")
+}
+
+class _Said(over = false, value = null, trouble = "") {
+    fn say(value) {
+        self.value = value
+        self.over = true
+    }
+    fn fail(text) {
+        self.trouble = text
+        self.over = true
+    }
+}
+
+fn _asked_to_buy(b, query) {
+    if _g(query, "currency") != "XTR" { return _answer_order(b, query, false) }
+    if b.order == null { return _answer_order(b, query, true) }
+    let who = _g(query, "from")
+    let order = {"user": _g(who, "id"), "name": _g(who, "first_name") ?? "", "stars": _g(query, "total_amount"), "order": _g(query, "invoice_payload")}
+    let said = _Said()
+    let judge = b.order
+    let until = time.monotonic() + 8.0
+    coro.start(fn() {
+        try { said.say(judge(order)) } catch problem { said.fail(_failure_text(problem)) }
+        coro.exit()
+    })
+    while not said.over and time.monotonic() < until { time.sleep(0.005) }
+    if said.over and said.trouble == "" { return _answer_order(b, query, said.value) }
+    _log_error("telegram.on_order", if said.over { said.trouble } else { "no answer in 8 seconds" })
+    return _answer_order(b, query, false)
+}
+
+fn _answer_order(b, query, said) {
+    var data = {"pre_checkout_query_id": _g(query, "id"), "ok": true}
+    if said == false or py.is_str(said) and said != "" {
+        data["ok"] = false
+        let russian = string.starts_with(str(_g(_g(query, "from"), "language_code") ?? ""), "ru")
+        data["error_message"] = if said != false { said } else if russian { "Сейчас это нельзя купить. Попробуйте позже" } else { "This cannot be bought right now. Please try later" }
+    }
+    // three tries in ten seconds
+    _call(b, "answerPreCheckoutQuery", data, 3)
+    return null
+}
+
+fn _write_payment(b, id, user, chat, stars, order, lasts, renewal, at) {
+    b.store.db_execute("INSERT INTO telegram_payments (id, bot, person, chat, stars, bought, state, lasts, renewal, at, tries, again) VALUES (?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, 0, 0) ON CONFLICT (id) DO NOTHING",
+        [id, b.identity, user, chat, stars, order, lasts, if renewal { 1 } else { 0 }, at])
+}
+
+fn _took(b, message, paid) {
+    if _g(paid, "currency") != "XTR" { return null }
+    let id = paid["telegram_payment_charge_id"]
+    try {
+        _write_payment(b, id, message["from"]["id"], message["chat"]["id"], paid["total_amount"], paid["invoice_payload"], _g(paid, "subscription_expiration_date"), _g(paid, "is_recurring") == true and _g(paid, "is_first_recurring") != true, int(time.unix()))
+    } catch problem {
+        _log_error("telegram: a payment is not written down yet, Telegram sends it again", _failure_text(problem))
+        throw {"tg_again": true}
+    }
+    _settle(b, id)
+    return null
+}
+
+fn _gave_back(b, id, message = null) {
+    try {
+        if message != null {
+            // over a webhook the refund can be here before the payment: it is written down as one that has been given back, so that the payment behind it buys nothing
+            let gone = message["refunded_payment"]
+            b.store.db_execute("INSERT INTO telegram_payments (id, bot, person, chat, stars, bought, state, lasts, renewal, at, tries, again) VALUES (?, ?, ?, ?, ?, ?, 'refunded', NULL, 0, ?, 0, 0) ON CONFLICT (id) DO NOTHING",
+                [id, b.identity, _g(_g(message, "from"), "id") ?? message["chat"]["id"], message["chat"]["id"], _g(gone, "total_amount") ?? 0, _g(gone, "invoice_payload") ?? "", int(time.unix())])
+        }
+        b.store.db_atomic(fn(tx) {
+            b.store.db_execute("UPDATE telegram_payments SET state = 'refunding', tries = 0, again = 0 WHERE id = ? AND state = 'done'", [id])
+            b.store.db_execute("UPDATE telegram_payments SET state = 'refunded' WHERE id = ? AND state = 'new'", [id])
+        })
+    } catch problem {
+        _log_error("telegram: a refund is not written down yet, Telegram sends it again", _failure_text(problem))
+        throw {"tg_again": true}
+    }
+    _settle(b, id)
+    return null
+}
+
+fn _payment(row) {
+    return {"id": row["id"], "user": row["person"], "chat": row["chat"], "stars": row["stars"], "order": row["bought"], "until": row["lasts"], "renewal": row["renewal"] == 1, "at": row["at"],
+        "state": {"new": "waiting", "done": "paid", "refunding": "refunded", "refunded": "refunded"}[row["state"]]}
+}
+
+// the function of on_paid or of on_refund, in the transaction that marks the payment
+fn _settle(b, id) {
+    var done = null
+    try {
+        done = b.store.db_atomic(fn(tx) {
+            for step in [["new", "done", b.paid], ["refunding", "refunded", b.refunded]] {
+                if b.store.db_execute("UPDATE telegram_payments SET state = ? WHERE id = ? AND state = ?", [step[1], id, step[0]]) == 1 {
+                    let row = b.store.db_query("SELECT * FROM telegram_payments WHERE id = ?", [id])[0]
+                    let work = step[2]
+                    return [row["chat"], if work == null { null } else { work(_payment(row)) }]
+                }
+            }
+            return null
+        })
+    } catch problem {
+        _log_error("telegram: payment " + id + " waits, the function is called again", _failure_text(problem))
+        try { b.store.db_execute("UPDATE telegram_payments SET tries = tries + 1, again = CAST(? AS BIGINT) + 30 * (1 + tries * tries) WHERE id = ? AND state IN ('new', 'refunding')", [int(time.unix()), id]) } catch other { }
+        if b.error_handler != null { try { b.error_handler({"bot": b, "update": {}, "chat": null, "user": null}, "payment " + id + ": " + _failure_text(problem)) } catch other { } }
+        return null
+    }
+    if done != null and py.is_str(done[1]) and done[1] != "" {
+        try { send(b, done[0], done[1]) } catch problem { _log_error("telegram: the words after payment " + id, _failure_text(problem)) }
+    }
+    return null
+}
+
+// what waits: a function that failed, a program that ended in between
+fn _due(b) {
+    if b.paid == null or b.looked > 0.0 and time.monotonic() - b.looked < 20.0 { return null }
+    b.set_looked(max(0.001, time.monotonic()))
+    try {
+        for row in b.store.db_query("SELECT id FROM telegram_payments WHERE bot = ? AND state IN ('new', 'refunding') AND again <= ? ORDER BY at LIMIT 50", [b.identity, int(time.unix())]) { _settle(b, row["id"]) }
+    } catch problem { _log_error("telegram: waiting payments", _failure_text(problem)) }
+    return null
+}
+
+fn _sells(where, b) {
+    _need_bot(b)
+    if b.paid == null { _fail("telegram." + where + ": telegram.on_paid(bot, db, ...) comes first") }
+}
+
+// the last payments, the newest first; of one person with user = ID
+fn payments(b, user = "everybody", limit = 100) {
+    _sells("payments", b)
+    // ctx["user"] is null for a message of a channel: that must not show, or give back, what somebody else has paid
+    if user != "everybody" and not py.is_int(user) { _fail("telegram.payments: expected the number of a person, ctx[\"user\"], not " + py.repr(user) + "; without it the payments of everybody are given") }
+    if not py.is_int(limit) or limit < 1 or limit > 10000 { _fail("telegram.payments: limit is a whole number from 1 to 10000") }
+    let rows = if user == "everybody" { b.store.db_query("SELECT * FROM telegram_payments WHERE bot = ? ORDER BY at DESC, id LIMIT ?", [b.identity, limit]) } else { b.store.db_query("SELECT * FROM telegram_payments WHERE bot = ? AND person = ? ORDER BY at DESC, id LIMIT ?", [b.identity, user, limit]) }
+    return rows.map(_payment)
+}
+
+fn _paid_row(where, b, id) {
+    _sells(where, b)
+    let rows = if py.is_str(id) { b.store.db_query("SELECT * FROM telegram_payments WHERE id = ? AND bot = ?", [id, b.identity]) } else { [] }
+    if len(rows) == 0 { _fail("telegram." + where + ": there is no payment " + py.repr(id)) }
+    return rows[0]
+}
+
+// gives the stars back (payment["id"]); on_refund is called
+fn refund(b, id) {
+    let row = _paid_row("refund", b, id)
+    if row["state"] in ["refunding", "refunded"] { _fail("telegram.refund: the payment has been given back already") }
+    try { _ask(b, "give the stars back", "refundStarPayment", {"user_id": row["person"], "telegram_payment_charge_id": id}) } catch problem {
+        if not ("ALREADY_REFUNDED" in str(problem)) { throw problem }
+    }
+    _gave_back(b, id)
+    return true
+}
+
+// a subscription is not taken again; it lasts to payment["until"].  back = true lets the person take it up again
+fn cancel_subscription(b, id, back = false) {
+    let row = _paid_row("cancel_subscription", b, id)
+    if row["lasts"] == null { _fail("telegram.cancel_subscription: this payment is not a subscription") }
+    _ask(b, "end the subscription", "editUserStarSubscription", {"user_id": row["person"], "telegram_payment_charge_id": id, "is_canceled": not back})
+    return true
+}
+
+// Payments that Telegram knows and the table does not: Telegram keeps updates for a day, a bot may be away for longer.  The answer is how many there were.  The first time only the beginning is
+// written down: what was paid before belongs to the program that was there before
+fn check_payments(b) {
+    _sells("check_payments", b)
+    let known = b.store.db_query("SELECT since, seen FROM telegram_stars WHERE bot = ?", [b.identity])
+    if len(known) == 0 {
+        b.store.db_execute("INSERT INTO telegram_stars (bot, since, seen) VALUES (?, ?, 0) ON CONFLICT (bot) DO NOTHING", [b.identity, int(time.unix())])
+        return 0
+    }
+    let since = known[0]["since"]
+    var all = _ask(b, "tell the payments", "getStarTransactions", {"offset": 0, "limit": 100}, 30)["transactions"]
+    var count = len(all)
+    // the oldest come first; then the ones behind those that were seen the last time are enough.  The other way round the way ends at the beginning of this table
+    let rising = count < 2 or all[0]["date"] <= all[count - 1]["date"]
+    var from = if rising { max(100, known[0]["seen"] - 100) } else { 100 }
+    while count == 100 and (rising or all[len(all) - 1]["date"] >= since) {
+        let part = _ask(b, "tell the payments", "getStarTransactions", {"offset": from, "limit": 100}, 30)["transactions"]
+        all = all + part
+        count = len(part)
+        from = from + count
+    }
+    var found = 0
+    var back = {}
+    for one in all { if _t(_g(one, "receiver")) { back[str(one["id"])] = true } }
+    for one in all {
+        let who = _g(one, "source")
+        if _t(who) and _g(who, "type") == "user" and _t(_g(who, "invoice_payload")) and _g(who, "transaction_type") in [null, "invoice_payment"] and one["date"] >= since and not (str(one["id"]) in back) {
+            if len(b.store.db_query("SELECT 1 AS n FROM telegram_payments WHERE id = ?", [one["id"]])) == 0 {
+                let person = who["user"]["id"]
+                let period = _g(who, "subscription_period")
+                _write_payment(b, one["id"], person, person, one["amount"], who["invoice_payload"], if period == null { null } else { one["date"] + period }, false, one["date"])
+                found = found + 1
+            }
+        }
+    }
+    for id in back {
+        if len(b.store.db_query("SELECT 1 AS n FROM telegram_payments WHERE id = ? AND state IN ('new', 'done')", [id])) > 0 { _gave_back(b, id) }
+    }
+    if rising and from > known[0]["seen"] { b.store.db_execute("UPDATE telegram_stars SET seen = ? WHERE bot = ?", [from, b.identity]) }
+    b.set_looked(0.0)
+    _due(b)
+    return found
+}
+
+// urlsplit(url): [scheme, hostname (lower case) or null, has user name or password]
+fn _urlsplit(url) {
+    var rest = url
+    var scheme = ""
+    let colon = string.split(rest, ":", 1)
+    if len(colon) == 2 and len(colon[0]) > 0 {
+        var ok = true
+        var i = 0
+        for c in colon[0] {
+            let o = ord(c)
+            let letter = (o >= 97 and o <= 122) or (o >= 65 and o <= 90)
+            if not (letter or (i > 0 and ((o >= 48 and o <= 57) or o == 43 or o == 45 or o == 46))) { ok = false }
+            i = i + 1
+        }
+        if ok {
+            scheme = string.lower(colon[0])
+            rest = colon[1]
+        }
+    }
+    var host = null
+    var userinfo = false
+    if string.starts_with(rest, "//") {
+        var netloc = string.slice(rest, 2, len(rest))
+        for stop in ["/", "?", "#"] { netloc = string.split(netloc, stop, 1)[0] }
+        var hostport = netloc
+        let at = string.split(netloc, "@")
+        if len(at) > 1 {
+            userinfo = true
+            hostport = at[len(at) - 1]
+        }
+        var name = hostport
+        if string.starts_with(hostport, "[") {
+            let close = string.split(hostport, "]", 1)
+            name = string.slice(close[0], 1, len(close[0]))
+        } else {
+            name = string.split(hostport, ":", 1)[0]
+        }
+        if name != "" { host = string.lower(name) }
+    }
+    return [scheme, host, userinfo]
+}
+
+fn web_app_button(text, url) {
+    var parts = null
+    if py.is_str(url) { parts = _urlsplit(url) }
+    var loopback = false
+    if parts != null and parts[0] == "http" and parts[1] != null {
+        if parts[1] == "127.0.0.1" or parts[1] == "localhost" or parts[1] == "::1" { loopback = true }
+    }
+    var bad = not py.is_str(text) or parts == null
+    if not bad { bad = len(text) < 1 or len(text) > 64 or not (parts[0] == "https" or loopback) or parts[1] == null or parts[2] or len(url) > 1024 }
+    if bad { _fail("a Mini App button needs a short text and an https URL") }
+    return {"text": text, "web_app": {"url": url}}
+}
+
+fn set_menu_button(b, text, url, chat = null) {
+    _need_bot(b)
+    let button = web_app_button(text, url)
+    var menu = {"type": "web_app"}
+    for k in button { menu[k] = button[k] }
+    var data = {"menu_button": menu}
+    if chat != null {
+        if not py.is_int(chat) { _fail("chat must be an integer ID") }
+        data["chat_id"] = chat
+    }
+    return _call(b, "setChatMenuButton", data, 15)
+}
+
+// ---------------------------------------------------------------- Mini App: initData, signed session tokens, auth_store
+let _INIT_MAX = 8192
+let _SESSION_MIN_SECRET = 16
+let _MEMORY_LIMIT = 200000
+let _CUTOFF_KEEP = 2678400
+
+// Python's AuthStore.stamp(): microseconds since the epoch, strictly increasing inside the process
+var _stamp_last = 0
+
+fn _stamp() {
+    var now = int(time.unix() * 1000000.0)
+    if _stamp_last + 1 > now { now = _stamp_last + 1 }
+    _stamp_last = now
+    return now
+}
+
+fn _digits_only(text, lo, hi) {
+    if len(text) < lo or len(text) > hi { return false }
+    for c in text { if ord(c) < 48 or ord(c) > 57 { return false } }
+    return true
+}
+
+fn _hex_lower(text, n) {
+    if len(text) != n { return false }
+    for c in text {
+        let o = ord(c)
+        if not ((o >= 48 and o <= 57) or (o >= 97 and o <= 102)) { return false }
+    }
+    return true
+}
+
+// urllib.parse.quote_plus
+fn _quote_plus(text) {
+    let out = collections.string_builder()
+    for byte in encoding.utf8(text) {
+        if (byte >= 97 and byte <= 122) or (byte >= 65 and byte <= 90) or (byte >= 48 and byte <= 57) or byte == 95 or byte == 46 or byte == 45 or byte == 126 {
+            out.push(chr(byte))
+        } else if byte == 32 {
+            out.push("+")
+        } else {
+            out.push("%" + string.upper(py.hex_pad(byte, 2)))
+        }
+    }
+    return out.to_string()
+}
+
+// the query-string decoding of parse_qsl: '+' is a space, %XX is a byte, the bytes are UTF-8 (bad bytes become U+FFFD)
+fn _unquote_plus(text) {
+    let src = encoding.utf8(string.replace(text, "+", " "))
+    let out = collections.list_builder()
+    var i = 0
+    while i < len(src) {
+        var done = false
+        if src[i] == 37 and i + 2 < len(src) {
+            let hi = _hexval(src[i + 1])
+            let lo = _hexval(src[i + 2])
+            if hi >= 0 and lo >= 0 {
+                out.push(hi * 16 + lo)
+                i = i + 3
+                done = true
+            }
+        }
+        if not done {
+            out.push(src[i])
+            i = i + 1
+        }
+    }
+    return codec.text_lossy(out.to_list())
+}
+
+fn _hexval(c) {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    return -1
+}
+
+// json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+fn _json_text(s) {
+    let out = collections.string_builder()
+    out.push("\"")
+    for c in s {
+        let o = ord(c)
+        if c == "\"" { out.push("\\\"") } else if c == "\\" { out.push("\\\\") } else if o == 10 { out.push("\\n") } else if o == 13 { out.push("\\r") } else if o == 9 { out.push("\\t") } else if o == 8 { out.push("\\b") } else if o == 12 { out.push("\\f") } else if o < 32 { out.push("\\u" + py.hex_pad(o, 4)) } else { out.push(c) }
+    }
+    out.push("\"")
+    return out.to_string()
+}
+
+fn _compact(v) {
+    if v == null { return "null" }
+    if py.is_bool(v) {
+        if v { return "true" }
+        return "false"
+    }
+    if py.is_int(v) { return str(v) }
+    if py.is_float(v) {
+        if v - v != 0.0 { _fail("Out of range float values are not JSON compliant") }
+        return str(v)
+    }
+    if py.is_str(v) { return _json_text(v) }
+    if py.is_list(v) or py.is_tuple(v) {
+        let parts = collections.list_builder()
+        for x in v { parts.push(_compact(x)) }
+        return "[" + string.join(",", parts.to_list()) + "]"
+    }
+    if py.is_map(v) {
+        let parts = collections.list_builder()
+        for k in v {
+            var key = k
+            if k == null { key = "null" } else if py.is_bool(k) {
+                if k { key = "true" } else { key = "false" }
+            } else if not py.is_str(k) { key = str(k) }
+            parts.push(_json_text(key) + ":" + _compact(v[k]))
+        }
+        return "{" + string.join(",", parts.to_list()) + "}"
+    }
+    _fail("Object of type " + py.type_name(v) + " is not JSON serializable")
+}
+
+fn _hmac_bytes(key_bytes, message) {
+    return codec.from_hex(crypto.hmac_sha256(key_bytes, message))
+}
+
+fn _init_secret(token) {
+    return _hmac_bytes(encoding.utf8("WebAppData"), token)
+}
+
+fn _sorted_check(fields) {
+    let keys = collections.list_builder()
+    for k in fields { keys.push(k) }
+    let lines = collections.list_builder()
+    for k in collections.sorted(keys.to_list()) { lines.push(k + "=" + fields[k]) }
+    return string.join("\n", lines.to_list())
+}
+
+// bool-free Python int(text) for the digits, sign and blanks that matter here; null when Python would raise
+fn _py_int(text) {
+    let t = string.trim(text)
+    var body = t
+    var sign = 1
+    if string.starts_with(t, "-") {
+        sign = -1
+        body = string.slice(t, 1, len(t))
+    } else if string.starts_with(t, "+") {
+        body = string.slice(t, 1, len(t))
+    }
+    if not _digits_only(body, 1, 18) { return null }
+    return sign * int(body)
+}
+
+fn _token_of(token) {
+    var key = token
+    if _kind(token) == "bot" { key = token.token }
+    if key == null or key == "" {
+        key = system.getenv("TELEGRAM_BOT_TOKEN")
+        if key == null { key = "" }
+    }
+    return key
+}
+
+fn sign_init_data(token, user, auth_date = null, extra = null) {
+    if not py.is_str(token) or not _token_ok(token) or not py.is_map(user) or not py.has(user, "id") or not py.is_int(user["id"]) { _fail("expected a bot token and a user map with an integer id") }
+    var stamp = int(time.unix())
+    var date = str(stamp)
+    if auth_date != null { date = str(auth_date) }
+    var fields = {"auth_date": date, "user": _compact(user)}
+    if extra != null { for k in extra { fields[str(k)] = str(extra[k]) } }
+    fields["hash"] = crypto.hmac_sha256(_init_secret(token), _sorted_check(fields))
+    var pairs = []
+    for k in fields { pairs = pairs + [_quote_plus(k) + "=" + _quote_plus(fields[k])] }
+    return string.join("&", pairs)
+}
+
+fn verify_init_data(init_data, token = null, max_age = 3600, store = null) {
+    let key = _token_of(token)
+    if not py.is_str(key) or not _token_ok(key) { _fail("a valid bot token is required to verify initData") }
+    if not py.is_int(max_age) or max_age < 1 or max_age > 604800 { _fail("max_age must be 1..604800 seconds") }
+    if not py.is_str(init_data) or len(init_data) < 1 or len(init_data) > _INIT_MAX { _fail("invalid initData") }
+    let pieces = string.split(init_data, "&")
+    if len(pieces) > 40 { _fail("invalid initData") }
+    var fields = {}
+    for piece in pieces {
+        let nv = string.split(piece, "=", 1)
+        if len(nv) != 2 { _fail("invalid initData") }
+        let name = _unquote_plus(nv[0])
+        if py.has(fields, name) { _fail("invalid initData") }
+        fields[name] = _unquote_plus(nv[1])
+    }
+    var given = ""
+    if py.has(fields, "hash") { given = fields["hash"] }
+    fields = _without(fields, "hash")
+    if not _hex_lower(given, 64) { _fail("invalid initData") }
+    let expected = crypto.hmac_sha256(_init_secret(key), _sorted_check(fields))
+    if not crypto.equal(expected, given) { _fail("invalid initData") }
+    if not py.has(fields, "auth_date") { _fail("invalid initData") }
+    let issued = _py_int(fields["auth_date"])
+    if issued == null { _fail("invalid initData") }
+    let now = time.unix()
+    if float(issued) > now + 60.0 or now - float(issued) > float(max_age) { _fail("initData expired; reopen the Mini App") }
+    if not py.has(fields, "user") { _fail("invalid initData") }
+    var user = null
+    try { user = jsonlib.parse(fields["user"]) } catch problem { _fail("invalid initData") }
+    if not py.is_map(user) or not py.has(user, "id") or not py.is_int(user["id"]) { _fail("invalid initData") }
+    if store != null {
+        if _kind(store) != "auth_store" { _fail("store must come from auth_store()") }
+        if not _claim_once(store, "init:" + given, issued + max_age + 61) { _fail("initData was already used; reopen the Mini App") }
+    }
+    return {"user": user, "auth_date": issued, "start_param": py.lookup(fields, "start_param", ""), "query_id": py.lookup(fields, "query_id", ""), "chat_type": py.lookup(fields, "chat_type", "")}
+}
+
+fn _session_key(secret) {
+    if not py.is_str(secret) or len(secret) < _SESSION_MIN_SECRET { _fail("session secret must be at least 16 characters") }
+    return codec.from_hex(crypto.sha256("yumiscript-miniapp-session-v1:" + secret))
+}
+
+fn session_token(secret, user_id, ttl = 3600) {
+    if not py.is_int(user_id) or not py.is_int(ttl) or ttl < 1 or ttl > 2592000 { _fail("expected an integer user id and a ttl of 1..2592000 seconds") }
+    let body = "v2." + str(user_id) + "." + str(int(time.unix()) + ttl) + "." + str(_stamp()) + "." + crypto.token_hex(8)
+    return body + "." + crypto.hmac_sha256(_session_key(secret), body)
+}
+
+// [user, expiry, issued stamp, jti or null]; throws the "invalid or expired session" failure
+fn _parse_session(secret, token) {
+    let key = _session_key(secret)
+    if not py.is_str(token) or len(token) > 200 { _fail("invalid or expired session") }
+    let parts = string.split(token, ".")
+    var shape = 0
+    if parts[0] == "v1" { shape = 4 }
+    if parts[0] == "v2" { shape = 6 }
+    if shape != len(parts) { _fail("invalid or expired session") }
+    var user_digits = parts[1]
+    if string.starts_with(user_digits, "-") { user_digits = string.slice(user_digits, 1, len(user_digits)) }
+    if not _digits_only(user_digits, 1, 18) { _fail("invalid or expired session") }
+    if not _digits_only(parts[2], 1, 12) or not _hex_lower(parts[len(parts) - 1], 64) { _fail("invalid or expired session") }
+    if shape == 6 and (not _digits_only(parts[3], 1, 18) or not _hex_lower(parts[4], 16)) { _fail("invalid or expired session") }
+    var signed = []
+    var i = 0
+    while i < len(parts) - 1 {
+        signed = signed + [parts[i]]
+        i = i + 1
+    }
+    let expected = crypto.hmac_sha256(key, string.join(".", signed))
+    if not crypto.equal(expected, parts[len(parts) - 1]) or float(int(parts[2])) < time.unix() { _fail("invalid or expired session") }
+    if shape == 4 { return [int(parts[1]), int(parts[2]), 0, null] }
+    return [int(parts[1]), int(parts[2]), int(parts[3]), parts[4]]
+}
+
+fn check_session(secret, token, store = null) {
+    let parsed = _parse_session(secret, token)
+    if store != null {
+        if _kind(store) != "auth_store" { _fail("store must come from auth_store()") }
+        if parsed[3] == null or _is_revoked(store, parsed[3], parsed[0], parsed[2]) { _fail("invalid or expired session") }
+    }
+    return parsed[0]
+}
+
+// revoke_session(secret, token, store), like check_session; (secret, store, token) is the order before 1.0
+fn revoke_session(secret, token, store) {
+    if _kind(token) == "auth_store" and _kind(store) != "auth_store" { return revoke_session(secret, store, token) }
+    if _kind(store) != "auth_store" { _fail("store must come from auth_store()") }
+    var parsed = null
+    try { parsed = _parse_session(secret, token) } catch problem { return false }
+    if parsed[3] == null { _fail("v1 tokens cannot be revoked; issue v2 tokens with session_token") }
+    _revoke_token(store, parsed[3], parsed[1] + 1)
+    return true
+}
+
+fn revoke_user_sessions(store, user_id) {
+    if _kind(store) != "auth_store" or not py.is_int(user_id) { _fail("expected an auth_store() and an integer user id") }
+    _revoke_user(store, user_id, _stamp())
+    return null
+}
+
+// ---- auth_store: revoked token ids, per-user cut-offs, used initData hashes; in memory or in a SQLite file (yumiscript_core/auth_store.py)
+var _AS_COUNTER = 0
+var _AS_TOKENS = {}
+var _AS_CUTOFFS = {}
+var _AS_USED = {}
+var _AS_DB = {}
+
+class _AuthStore(id, path, limit) {
+    fn tg_kind() { return "auth_store" }
+}
+
+// One query at a time per store: the helper connection is one pipe, and two green threads (std.threading.map, std.async) that query at once interleaved
+// their requests and answers, broke the connection for good and refused every later check ("auth store database operation failed").  The reference
+// serialises its SQLite access the same way (one connection under a lock).
+var _AS_BUSY = {}
+
+fn _asq(store, sql, params) {
+    _in_a_worker()
+    while py.has(_AS_BUSY, store.id) and _AS_BUSY[store.id] { time.sleep(0.001) }
+    _AS_BUSY[store.id] = true
+    try {
+        return _asq_now(store, sql, params)
+    } finally {
+        _AS_BUSY[store.id] = false
+    }
+}
+
+fn _as_open(store) {
+    if _AS_DB.get(store.id) != null { return _AS_DB[store.id] }
+    let db = sqlclient.open(store.path)
+    sqlclient.query(db, "PRAGMA busy_timeout=5000", [])
+    _AS_DB[store.id] = db
+    return db
+}
+
+fn _as_forget(store) {
+    _AS_DB[store.id] = null
+    return null
+}
+
+fn _asq_now(store, sql, params) {
+    try {
+        return sqlclient.steady(fn() => _as_open(store), fn() => _as_forget(store), fn(db) => sqlclient.query(db, sql, params))["rows"]
+    } catch problem {
+        if py.is_str(problem) and string.starts_with(problem, "sqlite") { _fail("auth store database operation failed") }
+        throw problem
+    }
+}
+
+fn auth_store(path = null, limit = 200000) {
+    if path != null and (not py.is_str(path) or path == "") { _fail("auth_store expects a file path or null") }
+    _AS_COUNTER = _AS_COUNTER + 1
+    let id = str(_AS_COUNTER)
+    let store = _AuthStore(id, path, limit)
+    _AS_TOKENS[id] = {}
+    _AS_CUTOFFS[id] = {}
+    _AS_USED[id] = {}
+    if path != null {
+        _asq(store, "CREATE TABLE IF NOT EXISTS auth_revoked (jti TEXT PRIMARY KEY, until REAL)", [])
+        _asq(store, "CREATE TABLE IF NOT EXISTS auth_cutoff (user INTEGER PRIMARY KEY, before INTEGER, at REAL)", [])
+        _asq(store, "CREATE TABLE IF NOT EXISTS auth_replay (key TEXT PRIMARY KEY, until REAL)", [])
+        files.chmod(path, 384)
+    }
+    return store
+}
+
+fn _purge_memory(store, now) {
+    if len(_AS_TOKENS[store.id]) + len(_AS_USED[store.id]) < int(store.limit / 2.0) { return null }
+    var kept = {}
+    for k in _AS_TOKENS[store.id] { if not (_AS_TOKENS[store.id][k] < now) { kept[k] = _AS_TOKENS[store.id][k] } }
+    _AS_TOKENS[store.id] = kept
+    var used = {}
+    for k in _AS_USED[store.id] { if not (_AS_USED[store.id][k] < now) { used[k] = _AS_USED[store.id][k] } }
+    _AS_USED[store.id] = used
+    return null
+}
+
+fn _revoke_token(store, jti, until) {
+    let now = time.unix()
+    if store.path == null {
+        _purge_memory(store, now)
+        if len(_AS_TOKENS[store.id]) >= store.limit { _fail("revocation list is full") }
+        _AS_TOKENS[store.id][jti] = until
+        return null
+    }
+    _asq(store, "DELETE FROM auth_revoked WHERE until < ?", [now])
+    _asq(store, "INSERT INTO auth_revoked VALUES (?,?) ON CONFLICT(jti) DO UPDATE SET until=excluded.until", [jti, until])
+    return null
+}
+
+fn _revoke_user(store, user, before_stamp) {
+    let now = time.unix()
+    if store.path == null {
+        let key = str(user)
+        var cut = before_stamp
+        if py.has(_AS_CUTOFFS[store.id], key) and _AS_CUTOFFS[store.id][key] > cut { cut = _AS_CUTOFFS[store.id][key] }
+        _AS_CUTOFFS[store.id][key] = cut
+        var kept = {}
+        for k in _AS_CUTOFFS[store.id] { if not (float(_AS_CUTOFFS[store.id][k]) / 1000.0 < now - float(_CUTOFF_KEEP)) { kept[k] = _AS_CUTOFFS[store.id][k] } }
+        _AS_CUTOFFS[store.id] = kept
+        return null
+    }
+    _asq(store, "DELETE FROM auth_cutoff WHERE at < ?", [now - float(_CUTOFF_KEEP)])
+    _asq(store, "INSERT INTO auth_cutoff VALUES (?,?,?) ON CONFLICT(user) DO UPDATE SET before=MAX(before, excluded.before), at=excluded.at", [user, before_stamp, now])
+    return null
+}
+
+fn _is_revoked(store, jti, user, issued_stamp) {
+    if store.path == null {
+        if py.has(_AS_TOKENS[store.id], jti) { return true }
+        let key = str(user)
+        return py.has(_AS_CUTOFFS[store.id], key) and issued_stamp <= _AS_CUTOFFS[store.id][key]
+    }
+    if len(_asq(store, "SELECT 1 FROM auth_revoked WHERE jti=?", [jti])) > 0 { return true }
+    let rows = _asq(store, "SELECT before FROM auth_cutoff WHERE user=?", [user])
+    return len(rows) > 0 and issued_stamp <= rows[0][0]
+}
+
+fn _claim_once(store, key, until) {
+    let now = time.unix()
+    if store.path == null {
+        _purge_memory(store, now)
+        if py.has(_AS_USED[store.id], key) { return false }
+        if len(_AS_USED[store.id]) >= store.limit { _fail("replay guard is full; try again later") }
+        _AS_USED[store.id][key] = until
+        return true
+    }
+    // the check and the insert under one hold of the store (the reference: `with self.lock`), so that two green threads cannot both see the key unused
+    _in_a_worker()
+    while py.has(_AS_BUSY, store.id) and _AS_BUSY[store.id] { time.sleep(0.001) }
+    _AS_BUSY[store.id] = true
+    try {
+        _asq_now(store, "DELETE FROM auth_replay WHERE until < ?", [now])
+        if len(_asq_now(store, "SELECT 1 FROM auth_replay WHERE key=?", [key])) > 0 { return false }
+        _asq_now(store, "INSERT INTO auth_replay VALUES (?,?)", [key, until])
+        return true
+    } finally {
+        _AS_BUSY[store.id] = false
+    }
+}
+
+// ---------------------------------------------------------------- webhook and serve
+// "new", "busy" (here, or since less than a minute in another program with the same database) or "done"
+fn _hook_claim(b, id) {
+    if str(id) in _HOOKED[b.id] { return "busy" }
+    if b.database == null { return if _claim(b, id) { "new" } else { "done" } }
+    let now = time.unix()
+    if _dbx(b, "INSERT OR IGNORE INTO telegram_seen VALUES (?,?,'processing',?)", [b.identity, id, now])["changes"] == 1 { return "new" }
+    let rows = _dbq(b, "SELECT status FROM telegram_seen WHERE bot=? AND update_id=?", [b.identity, id])
+    if len(rows) > 0 and rows[0][0] != "processing" { return "done" }
+    return if _dbx(b, "UPDATE telegram_seen SET at=? WHERE bot=? AND update_id=? AND status='processing' AND at < ?", [now, b.identity, id, now - 60])["changes"] == 1 { "new" } else { "busy" }
+}
+
+fn webhook(b, secret) {
+    _need_bot(b)
+    var good = py.is_str(secret) and len(secret) >= 1 and len(secret) <= 256
+    if good {
+        for c in secret {
+            let o = ord(c)
+            if not ((o >= 97 and o <= 122) or (o >= 65 and o <= 90) or (o >= 48 and o <= 57) or o == 95 or o == 45) { good = false }
+        }
+    }
+    if not good { _fail("expected a Telegram webhook secret, 1–256 ASCII letters/digits/_/-") }
+    if b.paid != null { _no_support(b) }
+    fn handle(req) {
+        var given = ""
+        let headers = _g(req, "headers")
+        if py.is_map(headers) and py.has(headers, "x-telegram-bot-api-secret-token") { given = headers["x-telegram-bot-api-secret-token"] }
+        if not crypto.equal(given, secret) { return web.text("Forbidden", 403) }
+        let body = _g(req, "body")
+        if not py.is_map(body) or not py.has(body, "update_id") or not py.is_int(body["update_id"]) { return web.text("Expected a Telegram update", 400) }
+        _money_due(b)
+        // Telegram sends an update again until it hears 2xx, also when the first one is still at work here.  Money has its own table, which counts a payment once however often it comes
+        let message = _g(body, "message")
+        let money = _t(_g(body, "pre_checkout_query")) or _t(_g(message, "successful_payment")) or _t(_g(message, "refunded_payment"))
+        let state = if money and b.paid != null { "new" } else { _hook_claim(b, body["update_id"]) }
+        if state == "done" { return web.text("OK") }
+        if state == "busy" { return web.text("Still at work", 503) }
+        let key = str(body["update_id"])
+        _HOOKED[b.id][key] = true
+        try {
+            _dispatch(b, body)
+            _finish_update(b, body["update_id"], "done")
+        } catch problem {
+            // money: Telegram has to send it again, also to a program that counts it itself.  Everything else is written down and not done a second time, or one fault would bring the same message for ever
+            if py.is_map(problem) and py.has(problem, "tg_again") or money {
+                if b.database != null { _dbx(b, "DELETE FROM telegram_seen WHERE bot=? AND update_id=?", [b.identity, body["update_id"]]) }
+                if not (py.is_map(problem) and py.has(problem, "tg_again")) { _report(b, body, _failure_text(problem)) }
+                return web.text("Again, please", 503)
+            }
+            _finish_update(b, body["update_id"], "failed")
+            _report(b, body, _failure_text(problem))
+        } finally {
+            // a payment that comes twice at the same time is here twice
+            if key in _HOOKED[b.id] { _HOOKED[b.id].remove(key) }
+        }
+        return web.text("OK")
+    }
+    return handle
+}
+
+fn serve(routes, token = null, database = null, workers = 16) {
+    if not py.is_map(routes) or len(routes) == 0 { _fail("serve expects a map of commands to texts or functions") }
+    var path = database
+    if not _t(path) {
+        path = system.getenv("YUMI_DB")
+        if not _t(path) { path = null }
+    }
+    let b = bot(token, null, path)
+    limits(b, 1.0, 3, 30.0, workers)
+    for key in routes {
+        let action = routes[key]
+        if not py.is_str(action) and not _callable(action) { _fail("a route must be a text or a function") }
+        if py.is_str(action) {
+            fn say(ctx) { return send(ctx["bot"], ctx["chat"], action) }
+            if key == "*" { _register(b, "text", null, say, null, 0) } else { _register(b, "command", string.lower(string.trim(str(key), "/")), say, null, 0) }
+        } else {
+            if key == "*" { _register(b, "text", null, action, null, 0) } else { _register(b, "command", string.lower(string.trim(str(key), "/")), action, null, 0) }
+        }
+    }
+    run(b)
+    return b
+}

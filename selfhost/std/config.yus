@@ -1,0 +1,223 @@
+// std.config in YumiScript: INI text -> {section: {option: value}}, the behaviour of the reference module
+// (yumiscript_core/stdlib_data.py config_parse: configparser.ConfigParser(interpolation=None) with case-preserving option
+// names, read_string, then dict(parser[section]) for every section).
+//
+// PORTED (pure YumiScript): parse -- the algorithm of CPython 3.13's configparser `_read` for the reference's settings:
+//   delimiters = and :, full-line comments starting with # or ; (no inline comments), continuation lines (indented
+//   deeper than their option, blank lines inside a value kept), the DEFAULT section whose options show up in every
+//   section after the section's own, strict mode (duplicate sections/options are errors), no valueless options.
+//   Error texts are those of configparser's exceptions (DuplicateSectionError, DuplicateOptionError,
+//   MissingSectionHeaderError, ParsingError), including the repr() of the offending lines.
+// PRIMITIVE-BACKED: load -- reads the file with the runtime's std.files.read_text, then parse.  A file that cannot be
+//   read fails with the runtime's message, not Python's OSError text.
+//
+// Not applicable: bytes input (the reference's read_string only takes str; None reads as an empty text).
+import std.string as native
+import std.collections as collections
+import std.files as files
+import "_py.yus" as py
+import "_unicode_tables.yus" as tables
+
+fn _is_space(c) {
+    let code = ord(c)
+    if code < 128 { return code == 32 or (code >= 9 and code <= 13) or (code >= 28 and code <= 31) }
+    return py.in_ranges(tables.SPACE, code)
+}
+
+fn _text(cs, a, b) {
+    let out = collections.string_builder()
+    var i = a
+    while i < b {
+        out.push(cs[i])
+        i = i + 1
+    }
+    return out.to_string()
+}
+
+fn _rstrip(s) {
+    let cs = native.chars(s)
+    var end = len(cs)
+    while end > 0 and _is_space(cs[end - 1]) { end = end - 1 }
+    return _text(cs, 0, end)
+}
+
+fn _fail(detail) {
+    throw "std.config.parse: " + detail
+}
+
+fn _line_no(n) {
+    if n < 10 { return " " + str(n) }
+    return str(n)
+}
+
+// the text split after every "\n" (the "\n" stays at the end of its line, as when a StringIO is iterated)
+fn _lines(text) {
+    let out = collections.list_builder()
+    var current = collections.list_builder()
+    for c in native.chars(text) {
+        current.push(c)
+        if c == "\n" {
+            out.push(current.to_list())
+            current = collections.list_builder()
+        }
+    }
+    if current.len() > 0 { out.push(current.to_list()) }
+    return out.to_list()
+}
+
+fn parse(text) {
+    var source = text
+    if source == null { source = "" }
+    if not py.is_str(source) { _fail("initial_value must be str or None, not " + py.type_name(source)) }
+    let name = "'<string>'"
+    // sections in order of appearance (names) and, per section name, its option names in order
+    let section_names = collections.list_builder()
+    var option_names = {}
+    var values = {}               // [section, option] -> list_builder of the value's lines
+    var added = {}                // what configparser calls elements_added
+    var cursect = null
+    var optname = null
+    var indent_level = 0
+    let problems = collections.string_builder()     // the message of the ParsingError being collected, empty when there is none
+    var lineno = 0
+    for lc in _lines(source) {
+        lineno = lineno + 1
+        let line = _text(lc, 0, len(lc))
+        let n = len(lc)
+        // first and last non-space character
+        var first = 0
+        while first < n and _is_space(lc[first]) { first = first + 1 }
+        var last = n
+        while last > first and _is_space(lc[last - 1]) { last = last - 1 }
+        var comment = false
+        if first < last and (lc[first] == "#" or lc[first] == ";") { comment = true }
+        var value = ""
+        if not comment { value = _text(lc, first, last) }
+        if value == "" {
+            // an empty line (or a comment): inside a value it adds an empty line, unless it was a comment
+            if not comment and cursect != null and optname != null and optname != "" {
+                values[(cursect, optname)].push("")
+            }
+            continue
+        }
+        var indent = 0
+        if first < n { indent = first }
+        if cursect != null and optname != null and optname != "" and indent > indent_level {
+            values[(cursect, optname)].push(value)
+            continue
+        }
+        indent_level = indent
+        let vc = native.chars(value)
+        let vn = len(vc)
+        // a section header: "[" ... "]" with the LAST "]" of the value closing it and at least one character inside
+        var close = -1
+        if vc[0] == "[" {
+            var k = vn - 1
+            while k >= 2 and close < 0 {
+                if vc[k] == "]" { close = k }
+                k = k - 1
+            }
+        }
+        if close >= 2 {
+            let sectname = _text(vc, 1, close)
+            if sectname == "DEFAULT" {
+                cursect = "DEFAULT"
+                if not py.has(option_names, "DEFAULT") { option_names["DEFAULT"] = collections.list_builder() }
+            } else {
+                if py.has(added, ("section", sectname)) {
+                    _fail("While reading from " + name + " [line " + _line_no(lineno) + "]: section " + py.shown(sectname) + " already exists")
+                }
+                cursect = sectname
+                section_names.push(sectname)
+                option_names[sectname] = collections.list_builder()
+                added[("section", sectname)] = true
+            }
+            optname = null
+        } else if cursect == null {
+            _fail("File contains no section headers.\nfile: " + name + ", line: " + str(lineno) + "\n" + py.shown(line))
+        } else {
+            // an option line: name, then the first "=" or ":", then the value
+            var p = -1
+            var k = 0
+            while k < vn and p < 0 {
+                if vc[k] == "=" or vc[k] == ":" { p = k }
+                k = k + 1
+            }
+            if p < 0 {
+                problems.push("\n\t[line " + _line_no(lineno) + "]: " + py.shown(line))
+            } else {
+                var key = _rstrip(_text(vc, 0, p))
+                if key == "" { problems.push("\n\t[line " + _line_no(lineno) + "]: " + py.shown(line)) }
+                if py.has(added, ("option", cursect, key)) {
+                    _fail("While reading from " + name + " [line " + _line_no(lineno) + "]: option " + py.shown(key) + " in section " + py.shown(cursect) + " already exists")
+                }
+                added[("option", cursect, key)] = true
+                // the value: what follows the delimiter, stripped
+                var a = p + 1
+                var b = vn
+                while a < b and _is_space(vc[a]) { a = a + 1 }
+                while b > a and _is_space(vc[b - 1]) { b = b - 1 }
+                let lines_of_value = collections.list_builder()
+                lines_of_value.push(_text(vc, a, b))
+                values[(cursect, key)] = lines_of_value
+                option_names[cursect].push(key)
+                optname = key
+            }
+        }
+    }
+    // join the lines of every value ("\n", trailing whitespace removed)
+    var flat = {}
+    let all_sections = ["DEFAULT"] + section_names.to_list()
+    for s in all_sections {
+        if py.has(option_names, s) {
+            for k in option_names[s].to_list() {
+                let parts = values[(s, k)].to_list()
+                let text_out = collections.string_builder()
+                var firstpart = true
+                for part in parts {
+                    if not firstpart { text_out.push("\n") }
+                    firstpart = false
+                    text_out.push(part)
+                }
+                flat[(s, k)] = _rstrip(text_out.to_string())
+            }
+        }
+    }
+    if problems.len() > 0 { _fail("Source contains parsing errors: " + name + problems.to_string()) }
+    var result = {}
+    for s in section_names.to_list() {
+        var section = {}
+        for k in option_names[s].to_list() { section[k] = flat[(s, k)] }
+        if py.has(option_names, "DEFAULT") {
+            for k in option_names["DEFAULT"].to_list() {
+                if not py.has(section, k) { section[k] = flat[("DEFAULT", k)] }
+            }
+        }
+        result[s] = section
+    }
+    return result
+}
+
+fn load(path) {
+    var content = ""
+    try {
+        content = files.read_text(path)
+    } catch problem {
+        // the reference words the operating system's failure under its own name only (OSError text): without the position and without "std.files.read_text: "
+        var detail = py.strip_position(problem)
+        if py.is_str(detail) and len(detail) > 21 and native.slice(detail, 0, 21) == "std.files.read_text: " { detail = native.slice(detail, 21, len(detail)) }
+        throw "std.config.load: " + detail
+    }
+    try {
+        return parse(content)
+    } catch problem {
+        // the same failures under the name of the function that was called
+        // (run as a user module, the failure of parse carries its position in front: the reference's text is without it)
+        var message = problem
+        if py.is_str(problem) { message = py.strip_position(problem) }
+        if py.is_str(message) and len(message) > 17 and native.slice(message, 0, 17) == "std.config.parse:" {
+            message = "std.config.load:" + native.slice(message, 17, len(message))
+        }
+        throw message
+    }
+}

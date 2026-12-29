@@ -1,0 +1,446 @@
+// std.html: reads the HTML of a page as browsers forgive it, and finds things in it.  Native programs only (the reference has no such module).
+//
+// To write a page of your own use ui.html of std.ui (and web.page to answer with it); this module only reads.
+//
+//   import std.html as html
+//   let page = html.parse(text)
+//   for link in page.find("a[href]") { print(link.text(), link.attributes["href"]) }
+//   print(page.first("title").text())
+//
+//   html.parse(text)        the page as an Element without a tag
+//   html.escape(text)       & < > " ' written so that they are text in a page
+//   element.find(selector)  every element inside it that fits, in the order of the page;  element.first(selector) the first one, or null
+//   element.text()          the words inside, without tags, scripts and styles; white space becomes one space
+//   element.tag             the name in lower case;  element.attributes {name: value}, names in lower case;  element.children: texts and elements
+// Selectors: tag, *, #id, .class, [name], [name=value] (also in quotes), together (a.button[href]), inside (nav a), directly inside (ul > li), one of (h1, h2).
+//
+// Not a browser: unclosed and wrongly closed tags are repaired by simple rules (p, li, td, tr, option and the like end by themselves; a closing tag without its opening one is
+// ignored), and elements a page forgot (html, body, tbody) are not added.  Elements deeper than 500 levels are kept beside each other instead of inside each other.
+import std.collections as collections
+import std.string as string
+import "_py.yus" as py
+import "_html_names.yus" as names
+
+let _DEPTH = 500
+let _VOID = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]
+let _RAW = {"script": false, "style": false, "textarea": true, "title": true}      // true: &amp; is still &
+// what a new element ends by itself, and where the search for it stops
+let _ENDS = ({
+    "li": [["li"], ["ul", "ol", "menu"]], "dt": [["dt", "dd"], ["dl"]], "dd": [["dt", "dd"], ["dl"]], "option": [["option"], ["select", "datalist"]], "optgroup": [["option", "optgroup"], ["select"]],
+    "tr": [["tr", "td", "th"], ["table"]], "td": [["td", "th"], ["tr", "table"]], "th": [["td", "th"], ["tr", "table"]], "tbody": [["tr", "td", "th", "thead", "tbody", "tfoot"], ["table"]],
+    "thead": [["tbody", "tfoot"], ["table"]], "tfoot": [["tr", "td", "th", "thead", "tbody"], ["table"]]
+})
+// a paragraph ends where one of these begins
+let _BLOCKS = ["address", "article", "aside", "blockquote", "details", "div", "dl", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "main", "menu", "nav", "ol", "p", "pre", "section", "table", "ul"]
+let _SPACED = _BLOCKS + ["br", "li", "dt", "dd", "td", "th", "tr", "option", "title", "caption", "body"]
+
+fn _in(items, x) {
+    for i in items { if i == x { return true } }
+    return false
+}
+
+class Element(tag: str, attributes = {}, children = []) {
+    fn text() {
+        let out = collections.string_builder()
+        _words(self, out)
+        return string.join(" ", string.split(out.to_string()))
+    }
+    fn find(selector) { return _find(self, selector, false) }
+    fn first(selector) {
+        let found = _find(self, selector, true)
+        if len(found) == 0 { return null }
+        return found[0]
+    }
+}
+
+fn _words(element, out) {
+    if element.tag == "script" or element.tag == "style" { return null }
+    let spaced = _in(_SPACED, element.tag)
+    if spaced { out.push(" ") }
+    for child in element.children { if py.is_str(child) { out.push(child) } else { _words(child, out) } }
+    if spaced { out.push(" ") }
+    return null
+}
+
+fn escape(text) {
+    var out = str(text)
+    for sign, written in {"&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"} { out = string.replace(out, sign, written) }
+    return out
+}
+
+// ---------------------------------------------------------------- reading
+fn _space(c) { return c == " " or c == "\n" or c == "\t" or c == "\r" or c == "\x0c" }
+
+fn _letter(c) { return c >= "a" and c <= "z" or c >= "A" and c <= "Z" }
+
+fn _digit(c) { return c >= "0" and c <= "9" }
+
+fn _join(cs, from, to) {
+    let out = collections.string_builder()
+    var i = from
+    while i < to {
+        out.push(cs[i])
+        i = i + 1
+    }
+    return out.to_string()
+}
+
+// the text cs[from .. to) with its character references; in the value of an attribute "&copy=1" is no sign but a part of an address (HTML standard, "Named character reference state")
+fn _decoded(cs, from, to, value = false) {
+    let out = collections.string_builder()
+    var i = from
+    while i < to {
+        if cs[i] != "&" {
+            out.push(cs[i])
+            i = i + 1
+            continue
+        }
+        var j = i + 1
+        if j < to and cs[j] == "#" {
+            j = j + 1
+            var code = 0
+            var base = 10
+            if j < to and (cs[j] == "x" or cs[j] == "X") {
+                base = 16
+                j = j + 1
+            }
+            let start = j
+            while j < to {
+                let digit = _value(cs[j])
+                if digit < 0 or digit >= base { break }
+                if code < 1114112 { code = code * base + digit }
+                j = j + 1
+            }
+            if j == start {
+                out.push("&")
+                i = i + 1
+            } else {
+                if j < to and cs[j] == ";" { j = j + 1 }
+                out.push(_character(code))
+                i = j
+            }
+        } else {
+            while j < to and (_letter(cs[j]) or _digit(cs[j])) and j - i < 34 { j = j + 1 }
+            var name = _join(cs, i + 1, j)
+            let ended = j < to and cs[j] == ";" and collections.contains(names.CODES, name)
+            if not ended {
+                // the old names count without their semicolon, also with letters right behind them
+                while j > i + 1 and not _in(names.OLD, name) {
+                    j = j - 1
+                    name = _join(cs, i + 1, j)
+                }
+                if value and j < to and (_letter(cs[j]) or _digit(cs[j]) or cs[j] == "=") { j = i + 1 }
+            }
+            if j > i + 1 {
+                out.push(chr(names.CODES[name]))
+                i = j
+                if ended { i = i + 1 }
+            } else {
+                out.push("&")
+                i = i + 1
+            }
+        }
+    }
+    return out.to_string()
+}
+
+fn _value(c) {
+    if _digit(c) { return ord(c) - 48 }
+    if c >= "a" and c <= "f" { return ord(c) - 87 }
+    if c >= "A" and c <= "F" { return ord(c) - 55 }
+    return -1
+}
+
+fn _character(code) {
+    if code == 0 or code > 1114111 or code >= 55296 and code <= 57343 { return "\uFFFD" }
+    // what Windows wrote in place of these control characters
+    if collections.contains(names.WINDOWS, code) { return chr(names.WINDOWS[code]) }
+    return chr(code)
+}
+
+// where "</name" stands again after `from`, else the end
+fn _end_of_raw(cs, name, from) {
+    let n = len(cs)
+    let want = string.chars(name)
+    var i = from
+    while i < n {
+        if cs[i] == "<" and i + 1 + len(want) < n and cs[i + 1] == "/" {
+            var same = true
+            var k = 0
+            while same and k < len(want) {
+                if string.lower(cs[i + 2 + k]) != want[k] { same = false }
+                k = k + 1
+            }
+            if same {
+                let after = i + 2 + len(want)
+                if after >= n or _space(cs[after]) or cs[after] == ">" or cs[after] == "/" { return i }
+            }
+        }
+        i = i + 1
+    }
+    return n
+}
+
+// does a tag, a comment or a declaration begin at i?
+fn _markup(cs, i) {
+    if cs[i] != "<" or i + 1 >= len(cs) { return false }
+    let c = cs[i + 1]
+    return _letter(c) or c == "/" or c == "!" or c == "?"
+}
+
+fn parse(text) {
+    if not py.is_str(text) { py.fail("html.parse", "expected text") }
+    let cs = string.chars(text)
+    let n = len(cs)
+    let root = Element("")
+    let open = collections.list_builder()       // the elements that are not closed yet, each with a builder of its children
+    open.push([root, collections.list_builder()])
+    var places = {}                             // tag -> where such elements stand in `open`: a page of a million unclosed tags must not search all of them for every new one
+    var i = 0
+    while i < n {
+        if not _markup(cs, i) {
+            let from = i
+            i = i + 1
+            while i < n and not _markup(cs, i) { i = i + 1 }
+            open.last()[1].push(_decoded(cs, from, i))
+        } else if cs[i + 1] == "!" or cs[i + 1] == "?" {
+            if i + 3 < n and cs[i + 2] == "-" and cs[i + 3] == "-" {
+                i = i + 4
+                while i < n and not (cs[i] == ">" and cs[i - 1] == "-" and cs[i - 2] == "-") { i = i + 1 }
+            } else { while i < n and cs[i] != ">" { i = i + 1 } }
+            i = i + 1
+        } else if cs[i + 1] == "/" {
+            let from = i + 2
+            i = from
+            while i < n and cs[i] != ">" and not _space(cs[i]) and cs[i] != "/" { i = i + 1 }
+            let name = string.lower(_join(cs, from, i))
+            while i < n and cs[i] != ">" { i = i + 1 }
+            i = i + 1
+            _close(open, places, [name], [])
+        } else {
+            let from = i + 1
+            i = from
+            while i < n and cs[i] != ">" and not _space(cs[i]) and cs[i] != "/" { i = i + 1 }
+            let name = string.lower(_join(cs, from, i))
+            var attributes = {}
+            while i < n and cs[i] != ">" {
+                if _space(cs[i]) or cs[i] == "/" {
+                    i = i + 1
+                    continue
+                }
+                let start = i
+                i = i + 1
+                while i < n and cs[i] != "=" and cs[i] != ">" and cs[i] != "/" and not _space(cs[i]) { i = i + 1 }
+                let key = string.lower(_join(cs, start, i))
+                var at = i
+                while at < n and _space(cs[at]) { at = at + 1 }
+                var value = ""
+                if at < n and cs[at] == "=" {
+                    at = at + 1
+                    while at < n and _space(cs[at]) { at = at + 1 }
+                    let quote = at < n and (cs[at] == "\"" or cs[at] == "'")
+                    if quote {
+                        let mark = cs[at]
+                        let begin = at + 1
+                        at = begin
+                        while at < n and cs[at] != mark { at = at + 1 }
+                        value = _decoded(cs, begin, at, true)
+                        i = at + 1
+                    } else {
+                        let begin = at
+                        while at < n and cs[at] != ">" and not _space(cs[at]) { at = at + 1 }
+                        value = _decoded(cs, begin, at, true)
+                        i = at
+                    }
+                }
+                if not collections.contains(attributes, key) { attributes[key] = value }
+            }
+            i = i + 1
+            if collections.contains(_ENDS, name) { _close(open, places, _ENDS[name][0], _ENDS[name][1]) }
+            if _in(_BLOCKS, name) { _close(open, places, ["p"], ["button", "table", "td", "th", "li"]) }
+            let made = Element(name, attributes)
+            open.last()[1].push(made)
+            if collections.contains(_RAW, name) {
+                let end = _end_of_raw(cs, name, i)
+                if end > i { if _RAW[name] { made.children = [_decoded(cs, i, end)] } else { made.children = [_join(cs, i, end)] } }
+                i = end
+                while i < n and cs[i] != ">" { i = i + 1 }
+                i = i + 1
+            } else if not _in(_VOID, name) and open.len() < _DEPTH {
+                if not collections.contains(places, name) { places[name] = collections.list_builder() }
+                places[name].push(open.len())
+                open.push([made, collections.list_builder()])
+            }
+        }
+    }
+    while open.len() > 0 { _finish(open.pop()) }
+    return root
+}
+
+fn _finish(entry) {
+    entry[0].children = entry[1].to_list()
+    return null
+}
+
+// closes everything down to the outermost of the elements named, unless one of `walls` stands in between; without walls (a closing tag) the innermost one
+fn _close(open, places, tags, walls) {
+    var wall = 0
+    for tag in walls { if collections.contains(places, tag) and places[tag].len() > 0 and places[tag].last() > wall { wall = places[tag].last() } }
+    var found = -1
+    for tag in tags {
+        if not collections.contains(places, tag) { continue }
+        let those = places[tag]
+        var k = those.len() - 1
+        while k >= 0 and those.get(k) > wall {
+            if found < 0 or those.get(k) < found { found = those.get(k) }
+            if len(walls) == 0 { break }
+            k = k - 1
+        }
+    }
+    if found > 0 {
+        while open.len() > found {
+            let entry = open.pop()
+            places[entry[0].tag].pop()
+            _finish(entry)
+        }
+    }
+    return null
+}
+
+// ---------------------------------------------------------------- selectors
+// one of a list; each: [[combinator, {"tag", "id", "classes", "attributes": [[name, value or null]]}], ...] from left to right
+fn _selector(text) {
+    if not py.is_str(text) or string.trim(text) == "" { py.fail("html.find", "expected a selector such as \"a[href]\"") }
+    let cs = string.chars(string.trim(text))
+    let n = len(cs)
+    var all = []
+    var steps = []
+    var how = ""
+    var i = 0
+    while i < n {
+        if _space(cs[i]) or cs[i] == ">" or cs[i] == "," {
+            var sign = " "
+            while i < n and (_space(cs[i]) or cs[i] == ">" or cs[i] == ",") {
+                if not _space(cs[i]) {
+                    if sign != " " { _wrong(text) }
+                    sign = cs[i]
+                }
+                i = i + 1
+            }
+            if len(steps) == 0 or i == n { _wrong(text) }
+            if sign == "," {
+                all = all + [steps]
+                steps = []
+                how = ""
+            } else { how = sign }
+        }
+        var tag = ""
+        var id = null
+        var classes = []
+        var attributes = []
+        let start = i
+        while i < n and not _space(cs[i]) and cs[i] != ">" and cs[i] != "," {
+            let c = cs[i]
+            if c == "*" and i == start { i = i + 1 } else if c == "[" {
+                let from = i + 1
+                i = from
+                while i < n and cs[i] != "]" and cs[i] != "=" { i = i + 1 }
+                let name = string.lower(string.trim(_join(cs, from, i)))
+                var value = null
+                if i < n and cs[i] == "=" {
+                    i = i + 1
+                    if i < n and (cs[i] == "\"" or cs[i] == "'") {
+                        let mark = cs[i]
+                        let begin = i + 1
+                        i = begin
+                        while i < n and cs[i] != mark { i = i + 1 }
+                        value = _join(cs, begin, i)
+                        i = i + 1
+                    } else {
+                        let begin = i
+                        while i < n and cs[i] != "]" { i = i + 1 }
+                        value = _join(cs, begin, i)
+                    }
+                }
+                if i >= n or cs[i] != "]" or name == "" or not _name_only(name) { _wrong(text) }
+                i = i + 1
+                attributes = attributes + [[name, value]]
+            } else {
+                var from = i
+                if c == "." or c == "#" { from = i + 1 } else if i != start { _wrong(text) }
+                i = from
+                while i < n and _name_only(cs[i]) { i = i + 1 }
+                if i == from { _wrong(text) }
+                let word = _join(cs, from, i)
+                if c == "." { classes = classes + [word] } else if c == "#" { id = word } else { tag = string.lower(word) }
+            }
+        }
+        steps = steps + [[how, {"tag": tag, "id": id, "classes": classes, "attributes": attributes}]]
+    }
+    return all + [steps]
+}
+
+fn _name_only(word) {
+    for c in word { if not (_letter(c) or _digit(c) or c == "-" or c == "_" or ord(c) > 127) { return false } }
+    return true
+}
+
+fn _wrong(text) { py.fail("html.find", "this selector is not supported: " + text) }
+
+fn _fits(element, want) {
+    if want["tag"] != "" and element.tag != want["tag"] { return false }
+    if want["id"] != null and collections.get(element.attributes, "id") != want["id"] { return false }
+    if len(want["classes"]) > 0 {
+        let have = string.split(collections.get(element.attributes, "class", ""))
+        for c in want["classes"] { if not _in(have, c) { return false } }
+    }
+    for a in want["attributes"] {
+        if not collections.contains(element.attributes, a[0]) { return false }
+        if a[1] != null and element.attributes[a[0]] != a[1] { return false }
+    }
+    return true
+}
+
+fn _find(element, selector, only_first) {
+    let all = _selector(selector)
+    let out = collections.list_builder()
+    var none = []
+    for steps in all { none = none + [[false] * len(steps)] }
+    _walk(element, all, none, none, out, only_first)
+    return out.to_list()
+}
+
+// here[s][k]: the steps 0 .. k of the selector s end at `element`; above[s][k]: they end at `element` or at one around it.  So every element is looked at once for every step,
+// also in a page that is nested to make the ways up countless
+fn _walk(element, all, here, above, out, only_first) {
+    for child in element.children {
+        if py.is_str(child) { continue }
+        var ends = []
+        var around = []
+        var fits = false
+        var s = 0
+        while s < len(all) {
+            let steps = all[s]
+            var end = []
+            var some = []
+            var k = 0
+            while k < len(steps) {
+                var may = true
+                if k > 0 { if steps[k][0] == ">" { may = here[s][k - 1] } else { may = above[s][k - 1] } }
+                let yes = may and _fits(child, steps[k][1])
+                end.add(yes)
+                some.add(yes or above[s][k])
+                k = k + 1
+            }
+            if end[len(end) - 1] { fits = true }
+            ends.add(end)
+            around.add(some)
+            s = s + 1
+        }
+        if fits { out.push(child) }
+        if only_first and out.len() > 0 { return null }
+        if len(child.children) > 0 { _walk(child, all, ends, around, out, only_first) }
+        if only_first and out.len() > 0 { return null }
+    }
+    return null
+}

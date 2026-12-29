@@ -1,0 +1,124 @@
+// ecosystem/sqlite/sqlite_async: SQLite through the yhp-sqlite helper DRIVEN BY THE EVENT LOOP of ecosystem/http: a slow statement never stalls other clients.
+// The helper runs as a child process; requests are written to its stdin, replies arrive as loop events (net.poll watches the helper's pipe).  Plain functions and maps.
+//
+//   import "ecosystem/sqlite/sqlite_async.yus" as adb
+//   let db = adb.open(srv, "app.db", {"tag": "main"})                  // spawns the helper, sends "open"; db = {"pipe": id}; throws only if the helper cannot be started
+//   adb.query(srv, db, "select id, name from t where id > ?", [0], tag)  // also exec / script / begin / commit / rollback; returns the request id (text) or false
+//   ... let ev = http.next_event(srv, 100) ...
+//   if ev["type"] == "pipe_reply" { let r = adb.decode(ev) }            // {"ok": true, "columns": [...], "rows": [[...]], "changes": n, "rowid": n}
+//                                                                         // or {"ok": false, "error": text, "code": SQLite code (0 for helper/timeout failures)};  r["tag"], r["id"], r["verb"] too
+//   adb.close(srv, db)                                                  // the helper exits; a "pipe_closed" event follows
+// Replies of one database arrive in the order of its requests (the helper executes them one after another: the loop is free, the database is not parallel).  A statement that
+// does not finish within opts "timeout_ms" (default 10000) kills the helper: every pending request of that db fails ("timed out"), the db is dead and must be reopened.  A helper
+// crash does the same.  Parameters and values: as in sqlite.yus.  Requests larger than the helper's stdin pipe (64 KiB) may block the loop briefly.
+import std.collections as collections
+import "../http/http.yus" as http
+import "sqlite.yus" as sqlite
+
+var next_rid = 0
+
+fn open(srv, path, opts) {
+    let helper = sqlite.find_helper(sqlite.HELPER_NAME)
+    var o = {"stderr": "inherit"}
+    if collections.contains(opts, "tag") { o["tag"] = opts["tag"] }
+    if collections.contains(opts, "timeout_ms") { o["timeout_ms"] = opts["timeout_ms"] }
+    let pipe = http.pipe_open(srv, [helper], o)
+    var timeout = 10000
+    if collections.contains(opts, "timeout_ms") { timeout = opts["timeout_ms"] }
+    let db = {"pipe": pipe, "timeout_ms": timeout}
+    submit(srv, db, "open", [sqlite.escape(path)], "open")
+    return db
+}
+
+fn submit(srv, db, verb, args, tag) {
+    next_rid = next_rid + 1
+    let rid = "a" + str(next_rid)
+    var line = rid + "\t" + verb
+    for a in args { line = line + "\t" + a }
+    if http.pipe_send(srv, db["pipe"], rid, verb, line, tag, db["timeout_ms"]) { return rid }
+    return false
+}
+
+fn script(srv, db, sql, tag) { return submit(srv, db, "script", [sqlite.escape(sql)], tag) }
+fn exec(srv, db, sql, ps, tag) { return submit(srv, db, "exec", [sqlite.escape(sql)] + sqlite.params(ps), tag) }
+fn query(srv, db, sql, ps, tag) { return submit(srv, db, "query", [sqlite.escape(sql)] + sqlite.params(ps), tag) }
+fn begin(srv, db, tag) { return exec(srv, db, "begin", [], tag) }
+fn commit(srv, db, tag) { return exec(srv, db, "commit", [], tag) }
+fn rollback(srv, db, tag) { return exec(srv, db, "rollback", [], tag) }
+
+fn close(srv, db) {
+    http.pipe_close(srv, db["pipe"])
+    return null
+}
+
+// a pipe_reply event -> the result map (see the header); a reply that cannot be read (a buggy or fake helper: bad numbers, short lines) becomes an error result, never an exception
+fn decode(ev) {
+    try {
+        return decode_reply(ev)
+    } catch e {
+        return {"id": ev["id"], "verb": ev["verb"], "tag": ev["tag"], "ok": false, "code": 0, "error": "sqlite: malformed reply from the helper"}
+    }
+}
+
+fn decode_reply(ev) {
+    var out = {"id": ev["id"], "verb": ev["verb"], "tag": ev["tag"]}
+    if not ev["ok"] {
+        out["ok"] = false
+        out["code"] = 0
+        out["error"] = "sqlite: " + str(ev["error"])
+        if collections.contains(ev, "lines") and len(ev["lines"]) > 0 {
+            let last = ev["lines"][len(ev["lines"]) - 1]
+            if len(last) >= 4 and last[1] == "err" {
+                out["code"] = int(last[2])
+                out["error"] = "sqlite error " + last[2] + ": " + sqlite.unescape_text(last[3])
+            }
+        }
+        return out
+    }
+    let lines = ev["lines"]
+    let last = lines[len(lines) - 1]
+    out["ok"] = true
+    if ev["verb"] == "exec" and len(last) >= 4 {
+        out["changes"] = int(last[2])
+        out["rowid"] = int(last[3])
+    }
+    if ev["verb"] == "query" {
+        let names = collections.list_builder()
+        let rows = collections.list_builder()
+        for f in lines {
+            if f[1] == "cols" {
+                var i = 2
+                while i < len(f) {
+                    names.push(sqlite.unescape_text(f[i]))
+                    i = i + 1
+                }
+            } else if f[1] == "row" {
+                let vals = collections.list_builder()
+                var j = 2
+                while j < len(f) {
+                    vals.push(sqlite.decode(f[j]))
+                    j = j + 1
+                }
+                rows.push(vals.to_list())
+            }
+        }
+        out["columns"] = names.to_list()
+        out["rows"] = rows.to_list()
+    }
+    return out
+}
+
+// rows as maps column -> value (for a decoded query result)
+fn maps(r) {
+    let out = collections.list_builder()
+    for row in r["rows"] {
+        var m = {}
+        var i = 0
+        while i < len(r["columns"]) {
+            m[r["columns"][i]] = row[i]
+            i = i + 1
+        }
+        out.push(m)
+    }
+    return out.to_list()
+}

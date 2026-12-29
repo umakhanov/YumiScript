@@ -1,0 +1,179 @@
+// Test server of stage H3 for the WebSocket compatibility tests: ecosystem/websocket over ecosystem/http with every H3 option switchable from the command line.
+//   argv: PORT [key=value ...]   keys: max_message (bytes), deflate (0/1), protocols (comma list), required (0/1), threshold, level, ratio, max_out, timeout_ms
+//   prints "PORT n".  GET /health -> "ok", GET /ws -> WebSocket.
+//   text "!cmd ..." commands (everything else is echoed back as it came, text as text and binary as binary):
+//     !info                -> JSON {"protocol", "compressed"}
+//     !close CODE REASON   -> Close frame with that code and reason (CODE 0: no status code), then the connection ends
+//     !ping TEXT           -> a Ping with the text as payload, then the text "pinged"; the Pong that answers it is reported as the text "pong:TEXT" (the ping payload is "pingme:TEXT"; other Pongs are ignored)
+//     !gen N               -> a text message of N bytes (repetitive JSON, compressible), the same bytes every time
+//     !genbin N            -> a binary message of N bytes (a repeating 251-byte pattern, compressible)
+//     !rand N              -> a binary message of N pseudo-random bytes (incompressible), the same bytes every time
+//     !frag                -> the text "abc" in three frames
+//     !count               -> the number of open WebSockets
+//     !quit                -> ends the server
+import std.cli as cli
+import std.collections as collections
+import std.string as string
+import std.encoding as encoding
+import std.json as json
+import "../../../ecosystem/http/http.yus" as http
+import "../../../ecosystem/websocket/websocket.yus" as ws
+
+let argv = cli.args()
+var limits = http.default_limits()
+limits["timeout_ms"] = 60000
+limits["max_conns"] = 2000
+var opts = {"max_message": 1048576}
+var i = 1
+while i < len(argv) {
+    let kv = string.split(argv[i], "=", 1)
+    let k = kv[0]
+    let v = kv[1]
+    if k == "max_message" {
+        opts["max_message"] = int(v)
+    } else if k == "deflate" {
+        opts["deflate"] = v == "1"
+    } else if k == "protocols" {
+        opts["subprotocols"] = string.split(v, ",")
+    } else if k == "required" {
+        opts["subprotocol_required"] = v == "1"
+    } else if k == "threshold" {
+        opts["deflate_threshold"] = int(v)
+    } else if k == "level" {
+        opts["deflate_level"] = int(v)
+    } else if k == "ratio" {
+        opts["deflate_max_ratio"] = int(v)
+    } else {
+        limits[k] = int(v)
+    }
+    i = i + 1
+}
+let srv = http.server_new("127.0.0.1", int(argv[0]), limits)
+print("PORT " + str(srv["port"]))
+
+var sockets = {}
+var stop = false
+
+fn forget(h) {
+    var out = {}
+    for pair in collections.items(sockets) {
+        if pair[0] != str(h) { out[pair[0]] = pair[1] }
+    }
+    sockets = out
+    return null
+}
+
+fn generated(n) {
+    let block = "{\"id\":1234567,\"name\":\"user-1234567\",\"tags\":[\"alpha\",\"beta\",\"gamma\"],\"ok\":true},"
+    let times = int(n / len(block)) + 1
+    return string.slice(block * times, 0, n)
+}
+
+fn pattern(n) {
+    let out = collections.list_builder()
+    var k = 0
+    while k < n {
+        out.push((k * 7 + int(k / 251)) % 251)
+        k = k + 1
+    }
+    return out.to_list()
+}
+
+fn random_bytes(n) {
+    let out = collections.list_builder()
+    var x = 12345
+    var k = 0
+    while k < n {
+        x = (x * 1103515245 + 12345) % 2147483648
+        out.push(int(x / 65536) % 256)
+        k = k + 1
+    }
+    return out.to_list()
+}
+
+fn command(w, line) {
+    let parts = string.split(line, " ", 2)
+    let name = parts[0]
+    if name == "!info" {
+        ws.send_text(w, json.encode({"protocol": ws.protocol(w), "compressed": ws.compressed(w)}))
+    } else if name == "!close" {
+        var reason = ""
+        if len(parts) > 2 { reason = parts[2] }
+        ws.close(w, int(parts[1]), reason)
+        forget(w["c"])
+    } else if name == "!ping" {
+        var text = ""
+        if len(parts) > 1 { text = parts[1] }
+        ws.send_ping(w, encoding.utf8("pingme:" + text))
+        ws.send_text(w, "pinged")
+    } else if name == "!gen" {
+        ws.send_text(w, generated(int(parts[1])))
+    } else if name == "!genbin" {
+        ws.send_binary(w, pattern(int(parts[1])))
+    } else if name == "!rand" {
+        ws.send_binary(w, random_bytes(int(parts[1])))
+    } else if name == "!frag" {
+        ws.send_fragmented(w, "text", [[97], [98], [99]])
+    } else if name == "!count" {
+        ws.send_text(w, str(len(sockets)))
+    } else if name == "!quit" {
+        stop = true
+        ws.close(w, 1001, "going away")
+        forget(w["c"])
+    } else {
+        ws.send_text(w, line)
+    }
+    return null
+}
+
+fn drain(h) {
+    let k = str(h)
+    if not collections.contains(sockets, k) { return null }
+    let w = sockets[k]
+    while true {
+        let m = ws.receive(w)
+        if m == null { return null }
+        let t = m["type"]
+        if t == "close" {
+            forget(h)
+            return null
+        }
+        if t == "pong" {
+            // only the answer to our own !ping is reported (its payload starts with "pingme:"); other Pongs are ignored
+            let back = encoding.text(m["data"])
+            if string.starts_with(back, "pingme:") { ws.send_text(w, "pong:" + string.slice(back, 7, len(back))) }
+        } else if t == "binary" {
+            ws.send_binary(w, m["data"])
+        } else if t == "text" {
+            let d = m["data"]
+            if len(d) > 1 and d[0] == "!" and len(d) < 300 { command(w, d) } else { ws.send_text(w, d) }
+            if not collections.contains(sockets, k) { return null }
+        }
+    }
+    return null
+}
+
+while not stop {
+    let ev = http.next_event(srv, 200)
+    let t = ev["type"]
+    if t == "request" {
+        let req = ev["req"]
+        if req["path"] == "/ws" {
+            let r = ws.accept(ev, opts)
+            if r["ok"] { sockets[str(ev["conn"])] = r["ws"] }
+        } else if req["path"] == "/health" {
+            http.reply(ev, http.text(200, "ok"))
+        } else {
+            http.reply(ev, http.text(404, "not found\n"))
+        }
+    } else if t == "ws_data" {
+        drain(ev["conn"])
+    } else if t == "closed" {
+        forget(ev["conn"])
+    }
+}
+var rounds = 0
+while rounds < 5 {
+    http.pump(srv, 40)
+    rounds = rounds + 1
+}

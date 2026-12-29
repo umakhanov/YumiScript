@@ -1,0 +1,329 @@
+// ecosystem/postgres/postgres_async: PostgreSQL on the poll loop of ecosystem/http (v3 subset).  The connection is a stream job of the loop (http.stream_open); this file is the
+// protocol STATE MACHINE over its events, in the style of http.fetch: nothing here blocks, the handlers of other clients keep running while a query is in flight.
+//
+//   import "ecosystem/postgres/postgres_async.yus" as pga
+//   let c = pga.connect(srv, "127.0.0.1", 5432, "app", "password", "appdb", {"query_timeout_ms": 30000})     // starts the connection; a failure arrives as pg_closed
+//   pga.query(srv, c, "select id, name from users where id = $1", [7], tag)                                  // queued; extended protocol, text parameters, like postgres.query
+//   pga.simple(srv, c, "begin; update ...; commit", tag)                                                     // simple query protocol (several statements, no parameters)
+//   loop:  let ev = http.next_event(srv, 500)
+//          if pga.owns(c, ev) { for e in pga.feed(srv, c, ev) { ... } }                                       // ev: stream_data / stream_closed of this connection
+//   events returned by feed (lists, possibly empty):
+//     {"type": "pg_ready", "pg": id}                                                                                          authentication finished, the first request goes out
+//     {"type": "pg_result", "pg": id, "tag": your tag, "ok": true, "results": [{"columns", "rows", "tag"}, ...], "status": "I" | "T" | "E"}
+//     {"type": "pg_result", "pg": id, "tag", "ok": false, "error": "postgres error SQLSTATE: message" or "postgres: ...", "code": SQLSTATE or ""}   an SQL error (connection stays usable)
+//                                                                                                                              or the connection was lost (then pg_closed follows)
+//     {"type": "pg_closed", "pg": id, "error": text}                                                                          the connection is gone: every queued and running request failed first
+//   pga.maps(ev) -> rows of the first result as maps       pga.affected(ev) -> rows changed by the first result      pga.pending(c) -> queued + running      pga.alive(srv, c)
+//   pga.close(srv, c)                                       sends Terminate and releases the stream (no events)
+// Requests on ONE connection run one after another (the protocol answers in order); use several connections for parallelism.  A request that takes longer than its timeout
+// ("query_timeout_ms", or the optional last argument) closes the connection (that is the cancel) and fails with "postgres: timed out".  Authentication: trust, cleartext, md5,
+// SCRAM-SHA-256 with server signature check (the SCRAM key derivation runs on the loop: ~10 ms at the default 4096 iterations, a server configured with millions of iterations
+// would stall the loop for as long as the blocking client would wait).  Not implemented: TLS, COPY, notifications, binary format, pipelining.
+import std.collections as collections
+import "postgres.yus" as pg
+import "../codec.yus" as codec
+import "../http/http.yus" as http
+
+let A_AUTH = 0
+let A_SASL1 = 1
+let A_SASL2 = 2
+let A_STARTING = 3
+let A_READY = 4
+let A_BUSY = 5
+let A_DEAD = 6
+
+let S_STATE = 0
+let S_POS = 1
+let S_TX = 2
+let S_CUR = 3
+let S_COLUMNS = 4
+let S_OIDS = 5
+let S_ROWS = 6
+let S_RESULTS = 7
+let S_ERROR = 8
+let S_SCRAM = 9
+let S_EXPECTED = 10
+let S_NSLOTS = 11
+
+fn connect(srv, host, port, user, password, database, opts) {
+    var handshake = 10000
+    var query_timeout = 30000
+    var max_message = 67108864
+    if collections.contains(opts, "timeout_ms") { handshake = opts["timeout_ms"] }
+    if collections.contains(opts, "query_timeout_ms") { query_timeout = opts["query_timeout_ms"] }
+    if collections.contains(opts, "max_message") { max_message = opts["max_message"] }
+    let sl = collections.list_builder()
+    var i = 0
+    while i < S_NSLOTS {
+        sl.push(null)
+        i = i + 1
+    }
+    sl.set(S_STATE, A_AUTH)
+    sl.set(S_POS, 0)
+    sl.set(S_TX, 73)
+    sl.set(S_CUR, null)
+    sl.set(S_COLUMNS, [])
+    sl.set(S_OIDS, [])
+    sl.set(S_ROWS, collections.list_builder())
+    sl.set(S_RESULTS, collections.list_builder())
+    sl.set(S_ERROR, null)
+    let id = http.stream_open(srv, host, port, {"timeout_ms": handshake, "tag": "pg"})
+    let c = {"id": id, "user": user, "password": password, "sl": sl, "buf": collections.list_builder(), "queue": collections.list_builder(), "max": max_message, "qt": query_timeout}
+    http.stream_send(srv, id, pg.startup_message(user, database))
+    return c
+}
+
+fn owns(c, ev) {
+    let t = ev["type"]
+    return (t == "stream_data" or t == "stream_closed") and ev["id"] == c["id"]
+}
+
+fn alive(srv, c) {
+    return c["sl"].get(S_STATE) != A_DEAD and http.stream_alive(srv, c["id"])
+}
+
+fn pending(c) {
+    var n = c["queue"].len()
+    if c["sl"].get(S_CUR) != null { n = n + 1 }
+    return n
+}
+
+fn queue_request(srv, c, bytes, tag, timeout_ms) {
+    if c["sl"].get(S_STATE) == A_DEAD { throw "postgres: the connection is closed" }
+    var t = c["qt"]
+    if timeout_ms > 0 { t = timeout_ms }
+    c["queue"].push({"bytes": bytes, "tag": tag, "timeout": t})
+    dispatch_next(srv, c)
+    return null
+}
+
+fn query(srv, c, sql, params, tag) {
+    return queue_request(srv, c, pg.extended_bytes(sql, params), tag, 0)
+}
+
+fn query_timeout(srv, c, sql, params, tag, timeout_ms) {
+    return queue_request(srv, c, pg.extended_bytes(sql, params), tag, timeout_ms)
+}
+
+fn simple(srv, c, sql, tag) {
+    return queue_request(srv, c, pg.simple_bytes(sql), tag, 0)
+}
+
+// sends the next queued request when the connection is idle
+fn dispatch_next(srv, c) {
+    let sl = c["sl"]
+    if sl.get(S_STATE) != A_READY or c["queue"].len() == 0 { return null }
+    let req = c["queue"].get(0)
+    let rest = collections.list_builder()
+    var i = 1
+    while i < c["queue"].len() {
+        rest.push(c["queue"].get(i))
+        i = i + 1
+    }
+    c["queue"].clear()
+    c["queue"].extend(rest.to_list())
+    sl.set(S_CUR, req)
+    sl.set(S_STATE, A_BUSY)
+    sl.set(S_COLUMNS, [])
+    sl.set(S_OIDS, [])
+    sl.set(S_ROWS, collections.list_builder())
+    sl.set(S_RESULTS, collections.list_builder())
+    sl.set(S_ERROR, null)
+    http.stream_deadline(srv, c["id"], req["timeout"])
+    http.stream_send(srv, c["id"], req["bytes"])
+    return null
+}
+
+// one complete backend message of the buffer: {"t", "p"}, or null when more bytes are needed
+fn next_message(c) {
+    let buf = c["buf"]
+    let sl = c["sl"]
+    let pos = sl.get(S_POS)
+    if buf.len() - pos < 5 { return null }
+    let n = pg.get32([buf.get(pos + 1), buf.get(pos + 2), buf.get(pos + 3), buf.get(pos + 4)], 0)
+    if n - 4 > c["max"] and (buf.get(pos) == 68 or buf.get(pos) == 100) { throw "postgres: a row of the answer has " + str(n - 4) + " bytes, more than the limit of " + str(c["max"]) + ": ask for fewer columns, or for parts with substr()" }
+    if n < 4 or n - 4 > c["max"] { throw "postgres: bad message length " + str(n) }
+    if buf.len() - pos < 1 + n { return null }
+    let payload = collections.list_builder()
+    var i = pos + 5
+    while i < pos + 1 + n {
+        payload.push(buf.get(i))
+        i = i + 1
+    }
+    let t = buf.get(pos)
+    if pos + 1 + n == buf.len() {
+        buf.clear()
+        sl.set(S_POS, 0)
+    } else {
+        sl.set(S_POS, pos + 1 + n)
+    }
+    return {"t": t, "p": payload.to_list()}
+}
+
+fn result_event(c, req, ok, results, error) {
+    var e = {"type": "pg_result", "pg": c["id"], "tag": req["tag"], "ok": ok, "results": results, "status": codec.ascii_char(c["sl"].get(S_TX))}
+    if not ok {
+        e["error"] = error
+        e["code"] = pg.error_code(error)
+    }
+    return e
+}
+
+fn auth_message(srv, c, p) {
+    let sl = c["sl"]
+    let kind = pg.get32(p, 0)
+    let id = c["id"]
+    if kind == 0 {
+        sl.set(S_STATE, A_STARTING)
+    } else if kind == 3 {
+        http.stream_send(srv, id, pg.message(112, pg.cstr(c["password"])))
+    } else if kind == 5 {
+        http.stream_send(srv, id, pg.message(112, pg.cstr(pg.md5_password(c["user"], c["password"], pg.sub(p, 4, 8)))))
+    } else if kind == 10 {
+        if not pg.offers_scram(p) { throw "postgres: the server offers no SCRAM-SHA-256 (only -PLUS needs TLS, which is not supported)" }
+        let ctx = pg.scram_start()
+        sl.set(S_SCRAM, ctx)
+        sl.set(S_STATE, A_SASL1)
+        http.stream_send(srv, id, ctx["message"])
+    } else if kind == 11 {
+        if sl.get(S_STATE) != A_SASL1 { throw "postgres: unexpected SASL message" }
+        let pr = pg.scram_proof(sl.get(S_SCRAM), c["password"], codec.text_lossy(pg.sub(p, 4, len(p))))
+        sl.set(S_EXPECTED, pr["expected"])
+        sl.set(S_STATE, A_SASL2)
+        http.stream_send(srv, id, pr["message"])
+    } else if kind == 12 {
+        if sl.get(S_STATE) != A_SASL2 { throw "postgres: unexpected SASL message" }
+        pg.scram_verify(sl.get(S_EXPECTED), codec.text_lossy(pg.sub(p, 4, len(p))))
+        sl.set(S_STATE, A_STARTING)
+    } else {
+        throw "postgres: unsupported authentication method " + str(kind)
+    }
+    return null
+}
+
+// one backend message; events go to out
+fn on_message(srv, c, m, out) {
+    let sl = c["sl"]
+    let t = m["t"]
+    let p = m["p"]
+    let state = sl.get(S_STATE)
+    if state != A_BUSY {
+        if t == 69 { throw pg.error_text(p) }
+        if t == 82 {
+            auth_message(srv, c, p)
+        } else if t == 90 {
+            sl.set(S_TX, p[0])
+            if state != A_STARTING { throw "postgres: unexpected ReadyForQuery" }
+            sl.set(S_STATE, A_READY)
+            http.stream_deadline(srv, c["id"], 0)
+            out.push({"type": "pg_ready", "pg": c["id"]})
+            dispatch_next(srv, c)
+        }
+        // S (ParameterStatus), K (BackendKeyData), N (notice): ignored
+        return null
+    }
+    if t == 84 {
+        let d = pg.parse_row_description(p)
+        sl.set(S_COLUMNS, d["columns"])
+        sl.set(S_OIDS, d["oids"])
+        sl.set(S_ROWS, collections.list_builder())
+    } else if t == 68 {
+        if sl.get(S_ERROR) == null { sl.get(S_ROWS).push(pg.parse_data_row(p, sl.get(S_OIDS))) }
+    } else if t == 67 {
+        sl.get(S_RESULTS).push({"columns": sl.get(S_COLUMNS), "rows": sl.get(S_ROWS).to_list(), "tag": pg.read_cstr(p, 0)[0]})
+        sl.set(S_COLUMNS, [])
+        sl.set(S_OIDS, [])
+        sl.set(S_ROWS, collections.list_builder())
+    } else if t == 69 {
+        if sl.get(S_ERROR) == null { sl.set(S_ERROR, pg.error_text(p)) }
+    } else if t == 90 {
+        sl.set(S_TX, p[0])
+        let req = sl.get(S_CUR)
+        let err = sl.get(S_ERROR)
+        sl.set(S_CUR, null)
+        sl.set(S_STATE, A_READY)
+        http.stream_deadline(srv, c["id"], 0)
+        if err == null {
+            out.push(result_event(c, req, true, sl.get(S_RESULTS).to_list(), ""))
+        } else {
+            out.push(result_event(c, req, false, [], err))
+        }
+        dispatch_next(srv, c)
+    }
+    // 1 2 3 n t I N S A: ParseComplete, BindComplete, CloseComplete, NoData, ParameterDescription, EmptyQuery, Notice, ParameterStatus, Notification: ignored
+    return null
+}
+
+// the connection is lost: every request fails, then pg_closed
+fn fail_all(srv, c, error, out) {
+    let sl = c["sl"]
+    if sl.get(S_STATE) == A_DEAD { return null }
+    sl.set(S_STATE, A_DEAD)
+    http.stream_close(srv, c["id"])
+    let cur = sl.get(S_CUR)
+    if cur != null {
+        // an ErrorResponse that arrived before the connection died (FATAL: terminating connection ...) says more than "closed"
+        var why = error
+        if sl.get(S_ERROR) != null { why = sl.get(S_ERROR) }
+        out.push(result_event(c, cur, false, [], why))
+        sl.set(S_CUR, null)
+    }
+    for req in c["queue"].to_list() { out.push(result_event(c, req, false, [], error)) }
+    c["queue"].clear()
+    out.push({"type": "pg_closed", "pg": c["id"], "error": error})
+    return null
+}
+
+fn feed(srv, c, ev) {
+    let out = collections.list_builder()
+    if not owns(c, ev) or c["sl"].get(S_STATE) == A_DEAD { return [] }
+    if ev["type"] == "stream_closed" {
+        var why = "postgres: " + ev["error"]
+        if ev["error"] == "" { why = "postgres: the server closed the connection" }
+        fail_all(srv, c, why, out)
+        return out.to_list()
+    }
+    c["buf"].extend(ev["data"])
+    try {
+        var m = next_message(c)
+        while m != null {
+            on_message(srv, c, m, out)
+            if c["sl"].get(S_STATE) == A_DEAD { break }
+            m = next_message(c)
+        }
+    } catch e {
+        fail_all(srv, c, str(e), out)
+    }
+    return out.to_list()
+}
+
+fn close(srv, c) {
+    if c["sl"].get(S_STATE) != A_DEAD {
+        http.stream_send(srv, c["id"], pg.message(88, []))
+    }
+    c["sl"].set(S_STATE, A_DEAD)
+    http.stream_close(srv, c["id"])
+    return null
+}
+
+// rows of the first result of a successful pg_result as maps column -> value
+fn maps(ev) {
+    let out = collections.list_builder()
+    if not ev["ok"] or len(ev["results"]) == 0 { return [] }
+    let r = ev["results"][0]
+    for row in r["rows"] {
+        var m = {}
+        var i = 0
+        while i < len(r["columns"]) {
+            m[r["columns"][i]] = row[i]
+            i = i + 1
+        }
+        out.push(m)
+    }
+    return out.to_list()
+}
+
+fn affected(ev) {
+    if not ev["ok"] or len(ev["results"]) == 0 { return 0 }
+    return pg.tag_count(ev["results"][0]["tag"])
+}

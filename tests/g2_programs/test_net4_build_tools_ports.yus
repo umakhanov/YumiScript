@@ -1,0 +1,300 @@
+// Direct YumiScript ports of six methods of tests/test_build_tools_yumiscript.py (ReleaseTests x3, TestRunTests x1, BootstrapTests x1; test_zip_is_readable_by_info_zip needs an Info-ZIP unzip: YUMI_UNZIP or /usr/bin/unzip, otherwise a SKIP).
+// The Python tests compare the YumiScript tools with the Python reference (scripts/release.py, `native_bootstrap.py`) on the repository tree; the reference answers are recorded ONCE by
+// devtools/record_build_tools.py in tests/manifests/snippets/build_tools.json (no Python at test time):
+//  - a FIXTURE tree (names that match / miss the release patterns, excluded internal files, a non-ASCII name, a 150 kB file ...; entry i has the content PATTERN(i, size)) is built here,
+//    `release inventory` / `package` / `zip --store` run on it and every answer is compared with what the Python script made of the same tree: the inventory in pathlib order,
+//    the tar member names and bytes (sha-256), mtime 0 / uid 0 / gid 0, a second identical archive, and for the ZIP the members, ORDER, time stamp, create_system, mode, size, CRC-32,
+//    UTF-8 flag and bytes, STORED, a second identical zip.  The ZIP is read here by its central directory (no zipreader of the product).
+//  - the Python harness verdict (ALL CHECKS PASSED, the fixed-point hash, the PASS lines) is recorded; the YumiScript bootstrap harness runs `--quick` on a copy of this tree and must say the same.
+//  - the external suite: `testrun --cmd inner -- python3 -m unittest ...` (the real unittest summary of a suite with 4 tests, 2 skipped).  NOT MEASURED (SKIP) without python3.
+// NOT MEASURED (a SKIP with the reason, never a pass): no tools / compiler / tar.   Run: testrun --yus tests/g2_programs/test_net4_build_tools_ports.yus
+import "../../selfhost/build/zipwriter.yus" as large
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.json as json
+import std.math as math
+import std.string as string
+import std.system as system
+
+let SYS = {"PATH": "/usr/bin:/bin"}
+
+fn table() { return json.parse(files.read_text(pl.root() + "/tests/manifests/snippets/build_tools.json")) }
+
+fn pattern(i, size) {
+    if size == 0 { return "" }
+    let unit = str(i) + "-0123456789abcdef\n"
+    var s = unit
+    while len(s) < size { s = s + s }
+    return string.slice(s, 0, size)
+}
+
+var FIXTURE_DIR = ""
+
+fn fixture() {
+    if FIXTURE_DIR != "" { return FIXTURE_DIR }
+    let base = tl.fresh("fixture") + "/tree"
+    let fx = table()["release"]["fixture"]
+    var i = 0
+    for entry in fx {
+        let path = base + "/" + entry[0]
+        files.mkdir_p(dirname(path))
+        files.write_text(path, pattern(i, entry[1]))
+        i = i + 1
+    }
+    FIXTURE_DIR = base
+    return base
+}
+
+fn dirname(path) {
+    let parts = string.split(path, "/")
+    var keep = []
+    var i = 0
+    while i < len(parts) - 1 { keep = keep + [parts[i]]; i = i + 1 }
+    return string.join("/", keep)
+}
+
+fn has(text, fragment) { return len(string.split(text, fragment)) > 1 }
+
+fn release_tool() { return tl.tool("release") }
+
+fn build_tool() { return pl.build_program(tl.tools_dir(), "selfhost/build/build.yus", "build") }
+
+fn idiv(a, b) { return math.floor(a / b) }
+
+fn u16(b, i) { return b[i] + b[i + 1] * 256 }
+
+fn u32(b, i) { return b[i] + b[i + 1] * 256 + b[i + 2] * 65536 + b[i + 3] * 16777216 }
+
+fn utf8(b, from, n) {
+    var xs = []
+    var k = 0
+    while k < n { xs = xs + [b[from + k]]; k = k + 1 }
+    return encoding.text(xs)
+}
+
+// sha-256 of N bytes of a file from byte FROM (0-based): std.files.read_chunk reads just those bytes (no list copies, and no coreutils program: tail, head and
+// sha256sum are not in every root file system)
+fn hex_of(path, from, n) {
+    let chunk = files.read_chunk(path, from, n)
+    mt.assert_equal(len(chunk), n, "short read of " + path)
+    return crypto.sha256_bytes(chunk)
+}
+
+// the members of a ZIP read from its central directory, in archive order
+fn zip_members(path) {
+    let b = large.read_whole(path)
+    var end = len(b) - 22
+    while end >= 0 and u32(b, end) != 101010256 { end = end - 1 }
+    if end < 0 { mt.fail("no end of central directory in " + path) }
+    let count = u16(b, end + 10)
+    var at = u32(b, end + 16)
+    var out = []
+    var k = 0
+    while k < count {
+        mt.assert_equal(u32(b, at), 33639248, "central header signature")
+        let made = u16(b, at + 4)
+        let flags = u16(b, at + 8)
+        let method = u16(b, at + 10)
+        let t = u16(b, at + 12)
+        let d = u16(b, at + 14)
+        let crc = u32(b, at + 16)
+        let size = u32(b, at + 24)
+        let nlen = u16(b, at + 28)
+        let elen = u16(b, at + 30)
+        let clen = u16(b, at + 32)
+        let attr = u32(b, at + 38)
+        let local = u32(b, at + 42)
+        let name = utf8(b, at + 46, nlen)
+        let data_at = local + 30 + u16(b, local + 26) + u16(b, local + 28)
+        out = out + [{"name": name, "size": size, "crc": crc, "method": method, "create_system": idiv(made, 256), "external_attr": attr, "utf8_flag": idiv(flags, 2048) % 2 == 1,
+                  "date_time": [1980 + idiv(d, 512), idiv(d, 32) % 16, d % 32, idiv(t, 2048), idiv(t, 32) % 64, (t % 32) * 2], "sha256": hex_of(path, data_at, size), "comp_size": u32(b, at + 20)}]
+        at = at + 46 + nlen + elen + clen
+        k = k + 1
+    }
+    return out
+}
+
+fn lines_of(text) {
+    var out = []
+    for l in string.split(text, "\n") { if l != "" { out = out + [l] } }
+    return out
+}
+
+fn names_of(members) {
+    var out = []
+    for m in members { out = out + [m["name"]] }
+    return out
+}
+
+fn test_inventory_equals_the_reference_on_this_tree() {
+    let t = table()["release"]
+    let r = tl.run([release_tool(), "inventory", "--root", fixture()], SYS)
+    mt.assert_equal(r["code"], 0, r["err"])
+    mt.assert_equal(lines_of(r["out"]), t["inventory"])
+    // the internal files and the files outside the patterns are not in it
+    for name in ["HANDOFF.md", "AGENTS.md", "docs/history/old.md", "unlisted/foo.txt", "tests/__pycache__/t.pyc"] {
+        mt.assert_true(not collections.contains(lines_of(r["out"]), name), name)
+    }
+}
+
+fn test_package_has_the_files_and_bytes_of_the_reference_archive() {
+    need_tar()
+    let t = table()["release"]
+    let work = tl.fresh("pkg")
+    let archive = work + "/yumiscript.tar"
+    let r = tl.run([release_tool(), "package", "-o", archive, "--root", fixture(), "--build", build_tool()], SYS, work)
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+    // members: the names are those of the reference ZIP
+    let listed = procs.run(["/usr/bin/tar", "--quoting-style=literal", "-tf", archive], {"env": SYS})
+    var got = lines_of(listed["out"])
+    var members = {}
+    for m in t["zip_members"] { members[m["name"]] = m }
+    var plain = []
+    for n in got { if not string.ends_with(n, "/") { plain = plain + [n] } }
+    mt.assert_equal(collections.sorted(plain), collections.sorted(names_of(t["zip_members"])))
+    // bytes
+    let out = work + "/x"
+    files.mkdir_p(out)
+    let x = procs.run(["/usr/bin/tar", "-xf", archive, "-C", out], {"env": SYS})
+    mt.assert_equal(x["code"], 0, x["err"])
+    var wrong = []
+    for m in t["zip_members"] {
+        if crypto.sha256_file(out + "/" + m["name"]) != m["sha256"] { wrong = wrong + [m["name"]] }
+    }
+    mt.assert_equal(wrong, [])
+    // mtime 0, uid 0, gid 0
+    let v = procs.run(["/usr/bin/tar", "-tvf", archive, "--full-time", "--numeric-owner"], {"env": SYS})
+    var bad = []
+    for l in lines_of(v["out"]) {
+        if not (has(l, " 0/0 ") and has(l, "1970-01-01 00:00:00")) { bad = bad + [l] }
+    }
+    mt.assert_equal(bad, [])
+    // deterministic: a second archive is the same bytes
+    let again = work + "/again.tar"
+    let r2 = tl.run([release_tool(), "package", "-o", again, "--root", fixture(), "--build", build_tool()], SYS, work)
+    mt.assert_equal(r2["code"], 0, r2["out"] + r2["err"])
+    mt.assert_equal(crypto.sha256_file(again), crypto.sha256_file(archive))
+}
+
+fn need_tar() {
+    if not files.exists("/usr/bin/tar") { mt.skip("no /usr/bin/tar on this host (NOT MEASURED)") }
+}
+
+fn test_zip_has_the_members_order_modes_and_bytes_of_the_reference_zip() {
+    tl.need_program("git")   // the release tool lists the files of a tree with git
+    let t = table()["release"]
+    let work = tl.fresh("zip")
+    let mine = work + "/mine.zip"
+    let r = tl.run([release_tool(), "zip", "--store", "-o", mine, "--root", fixture()], SYS, work)
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+    let got = zip_members(mine)
+    let want = t["zip_members"]
+    mt.assert_equal(names_of(got), names_of(want))    // the same members in the same ORDER
+    var wrong = []
+    var i = 0
+    for a in got {
+        let b = want[i]
+        for field in ["date_time", "create_system", "external_attr", "size", "crc", "utf8_flag", "sha256"] {
+            if a[field] != b[field] { wrong = wrong + [a["name"] + ": " + field + " " + str(a[field]) + " != " + str(b[field])] }
+        }
+        i = i + 1
+    }
+    mt.assert_equal(wrong, [])
+    // the one intended difference: stored, not deflated
+    for a in got { mt.assert_equal(a["method"], 0, a["name"]) }
+    var seed = null
+    for a in got { if a["name"] == "yumiscript/bootstrap/yumic-seed" { seed = a } }
+    mt.assert_equal(idiv(seed["external_attr"], 65536), 33261)    // 0o100755
+    var utf = null
+    for a in got { if a["name"] == "yumiscript/docs/äö-日.md" { utf = a } }
+    mt.assert_true(utf["utf8_flag"], "UTF-8 flag of the non-ASCII name")
+    // deterministic
+    let again = work + "/again.zip"
+    let r2 = tl.run([release_tool(), "zip", "--store", "-o", again, "--root", fixture()], SYS, work)
+    mt.assert_equal(r2["code"], 0, r2["out"] + r2["err"])
+    mt.assert_equal(crypto.sha256_file(again), crypto.sha256_file(mine))
+}
+
+fn test_zip_is_readable_by_info_zip_when_it_is_installed() {
+    // the same condition as the Python test: an Info-ZIP `unzip` is needed (YUMI_UNZIP, then the usual places, as test_net7_build_tools_zip); without one this is
+    // NOT MEASURED (a skip, never a pass)
+    var unzip = ""
+    for p in ["/usr/bin/unzip", "/bin/unzip", "/usr/local/bin/unzip"] { if files.exists(p) { unzip = p } }
+    let given = system.getenv("YUMI_UNZIP")
+    if given != null and given != "" and files.exists(given) { unzip = given }
+    if unzip == "" { mt.skip("no unzip program on this host (NOT MEASURED)") }
+    let out = tl.fresh("unzip") + "/mine.zip"
+    let r = tl.run([release_tool(), "zip", "--store", "-o", out, "--root", fixture()], SYS)
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+    let done = procs.run([unzip, "-tqq", out], {"env": SYS})
+    mt.assert_equal(done["code"], 0, done["out"] + done["err"])
+}
+
+fn find_python() {
+    for p in ["/usr/bin/python3", "/usr/local/bin/python3"] { if files.exists(p) { return p } }
+    mt.skip("no python3: the external suite of this test is a Python unittest suite (NOT MEASURED)")
+}
+
+fn test_an_external_python_suite_and_its_inner_skips() {
+    let py = find_python()
+    let base = tl.fresh("ext")
+    files.write_text(base + "/test_inner.py", "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): pass\n    def test_b(self): pass\n    @unittest.skip('nope')\n    def test_c(self): pass\n    @unittest.skip('nope')\n    def test_d(self): pass\n")
+    let t = tl.tools(["yumiscript", "yumic", "yumiscript-vm"])
+    let env = {"PATH": "/usr/bin:/bin", "YUMI_VM": t + "/yumiscript-vm", "YUMI_YUMIC": t + "/yumic", "TMPDIR": base}
+    let tr = tl.tool("testrun")
+    let done = tl.run([tr, "--yumiscript", t + "/yumiscript", "--out", base + "/out", "--cmd", "inner", "--", py, "-m", "unittest", "test_inner", "-q"], env, base)
+    let summary = files.read_text(base + "/out/SUMMARY")
+    mt.assert_in("PASS inner", summary)
+    mt.assert_in("inside: 4 tests, 2 skipped", summary)
+    mt.assert_in("2 of them skipped (not passed)", summary)
+    mt.assert_in("RESULT: PASSED WITH SKIPS", summary)
+    mt.assert_equal(done["code"], 0)
+    let bad = tl.run([tr, "--yumiscript", t + "/yumiscript", "--out", base + "/out2", "--cmd", "inner", "--", py, "-m", "unittest", "test_inner", "-q", "--strict-nope"], env, base)
+    mt.assert_equal(bad["code"], 1)
+}
+
+fn test_the_python_harness_gives_the_same_verdict_and_hash() {
+    let t = table()["bootstrap"]
+    let bt = tl.tool("bootstrap")
+    let work = tl.fresh("boot")
+    let report = work + "/report.md"
+    // the tree shipped to the isolated root has no execute bits: its seed is then the one the run was started with
+    var seed_arg = []
+    let own = pl.root() + "/bootstrap/yumic-seed"
+    if not (files.exists(own) and files.stat(own)["mode"] % 2 == 1) {
+        if files.exists("/seed") { seed_arg = ["--seed", "/seed"] } else { seed_arg = ["--seed", pl.compiler()] }
+    }
+    let r = procs.run([bt, "--quick", "--root", pl.root(), "--out", report, "--keep", work + "/work"] + seed_arg, {"env": SYS, "timeout_ms": 3000000})
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+    let text = files.read_text(report)
+    mt.assert_in("ALL CHECKS PASSED", text)
+    mt.assert_in(t["verdict"], text)
+    // the hash of the fixed point: the recorded one of the Python harness, and it is the hash of the seed
+    mt.assert_in("s0 == s1 == s2 == s3  (sha256 " + t["fixed_point_sha256_prefix"] + ")", text)
+    let seed = crypto.sha256_file(pl.root() + "/bootstrap/yumic-seed")
+    mt.assert_equal(string.slice(seed, 0, len(t["fixed_point_sha256_prefix"])), t["fixed_point_sha256_prefix"])
+    // the rebuild inside a chroot needs chroot(8): where the harness found none (a root file system without it) that one line is NOT MEASURED, every other is checked
+    var chroot_unmeasured = false
+    for start in t["pass_line_starts"] {
+        if string.starts_with(start, "in a chroot") and not collections.contains(text, "- PASS  " + start) and collections.contains(text, "- NOT MEASURED  rebuild inside a chroot  (no chroot program)") {
+            chroot_unmeasured = true
+        } else {
+            mt.assert_in("- PASS  " + start, text)
+        }
+    }
+    if chroot_unmeasured { mt.skip("the harness found no chroot program in this root file system: its rebuild-inside-a-chroot line is NOT MEASURED (every other line passed)") }
+}
+
+mt.test("test_inventory_equals_the_reference_on_this_tree", test_inventory_equals_the_reference_on_this_tree)
+mt.test("test_package_has_the_files_and_bytes_of_the_reference_archive", test_package_has_the_files_and_bytes_of_the_reference_archive)
+mt.test("test_zip_has_the_members_order_modes_and_bytes_of_the_reference_zip", test_zip_has_the_members_order_modes_and_bytes_of_the_reference_zip)
+mt.test("test_zip_is_readable_by_info_zip_when_it_is_installed", test_zip_is_readable_by_info_zip_when_it_is_installed)
+mt.test("test_an_external_python_suite_and_its_inner_skips", test_an_external_python_suite_and_its_inner_skips)
+mt.test("test_the_python_harness_gives_the_same_verdict_and_hash", test_the_python_harness_gives_the_same_verdict_and_hash)
+system.exit(mt.run())

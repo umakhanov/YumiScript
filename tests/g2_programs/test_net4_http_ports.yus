@@ -1,0 +1,298 @@
+// Direct YumiScript ports of six methods of tests/test_native_http.py: ArgumentTests.test_argument_checks_match_the_reference, HttpsTests (3), PlainThroughHelperTests.test_unresolvable_name_is_a_named_error,
+// MissingHelperTests.test_helper_is_found_through_yumiscript_helper_dir.  The Python tests build a YumiScript program natively and compare it with `python3 yumiscript.py run` (stdout without the
+// `FILE.yus:L:C: ` positions, exit status, first line of standard error), the second time with YUMI_GC_STRESS=3; the reference answers were recorded ONCE by
+// devtools/record_native_http.py in tests/manifests/snippets/native_http.json (no Python at test time).
+// HTTPS: the Python test's TLS loopback server is `openssl s_server` here: one process per request (its own port, bound to 127.0.0.1), which answers with the bytes the Python server
+// answered (recorded) once the request has arrived and writes what it received to a file; the test compares that request (headers without User-Agent, body, ports as tokens) with the one
+// the Python server received from the reference, and the program's output with the reference's.  yhp-tls (the helper under test, built from this tree) does the TLS client side.
+// NOT MEASURED (a SKIP with the reason, never a pass): no compiler, no openssl, no yhp-tls.   Run: testrun --yus tests/g2_programs/test_net4_http_ports.yus
+import "../../selfhost/build/zipwriter.yus" as large
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.json as json
+import std.net as net
+import std.process as process
+import std.regex as regex
+import std.string as string
+import std.system as system
+import std.time as time
+
+let EMPTY = {"PATH": "/nonexistent"}
+let SYS = {"PATH": "/usr/bin:/bin"}
+
+fn table() { return json.parse(files.read_text(pl.root() + "/tests/manifests/snippets/native_http.json")) }
+
+// the loopback servers of the Python tests stamp a Date header (`mask_date`); here also the host's own web server answers port 80
+fn mask_date(text) { return regex.replace("[A-Z][a-z]{2}, \\d\\d [A-Z][a-z]{2} \\d{4} \\d\\d:\\d\\d:\\d\\d GMT", "DATE", string.replace(string.replace(text, "\r\n", "\n", -1), "\r", "\n", -1)) }  // universal newlines, as the Python tests read the outputs
+
+// "http://127.0.0.1:/" is port 80 of the host: its answer depends on whatever listens there (none, or another service of the machine), so that
+// one line is compared as "the request went to port 80" on both sides; every other line is compared in full (the recorder masks the same way)
+fn mask_port80(text) {
+    let mark = "[GET, http://127.0.0.1:/, null, null, 1] -> "
+    var out = []
+    var skip = false
+    for line in string.split(text, "\n") {
+        if skip and string.starts_with(line, "[") { skip = false }
+        if not skip {
+            if string.starts_with(line, mark) {
+                out = out + [mark + "<the answer of port 80 of the host>"]
+                skip = true
+            } else {
+                out = out + [line]
+            }
+        }
+    }
+    return string.join("\n", out)
+}
+
+fn strip_positions(text) {
+    return string.replace(regex.replace("[^\\s:]+\\.yus:\\d+:\\d+: ", "", text), "integer division or modulo by zero", "integer modulo by zero", -1)
+}
+
+// equal texts; a difference names the first differing line (both texts can be long)
+fn same_text(actual, expected, label) {
+    if actual == expected { return null }
+    let a = string.split(actual, "\n")
+    let b = string.split(expected, "\n")
+    var i = 0
+    while i < len(a) and i < len(b) and a[i] == b[i] { i = i + 1 }
+    var x = "(end)"
+    var y = "(end)"
+    if i < len(a) { x = a[i] }
+    if i < len(b) { y = b[i] }
+    mt.fail(label + ": line " + str(i + 1) + " differs: got [" + x + "] expected [" + y + "]")
+}
+
+fn first_line(text) {
+    let parts = string.split(text, "\n")
+    return parts[0]
+}
+
+fn with(env, more) {
+    var out = {}
+    for pair in collections.items(env) { out[pair[0]] = pair[1] }
+    for pair in collections.items(more) { out[pair[0]] = pair[1] }
+    return out
+}
+
+fn run_binary(binary, env, stress) {
+    var e = env
+    if stress != null { e = with(env, {"YUMI_GC_STRESS": str(stress)}) }
+    return procs.run([binary], {"env": e, "cwd": "/", "timeout_ms": 300000})
+}
+
+fn substitute(text, ports) {
+    var t = text
+    var i = 0
+    for p in ports {
+        t = string.replace(t, "{P" + str(i) + "}", str(p), -1)
+        i = i + 1
+    }
+    return t
+}
+
+// ---------------------------------------------------------------------------------------------------------------- ArgumentTests
+
+fn test_argument_checks_match_the_reference() {
+    let t = table()["arguments"]
+    let binary = pl.build_text(tl.fresh("http"), "http_args", t["template"])
+    for stress in [null, 3] {
+        let r = run_binary(binary, EMPTY, stress)
+        same_text(mask_port80(mask_date(strip_positions(r["out"]))), mask_port80(mask_date(t["stdout"])), "http_args stress=" + str(stress))
+        mt.assert_equal(r["code"], t["status"], r["err"])
+        mt.assert_equal(strip_positions(first_line(r["err"])), t["stderr_first"])
+    }
+    for word in ["ValueError", "InvalidURL", "AttributeError", "TypeError"] { mt.assert_in(word, r_out(binary)) }
+}
+
+var ARG_OUT = ""
+
+fn r_out(binary) {
+    if ARG_OUT == "" { ARG_OUT = run_binary(binary, EMPTY, null)["out"] }
+    return ARG_OUT
+}
+
+// ---------------------------------------------------------------------------------------------------------------- TLS servers
+
+fn free_port() {
+    while true {
+        let l = net.listen("127.0.0.1", 0)
+        let port = net.local_port(l)
+        net.close(l)
+        if port >= 10000 { return port }
+    }
+}
+
+fn openssl() {
+    for c in ["/usr/bin/openssl", "/bin/openssl", "/usr/local/bin/openssl"] { if files.exists(c) { return c } }
+    mt.skip("the system program openssl is not installed: yhp-tls needs it (NOT MEASURED)")
+}
+
+var CERT = null
+
+// [cert.pem, key.pem]: a throw-away certificate for localhost / 127.0.0.1 / ::1 (the Python test's)
+fn certificate() {
+    if CERT != null { return CERT }
+    let d = tl.fresh("cert")
+    let r = tl.run([openssl(), "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", d + "/key.pem", "-out", d + "/cert.pem", "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1"], SYS, "", 120000)
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+    CERT = [d + "/cert.pem", d + "/key.pem"]
+    return CERT
+}
+
+fn quote(path) { return "'" + path + "'" }
+
+// one TLS server for ONE connection: waits until `need` bytes of the request arrived (and a moment more), then sends the recorded answer (a null answer: nothing is sent) and closes
+fn serve(dir, i, port, answer_b64, need) {
+    let c = certificate()
+    let resp = dir + "/resp" + str(i)
+    let req = dir + "/req" + str(i)
+    files.write_text(req, "")
+    // the answer goes to s_server's input after the request arrived: a YumiScript program waits for it (up to 9 s, then 0.3 s more) and `openssl base64 -d` writes the
+    // bytes; no coreutils program (wc, sleep, cat) is needed, so a root file system with only a shell and openssl runs it
+    var answer = ""
+    if answer_b64 != null { answer = string.replace(string.replace(answer_b64, "\n", "", -1), "\r", "", -1) }
+    files.write_text(resp, answer)
+    let script = "( " + quote(feeder()) + " " + quote(req) + " " + str(need) + "; " + openssl() + " base64 -d -A -in " + quote(resp) + " ) | " + openssl() + " s_server -quiet -no_ign_eof -naccept 1 -accept 127.0.0.1:" + str(port) + " -cert " + quote(c[0]) + " -key " + quote(c[1]) + " > " + quote(req) + " 2>/dev/null"
+    // a session of its own: finish() kills the whole group, so an s_server that never got its connection does not outlive the test
+    return process.spawn(["/bin/sh", "-c", script], {"env": SYS, "cwd": dir, "stdin": "null", "stdout": "null", "stderr": "null", "new_session": true})
+}
+
+var FEEDER = ""
+
+// feeder REQ NEED: waits until the file REQ holds NEED bytes (at most 300 x 0.03 s), then 0.3 s more
+fn feeder() {
+    if FEEDER == "" { FEEDER = pl.build_text(tl.fresh("feeder"), "https_feeder", "import std.cli as cli\nimport std.files as files\nimport std.time as time\nlet a = cli.args()\nvar n = 0\nwhile files.size(a[0]) < int(a[1]) and n < 300 {\n    time.sleep(0.03)\n    n = n + 1\n}\ntime.sleep(0.3)\n") }
+    return FEEDER
+}
+
+fn finish(handles) {
+    for h in handles {
+        try { process.wait(h, 15000) } catch e { }
+        try { process.kill(h, 9) } catch e { }
+    }
+}
+
+fn request_head_lines(text) {
+    var out = []
+    for l in string.split(string.split(text, "\r\n\r\n", 1)[0], "\r\n") {
+        if not string.starts_with(string.lower(l), "user-agent:") { out = out + [l] }
+    }
+    return out
+}
+
+fn request_body(text) {
+    let parts = string.split(text, "\r\n\r\n", 1)
+    if len(parts) < 2 { return "" }
+    return parts[1]
+}
+
+fn tokens(text, ports) {
+    var t = text
+    var i = 0
+    for p in ports {
+        t = string.replace(t, str(p), "{P" + str(i) + "}", -1)
+        i = i + 1
+    }
+    return t
+}
+
+// the program of the recorded entry NAME against its servers, twice (plain, GC stress 3); what it prints and what the servers received are compared with the recording
+fn serve_and_run(name) {
+    let t = table()[name]
+    let have = tl.tools(["yhp-tls"])
+    var env = {"PATH": "/usr/bin:/bin", "YUMI_HELPER_DIR": have}
+    if t["trusted_certificate"] { env["SSL_CERT_FILE"] = certificate()[0] }
+    let dir = tl.fresh("https")
+    var last = null
+    var first = true
+    var pass_no = 0
+    for stress in [null, 3] {
+        pass_no = pass_no + 1
+        var ports = []
+        var i = 0
+        while i < t["ports"] { ports = ports + [free_port()]; i = i + 1 }
+        let text = substitute(t["template"], ports)
+        let binary = pl.build_text(dir, name + "_pass" + str(pass_no), text)
+        var handles = []
+        i = 0
+        for p in ports {
+            var need = 0
+            let rq = t["requests"][i]
+            if rq != null { need = len(string.join("\r\n", rq["head"])) + 4 + len(encoding.utf8(rq["body"])) }
+            handles = handles + [serve(dir, i, p, t["responses"][i], need)]
+            i = i + 1
+        }
+        time.sleep(0.8)
+        let r = run_binary(binary, env, stress)
+        finish(handles)
+        same_text(mask_date(tokens(strip_positions(r["out"]), ports)), mask_date(t["stdout"]), name + " stress=" + str(stress) + " (stderr: " + first_line(r["err"]) + ")")
+        mt.assert_equal(r["code"], t["status"], r["err"])
+        mt.assert_equal(strip_positions(first_line(r["err"])), t["stderr_first"])
+        i = 0
+        for p in ports {
+            let rq = t["requests"][i]
+            let got = tokens(files.read_text(dir + "/req" + str(i)), ports)
+            if rq == null {
+                mt.assert_equal(got, "", name + ": request " + str(i) + " (no request is made)")
+            } else {
+                mt.assert_equal(request_head_lines(got), rq["head"], name + ": head of request " + str(i))
+                mt.assert_equal(request_body(got), rq["body"], name + ": body of request " + str(i))
+            }
+            i = i + 1
+        }
+        last = r
+    }
+    return last
+}
+
+fn test_https_matches_the_reference() {
+    let r = serve_and_run("https_main")
+    mt.assert_in("BODY=body", r["out"])
+}
+
+fn test_an_untrusted_certificate_is_refused() {
+    // no SSL_CERT_FILE: the throw-away certificate is not a trusted root for either side
+    let r = serve_and_run("https_untrusted")
+    mt.assert_in("std.http.request: ValueError", r["out"])
+}
+
+fn test_wrong_host_name_is_refused() {
+    serve_and_run("https_wrong_host")
+}
+
+// ---------------------------------------------------------------------------------------------------------------- the helper tests
+
+fn test_unresolvable_name_is_a_named_error() {
+    let text = "import std.http as http\ntry { http.request(\"GET\", \"http://no-such-host.invalid:1/\") } catch e { print(e) }\n"
+    let binary = pl.build_text(tl.fresh("plain"), "plain_unresolved", text)
+    let done = procs.run([binary], {"env": EMPTY, "cwd": "/", "timeout_ms": 120000})
+    mt.assert_equal(done["code"], 0, done["err"])
+    mt.assert_in("cannot resolve the host name no-such-host.invalid", done["out"])
+}
+
+fn test_helper_is_found_through_yumiscript_helper_dir() {
+    let helpers = tl.tools(["yhp-tls"])
+    let text = "import std.http as http\ntry { http.request(\"GET\", \"https://localhost:1/\") } catch e { print(e) }\n"
+    let d = tl.fresh("helperdir")
+    let binary = pl.build_text(d, "http_helperdir", text, paths = "absolute")
+    files.mkdir_p(d + "/elsewhere")
+    large.copy_file(binary, d + "/elsewhere/prog")
+    files.chmod(d + "/elsewhere/prog", 493)
+    let done = procs.run([d + "/elsewhere/prog"], {"env": with(EMPTY, {"YUMI_HELPER_DIR": helpers, "PATH": "/usr/bin:/bin"}), "cwd": "/", "timeout_ms": 60000})
+    // the caught error carries the call site as the reference's does (FILE:L:C of http.request in the program, the absolute source path of `yumiscript run`: built with --absolute-paths)
+    mt.assert_equal(string.trim(done["out"]), files.realpath(d) + "/http_helperdir.yus:2:7: std.http.request: ValueError")
+}
+
+mt.test("test_argument_checks_match_the_reference", test_argument_checks_match_the_reference)
+mt.test("test_https_matches_the_reference", test_https_matches_the_reference)
+mt.test("test_an_untrusted_certificate_is_refused", test_an_untrusted_certificate_is_refused)
+mt.test("test_wrong_host_name_is_refused", test_wrong_host_name_is_refused)
+mt.test("test_unresolvable_name_is_a_named_error", test_unresolvable_name_is_a_named_error)
+mt.test("test_helper_is_found_through_yumiscript_helper_dir", test_helper_is_found_through_yumiscript_helper_dir)
+system.exit(mt.run())

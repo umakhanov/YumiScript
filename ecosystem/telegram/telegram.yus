@@ -1,0 +1,134 @@
+// ecosystem/telegram: a minimal Telegram Bot API client for native YumiScript programs (long polling), over ecosystem/http.
+// The real API is https://api.telegram.org: it needs TLS, i.e. opts["tls_helper"] (yhp-tls) and a name the helper resolves.  Against a plain-HTTP
+// base URL (a local fake server in the tests) no helper is needed.  The real API has NOT been contacted by any test (no network, no real token).
+//
+//   let bot = telegram.new("http://127.0.0.1:8081", "123:TOKEN", {"tls_helper": "..."})   // base URL without trailing slash
+//   let updates = telegram.get_updates(bot, offset, 30)                                    // list of update maps; long poll of 30 s
+//   telegram.send_message(bot, chat_id, "text")                                            // the sent message map
+// opts["transport"] = "std": the blocking calls (call, get_updates, send_message, get_me) go through the native std.http.request instead of ecosystem/http (the loop calls
+// `fetch`/`decode` always use ecosystem/http: a blocking call would stop the loop).  Failures: transport errors are thrown as "http: ..." texts (std transport: "std.http.request: ..."); an API answer with ok=false is thrown as "telegram error CODE: description" and
+// telegram.error_code(e) / telegram.retry_after(e) read it back (retry_after is the number of seconds Telegram asks to wait, 0 if absent).
+import std.json as json
+import std.string as string
+import std.collections as collections
+import std.http as stdhttp
+import "../http/http.yus" as http
+
+fn new(base_url, token, opts) {
+    var o = opts
+    return {"base": base_url, "token": token, "opts": o}
+}
+
+fn is_map(v) {
+    try {
+        let x: map[any, any] = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+// one API call; returns the decoded answer map ({"ok": ..., "result": ...} or the error object); throws on transport errors and on undecodable answers
+fn call_raw(bot, method, params, timeout_ms) {
+    var opts = bot["opts"]
+    opts["timeout_ms"] = timeout_ms
+    let url = bot["base"] + "/bot" + bot["token"] + "/" + method
+    var r = null
+    if collections.contains(opts, "transport") and opts["transport"] == "std" {
+        // the native std.http.request of the standard library (blocking, reference-compatible texts); "timeout" there is seconds per wait, 1..120
+        var secs = int((timeout_ms + 999) / 1000)
+        if secs > 120 { secs = 120 }
+        if secs < 1 { secs = 1 }
+        r = stdhttp.request("POST", url, json.encode(params), {"Content-Type": "application/json"}, secs)
+    } else {
+        r = http.request("POST", url, {"Content-Type": "application/json"}, json.encode(params), opts)
+    }
+    var answer = null
+    try {
+        answer = json.parse(r["body"])
+    } catch e {
+        throw "telegram: HTTP " + str(r["status"]) + " with a body that is not JSON"
+    }
+    if not is_map(answer) or not collections.contains(answer, "ok") { throw "telegram: unexpected answer (HTTP " + str(r["status"]) + ")" }
+    return answer
+}
+
+fn call(bot, method, params, timeout_ms) {
+    let a = call_raw(bot, method, params, timeout_ms)
+    if a["ok"] == true { return a["result"] }
+    var code = 0
+    var description = ""
+    if collections.contains(a, "error_code") { code = a["error_code"] }
+    if collections.contains(a, "description") { description = str(a["description"]) }
+    var wait = 0
+    if collections.contains(a, "parameters") and is_map(a["parameters"]) and collections.contains(a["parameters"], "retry_after") { wait = a["parameters"]["retry_after"] }
+    throw "telegram error " + str(code) + ": " + description + " [retry_after=" + str(wait) + "]"
+}
+
+fn error_code(e) {
+    try {
+        let t = str(e)
+        if not string.starts_with(t, "telegram error ") { return 0 }
+        let parts = string.split(string.slice(t, 15, len(t)), ":", 1)
+        return int(parts[0])
+    } catch x {
+        return 0
+    }
+}
+
+fn retry_after(e) {
+    try {
+        let t = str(e)
+        let at = string.split(t, "[retry_after=", 1)
+        if len(at) != 2 { return 0 }
+        let n = string.split(at[1], "]", 1)
+        return int(n[0])
+    } catch x {
+        return 0
+    }
+}
+
+// long polling: offset = first update id wanted (the last handled id + 1; confirms the older ones), timeout in seconds
+fn get_updates(bot, offset, timeout_s) {
+    var params = {"timeout": timeout_s, "allowed_updates": ["message"]}
+    if offset > 0 { params["offset"] = offset }
+    return call(bot, "getUpdates", params, (timeout_s + 5) * 1000)
+}
+
+fn send_message(bot, chat_id, text) {
+    return call(bot, "sendMessage", {"chat_id": chat_id, "text": text}, 15000)
+}
+
+fn get_me(bot) {
+    return call(bot, "getMe", {}, 15000)
+}
+
+// ---------------------------------------------------------------- on the event loop of ecosystem/http (no call blocks)
+// let id = telegram.fetch(srv, bot, "getUpdates", {"timeout": 30, ...}, 35000, tag)      // starts the call; the answer arrives as a {"type": "fetch", "id", "tag"} event
+// let r = telegram.decode(ev)      // {"ok": true, "result": v}  or  {"ok": false, "error": text, "error_code": n, "retry_after": s}  (transport failures: error_code 0)
+fn fetch(srv, bot, method, params, timeout_ms, tag) {
+    var o = bot["opts"]
+    o["timeout_ms"] = timeout_ms
+    o["tag"] = tag
+    return http.fetch(srv, "POST", bot["base"] + "/bot" + bot["token"] + "/" + method, {"Content-Type": "application/json"}, json.encode(params), o)
+}
+
+fn decode(ev) {
+    if not ev["ok"] { return {"ok": false, "error": ev["error"], "error_code": 0, "retry_after": 0} }
+    let r = ev["result"]
+    var answer = null
+    try {
+        answer = json.parse(r["body"])
+    } catch e {
+        return {"ok": false, "error": "telegram: HTTP " + str(r["status"]) + " with a body that is not JSON", "error_code": 0, "retry_after": 0}
+    }
+    if not is_map(answer) or not collections.contains(answer, "ok") { return {"ok": false, "error": "telegram: unexpected answer (HTTP " + str(r["status"]) + ")", "error_code": 0, "retry_after": 0} }
+    if answer["ok"] == true { return {"ok": true, "result": answer["result"]} }
+    var code = 0
+    var description = ""
+    var wait = 0
+    if collections.contains(answer, "error_code") { code = answer["error_code"] }
+    if collections.contains(answer, "description") { description = str(answer["description"]) }
+    if collections.contains(answer, "parameters") and is_map(answer["parameters"]) and collections.contains(answer["parameters"], "retry_after") { wait = answer["parameters"]["retry_after"] }
+    return {"ok": false, "error": "telegram error " + str(code) + ": " + description, "error_code": code, "retry_after": wait}
+}

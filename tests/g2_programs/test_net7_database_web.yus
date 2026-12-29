@@ -1,0 +1,142 @@
+// tests/test_native_database.py DatabaseCase.test_schema_app_matches_the_reference and test_database_survives_many_requests_under_gc_stress without Python (G.3): the fixture
+// tests/fixtures/schemaapp/app.yus (std.web over std.database, `web.serve(app, 0)`) is built by the YumiScript compiler and run natively with a fresh SQLite file.
+//   test_schema_app_matches_the_reference: the 16 requests of the Python method are sent with std.http; status, headers (lower-case names, without date/server/connection/x-request-id/keep-alive)
+//     and body (port -> PORT, request id -> RID) must equal the reply of the REFERENCE (`yumiscript.py run` of the same program), recorded ONCE by devtools/record_schemaapp.py into
+//     tests/manifests/schemaapp_replies.json; the Python method's own assertions (201 on the second reply, "é second" in the fourth body) are kept.
+//   test_database_survives_many_requests_under_gc_stress: with YUMI_GC_STRESS=3, 25 POSTs answer 201, then the list holds "t24" and GET /items/25 is 200.
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "cliruns_lib.yus" as cl
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.http as http
+import std.json as json
+import std.process as process
+import std.string as string
+import std.system as system
+import std.time as time
+
+var D = ""
+var BIN = ""
+
+fn now_ms() { return int(time.monotonic() * 1000) }
+
+fn has(text, part) { return len(string.split(text, part)) > 1 }
+
+fn binary() {
+    if BIN != "" { return BIN }
+    D = pl.scratch("net7dbweb")
+    let text = string.replace(files.read_text(pl.root() + "/tests/fixtures/schemaapp/app.yus"), "web.run(app, 8123)", "web.serve(app, 0)", -1)
+    BIN = pl.build_text(D, "schemaapp", text)
+    return BIN
+}
+
+// starts the program with a fresh database file and extra environment; [process, port]
+fn start(db, extra) {
+    var env = {"PATH": "/nonexistent", "LANG": "C.UTF-8", "YUMI_DB": db, "YUMI_HELPER_DIR": cl.tools()}
+    for entry in collections.items(extra) { env[entry[0]] = entry[1] }
+    let proc = process.spawn([binary()], {"stdin": "null", "stdout": "pipe", "stderr": "pipe", "env": env, "cwd": pl.root(), "die_with_parent": true})
+    var out = ""
+    let begin = now_ms()
+    while not has(out, "\n") {
+        if now_ms() - begin > 120000 { mt.fail("the server printed no address: " + out) }
+        let chunk = process.read_some(proc, 65536, 1)
+        if chunk == null {
+            let err = process.read_some(proc, 65536, 2)
+            var shown = ""
+            if err != null { shown = encoding.text(err) }
+            mt.fail("the server ended: " + out + shown)
+        }
+        if len(chunk) > 0 { out = out + encoding.text(chunk) } else { time.sleep(0.02) }
+    }
+    let line = string.trim(string.split(out, "\n")[0])
+    mt.assert_true(string.starts_with(line, "http://127.0.0.1:"), line)
+    let parts = string.split(line, ":")
+    return [proc, parts[len(parts) - 1]]
+}
+
+fn stop(proc) {
+    try { process.kill(proc, 15) } catch e { }
+    try { process.wait(proc) } catch e { }
+}
+
+fn mask_request_id(body) {
+    let marker = "\"request_id\": \""
+    let parts = string.split(body, marker)
+    if len(parts) == 1 { return body }
+    var out = parts[0]
+    var i = 1
+    while i < len(parts) {
+        out = out + marker + "RID\"" + string.slice(parts[i], 13, len(parts[i]))
+        i = i + 1
+    }
+    return out
+}
+
+// one exchange: [status, {lower-case header: value}, body] as devtools/record_schemaapp.py writes it
+fn exchange(port, method, path, headers, body) {
+    let r = http.request(method, "http://127.0.0.1:" + port + path, body, headers, 10)
+    var hs = {}
+    for entry in collections.items(r["headers"]) {
+        let name = string.lower(entry[0])
+        if not collections.contains(["date", "server", "connection", "x-request-id", "keep-alive"], name) { hs[name] = entry[1] }
+    }
+    return [r["status"], hs, string.replace(mask_request_id(r["body"]), port, "PORT", -1)]
+}
+
+fn test_schema_app_matches_the_reference() {
+    pl.need_sqlite3()
+    let rec = json.parse(files.read_text(pl.root() + "/tests/manifests/schemaapp_replies.json"))
+    mt.assert_equal(rec["schema"], 1)
+    mt.assert_equal(len(rec["requests"]), 16)
+    let server = start(D_db("ref"), {})
+    var got = []
+    try {
+        for req in rec["requests"] {
+            let hdr = req[2]
+            got = got + [exchange(server[1], req[0], req[1], hdr, req[3])]
+        }
+    } catch e {
+        stop(server[0])
+        throw e
+    }
+    stop(server[0])
+    var i = 0
+    while i < 16 {
+        mt.assert_equal(got[i], rec["replies"][i], str(rec["requests"][i]))
+        i = i + 1
+    }
+    mt.assert_equal(got[1][0], 201)
+    mt.assert_in("é second", got[3][2])
+}
+
+fn D_db(name) {
+    binary()
+    return D + "/" + name + ".sqlite"
+}
+
+fn test_database_survives_many_requests_under_gc_stress() {
+    pl.need_sqlite3()
+    let server = start(D_db("stress"), {"YUMI_GC_STRESS": "3"})
+    try {
+        var i = 0
+        while i < 25 {
+            let r = exchange(server[1], "POST", "/items", {"Content-Type": "application/json"}, "{\"title\": \"t" + str(i) + "\"}")
+            mt.assert_equal(r[0], 201, "request " + str(i))
+            i = i + 1
+        }
+        let list = exchange(server[1], "GET", "/items", {}, null)
+        mt.assert_in("t24", list[2])
+        mt.assert_equal(exchange(server[1], "GET", "/items/25", {}, null)[0], 200)
+    } catch e {
+        stop(server[0])
+        throw e
+    }
+    stop(server[0])
+}
+
+mt.test("test_schema_app_matches_the_reference", test_schema_app_matches_the_reference)
+mt.test("test_database_survives_many_requests_under_gc_stress", test_database_survives_many_requests_under_gc_stress)
+system.exit(mt.run())

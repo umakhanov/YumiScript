@@ -1,0 +1,245 @@
+// Ownership analysis for the lists of profile v2 (YumiScript 0.5.0).  Runs on the optimised IR just before code generation (codegen.generate).
+//
+// Lists are VALUES in YumiScript: `xs[i] = v` means "a modified copy".  Profile v2 used to implement that literally (lset allocates a copy of
+// the whole list, nothing is ever freed), so the sieve of Eratosthenes over a 3001-element list copied 24 KB for every write and
+// kept every copy: 141 MiB for a program that needs 24 KB.  Reference semantics need no copy when nobody else can see the old list, so this
+// pass finds the variables ("slots") whose list can have only ONE holder and then
+//   * turns `lset` into the in-place `lsetx` when the old list is dead after the write, and
+//   * releases (`lfree`) the old list of `xs = xs + [x]` / `append` and the temporary lists of a concatenation, so that the next
+//     allocation of the same size class reuses the block (memory stays flat instead of growing quadratically).
+//
+// A slot S is OWNED when
+//   1. it is not a parameter (the caller holds that list too),
+//   2. every `store S, x` stores a FRESH list (lnew, lcat or lset result, defined in the same block),
+//   3. every virtual register that holds S's list (a `load S` result, or a fresh list stored into S) is only used by operations that read it
+//      (lget, llen, lraw, lput, lcat operands, lset as the base) or by `store S`: never as a call argument, a result, a `mov`, a store into
+//      another slot, a `for` snapshot (that is a store into the loop's hidden slot) or anything else.
+// Virtual registers live in one block (IR invariant), slots are global per program or local per function, so the whole program is checked
+// before anything is rewritten.  Anything that is not provably owned keeps the old copy-on-write behaviour.
+import std.collections as collections
+import "ir.yus" as ir
+
+var bad = {}                    // slots that are not owned (module state: YumiScript values are copied, so helpers cannot mutate a parameter)
+
+fn slot_key(slot, fname) {
+    if slot[0] == "g" { return "g" + str(slot[1]) }
+    return fname + ":l" + str(slot[1])
+}
+
+fn is_fresh(op) { return op == "lnew" or op == "lcat" or op == "lset" or op == "lsetx" }
+
+// operand position `pos` of `op` only reads (or initialises) the list
+fn reads_list(op, pos) {
+    if op == "lget" or op == "llen" or op == "lraw" or op == "lput" or op == "lset" { return pos == 0 }
+    if op == "lcat" { return pos == 0 or pos == 1 }
+    return false
+}
+
+fn is_vreg(o) { return o != null and o[0] == "v" }
+
+// per block: definitions, uses (vreg -> list of [instruction index, op, operand position, slot key of a store]), last use
+fn scan_block(fname, b) {
+    var def_op = {}
+    var uses = {}
+    var last_use = {}
+    let ins = b["ins"]
+    var k = 0
+    for x in ins {
+        let ops = ir.operands_of(x)
+        var p = 0
+        for o in ops {
+            if is_vreg(o) {
+                if not collections.contains(uses, o[1]) { uses[o[1]] = collections.list_builder() }
+                var target = ""
+                if x[0] == "store" { target = slot_key(x[2], fname) }
+                uses[o[1]].push([k, x[0], p, target])
+                last_use[o[1]] = k
+            }
+            p = p + 1
+        }
+        if x[1] != null { def_op[x[1]] = x[0] }
+        k = k + 1
+    }
+    let t = b["term"]
+    var term_ops = []
+    if t[0] == "br" { term_ops = [t[2], t[3]] }
+    if t[0] == "ret" and t[1] != null { term_ops = [t[1]] }
+    var p2 = 0
+    for o in term_ops {
+        if is_vreg(o) {
+            if not collections.contains(uses, o[1]) { uses[o[1]] = collections.list_builder() }
+            uses[o[1]].push([k, "term", p2, ""])
+            last_use[o[1]] = k
+        }
+        p2 = p2 + 1
+    }
+    return {"def": def_op, "uses": uses, "last": last_use}
+}
+
+// phase 1: mark every slot that is not owned
+fn analyze_block(fname, b) {
+    let info = scan_block(fname, b)
+    let def_op = info["def"]
+    let uses = info["uses"]
+    var holders = []                // [vreg, slot key]
+    var holder_of = {}              // vreg -> slot key ("*" when two slots claim it)
+    for x in b["ins"] {
+        if x[0] == "load" {
+            let s = slot_key(x[2], fname)
+            holders = holders + [[x[1], s]]
+        } else if x[0] == "store" {
+            let s = slot_key(x[2], fname)
+            let v = x[3]
+            if not is_vreg(v) {
+                bad[s] = true
+            } else if collections.contains(def_op, v[1]) and is_fresh(def_op[v[1]]) {
+                holders = holders + [[v[1], s]]
+            } else {
+                bad[s] = true
+                // the value came from somewhere else (a load of another slot, a call result, ...): its source flows into s
+                for h in holders {
+                    if h[0] == v[1] { bad[h[1]] = true }
+                }
+            }
+        }
+    }
+    for h in holders {
+        if collections.contains(holder_of, h[0]) and holder_of[h[0]] != h[1] {
+            bad[h[1]] = true
+            bad[holder_of[h[0]]] = true
+        }
+        holder_of[h[0]] = h[1]
+    }
+    for h in holders {
+        if collections.contains(uses, h[0]) {
+            for u in uses[h[0]].to_list() {
+                let allowed = reads_list(u[1], u[2]) or (u[1] == "store" and u[3] == h[1])
+                if not allowed { bad[h[1]] = true }
+            }
+        }
+    }
+}
+
+// phase 2: rewrite one block
+fn rewrite_block(fname, b) {
+    let info = scan_block(fname, b)
+    let def_op = info["def"]
+    let uses = info["uses"]
+    let last = info["last"]
+    // store target of each fresh vreg (only stores of owned slots matter)
+    var stored_to = {}
+    var stores_of = {}
+    var plain_uses = {}             // vreg -> true when it has a use that is not a read of the list
+    for v in uses {
+        for u in uses[v].to_list() {
+            if u[1] == "store" {
+                stored_to[v] = u[3]
+                if not collections.contains(stores_of, v) { stores_of[v] = 0 }
+                stores_of[v] = stores_of[v] + 1
+            }
+            if not reads_list(u[1], u[2]) and u[1] != "store" { plain_uses[v] = true }
+        }
+    }
+    let out = collections.list_builder()
+    var cur = {}                    // slot key -> list of vregs known to hold that slot's current list
+    var holder = {}                 // vreg -> slot key (for vregs in cur)
+    var k = 0
+    for x in b["ins"] {
+        var y = x
+        let op = x[0]
+        var after = []
+        if op == "load" {
+            let s = slot_key(x[2], fname)
+            if not collections.contains(cur, s) { cur[s] = [] }
+            cur[s] = cur[s] + [x[1]]
+            holder[x[1]] = s
+        } else if op == "lset" and is_vreg(x[2]) and collections.contains(holder, x[2][1]) and collections.contains(cur, holder[x[2][1]]) and in_list(cur[holder[x[2][1]]], x[2][1]) {
+            let s = holder[x[2][1]]
+            let d = x[1]
+            if not collections.contains(bad, s) and collections.contains(stored_to, d) and stored_to[d] == s and slot_dead_after(cur[s], last, k) {
+                y = ["lsetx", x[1], x[2], x[3], x[4], x[5], x[6]]
+            }
+        } else if op == "lcat" {
+            let d = x[1]
+            var freed = {}
+            var done_slot = false
+            for operand in [x[2], x[3]] {
+                if is_vreg(operand) {
+                    let v = operand[1]
+                    if collections.contains(holder, v) and collections.contains(cur, holder[v]) and in_list(cur[holder[v]], v) and not done_slot {
+                        let s = holder[v]
+                        if not collections.contains(bad, s) and collections.contains(stored_to, d) and stored_to[d] == s and slot_dead_after(cur[s], last, k) {
+                            freed[v] = true
+                            done_slot = true
+                        }
+                    } else if not collections.contains(holder, v) and collections.contains(def_op, v) and is_fresh(def_op[v]) and not collections.contains(stored_to, v) and not collections.contains(plain_uses, v) and last[v] == k {
+                        freed[v] = true
+                    }
+                }
+            }
+            for v in freed { after = after + [["lfree", null, ["v", v], null, null, x[5], x[6]]] }
+        }
+        out.push(y)
+        for a in after { out.push(a) }
+        if op == "store" {
+            let s = slot_key(x[2], fname)
+            cur[s] = []
+            if is_vreg(x[3]) {
+                cur[s] = [x[3][1]]
+                holder[x[3][1]] = s
+            }
+        }
+        k = k + 1
+    }
+    return {"id": b["id"], "ins": out.to_list(), "term": b["term"]}
+}
+
+fn in_list(items, v) {
+    for item in items {
+        if item == v { return true }
+    }
+    return false
+}
+
+// no vreg that holds the slot's list is read after instruction k
+fn slot_dead_after(vregs, last, k) {
+    for v in vregs {
+        if collections.contains(last, v) and last[v] > k { return false }
+    }
+    return true
+}
+
+fn has_list_ops(program) {
+    for f in program["functions"] {
+        for b in f["blocks"] {
+            for x in b["ins"] {
+                if x[0] == "lset" or x[0] == "lcat" { return true }
+            }
+        }
+    }
+    return false
+}
+
+fn transform(program) {
+    if not has_list_ops(program) { return program }
+    bad = {}
+    for f in program["functions"] {
+        var i = 0
+        while i < f["nparams"] {
+            bad[f["name"] + ":l" + str(i)] = true
+            i = i + 1
+        }
+        for b in f["blocks"] { analyze_block(f["name"], b) }
+    }
+    let functions = collections.list_builder()
+    for f in program["functions"] {
+        let blocks = collections.list_builder()
+        for b in f["blocks"] { blocks.push(rewrite_block(f["name"], b)) }
+        var g = f
+        g["blocks"] = blocks.to_list()
+        functions.push(g)
+    }
+    var result = program
+    result["functions"] = functions.to_list()
+    return result
+}

@@ -1,0 +1,143 @@
+// std.parallel: work on all cores of the machine (docs/yep/YEP-0015-parallel-map.md).
+//
+//   parallel.map(items, fn(x) => slow(x))            the results in the order of the items
+//   parallel.map(items, f, 4)                        at most 4 processes at once (default: one per core)
+//   Calls that run at the same time (requests of a site) share the cores: together they have no more processes than cores.
+//   parallel.cores()                                 how many cores this program may use
+//
+// Linux and macOS: the workers are real processes, made from the running program, so f may use every variable; what it changes stays in the worker.  Results come back as copies.
+// Windows and WebAssembly have no such processes here: the items are worked on one after another in this process.
+import std._par as par
+import std.coro as coro
+import std.collections as collections
+import std.time as time
+import "_py.yus" as py
+
+let _MOST = 256                  // workers
+let _PARTS = 4096                // the numbers of all parts fit into one pipe
+var _busy = 0                    // workers of all calls that run now
+var _line = []                   // the calls that wait, the first one first
+var _calls = 0
+
+fn cores() {
+    let n = par.cores()
+    // the system does not say how many it has
+    if n < 1 { return 4 }
+    return n
+}
+
+fn _worker(f, items, size) {
+    var part = par.next()
+    while part >= 0 {
+        let out = collections.list_builder()
+        var i = part * size
+        var end = i + size
+        if end > len(items) { end = len(items) }
+        var answer = null
+        var kind = 0
+        try {
+            while i < end {
+                out.push(f(items[i]))
+                i = i + 1
+            }
+            answer = out.to_list()
+        } catch problem {
+            kind = 1
+            answer = [problem, coro.user_thrown(), coro.thrown_at()]
+        }
+        let no = par.send(part, kind, answer)
+        if no != null {
+            var text = no + " cannot be sent back from a worker process"
+            if kind == 1 { text = "an item failed with an error that holds " + no }
+            par.send(part, 2, text)
+        }
+        part = par.next()
+    }
+    par.exit()
+}
+
+fn _ended(how) {
+    if how < 256 { return "a worker process was ended by signal " + str(how) + " before its work was done" }
+    return "a worker process ended with status " + str(how - 256) + " before its work was done"
+}
+
+// a range or an object with `next` is no function
+fn _function(v) {
+    if py.type_name(v) != "object" { return false }
+    let shown = str(v)
+    return shown.starts("<function") or shown.starts("<built-in function") or shown.starts("<class ")
+}
+
+fn map(items, f, workers = null) {
+    // (function, list) is the order before 1.0
+    if _function(items) and not _function(f) { return map(f, items, workers) }
+    if py.type_name(f) != "object" { py.fail("parallel.map", "expected a list and a function") }
+    if workers != null and (not py.is_int(workers) or workers < 1 or workers > _MOST) { py.fail("parallel.map", "workers must be 1.." + str(_MOST)) }
+    let all = collections.list_builder()
+    for item in items { all.push(item) }
+    let given = all.to_list()
+    let count = len(given)
+    if count == 0 { return [] }
+    // calls of several green threads (the visitors of a site) share the cores: a call takes what is free, and when nothing is free it waits its turn.
+    // So a hundred requests are not a hundred processes with their memory
+    _calls = _calls + 1
+    let turn = _calls
+    _line = _line + [turn]
+    try { while _line[0] != turn or _busy > 0 and _busy >= cores() { time.sleep(0.003) } } catch problem {
+        _line = _line.keep(fn(one) => one != turn)
+        throw problem
+    }
+    _line = _line[1:]
+    var crew_size = workers
+    if crew_size == null { crew_size = cores() }
+    if _busy > 0 and crew_size > cores() - _busy { crew_size = cores() - _busy }
+    if crew_size > _MOST { crew_size = _MOST }
+    if crew_size > count { crew_size = count }
+    // several parts per worker: one that is quick takes more of them
+    var parts = crew_size * 16
+    if parts > _PARTS { parts = _PARTS }
+    if parts > count { parts = count }
+    let size = int((count + parts - 1) / parts)
+    parts = int((count + size - 1) / size)
+    _busy = _busy + crew_size
+    var crew = null
+    try { crew = par.fork(crew_size, parts) } catch problem {
+        _busy = _busy - crew_size
+        throw problem
+    }
+    if crew == null {
+        _busy = 0                // a worker counts its own
+        _line = []
+        _worker(f, given, size)
+    }
+    // no processes on this system: the work is done here, and it may call map itself
+    if py.is_int(crew) { _busy = _busy - crew_size }
+    try { return _collected(crew, crew_size, parts, given, f) } finally { if not py.is_int(crew) { _busy = _busy - crew_size } }
+}
+
+fn _collected(crew, crew_size, parts, given, f) {
+    if py.is_int(crew) {
+        if crew != -38 { py.fail("parallel.map", "the system refuses another process (error " + str(-crew) + ")") }
+        // no fork on this system
+        let out = collections.list_builder()
+        for item in given { out.push(f(item)) }
+        return out.to_list()
+    }
+    var fresh = collections.list_builder()
+    while fresh.len() < parts { fresh.push(null) }
+    let results = fresh.to_list()
+    var how = null
+    try { how = par.collect(crew, results) } finally { par.stop(crew) }
+    let out = collections.list_builder()
+    for result in results {
+        if result == null {
+            if how == null { how = 256 }
+            py.fail("parallel.map", _ended(how))
+        }
+        if result[0] == 2 { py.fail("parallel.map", result[1]) }
+        if result[0] == 1 { par.raise(result[1][0], result[1][1], result[1][2]) }
+        out.extend(result[1])
+    }
+    if how != null { py.fail("parallel.map", _ended(how)) }
+    return out.to_list()
+}

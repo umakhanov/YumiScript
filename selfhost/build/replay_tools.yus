@@ -1,0 +1,561 @@
+// replay_tools: replays a manifest of recorded runs of YumiScript TOOLS (devtools/record_tools.py, format 2) with YumiScript tools only.  Every session (the runs of one Python
+// test, in order) is one test in the mtest format (`NAME ... ok|FAIL|skipped`, `Ran N tests`, exit 0 / 1 / 77 / 5 as mtest.yus).
+//
+//   replay_tools MANIFEST [MANIFEST ...] --compiler YUMIC [--root DIR] [--filter TEXT] [--limit N] [--timeout-ms N]
+//
+// For every session: the tools it needs are built from the repository (`YUMIC build SRC -o BIN --profile=v3`), scratch directories {T0}, {T1}, ... are made, and for every step
+// the test's own changes since the previous step (`setup`: files with their permission bits, removed files, symlinks) are applied, the tool is run with the recorded argument list,
+// working directory, environment (PATH=/usr/bin:/bin, HOME in the scratch area, plus the recorded variables) and standard input, and then
+//   * the exit status, the standard output and the standard error have to equal the recorded ones, after the paths are normalised back ({ROOT}, {T<i>}, {TOOL:src});
+//   * every file of the scratch directories has to have the recorded kind, permission bits and content hash, and no other file may exist.
+// Nothing is measured in time: a step that needs longer than --timeout-ms (default 300 s) is a failure, the speed of the machine changes nothing else.
+// Build: ./bootstrap/yumic-seed build selfhost/build/replay_tools.yus -o replay_tools --profile=v3
+import "zipwriter.yus" as zipw
+import "mtest.yus" as mt
+import "procs.yus" as procs
+import std.cli as cli
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.io as io
+import std.json as json
+import std.regex as regex
+import std.string as string
+import std.system as system
+
+var COMPILER = ""
+var ROOT = "."
+var WORK = ""
+var TIMEOUT_MS = 300000
+var BLOBS = {}
+var TOOLBIN = {}
+var TOOLSHA = {}
+var TOOLSHA_R = {}
+
+fn usage() {
+    io.write_err("usage: replay_tools MANIFEST [MANIFEST ...] --compiler YUMIC [--root DIR] [--filter TEXT] [--limit N] [--timeout-ms N]\n")
+    system.exit(2)
+}
+
+fn octal(n) {
+    if n == 0 { return "0" }
+    var digits = ""
+    var v = n
+    while v > 0 {
+        digits = str(v % 8) + digits
+        v = int(v / 8)
+    }
+    return digits
+}
+
+fn base_name(p) {
+    let parts = string.split(p, "/")
+    return parts[len(parts) - 1]
+}
+
+// a tool is built once; every session gets its own copy under the names the recording used (the command line `yumiscript` finds `yumiscript-ypm`, `yumiscript-vm`, `yumic` next to itself,
+// and two tests may call the same program by different names)
+var BUILT = {}
+
+fn build_tool(src) {
+    if collections.contains(BUILT, src) { return BUILT[src] }
+    let dir = WORK + "/built"
+    files.mkdir_p(dir)
+    let out = dir + "/" + str(len(BUILT))
+    let built = procs.run([COMPILER, "build", ROOT + "/" + src, "-o", out, "--profile=v3"], {"cwd": ROOT, "merge": true, "timeout_ms": 900000})
+    if built["code"] != 0 { mt.fail("building " + src + " failed: " + built["out"]) }
+    BUILT[src] = out
+    TOOLSHA[src] = crypto.sha256_file(out)
+    // the same program built --reproducible (no build path inside; what `build compiler` and the release write): a file of the session with those bytes is that tool too
+    let again = procs.run([COMPILER, "build", ROOT + "/" + src, "-o", out + "r", "--profile=v3", "--reproducible"], {"cwd": ROOT, "merge": true, "timeout_ms": 900000})
+    if again["code"] == 0 { TOOLSHA_R[src] = crypto.sha256_file(out + "r") }
+    return out
+}
+
+fn place_tool(dir, src, name) {
+    let built = build_tool(src)
+    let target = dir + "/" + name
+    zipw.copy_file(built, target)
+    files.chmod(target, 493)
+    return target
+}
+
+// the placeholder pairs of a session, longest real path first (the same order as the recorder)
+fn pairs_of(session, roots) {
+    var pairs = []
+    var i = 0
+    for root in roots {
+        pairs = pairs + [[root, "{T" + str(i) + "}"]]
+        i = i + 1
+    }
+    for pair in collections.items(session["tools"]) {
+        pairs = pairs + [[TOOLBIN[pair[0]], "{TOOL:" + pair[0] + "}"]]
+    }
+    pairs = pairs + [[ROOT, "{ROOT}"]]
+    var sorted_pairs = []
+    while len(pairs) > 0 {
+        var best = 0
+        var j = 1
+        while j < len(pairs) {
+            if len(pairs[j][0]) > len(pairs[best][0]) { best = j }
+            j = j + 1
+        }
+        sorted_pairs = sorted_pairs + [pairs[best]]
+        var rest = []
+        var k = 0
+        while k < len(pairs) {
+            if k != best { rest = rest + [pairs[k]] }
+            k = k + 1
+        }
+        pairs = rest
+    }
+    return sorted_pairs
+}
+
+fn clip(text) {
+    if len(text) > 300 { return string.slice(text, 0, 300) }
+    return text
+}
+
+// elapsed times are not part of a result: "1.5 s", "0.0017447330028517172 s" and "20 ms" are masked in the output (the recording is masked the same way by devtools/merge_tools.py)
+let TIME = "[0-9]+\\.[0-9]+(e-[0-9]+)? s|[0-9]+ ms|in [0-9]+\\.[0-9]+s"
+
+fn mask_times(text) {
+    var out = []
+    for line in string.split(text, "\n") {
+        if (collections.contains(line, " s") or collections.contains(line, " ms") or collections.contains(line, "s\n") or collections.contains(line, " in ")) and len(line) < 20000 { out = out + [regex.replace(TIME, "<TIME>", line)] } else { out = out + [line] }
+    }
+    return string.join("\n", out)
+}
+
+// testrun with two or more jobs at a time prints a progress line when a job ends, in the order of the timing: the lines above the first `SUMMARY testrun, N jobs, M at a time` line
+// are sorted (devtools/merge_tools.py order_progress does the same to the recording); their text and the summary are still compared
+fn order_progress(text) {
+    let lines = string.split(text, "\n")
+    var i = 0
+    while i < len(lines) {
+        if string.starts_with(lines[i], "SUMMARY testrun, ") {
+            let parts = string.split(lines[i], " ")
+            if len(parts) >= 8 and int(parts[2]) >= 2 and int(parts[4]) >= 2 {
+                var head = []
+                var j = 0
+                while j < i {
+                    head = head + [lines[j]]
+                    j = j + 1
+                }
+                var rest = []
+                j = i
+                while j < len(lines) {
+                    rest = rest + [lines[j]]
+                    j = j + 1
+                }
+                return string.join("\n", collections.sorted(head) + rest)
+            }
+            return text
+        }
+        i = i + 1
+    }
+    return text
+}
+
+// `yumiscript run --workers N`: the workers of a group end at about the same time and the supervisor reports each end in the order it sees them, which is timing
+// (the Python test asserts the closing line and the number of restarts, not the order).  A run of consecutive "worker K exited with code C; restarting" lines is
+// compared sorted, on both sides: every line, the count and the text around it are still compared exactly
+fn order_worker_restarts(text) {
+    let lines = string.split(text, "\n")
+    var out = []
+    var run = []
+    for line in lines {
+        if string.starts_with(line, "worker ") and string.ends_with(line, "; restarting") and collections.contains(line, " exited with code ") {
+            run = run + [line]
+        } else {
+            out = out + collections.sorted(run) + [line]
+            run = []
+        }
+    }
+    out = out + collections.sorted(run)
+    return string.join("\n", out)
+}
+
+fn normalize_output(pairs, text) { return order_progress(mask_times(normalize(pairs, text))) }
+
+fn normalize(pairs, text) {
+    var out = text
+    for pair in pairs { out = replace_path(out, pair[0], pair[1]) }
+    return out
+}
+
+// every occurrence of the directory `path` except the tail of a longer name or of a token already put in: with the repository at /src (the isolated root
+// file system of the independence run) "{T0}/src/main.yus" and ".../HEX/src/x" keep their "/src"; on a host the directories have long unique names
+fn replace_path(text, path, token) {
+    let parts = string.split(text, path)
+    if len(parts) == 1 { return text }
+    var out = parts[0]
+    var i = 1
+    while i < len(parts) {
+        let left = parts[i - 1]
+        var c = ""
+        if len(left) > 0 { c = string.slice(left, len(left) - 1, len(left)) } else if i > 1 { c = string.slice(path, len(path) - 1, len(path)) }
+        let inside = c != "" and (string.is_alnum(c) or c == "_" or c == "-" or c == "." or c == "}")
+        if inside { out = out + path + parts[i] } else { out = out + token + parts[i] }
+        i = i + 1
+    }
+    return out
+}
+
+fn expand(session, roots, text) {
+    var out = text
+    var i = 0
+    for root in roots {
+        out = string.replace(out, "{T" + str(i) + "}", root)
+        i = i + 1
+    }
+    for pair in collections.items(session["tools"]) { out = string.replace(out, "{TOOL:" + pair[0] + "}", TOOLBIN[pair[0]]) }
+    return string.replace(out, "{ROOT}", ROOT)
+}
+
+fn sh(argv) {
+    let r = procs.run(argv, {"env": {"PATH": "/usr/bin:/bin"}, "merge": true, "timeout_ms": 60000})
+    if r["code"] != 0 { mt.fail(string.join(" ", argv) + " failed: " + r["out"]) }
+}
+
+fn apply_op(session, roots, op) {
+    let base = roots[op["root"]] + "/" + op["path"]
+    if op["op"] == "mkdir" {
+        files.mkdir_p(base)
+    } else if op["op"] == "remove" {
+        procs.rmtree(base)
+    } else if op["op"] == "symlink" {
+        procs.rmtree(base)
+        // std.files makes no symbolic link: the system ln(1) makes the recorded one
+        let ln = procs.exists_program("ln")
+        if ln == null { mt.skip("the recorded fixture has a symbolic link and this root file system has no ln(1) (std.files makes none): NOT MEASURED") }
+        sh([ln, "-s", expand(session, roots, op["to"]), base])
+    } else {
+        let parent = string.slice(base, 0, len(base) - len(base_name(base)) - 1)
+        files.mkdir_p(parent)
+        if files.exists(base) { files.chmod(base, 420) }
+        if collections.contains(op, "tool") {
+            zipw.copy_file(TOOLBIN[op["tool"]], base)
+        } else {
+            let body = BLOBS[op["blob"]]
+            if collections.contains(body, "ref") {
+                zipw.copy_file(ROOT + "/" + body["ref"], base)
+            } else if collections.contains(body, "t") { files.write_text(base, expand(session, roots, body["t"])) } else { files.write_bytes(base, encoding.unbase64(body["b64"])) }
+        }
+        files.chmod(base, op["m"])
+    }
+}
+
+fn file_sig(session, pairs, p, kind_hint) {
+    let st = files.lstat(p)
+    let mode = st["mode"] % 512
+    let digest = crypto.sha256_file(p)
+    for pair in collections.items(session["tools"]) {
+        if digest == TOOLSHA[pair[0]] or (collections.contains(TOOLSHA_R, pair[0]) and digest == TOOLSHA_R[pair[0]]) { return "x:" + octal(mode) + ":" + pair[0] }
+    }
+    if kind_hint != "b" {
+        var text = null
+        try {
+            text = files.read_text(p)
+        } catch problem {
+            text = null
+        }
+        // "m:" (devtools/record_tools.py): a text file with elapsed times in it (testrun's out/SUMMARY "0.0 s"): hashed with the times masked and the progress lines
+        // ordered, as the outputs are; every other text file is "t:", hashed as it is
+        if text != null and kind_hint == "m" { return "m:" + octal(mode) + ":" + string.slice(crypto.sha256(normalize_output(pairs, text)), 0, 20) }
+        if text != null { return "t:" + octal(mode) + ":" + string.slice(crypto.sha256(normalize(pairs, text)), 0, 20) }
+    }
+    return "b:" + octal(mode) + ":" + string.slice(digest, 0, 20)
+}
+
+fn walk(session, pairs, dir, rel, expected) {
+    var out = {}
+    for name in collections.sorted(files.list_dir(dir)) {
+        let p = dir + "/" + name
+        var r = name
+        if rel != "" { r = rel + "/" + name }
+        let st = files.lstat(p)
+        if st["kind"] == "dir" {
+            out[r] = "d"
+            for pair in collections.items(walk(session, pairs, p, r, expected)) { out[pair[0]] = pair[1] }
+        } else if st["kind"] == "symlink" {
+            out[r] = "l"
+        } else {
+            var hint = ""
+            if collections.contains(expected, r) { hint = string.slice(expected[r], 0, 1) }
+            out[r] = file_sig(session, pairs, p, hint)
+            if collections.contains(expected, r) and out[r] != expected[r] {
+                // the repository at a short path (/src in the isolated root file system) also matches text that only looks like it ("/src/yumic.yus" in a
+                // source file): the file compared without the {ROOT} replacement
+                var others = []
+                for pair in pairs { if pair[1] != "{ROOT}" { others = others + [pair] } }
+                let plain = file_sig(session, others, p, hint)
+                if plain == expected[r] { out[r] = plain }
+            }
+        }
+    }
+    return out
+}
+
+// a __pycache__ directory and what is in it: the bytecode cache that a python3 started by the tool (or by a test it runs) writes; its bytes depend on the interpreter
+// version and the file times, never on the tool, so it is not part of a result (devtools/record_tools.py leaves it out of new recordings the same way)
+fn is_bytecode_cache(rel) {
+    for part in string.split(rel, "/") {
+        if part == "__pycache__" { return true }
+    }
+    return false
+}
+
+fn expected_of(sig) {
+    // a symlink is "l:<hash>" in the recording: only the kind is compared
+    if string.starts_with(sig, "l:") { return "l" }
+    return sig
+}
+
+// PATH of a step: the directories of the recording machine are replaced by /usr/bin:/bin, but a directory of the session itself ({T<i>}..., e.g. a fake `cargo` or a
+// `python3` wrapper that the test wrote and the recording holds) stays in front, in its order
+fn session_path(session, roots, recorded) {
+    var kept = []
+    for part in string.split(recorded, ":") {
+        if string.starts_with(part, "{T") { kept = kept + [expand(session, roots, part)] }
+    }
+    return string.join(":", kept + ["/usr/bin", "/bin"])
+}
+
+fn run_step(session, roots, pairs, step, index) {
+    for op in step["setup"] { apply_op(session, roots, op) }
+    // "=" in a recorded tree: the tool left the file as it was; the signatures from right before the run are kept for that
+    var before = {}
+    var bi = 0
+    for root in roots {
+        if collections.contains(step["after"], str(bi)) {
+            var relative = false
+            for pair in collections.items(step["after"][str(bi)]) {
+                if pair[1] == "=" { relative = true }
+            }
+            if relative { before[str(bi)] = walk(session, pairs, root, "", {}) }
+        }
+        bi = bi + 1
+    }
+    var argv = []
+    for a in step["argv"] { argv = argv + [expand(session, roots, a)] }
+    var env = {"PATH": "/usr/bin:/bin"}
+    if step["inherit"] {
+        env["HOME"] = WORK + "/home"
+        env["TMPDIR"] = WORK
+    } else {
+        env = {}
+    }
+    for pair in collections.items(step["env"]) {
+        var value = expand(session, roots, pair[1])
+        if pair[0] == "PATH" and value != "/usr/bin:/bin" and value != "" { value = session_path(session, roots, pair[1]) }
+        env[pair[0]] = value
+    }
+    var options = {"env": env, "timeout_ms": TIMEOUT_MS, "merge": step["merge"]}
+    var cwd = expand(session, roots, step["cwd"])
+    if not files.exists(cwd) { cwd = ROOT }
+    options["cwd"] = cwd
+    if step["stdin"] != null {
+        let input = expand(session, roots, step["stdin"])
+        if len(input) > 30000 and files.exists("/bin/sh") {
+            // a tool that answers a large input while it reads it would block on its full pipe, so a large input comes from a file (without /bin/sh, the isolated
+            // root file system, procs.run writes it in pieces between its reads)
+            let source = WORK + "/stdin-" + session["id"] + "-" + str(index)
+            files.write_text(source, input)
+            argv = ["/bin/sh", "-c", "exec \"$0\" \"$@\" < " + source] + argv
+        } else {
+            options["stdin"] = input
+        }
+    }
+    let where = "step " + str(index + 1) + " (" + string.join(" ", step["argv"]) + ")"
+    let r = procs.run(argv, options)
+    mt.assert_false(r["timed_out"], where + ": timed out after " + str(TIMEOUT_MS) + " ms")
+    // a fixture of the recorded test runs the Python interpreter (its python3 shim execs /usr/bin/python3): where there is none (a root file system without
+    // Python) the session cannot run as recorded: NOT MEASURED, never a pass
+    if not files.exists("/usr/bin/python3") and collections.contains(r["out"] + r["err"], "/usr/bin/python3: not found") { mt.skip(where + ": the recorded fixture runs /usr/bin/python3, which this root file system does not have: NOT MEASURED") }
+    // the syslib helpers start the system programs openssl / sqlite3 (docs/SYSLIB_MECHANISM.md): where one is not installed they say so and the session is NOT MEASURED
+    for p in ["openssl", "sqlite3"] {
+        if procs.exists_program(p) == null and collections.contains(r["out"] + r["err"], p + " program not found") { mt.skip(where + ": the tool needs the system program " + p + ", which this root file system does not have: NOT MEASURED") }
+    }
+    if r["code"] != step["code"] {
+        var detail = r["err"]
+        if step["merge"] { detail = r["out"] }
+        mt.fail(where + ": exit status " + str(r["code"]) + ", expected " + str(step["code"]) + "; standard error: " + clip(detail))
+    }
+    mt.assert_equal(normalize_output(pairs, r["out"]), step["stdout"], where + ": standard output")
+    if not step["merge"] { mt.assert_equal(order_worker_restarts(normalize_output(pairs, r["err"])), order_worker_restarts(step["stderr"]), where + ": standard error") }
+    var i = 0
+    for root in roots {
+        if not collections.contains(step["after"], str(i)) {
+            i = i + 1
+            continue
+        }
+        let want = step["after"][str(i)]
+        let got = walk(session, pairs, root, "", want)
+        for pair in collections.items(want) {
+            if is_bytecode_cache(pair[0]) { continue }
+            var expected = expected_of(pair[1])
+            if expected == "=" {
+                if collections.contains(before, str(i)) and collections.contains(before[str(i)], pair[0]) { expected = before[str(i)][pair[0]] }
+            }
+            if not collections.contains(got, pair[0]) { mt.fail(where + ": the file " + pair[0] + " in {T" + str(i) + "} is missing") }
+            if got[pair[0]] != expected { mt.fail(where + ": the file " + pair[0] + " in {T" + str(i) + "} is " + got[pair[0]] + ", expected " + expected) }
+        }
+        for pair in collections.items(got) {
+            if not collections.contains(want, pair[0]) and not is_bytecode_cache(pair[0]) { mt.fail(where + ": the unexpected file " + pair[0] + " in {T" + str(i) + "}") }
+        }
+        i = i + 1
+    }
+}
+
+// cicheck's build, regression and selfcompile checks start python3 (selfhost/build/cicheck.yus): a recorded verdict line of one of them, other than the
+// "needs a Python interpreter" refusal, cannot be reproduced where there is no interpreter
+fn cicheck_needs_python(session) {
+    for p in ["/usr/bin/python3", "/bin/python3", "/usr/local/bin/python3", "/usr/bin/python", "/bin/python"] { if files.exists(p) { return false } }
+    for step in session["steps"] {
+        if collections.contains(step, "tool") and step["tool"] == "selfhost/build/cicheck.yus" {
+            for line in string.split(step["stdout"], "\n") {
+                var words = regex.find("[^ ]+", line)
+                if len(words) >= 3 and words[0] == "NOT" and words[1] == "RUN" { words = ["NOT RUN"] + string.split(string.trim(string.slice(line, 7, len(line))), " ") }
+                if len(words) >= 2 and (words[1] == "build" or words[1] == "regression" or words[1] == "selfcompile") and not collections.contains(line, "needs a Python interpreter") { return true }
+            }
+        }
+    }
+    return false
+}
+
+fn absent_programs(session) {
+    var out = []
+    for step in session["steps"] {
+        for op in step["setup"] {
+            // (the sample hooks of a recorded .git directory are never run)
+            if collections.contains(op, "blob") and collections.contains(BLOBS, op["blob"]) and not string.starts_with(op["path"], ".git/") and not collections.contains(op["path"], "/.git/") {
+                let body = BLOBS[op["blob"]]
+                if collections.contains(body, "t") {
+                    let text = body["t"]
+                    if string.starts_with(text, "#!") or (collections.contains(op["path"], "spec") and string.ends_with(op["path"], ".json")) {
+                        // "/bin/NAME" (also the tail of "/usr/bin/NAME"): absent when neither /bin/NAME nor /usr/bin/NAME exists
+                        for prog in regex.find("/bin/[A-Za-z0-9_.+-]+", text) {
+                            if not files.exists(prog) and not files.exists("/usr" + prog) and not collections.contains(out, prog) { out = out + [prog] }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+fn run_session(session) {
+    BLOBS = session["_blobs"]
+    let dir = WORK + "/" + session["id"]
+    files.mkdir_p(dir + "/tools")
+    var placed = {}
+    for pair in collections.items(session["tools"]) { placed[pair[0]] = place_tool(dir + "/tools", pair[0], pair[1]) }
+    TOOLBIN = placed
+    var roots = []
+    var i = 0
+    while i < session["roots"] {
+        // the last component of the directory is kept: a tool may take a name from it
+        let root = dir + "/t" + str(i) + "/" + session["root_names"][i]
+        files.mkdir_p(root)
+        roots = roots + [root]
+        i = i + 1
+    }
+    let pairs = pairs_of(session, roots)
+    // a recorded fixture that STARTS a system program (a script "#!..." or a job spec "*spec*.json" written by the test) needs it: where it is absent (a root
+    // file system without coreutils or Python) the session cannot run as recorded: NOT MEASURED, never a pass
+    if cicheck_needs_python(session) { mt.skip("the recorded cicheck run reports build / regression / selfcompile, which start a Python interpreter; this root file system has none: NOT MEASURED") }
+    let absent = absent_programs(session)
+    if len(absent) > 0 { mt.skip("the recorded fixture starts " + string.join(", ", absent) + ", which this root file system does not have: NOT MEASURED") }
+    var git_fixture = false
+    for step in session["steps"] {
+        for op in step["setup"] {
+            if collections.contains(op, "path") and (op["path"] == ".git" or string.starts_with(op["path"], ".git/")) { git_fixture = true }
+        }
+    }
+    var index = 0
+    for step in session["steps"] {
+        if git_fixture and procs.exists_program("git") == null {
+            // the recorded fixture is a git repository that the tool reads through the git program (cicheck --base, the tracked files): a root file system
+            // without git cannot give the recorded answer; a step that differs there is NOT MEASURED, never a pass (with git it fails as any other step)
+            var problem = ""
+            try {
+                run_step(session, roots, pairs, step, index)
+            } catch e {
+                problem = str(e)
+            }
+            if problem != "" {
+                if string.starts_with(problem, mt.SKIP_MARK) { throw problem }
+                mt.skip("the recorded fixture is a git repository and this root file system has no git program (step " + str(index + 1) + " differs): NOT MEASURED")
+            }
+        } else {
+            run_step(session, roots, pairs, step, index)
+        }
+        index = index + 1
+    }
+    procs.rmtree(dir)
+}
+
+fn make(session) {
+    return fn() => run_session(session)
+}
+
+fn stem_of(p) {
+    var name = base_name(p)
+    if string.ends_with(name, ".json") { name = string.slice(name, 0, len(name) - 5) }
+    return name
+}
+
+fn main() {
+    let args = cli.args()
+    if len(args) < 1 or string.starts_with(args[0], "--") { usage() }
+    var manifests = []
+    var i = 0
+    while i < len(args) and not string.starts_with(args[i], "--") {
+        manifests = manifests + [args[i]]
+        i = i + 1
+    }
+    var filter = ""
+    var limit = -1
+    while i < len(args) {
+        let a = args[i]
+        if i + 1 >= len(args) { usage() }
+        let v = args[i + 1]
+        if a == "--compiler" { COMPILER = v } else if a == "--root" { ROOT = v } else if a == "--filter" { filter = v } else if a == "--limit" { limit = int(v) } else if a == "--timeout-ms" { TIMEOUT_MS = int(v) } else { usage() }
+        i = i + 2
+    }
+    if COMPILER == "" { usage() }
+    ROOT = files.realpath(ROOT)
+    var base = system.getenv("TMPDIR")
+    if base == null or base == "" { base = "/tmp" }
+    WORK = base + "/replayt-" + crypto.token_hex(6)
+    files.mkdir_p(WORK + "/home")
+    var count = 0
+    var index = 0
+    for path in manifests {
+        let manifest = json.parse(string.replace(files.read_text(path), "\\u2063", ""))
+        if manifest["format"] != 2 or manifest["kind"] != "tools" {
+            io.write_err("replay_tools: unsupported manifest format\n")
+            procs.rmtree(WORK)
+            return 2
+        }
+        for session in manifest["sessions"] {
+            let id = stem_of(path) + ":" + session["id"]
+            let label = id + " " + string.join(",", session["tests"])
+            if filter != "" and not collections.contains(label, filter) { continue }
+            if limit >= 0 and count >= limit { break }
+            let item = {"id": "m" + str(index) + "-" + session["id"], "tests": session["tests"], "roots": session["roots"], "root_names": session["root_names"], "tools": session["tools"], "steps": session["steps"], "_blobs": manifest["blobs"]}
+            mt.test(id + " [" + session["tests"][0] + "]", make(item))
+            count = count + 1
+        }
+        index = index + 1
+    }
+    let status = mt.run()
+    procs.rmtree(WORK)
+    return status
+}
+
+system.exit(main())

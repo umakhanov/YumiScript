@@ -1,0 +1,374 @@
+// JPEG for std.image: what stands in the segments of a file, and the way from its scans to pixels (ITU-T T.81: baseline and progressive, 8 bits, Huffman).
+// The loops over the pixels are in selfhost/native/rt/image.yus; this file only says what they do, and every number of a stranger is checked here first and there again.
+import std._image as raw
+import std.collections as collections
+
+let _HUFFMAN = 1
+let _SCAN = 2
+let _PLANE = 3
+let _COLORS = 4
+
+fn _no(why) { throw "this JPEG file cannot be read: " + why }
+
+fn _two(file, at) {
+    if at + 2 > file.len() { _no("it ends in the middle") }
+    return file.read_u16_be(at)
+}
+
+fn _up(a, b) { return (a + b - 1) div b }
+
+// the order of the places in a block as the file has it
+fn zigzag() {
+    var out = []
+    var x = 0
+    var y = 0
+    for i in range(64) {
+        out.add(y * 8 + x)
+        if (x + y) % 2 == 0 {
+            if x == 7 { y = y + 1 } else if y == 0 { x = x + 1 } else {
+                x = x + 1
+                y = y - 1
+            }
+        } else {
+            if y == 7 { x = x + 1 } else if x == 0 { y = y + 1 } else {
+                x = x - 1
+                y = y + 1
+            }
+        }
+    }
+    return out
+}
+
+// How the camera was held (1 to 8), out of an Exif segment; 1 when it does not say.  Nothing else of it is ever read
+fn turned(file, from, end) {
+    if end > file.len() or end - from < 14 { return 1 }
+    let little = file.get(from) == 73
+    fn two(at) {
+        if at + 2 > end { return 0 }
+        return if little { file.read_u16_le(at) } else { file.read_u16_be(at) }
+    }
+    fn four(at) {
+        if at + 4 > end { return 0 }
+        return if little { file.read_u32_le(at) } else { file.read_u32_be(at) }
+    }
+    if two(from + 2) != 42 { return 1 }
+    let table = from + four(from + 4)
+    if table + 2 > end { return 1 }
+    for i in range(two(table)) {
+        let row = table + 2 + i * 12
+        if row + 12 > end { return 1 }
+        if two(row) == 274 {
+            let v = two(row + 8)
+            return if v >= 1 and v <= 8 { v } else { 1 }
+        }
+    }
+    return 1
+}
+
+fn _is(file, at, words) {
+    if at + len(words) > file.len() { return false }
+    for i, b in words { if file.get(at + i) != b { return false } }
+    return true
+}
+
+// The segments up to the first scan (to the end with `whole`): {"width", "height", "turned", "colors", "adobe", "progressive", ...}
+fn facts(file) {
+    var at = 2
+    var held = 1
+    var adobe = -1
+    while true {
+        let marker = _marker(file, at)
+        at = marker[1]
+        let kind = marker[0]
+        if kind == 217 or kind == 218 { _no("it has no picture") }
+        let size = _two(file, at)
+        if size < 2 or at + size > file.len() { _no("it ends in the middle") }
+        if kind == 225 and _is(file, at + 2, [69, 120, 105, 102, 0, 0]) and held == 1 { held = turned(file, at + 8, at + size) }
+        if kind == 238 and size >= 14 and _is(file, at + 2, [65, 100, 111, 98, 101]) { adobe = file.get(at + 13) }
+        if kind >= 192 and kind <= 207 and not (kind in [196, 200, 204]) {
+            if kind > 194 { _no(if kind == 195 or kind == 199 or kind == 203 or kind == 207 { "it is a lossless one" } else { "it is of a kind that cameras and programs do not use" }) }
+            if size < 8 or file.get(at + 2) != 8 { _no("it has not 8 bits for a color") }
+            let count = file.get(at + 7)
+            if size < 8 + count * 3 or not (count in [1, 3, 4]) { _no("it has " + str(count) + " colors") }
+            var colors = []
+            for i in range(count) {
+                let p = at + 8 + i * 3
+                let h = file.get(p + 1) div 16
+                let v = file.get(p + 1) % 16
+                if h < 1 or h > 4 or v < 1 or v > 4 or file.get(p + 2) > 3 { _no("a color of it makes no sense") }
+                colors.add({"id": file.get(p), "h": h, "v": v, "q": file.get(p + 2)})
+            }
+            let found = {"width": _two(file, at + 5), "height": _two(file, at + 3), "progressive": kind == 194, "colors": colors, "at": at + size}
+            if found["width"] == 0 or found["height"] == 0 { _no("it does not say how large it is") }
+            // Exif and the mark of Adobe stand before this segment in nearly every file, but need not
+            return found + {"turned": held, "adobe": adobe}
+        }
+        at = at + size
+    }
+}
+
+// one pass, and no more than half of the color: what a camera writes
+fn is_light(known) {
+    if known["progressive"] { return false }
+    var all = 0
+    var most_h = 1
+    var most_v = 1
+    for c in known["colors"] {
+        all = all + c["h"] * c["v"]
+        most_h = max(most_h, c["h"])
+        most_v = max(most_v, c["v"])
+    }
+    return all <= 2 * most_h * most_v
+}
+
+// the next marker from `at` on: [its number, the place behind it]
+fn _marker(file, from) {
+    let n = file.len()
+    var at = from
+    while at < n and file.get(at) != 255 { at = at + 1 }
+    while at < n and file.get(at) == 255 { at = at + 1 }
+    if at >= n { _no("it ends in the middle") }
+    let kind = file.get(at)
+    if kind == 0 or kind == 1 or kind >= 208 and kind <= 215 { return _marker(file, at + 1) }
+    return [kind, at + 1]
+}
+
+// The pixels: [buffer, width, height].  n: of a block of 8 x 8 come n x n samples (8, 4, 2, 1), a smaller picture costs less
+fn pixels(file, known, n) {
+    let width = known["width"]
+    let height = known["height"]
+    var colors = known["colors"]
+    var most_h = 1
+    var most_v = 1
+    for c in colors {
+        if c["h"] > most_h { most_h = c["h"] }
+        if c["v"] > most_v { most_v = c["v"] }
+    }
+    // a picture of one color has no pieces of several blocks
+    if len(colors) == 1 {
+        colors[0]["h"] = 1
+        colors[0]["v"] = 1
+        most_h = 1
+        most_v = 1
+    }
+    let across = _up(width, 8 * most_h)
+    let down = _up(height, 8 * most_v)
+    var blocks = 0
+    for i, c in colors {
+        if most_h % c["h"] != 0 or most_v % c["v"] != 0 { _no("the sizes of its colors do not fit together") }
+        colors[i]["wide"] = across * c["h"]
+        colors[i]["tall"] = down * c["v"]
+        colors[i]["first"] = blocks
+        blocks = blocks + across * c["h"] * down * c["v"]
+    }
+    let coefficients = raw.room(blocks * 128)
+    let tables = raw.room(8 * 6432)
+    let divisors = [raw.room(512), raw.room(512), raw.room(512), raw.room(512)]
+    var have = [false, false, false, false]
+    let order = zigzag()
+    var adobe = known["adobe"]
+    var every = 0
+    var at = 2
+    var scans = 0
+    var ended = false
+    while not ended {
+        // some files have no end marker: a picture that is there is taken
+        if scans > 0 and at + 2 >= file.len() { break }
+        let marker = _marker(file, at)
+        let kind = marker[0]
+        at = marker[1]
+        if kind == 217 { break }
+        let size = _two(file, at)
+        let end = at + size
+        if size < 2 or end > file.len() { _no("it ends in the middle") }
+        var p = at + 2
+        if kind == 219 {
+            while p < end {
+                let which = file.get(p) % 16
+                let wide = file.get(p) div 16
+                if which > 3 or wide > 1 or p + 1 + 64 * (wide + 1) > end { _no("a table of it makes no sense") }
+                p = p + 1
+                for i in range(64) {
+                    divisors[which].set_i64_le(order[i] * 8, if wide == 1 { file.read_u16_be(p + i * 2) } else { file.get(p + i) })
+                }
+                have[which] = true
+                p = p + 64 * (wide + 1)
+            }
+        } else if kind == 196 {
+            while p < end {
+                let which = file.get(p) % 16
+                let second = file.get(p) div 16
+                if which > 3 or second > 1 or p + 17 > end { _no("a table of it makes no sense") }
+                var count = 0
+                for i in range(16) { count = count + file.get(p + 1 + i) }
+                if count > 256 or p + 17 + count > end { _no("a table of it makes no sense") }
+                let given = raw.room(272)
+                for i in range(16 + count) { given.set(i, file.get(p + 1 + i)) }
+                if raw.do(_HUFFMAN, [second * 4 + which], [tables, given]) != 1 { _no("a table of it makes no sense") }
+                p = p + 17 + count
+            }
+        } else if kind == 221 {
+            if size < 4 { _no("a segment of it is too short") }
+            every = file.read_u16_be(p)
+        } else if kind == 238 and size >= 14 and _is(file, p, [65, 100, 111, 98, 101]) { adobe = file.get(at + 13) } else if kind == 218 {
+            scans = scans + 1
+            if scans > 300 { _no("it has more than 300 scans") }
+            let count = file.get(p)
+            if count < 1 or count > 4 or size < 6 + 2 * count { _no("a scan of it makes no sense") }
+            var numbers = []
+            var used = []
+            for i in range(count) {
+                let id = file.get(p + 1 + i * 2)
+                let codes = file.get(p + 2 + i * 2)
+                var found = -1
+                for k, c in colors { if c["id"] == id and not (k in used) and found < 0 { found = k } }
+                if found < 0 or codes div 16 > 3 or codes % 16 > 3 { _no("a scan of it makes no sense") }
+                used.add(found)
+                let c = colors[found]
+                numbers = numbers + [if count == 1 { 1 } else { c["h"] }, if count == 1 { 1 } else { c["v"] }, c["wide"], c["tall"], c["first"], codes div 16, 4 + codes % 16]
+            }
+            p = p + 1 + count * 2
+            let from = file.get(p)
+            let upto = file.get(p + 1)
+            let high = file.get(p + 2) div 16
+            let low = file.get(p + 2) % 16
+            var plan = [end, 1, from, upto, high, low, every, count, across, down]
+            if not known["progressive"] { plan = [end, 0, 0, 63, 0, 0, every, count, across, down] } else if from > upto or upto > 63 or from > 0 and count > 1 or from == 0 and upto > 0 { _no("a scan of it makes no sense") }
+            if count == 1 {
+                let c = colors[used[0]]
+                plan[8] = _up(_up(width * c["h"], most_h), 8)
+                plan[9] = _up(_up(height * c["v"], most_v), 8)
+            }
+            let got = raw.do(_SCAN, plan + numbers, [file, tables, coefficients])
+            if got == -2 { _no("it ends in the middle") }
+            if got < 0 { _no("it is damaged") }
+            at = got
+            continue
+        }
+        at = end
+    }
+    if scans == 0 { _no("it has no picture") }
+    let wide = _up(width * n, 8)
+    let tall = _up(height * n, 8)
+    var numbers = [wide, tall, 3]
+    let out = raw.room(wide * tall * 4)
+    var buffers = [out]
+    for c in colors {
+        if not have[c["q"]] { _no("a table of it is missing") }
+        // a color with fewer samples is taken in full where the others are made smaller: it then needs no spreading
+        let less = most_h div c["h"]
+        let lower = most_v div c["v"]
+        var times = 1
+        for t in [2, 4, 8] { if less % t == 0 and lower % t == 0 and n * t <= 8 { times = t } }
+        let plane = raw.room(c["wide"] * c["tall"] * n * times * n * times)
+        raw.do(_PLANE, [c["first"], c["wide"], c["tall"], n * times], [coefficients, divisors[c["q"]], plane])
+        numbers = numbers + [c["wide"] * n * times, c["tall"] * n * times, less div times, lower div times]
+        buffers.add(plane)
+    }
+    if len(colors) == 1 { numbers[2] = 1 }
+    if len(colors) == 3 and (adobe == 0 or adobe < 0 and colors.map(fn(c) => c["id"]) == [82, 71, 66]) { numbers[2] = 4 }
+    if len(colors) == 4 { numbers[2] = if adobe == 2 { 6 } else { 5 } }
+    raw.do(_COLORS, numbers, buffers)
+    return [out, wide, tall]
+}
+
+// ---------------------------------------------------------------------------------------------------------------- writing
+
+let _SPLIT = 30
+let _WRITE_SCAN = 31
+
+// the tables of the standard (annex K), in natural order
+let _LIGHT = [16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99]
+let _COLOR = [17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99]
+let _DC = [[0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0], [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]]
+let _AC_COUNTS = [[0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125], [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119]]
+let _AC = [
+    "0102030004110512213141061351610722711432 8191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa",
+    "0001020311040521310612415107617113223281081442 91a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9fa"]
+
+fn _symbols(which) {
+    let digits = "0123456789abcdef"
+    var out = []
+    var high = -1
+    for c in _AC[which] {
+        if c == " " { continue }
+        let v = digits.find(c)
+        if high < 0 { high = v } else {
+            out.add(high * 16 + v)
+            high = -1
+        }
+    }
+    return out
+}
+
+fn _divisors(table, quality) {
+    let scale = if quality < 50 { 5000 div quality } else { 200 - quality * 2 }
+    return table.map(fn(v) {
+        let q = (v * scale + 50) div 100
+        return if q < 1 { 1 } else if q > 255 { 255 } else { q }
+    })
+}
+
+// the file of these pixels (all solid): a buffer and how many bytes of it
+fn written(pixels, width, height, quality) {
+    // letters and thin lines need all colors, a photograph does not
+    let less = if quality >= 90 { 1 } else { 2 }
+    let side = 8 * less
+    let wide = _up(width, side) * side
+    let tall = _up(height, side) * side
+    let light = raw.room(wide * tall)
+    let blue = raw.room(wide div less * (tall div less))
+    let red = raw.room(wide div less * (tall div less))
+    raw.do(_SPLIT, [width, height, wide, tall, less, 19595, 38470, 7471, 32768, -11058, -21710, 32768, 8421375, 32768, -27439, -5329, 8421375], [pixels, light, blue, red])
+    let order = zigzag()
+    let tables = [_divisors(_LIGHT, quality), _divisors(_COLOR, quality)]
+    let times = raw.room(256 * 8)
+    for t in range(2) {
+        for i in range(64) {
+            times.set_i64_le((t * 128 + i) * 8, 4294967296 div (8 * tables[t][i]) + 1)
+            times.set_i64_le((t * 128 + 64 + i) * 8, 4 * tables[t][i])
+        }
+    }
+    let codes = raw.room(1024 * 8)
+    let head = collections.byte_buffer()
+    head.extend([255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0])
+    for t in range(2) {
+        head.extend([255, 219, 0, 67, t])
+        for i in range(64) { head.push(tables[t][order[i]]) }
+    }
+    head.extend([255, 192, 0, 17, 8, height div 256, height % 256, width div 256, width % 256, 3, 1, 16 * less + less, 0, 2, 17, 1, 3, 17, 1])
+    for t in range(2) {
+        for kind in range(2) {
+            let counts = if kind == 0 { _DC[t] } else { _AC_COUNTS[t] }
+            let symbols = if kind == 0 { [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] } else { _symbols(t) }
+            head.extend([255, 196])
+            head.put_u16_be(19 + len(symbols))
+            head.push(kind * 16 + t)
+            head.extend(counts)
+            head.extend(symbols)
+            var code = 0
+            var place = 0
+            for size in range(1, 17) {
+                for k in range(counts[size - 1]) {
+                    codes.set_i64_le((t * 512 + kind * 256 + symbols[place]) * 8, size * 65536 + code)
+                    code = code + 1
+                    place = place + 1
+                }
+                code = code * 2
+            }
+        }
+    }
+    head.extend([255, 218, 0, 12, 3, 1, 0, 2, 17, 3, 17, 0, 63, 0])
+    var room = width * height div 2 + 65536
+    while true {
+        let out = raw.room(room)
+        raw.do(20, [0], [out, head.to_list()])
+        let end = raw.do(_WRITE_SCAN, [wide, tall, less, head.len()], [out, light, blue, red, times, codes])
+        if end > 0 {
+            out.set(end, 255)
+            out.set(end + 1, 217)
+            return [out, end + 2]
+        }
+        room = room * 4
+    }
+}

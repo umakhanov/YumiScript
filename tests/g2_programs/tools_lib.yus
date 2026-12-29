@@ -1,0 +1,292 @@
+// Support of the direct YumiScript ports of the tool tests (test_tools_*.yus): the tools of this tree built by the seed compiler (once per test program, the way
+// tests/testrun_support.py and the set-up of the Python modules build them), a child started like subprocess.Popen (std.process.spawn) and read to its end, the
+// processes of a session read from /proc (the Python tests use `ps`; /proc is what ps reads), the start time of a process, and a few text helpers.
+// Not a test (the name does not start with test_).  The oracle of every check is the operating system and the files the tools write.
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.process as process
+import std.string as string
+import std.time as time
+
+let TOOLKIT = {"yumiscript": "selfhost/cli/yumiscript.yus", "yumic": "selfhost/yumic.yus", "yumiscript-vm": "selfhost/vm/yumiscript_vm.yus", "yumiscript-ypm": "selfhost/ypm/main.yus", "testrun": "selfhost/build/testrun.yus", "measure": "selfhost/build/measure.yus", "yumiscript-edit": "selfhost/cli/edit.yus", "yumiscript-sim": "selfhost/cli/sim.yus", "yhp-sqlite": "selfhost/helpers/yhp_sqlite.yus", "yhp-tls": "selfhost/helpers/yhp_tls.yus", "bootstrap": "selfhost/build/bootstrap.yus", "release": "selfhost/build/release.yus", "independence": "selfhost/build/independence.yus"}
+
+var DIR = ""
+
+fn scratch() {
+    if DIR == "" { DIR = pl.scratch("tools-port") }
+    return DIR
+}
+
+fn tools_dir() {
+    let d = scratch() + "/tools"
+    files.mkdir_p(d)
+    return d
+}
+
+// the executable NAME (a key of TOOLKIT) built from this tree by the seed (a SKIP without a compiler)
+fn tool(name) { return pl.build_program(tools_dir(), TOOLKIT[name], name) }
+
+// several at once (the environment of the CLI names them)
+fn tools(names) {
+    for n in names { tool(n) }
+    return tools_dir()
+}
+
+// a fresh directory below the scratch directory
+var COUNT = 0
+
+fn fresh(prefix) {
+    COUNT = COUNT + 1
+    let d = scratch() + "/" + prefix + str(COUNT)
+    files.mkdir_p(d)
+    return d
+}
+
+// the environment the Python modules give the tools (test_hygiene_yumiscript.environment)
+fn environment(tmpdir) {
+    tools(["yumiscript", "yumic", "yumiscript-vm", "yumiscript-ypm"])
+    let t = tools_dir()
+    return {"PATH": "/usr/bin:/bin", "TMPDIR": tmpdir, "YUMI_HOME": t, "YUMI_YPM": t + "/yumiscript-ypm", "YUMI_VM": t + "/yumiscript-vm", "YUMI_YUMIC": t + "/yumic"}
+}
+
+fn with_env(env, key, value) {
+    var more = {}
+    for pair in collections.items(env) { more[pair[0]] = pair[1] }
+    more[key] = value
+    return more
+}
+
+// subprocess.run(argv, capture_output=True, text=True, env=env, cwd=cwd)
+fn run(argv, env, cwd = "", timeout_ms = 600000) {
+    var options = {"env": env, "timeout_ms": timeout_ms}
+    if cwd != "" { options["cwd"] = cwd }
+    return procs.run(argv, options)
+}
+
+// what a method needs from the host and the root file system may lack (the isolated root of selfhost/build/independence.yus has no /proc, no shell and no
+// system programs): a SKIP naming the missing facility (NOT MEASURED, never a pass), before anything is started
+fn need_proc() {
+    if not pl.have_proc() { mt.skip("needs /proc, which this root file system does not have: NOT MEASURED") }
+}
+
+fn need_program(name) {
+    let p = procs.exists_program(name)
+    if p == null { mt.skip("needs the system program " + name + ", which is not installed here: NOT MEASURED") }
+    return p
+}
+
+// kill(1): the program /bin/kill, else the shell's built-in `kill` (POSIX: /bin/sh -c 'kill -s NAME PID'; a root file system with a shell and no procps has it)
+fn need_kill() {
+    if not files.exists("/bin/kill") and not files.exists("/bin/sh") { mt.skip("needs kill(1) (/bin/kill or the kill built-in of /bin/sh), which this root file system does not have: NOT MEASURED") }
+}
+
+fn kill_argv(name, pid) {
+    need_kill()
+    if files.exists("/bin/kill") { return ["/bin/kill", "-s", name, str(pid)] }
+    return ["/bin/sh", "-c", "kill -s " + name + " " + str(pid)]
+}
+
+fn need_file(path, what) {
+    if not files.exists(path) { mt.skip("needs " + what + " (" + path + "), which this root file system does not have: NOT MEASURED") }
+}
+
+// subprocess.Popen(argv, stdout=PIPE, stderr=PIPE or STDOUT, start_new_session=True): a handle of std.process
+fn start(argv, env, cwd = "", merge = false, session = true) {
+    // the children started here are signalled by pid (kill(1)) and looked for in /proc: without them (the isolated root file system of the independence run) the
+    // check cannot be made and the child would be left running, so it is a SKIP before anything is started (NOT MEASURED, never a pass)
+    need_proc()
+    need_kill()
+    var options = {"stdin": "null", "stdout": "pipe", "stderr": "pipe", "env": env, "new_session": session}
+    if merge { options["stderr"] = "stdout" }
+    if cwd != "" { options["cwd"] = cwd }
+    return process.spawn(argv, options)
+}
+
+fn read_all(h, stream) {
+    let b = collections.list_builder()
+    while true {
+        let chunk = process.read_bytes(h, 65536, stream)
+        if len(chunk) == 0 { return encoding.text(b.to_list()) }
+        b.extend(chunk)
+    }
+    return ""
+}
+
+// p.communicate(): both outputs to their end, then the exit status (a merged child has "err" "")
+fn finish(h, merged = false) {
+    let out = read_all(h, 1)
+    var err = ""
+    if not merged { err = read_all(h, 2) }
+    let code = process.wait(h)
+    return {"code": code, "out": out, "err": err}
+}
+
+// a signal to ONE process (p.send_signal / p.kill of Python: not to its group): the documented system program kill(1)
+fn signal_pid(pid, name) {
+    let done = procs.run(kill_argv(name, pid), {"env": {"PATH": "/usr/bin:/bin"}})
+    mt.assert_equal(done["code"], 0, "kill -s " + name + " " + str(pid) + ": " + done["out"] + done["err"])
+}
+
+fn is_number(text) {
+    if text == "" { return false }
+    for c in string.chars(text) {
+        if not string.is_digit(c) { return false }
+    }
+    return true
+}
+
+// the fields of /proc/PID/stat after the command name (index 0 = state, 3 = session, 19 = start time), or null when the process is gone
+fn stat_fields(pid) {
+    var text = ""
+    try {
+        text = files.read_text("/proc/" + str(pid) + "/stat")
+    } catch e {
+        return null
+    }
+    let cut = rfind(text, ") ")
+    if cut < 0 { return null }
+    return string.split(string.trim(string.slice(text, cut + 2, len(text))), " ")
+}
+
+fn starttime(pid) { return stat_fields(pid)[19] }
+
+// the pid of this program
+fn own_pid() {
+    need_proc()
+    let text = files.read_text("/proc/self/stat")
+    return int(string.split(text, " ")[0])
+}
+
+fn cmdline(pid) {
+    try {
+        let raw = files.read_bytes("/proc/" + str(pid) + "/cmdline")
+        var out = []
+        for b in raw {
+            if b == 0 { out = out + [32] } else { out = out + [b] }
+        }
+        return string.trim(encoding.text(out))
+    } catch e {
+        return ""
+    }
+}
+
+// the live (not zombie) processes of session SID, as "pid state args" lines (test_hygiene_yumiscript.session_members reads the same from ps)
+fn session_members(sid) {
+    var members = []
+    for name in collections.sorted(files.list_dir("/proc")) {
+        if is_number(name) {
+            let f = stat_fields(name)
+            if f != null and len(f) > 3 and f[3] == str(sid) and f[0] != "Z" {
+                members = members + [name + " " + f[0] + " " + cmdline(name)]
+            }
+        }
+    }
+    return members
+}
+
+// SigIgn of this process has SIGINT: a child would inherit it as ignored (a test runner started in the background by a non-interactive shell);
+// the Python test resets it in the child (preexec_fn), std.process cannot, so the checks that send SIGINT are a SKIP then (NOT MEASURED), never a pass
+// SIGHUP (signal 1, bit 0 of SigIgn) is ignored by this runner (started under nohup): a child inherits the ignore, so a forwarded HUP cannot stop it
+fn sighup_ignored() {
+    need_proc()
+    for line in string.split(files.read_text("/proc/self/status"), "\n") {
+        if string.starts_with(line, "SigIgn:") {
+            let hex = string.trim(string.slice(line, 7, len(line)))
+            let last = string.slice(hex, len(hex) - 1, len(hex))
+            return collections.contains(["1", "3", "5", "7", "9", "b", "d", "f"], string.lower(last))
+        }
+    }
+    return false
+}
+
+fn sigint_ignored() {
+    need_proc()
+    let text = files.read_text("/proc/self/status")
+    for line in string.split(text, "\n") {
+        if string.starts_with(line, "SigIgn:") {
+            let hex = string.trim(string.slice(line, 7, len(line)))
+            let last = string.slice(hex, len(hex) - 1, len(hex))
+            // SIGINT is signal 2: bit 1 of the last hex digit
+            return collections.contains(["2", "3", "6", "7", "a", "b", "e", "f"], string.lower(last))
+        }
+    }
+    return false
+}
+
+fn names(dir) {
+    if not files.exists(dir) { return [] }
+    return collections.sorted(files.list_dir(dir))
+}
+
+fn now_ms() { return int(time.monotonic() * 1000) }
+
+// set the access and modification time of PATH to `ago` seconds before now: the documented system program touch(1) (std.files has no utime)
+fn age(path, ago) {
+    need_program("touch")
+    let when = int(time.unix()) - ago
+    let done = procs.run(["touch", "-d", "@" + str(when), path], {"env": {"PATH": "/usr/bin:/bin"}})
+    mt.assert_equal(done["code"], 0, "touch: " + done["out"] + done["err"])
+}
+
+// {job: verdict} of a testrun SUMMARY (testrun_support.verdicts)
+fn verdicts(text) {
+    var found = {}
+    for line in string.split(text, "\n") {
+        for v in ["PASS", "FAIL", "SKIP", "TIMEOUT", "NOT RUN"] {
+            let head = v + " "
+            if string.starts_with(line, head) {
+                let rest = string.slice(line, len(head), len(line))
+                let sp = find(rest, " (")
+                if sp > 0 and find(string.slice(rest, 0, sp), " ") < 0 { found[string.slice(rest, 0, sp)] = v }
+            }
+        }
+    }
+    return found
+}
+
+fn number_after(text, key) {
+    let at = find(text, key + "=")
+    if at < 0 { return 0 }
+    var i = at + len(key) + 1
+    var digits = ""
+    while i < len(text) and string.is_digit(string.slice(text, i, i + 1)) {
+        digits = digits + string.slice(text, i, i + 1)
+        i = i + 1
+    }
+    return int(digits)
+}
+
+// (tests, failures, errors, skipped) of the last unittest-shaped summary (testrun_support.inner_counts); null when there is none
+fn inner_counts(text) {
+    var last = -1
+    var ran = ""
+    for line in string.split(text, "\n") {
+        if string.starts_with(line, "Ran ") and find(line, " in ") > 0 {
+            let words = string.split(line, " ")
+            if len(words) > 2 and (words[2] == "tests" or words[2] == "test") { ran = words[1] }
+        }
+    }
+    if ran == "" { return null }
+    let tail_at = rfind(text, "Ran ")
+    let tail = string.slice(text, tail_at, len(text))
+    return [int(ran), number_after(tail, "failures"), number_after(tail, "errors"), number_after(tail, "skipped")]
+}
+
+// the first / last index of part in text, -1 when absent (std.string.find is not in the native library)
+fn find(text, part) {
+    let parts = string.split(text, part, 1)
+    if len(parts) < 2 { return -1 }
+    return len(parts[0])
+}
+
+fn rfind(text, part) {
+    let parts = string.split(text, part)
+    if len(parts) < 2 { return -1 }
+    return len(text) - len(parts[len(parts) - 1]) - len(part)
+}
+
+fn count_of(text, part) { return len(string.split(text, part)) - 1 }

@@ -1,0 +1,289 @@
+// SHORT FUNCTIONS IN PLACE OF THEIR CALLS (profile v3, before the optimizer).
+//
+// `s = s + p.dot(a, b)`: the body of a short function that is known here goes to the place of the call, its variables become variables of the caller.  What a program shows stays the same:
+//   * an error inside such a body names its own place, because its instructions keep their positions;
+//   * "NAME called at FILE:LINE:COL" (docs/yep/YEP-0024-who-called.md) stays whole: every place where a body went in gets a number, the position of each of its calls carries the number,
+//     and a table behind the names of the functions says who was called there and from where (rt/core.yus rt_path_note).  A body inside a body has a chain of such rows;
+//   * instructions of the library or of a constructor have no position, there the place of the call was told: they get it.
+// Not taken: functions with `try`, with a loop, with raw instructions, and what is longer than LONG.  Bodies go in once (what is put in is the function as it was written), so nothing
+// grows without end; a function that calls itself saves about two calls of three.
+import "ir.yus" as ir
+import "places.yus" as contracts
+import std.collections as collections
+
+let POS_TAG = 1048576
+let NUMBER = 4294967296              // of a body, in the column of an instruction: above the module (12 bits)
+let MOST_PLACES = 2000               // the number has 11 bits in a row of the position table
+let SHORT = 10                       // taken everywhere
+let LONG = 34                        // taken where it is called in a loop or by itself
+let ROOM = 260                       // what one function may grow by
+
+var places = collections.list_builder()      // [line, column with module and number of the call, name] of the number i + 1
+
+fn cost(f) {
+    var sum = 0
+    for b in f["blocks"] {
+        for x in b["ins"] {
+            let op = x[0]
+            if op == "call" { sum = sum + if x[2] == "rt_check" and is_quick(x[3]) { 1 } else { 4 } } else if op == "load" or op == "store" or op == "mov" { sum = sum + 0 } else { sum = sum + 1 }
+        }
+        sum = sum + 1
+    }
+    return sum
+}
+
+// a contract that says `int`: one look, and none where the argument is a small int for sure (opt.yus small_ints)
+fn is_quick(args) {
+    let kind = contracts.contract_kind(args)
+    if kind == null { return false }
+    return kind[1] == 1
+}
+
+fn next_blocks(t) {
+    if t[0] == "try" { return [t[1], t[2]] }
+    if t[0] == "jmp" { return [t[1]] }
+    if t[0] == "br" { return [t[4], t[5]] }
+    return []
+}
+
+// the blocks that can come back to themselves
+fn in_loops(f) {
+    let blocks = f["blocks"]
+    var looping = {}
+    // (a block that jumps backwards closes a loop of all blocks between: the lowering writes the blocks of a loop one after another)
+    for b in blocks {
+        for to in next_blocks(b["term"]) { if to <= b["id"] { for id in range(to, b["id"] + 1) { looping[id] = true } } }
+    }
+    return looping
+}
+
+let TAKEN = {"call": 1, "icall": 1, "load": 1, "store": 1, "mov": 1, "cmp": 1, "bin": 1, "ldw": 1, "stw": 1, "ldb": 1, "faddr": 1}
+
+fn fits_in(f) {
+    if cost(f) > LONG or len(in_loops(f)) > 0 { return false }
+    for b in f["blocks"] {
+        if b["term"][0] == "try" { return false }
+        for x in b["ins"] { if not collections.contains(TAKEN, x[0]) { return false } }
+    }
+    return true
+}
+
+fn told(f) { return collections.contains(f, "told") and f["told"] }
+
+fn own_code(name) { return len(name) > 3 and name[0:3] == "f_u" and name[3] >= "0" and name[3] <= "9" }
+
+// an operand of the body as one of the caller
+fn moved(o, registers) {
+    if o == null { return null }
+    if o[0] == "v" { return ["v", o[1] + registers] }
+    return o
+}
+
+fn moved_slot(slot, locals) { return if slot[0] == "l" { ["l", slot[1] + locals] } else { slot } }
+
+fn moved_all(items, registers) {
+    var out = []
+    for o in items { out = out + [moved(o, registers)] }
+    return out
+}
+
+fn moved_instruction(x, registers, locals, call, number) {
+    let op = x[0]
+    var line = x[5]
+    var col = x[6]
+    if col == null or col < POS_TAG {
+        line = call[5]
+        col = call[6]
+    } else if number > 0 { col = col + number * NUMBER }
+    let dst = if x[1] == null { null } else { x[1] + registers }
+    if op == "call" { return [op, dst, x[2], moved_all(x[3], registers), x[4], line, col] }
+    if op == "icall" { return [op, dst, moved(x[2], registers), moved_all(x[3], registers), x[4], line, col] }
+    if op == "load" { return [op, dst, moved_slot(x[2], locals), x[3], x[4], line, col] }
+    if op == "store" { return [op, dst, moved_slot(x[2], locals), moved(x[3], registers), x[4], line, col] }
+    if op == "faddr" { return [op, dst, x[2], x[3], x[4], line, col] }
+    if op == "stw" { return [op, dst, moved(x[2], registers), moved(x[3], registers), moved(x[4], registers), line, col] }
+    if op == "mov" { return [op, dst, moved(x[2], registers), x[3], x[4], line, col] }
+    return [op, dst, moved(x[2], registers), moved(x[3], registers), x[4], line, col]
+}
+
+// `f` with the bodies of what it calls
+fn grown(f, bodies, costs) {
+    var wanted = false
+    for b in f["blocks"] { for x in b["ins"] { if x[0] == "call" { if collections.contains(bodies, "f_" + x[2]) { wanted = true } } } }
+    if not wanted { return f }
+    let looping = in_loops(f)
+    var registers = f["nvregs"]
+    var locals = f["nlocals"]
+    var room = ROOM
+    var count = len(f["blocks"])
+    let more = collections.list_builder()             // the blocks behind those that the function has
+    let first = collections.list_builder()
+    for b in f["blocks"] {
+        // the block that is written now; its end may come from another place than its beginning
+        var id = b["id"]
+        var body = collections.list_builder()
+        let queue = b["ins"]
+        var renamed = {}                              // registers that were kept in a local over a body with several blocks
+        var at = 0
+        while at < len(queue) {
+            var x = queue[at]
+            if len(renamed) > 0 { x = with_names(x, renamed) }
+            at = at + 1
+            let name = if x[0] == "call" { "f_" + x[2] } else { "" }
+            var take = collections.contains(bodies, name)
+            if take {
+                let price = costs[name]
+                take = price <= room and (price <= SHORT or collections.contains(looping, b["id"]) or name == f["name"])
+                // code of the program does not go into code that the compiler made or into the library: errors count the frames of the program (rt/core.yus rt_pos_text)
+                if take and told(bodies[name]) and not (told(f) and x[6] != null and x[6] >= POS_TAG) { take = false }
+                if take and len(x[3]) != bodies[name]["nparams"] { take = false }
+            }
+            if not take {
+                body.push(x)
+                continue
+            }
+            let g = bodies[name]
+            room = room - costs[name]
+            var number = 0
+            if collections.contains(g, "shown") {
+                if places.len() >= MOST_PLACES {
+                    body.push(x)
+                    continue
+                }
+                places.push([x[5], x[6], g["shown"]])
+                number = places.len()
+            }
+            for i, o in x[3] { body.push(["store", null, ["l", locals + i], o, null, x[5], x[6]]) }
+            let blocks = g["blocks"]
+            if len(blocks) == 1 {
+                for y in blocks[0]["ins"] { body.push(moved_instruction(y, registers, locals, x, number)) }
+                if x[1] != null { body.push(["mov", x[1], if blocks[0]["term"][1] == null { ["i", 0] } else { moved(blocks[0]["term"][1], registers) }, null, null, x[5], x[6]]) }
+                registers = registers + g["nvregs"]
+                locals = locals + g["nlocals"]
+                continue
+            }
+            // what the rest of this block still reads waits in locals
+            let result = locals + g["nlocals"]
+            var held = result + 1
+            var names = {}
+            for y in body.to_list() {
+                if y[1] != null {
+                    if read_later(y[1], queue, at, b["term"], renamed) {
+                        body.push(["store", null, ["l", held], ["v", y[1]], null, x[5], x[6]])
+                        names[y[1]] = held
+                        held = held + 1
+                    }
+                }
+            }
+            let inside = count
+            let after = count + len(blocks)
+            count = after + 1
+            let begun = {"id": id, "ins": body.to_list(), "term": ["jmp", inside]}
+            if id == b["id"] { first.push(begun) } else { more.push(begun) }
+            for c in blocks {
+                let code = collections.list_builder()
+                for y in c["ins"] { code.push(moved_instruction(y, registers, locals, x, number)) }
+                var t = c["term"]
+                if t[0] == "jmp" { t = ["jmp", t[1] + inside] } else if t[0] == "br" { t = ["br", t[1], moved(t[2], registers), moved(t[3], registers), t[4] + inside, t[5] + inside] } else {
+                    if x[1] != null { code.push(["store", null, ["l", result], if t[1] == null { ["i", 0] } else { moved(t[1], registers) }, null, x[5], x[6]]) }
+                    t = ["jmp", after]
+                }
+                more.push({"id": c["id"] + inside, "ins": code.to_list(), "term": t})
+            }
+            registers = registers + g["nvregs"]
+            locals = held
+            id = after
+            body = collections.list_builder()
+            for old in names {
+                body.push(["load", registers, ["l", names[old]], null, null, x[5], x[6]])
+                // (a register that was kept before has its new name in the code behind: the older name leads here too)
+                for key in renamed { if renamed[key] == old { renamed[key] = registers } }
+                renamed[old] = registers
+                registers = registers + 1
+            }
+            if x[1] != null {
+                body.push(["load", registers, ["l", result], null, null, x[5], x[6]])
+                renamed[x[1]] = registers
+                registers = registers + 1
+            }
+        }
+        let whole = {"id": id, "ins": body.to_list(), "term": end_with_names(b["term"], renamed)}
+        if id == b["id"] { first.push(whole) } else { more.push(whole) }
+    }
+    var out = f
+    var blocks = first.to_list()
+    let placed = collections.list_builder()
+    for b in more.to_list() { placed.push(b) }
+    // the numbers of the new blocks were given in the order of the text, the last block of a cut one comes after its bodies: in order again
+    var by_number = {}
+    for b in placed.to_list() { by_number[b["id"]] = b }
+    for id in range(len(blocks), count) { blocks.add(by_number[id]) }
+    out["blocks"] = blocks
+    out["nvregs"] = registers
+    out["nlocals"] = locals
+    return out
+}
+
+fn renamed_operand(o, names) {
+    if o == null { return null }
+    if o[0] == "v" { if collections.contains(names, o[1]) { return ["v", names[o[1]]] } }
+    return o
+}
+
+fn with_names(x, names) {
+    let op = x[0]
+    var out = x
+    if op == "call" or op == "icall" or op == "sys" {
+        var args = []
+        for o in x[3] { args = args + [renamed_operand(o, names)] }
+        out[3] = args
+        if op == "icall" { out[2] = renamed_operand(x[2], names) }
+        return out
+    }
+    if op == "load" or op == "faddr" { return x }
+    if op == "store" {
+        out[3] = renamed_operand(x[3], names)
+        return out
+    }
+    let read = len(ir.operands_of(x))
+    for i in range(read) { out[2 + i] = renamed_operand(x[2 + i], names) }
+    return out
+}
+
+fn end_with_names(t, names) {
+    if t[0] == "br" { return ["br", t[1], renamed_operand(t[2], names), renamed_operand(t[3], names), t[4], t[5]] }
+    if t[0] == "ret" { return ["ret", renamed_operand(t[1], names)] }
+    return t
+}
+
+fn read_later(register, queue, at, end, renamed) {
+    fn same(o) {
+        if o == null { return false }
+        if o[0] != "v" { return false }
+        if o[1] == register { return true }
+        return collections.contains(renamed, o[1]) and renamed[o[1]] == register
+    }
+    for i in range(at, len(queue)) { for o in ir.operands_of(queue[i]) { if same(o) { return true } } }
+    if end[0] == "br" { return same(end[2]) or same(end[3]) }
+    return end[0] == "ret" and same(end[1])
+}
+
+fn run(functions) {
+    places = collections.list_builder()
+    var bodies = {}
+    var costs = {}
+    for f in functions {
+        if own_code(f["name"]) {
+            if fits_in(f) {
+                bodies[f["name"]] = f
+                costs[f["name"]] = cost(f)
+            }
+        }
+    }
+    let out = collections.list_builder()
+    for f in functions { if own_code(f["name"]) or f["name"] == "main" { out.push(grown(f, bodies, costs)) } else { out.push(f) } }
+    return out.to_list()
+}
+
+// [note of the call, name] for the code generators; `note` packs a position (codegen.yus position_note)
+fn table() { return places.to_list() }

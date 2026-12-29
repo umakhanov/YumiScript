@@ -1,0 +1,65 @@
+// Native backend driver: YumiScript source -> static Linux x86-64 ELF executable, all written in YumiScript.
+// (thin wrapper over driver.yus; `yumic build` uses the same module)
+//   yumiscript run selfhost/native/native_main.yus -- SOURCE OUTPUT [--no-opt] [--dump-ir] [--profile=v1|v2|v3] [--heap-limit=BYTES] [--runtime-dir=DIR] [--remap-path-prefix=FROM=TO] [--reproducible]
+// --profile=v2 adds heap, strings, lists and `for` (see README.md); v1 (the default) rejects them as before.
+// --profile=v3 adds dynamic tagged values, maps, nested lists, builders and try/catch/throw; its runtime is YumiScript source in rt/.
+// --heap-limit sets the total heap the compiled program may map before it stops with "out of memory" (default 2 GiB).
+// Pipeline: lexer -> parser -> IR/CFG (ir) -> optimizer (opt, skipped by --no-opt) -> register allocation and
+// machine code (codegen, x86) -> ELF image (elf). Errors are reported by throwing a string: the host prints it on
+// standard error and exits with status 1 (the bootstrap host cannot choose another status).
+import "../lexer.yus" as lexer
+import "../parser.yus" as parser
+import "driver.yus" as driver
+import std.files as files
+import std.cli as cli
+import std.collections as collections
+import std.string as string
+
+let given = cli.parse(cli.args())
+if len(given["arguments"]) < 2 {
+    throw "usage: native_main SOURCE OUTPUT [--no-opt] [--dump-ir] [--profile=v1|v2|v3] [--heap-limit=BYTES] [--runtime-dir=DIR]"
+}
+var profile = "v1"
+if collections.contains(given["options"], "profile") { profile = given["options"]["profile"] }
+var heap_limit = null
+if collections.contains(given["options"], "heap-limit") { heap_limit = int(given["options"]["heap-limit"]) }
+let path = given["arguments"][0]
+let output = given["arguments"][1]
+let source = files.read_text(path)
+
+var tree = null
+try {
+    tree = parser.parse(lexer.lex(source))
+} catch problem {
+    var detail = "invalid program"
+    if collections.contains(problem, "detail") { detail = problem["detail"] }
+    var where = ""
+    if collections.contains(problem, "line") { where = " at " + str(problem["line"]) + ":" + str(problem["col"]) }
+    throw "native: syntax error: " + detail + where
+}
+
+var runtime = null
+if profile == "v3" {
+    var override = null
+    if collections.contains(given["options"], "runtime-dir") { override = given["options"]["runtime-dir"] }
+    runtime = driver.find_runtime(cli.program(), override)
+}
+// path remapping of contract-error positions (driver.yus "path remapping"; one --remap-path-prefix here, yumic build takes several)
+var remap = []
+if collections.contains(given["options"], "remap-path-prefix") {
+    let pair = driver.parse_remap(str(given["options"]["remap-path-prefix"]))
+    if pair == null { throw "usage: --remap-path-prefix=FROM=TO with a non-empty FROM" }
+    remap = [pair]
+}
+var image = null
+try {
+    image = driver.build(path, source, tree, {"profile": profile, "optimize": not collections.contains(given["options"], "no-opt"), "heap_limit": heap_limit,
+                                              "dump_ir": collections.contains(given["options"], "dump-ir"), "runtime_dir": runtime, "remap": remap,
+                                              "reproducible": collections.contains(given["options"], "reproducible")})
+} catch problem {
+    // a mistake in the program has its own line (driver.yus refusal); a refusal of the backend goes on as it is
+    if string.starts_with(str(problem), "\x01") { throw driver.refusal(path, problem) }
+    throw problem
+}
+driver.write(output, image)
+files.make_executable(output)

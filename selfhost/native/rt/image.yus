@@ -1,0 +1,5092 @@
+// Profile v3 runtime: the loops over pixels of std.image (selfhost/std/image.yus), written in the raw subset because a photograph has twelve million of them.
+//
+//   rt_im_room(n)                a byte_buffer of n zero bytes, with 16 more behind it that nobody sees: a loop may load or store a whole word at the last byte
+//   rt_im_do(what, numbers, buffers)   one step of the work; `what` is the number of the step (rt_im_do), its numbers and buffers are named above the step
+//
+// The files of a stranger are read here, so NOTHING of what std.image says is believed: every step asks with im_need whether its rectangles lie in its buffers before the first
+// load or store, and whatever is read out of a file is held within its table (band) or compared before it becomes an address.  A step that finds nonsense in the file gives a negative number.
+// Pixels are four bytes: red, green, blue, opacity (255 is solid); a word loaded from them has red in its lowest byte.
+
+var im_n = 0                    // the numbers of this step (the words of a list)
+var im_count = 0
+var im_b = 0                    // the buffers of this step
+var im_bufs = 0
+
+fn rt_im_room(nv) {
+    if band(nv, 1) == 0 or nv < 1 or sar(nv, 1) > 1073741824 { return rt_fail("the picture is too large") }
+    let n = sar(nv, 1)
+    if rt_mem_can(n + 16) == 0 { return rt_fail("out of memory") }
+    let b = rt_bb_new()
+    let d = rt_blk_alloc_raw(n + 16, 1)
+    st(b, 24, d)
+    st(b, 16, n)
+    st(b, 8, n)
+    return b
+}
+
+// number i, buffer i, and how long that buffer is
+fn im_num(i) {
+    if i >= im_count { return rt_fail("std.image: a number is missing") }
+    let v = ld(im_n, i * 8)
+    if band(v, 1) == 0 { return rt_fail("std.image: expected a whole number") }
+    return sar(v, 1)
+}
+
+fn im_buf(i) {
+    if i >= im_bufs { return rt_fail("std.image: a buffer is missing") }
+    let b = ld(im_b, i * 8)
+    if rt_tag(b) != T_BB { return rt_fail("std.image: expected a buffer") }
+    return ld(b, 24)
+}
+
+fn im_size(i) {
+    im_buf(i)
+    return ld(ld(im_b, i * 8), 8)
+}
+
+// `count` things of `size` bytes from place `from` lie in buffer i
+fn im_need(i, from, count, size) {
+    if from < 0 or count < 0 or size < 0 or count > 4294967296 or size > 4294967296 or from > 4294967296 or from + count * size > im_size(i) { return rt_fail("std.image: outside of a buffer") }
+    return 0
+}
+
+fn rt_im_do(what, numbers, buffers) {
+    if band(what, 1) == 0 or rt_tag(numbers) != T_LIST or rt_tag(buffers) != T_LIST { return rt_fail("std.image: expected a step, its numbers and its buffers") }
+    im_n = ld(numbers, 24)
+    im_count = ld(numbers, 8)
+    im_b = ld(buffers, 24)
+    im_bufs = ld(buffers, 8)
+    let w = sar(what, 1)
+    var r = 0
+    if w == 1 { r = im_huffman() }
+    if w == 2 { r = im_scan() }
+    if w == 3 { r = im_plane() }
+    if w == 4 { r = im_colors() }
+    if w == 5 { r = im_across() }
+    if w == 6 { r = im_down() }
+    if w == 7 { r = im_multiply() }
+    if w == 8 { r = im_divide() }
+    if w == 9 { r = im_is_clear() }
+    if w == 10 { r = im_turn() }
+    if w == 11 { r = im_copy() }
+    if w == 12 { r = im_over() }
+    if w == 13 { r = im_paint() }
+    if w == 14 { r = im_smear() }
+    if w == 15 { r = im_round() }
+    if w == 20 { r = im_bytes() }
+    if w == 21 { r = im_move() }
+    if w == 22 { r = im_inflate() }
+    if w == 23 { r = im_rows() }
+    if w == 24 { r = im_unfold() }
+    if w == 25 { r = im_differences() }
+    if w == 26 { r = im_deflate() }
+    if w == 27 { r = im_crc() }
+    if w == 28 { r = im_lzw() }
+    if w == 29 { r = im_places() }
+    if w == 30 { r = im_split() }
+    if w == 31 { r = im_write_scan() }
+    if w == 32 { r = im_lossless() }
+    if w == 33 { r = im_swap() }
+    if w == 34 { r = im_opacity() }
+    if w == 35 { r = im_lossy() }
+    if w == 36 { r = im_paint_lossy() }
+    if w == 37 { r = im_write_lossy() }
+    if w == 38 { r = im_write_opacity() }
+    if w == 40 { r = im_shade() }
+    if w == 41 { r = im_ink() }
+    im_n = 0
+    im_b = 0
+    im_src = 0
+    return shl(r, 1) + 1
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------------------------ bits of a JPEG file
+
+var im_src = 0
+var im_at = 0
+var im_end = 0
+var im_bits = 0                 // the last `im_have` bits are waiting, the oldest one highest
+var im_have = 0
+var im_short = 0                // how many bytes were asked for behind the end of the data
+var im_run = 0                  // blocks that a progressive scan passes over
+
+// at least 48 bits; behind a marker or the end come zeros
+fn im_fill() {
+    var bits = im_bits
+    var have = im_have
+    var at = im_at
+    while have <= 48 {
+        var b = 0
+        if at >= im_end { im_short = im_short + 1 } else {
+            b = ldb(im_src, at)
+            if b != 255 { at = at + 1 } else {
+                // 255 0 is the byte 255, anything else a marker: the data end here
+                if at + 1 < im_end and ldb(im_src, at + 1) == 0 { at = at + 2 } else {
+                    b = 0
+                    im_short = im_short + 1
+                }
+            }
+        }
+        bits = bor(shl(bits, 8), b)
+        have = have + 8
+    }
+    im_bits = bits
+    im_have = have
+    im_at = at
+    return 0
+}
+
+fn im_take(n) {
+    if im_have < n { im_fill() }
+    im_have = im_have - n
+    return band(shr(im_bits, im_have), shl(1, n) - 1)
+}
+
+// a table for one code: 512 words by the next nine bits (length << 8 | symbol, 0: longer), 18 words with the first code behind each length (left-aligned to 16 bits), 18 with what
+// makes a place of a code, 256 symbols
+let IM_TABLE = 6432
+
+// numbers: place of the table (0..7); buffers: [tables, the 16 counts and the symbols].  0 when they are no code
+fn im_huffman() {
+    let t = im_num(0)
+    if t < 0 or t > 7 { return rt_fail("std.image: outside of a buffer") }
+    im_need(0, 0, 8, IM_TABLE)
+    im_need(1, 0, 272, 1)
+    let to = im_buf(0) + t * IM_TABLE
+    let given = im_buf(1)
+    mem_zero(to, IM_TABLE)
+    var code = 0
+    var place = 0
+    var size = 1
+    while size <= 16 {
+        let count = ldb(given, size - 1)
+        if place + count > 256 { return 0 }
+        st(to, 4096 + 144 + size * 8, place - code)
+        var i = 0
+        while i < count {
+            let symbol = ldb(given, 16 + place)
+            st(to, 4384 + place * 8, symbol)
+            if size <= 9 {
+                var fast = shl(code, 9 - size)
+                let last = fast + shl(1, 9 - size)
+                if last > 512 { return 0 }
+                while fast < last {
+                    st(to, fast * 8, bor(shl(size, 8), symbol))
+                    fast = fast + 1
+                }
+            }
+            place = place + 1
+            code = code + 1
+            i = i + 1
+        }
+        if code > shl(1, size) { return 0 }
+        st(to, 4096 + size * 8, shl(code, 16 - size))
+        code = shl(code, 1)
+        size = size + 1
+    }
+    st(to, 4096 + 17 * 8, 1048576)
+    return 1
+}
+
+// the next symbol by the table t; -1 when no code looks like that
+fn im_symbol(t) {
+    if im_have < 16 { im_fill() }
+    let look = band(shr(im_bits, im_have - 16), 65535)
+    let fast = ld(t, shr(look, 7) * 8)
+    if fast != 0 {
+        im_have = im_have - shr(fast, 8)
+        return band(fast, 255)
+    }
+    var size = 1
+    while look >= ld(t, 4096 + size * 8) { size = size + 1 }
+    if size > 16 { return -1 }
+    im_have = im_have - size
+    let place = shr(look, 16 - size) + ld(t, 4096 + 144 + size * 8)
+    return ld(t, 4384 + band(place, 255) * 8)
+}
+
+fn im_put16(p, v) {
+    stb(p, 0, band(v, 255))
+    stb(p, 1, band(shr(v, 8), 255))
+    return 0
+}
+
+fn im_get16(p) { return sar(shl(ld(p, 0), 48), 48) }
+
+// a number of `size` bits as JPEG writes it: the upper half of the values is positive
+fn im_signed(size) {
+    if size == 0 { return 0 }
+    if im_have < size { im_fill() }
+    im_have = im_have - size
+    let v = band(shr(im_bits, im_have), shl(1, size) - 1)
+    if v < shl(1, size - 1) { return v - shl(1, size) + 1 }
+    return v
+}
+
+// the order in which a block is written: its 64 places as bytes
+var im_zig = 0
+
+fn im_zigzag() {
+    if im_zig != 0 { return im_zig }
+    let z = rt_blk_alloc_raw(80, 0)
+    var i = 0
+    var x = 0
+    var y = 0
+    while i < 64 {
+        stb(z, i, y * 8 + x)
+        if band(x + y, 1) == 0 {
+            if x == 7 { y = y + 1 } else if y == 0 { x = x + 1 } else {
+                x = x + 1
+                y = y - 1
+            }
+        } else {
+            if y == 7 { x = x + 1 } else if x == 0 { y = y + 1 } else {
+                x = x - 1
+                y = y + 1
+            }
+        }
+        i = i + 1
+    }
+    // a run that leads outside stays in the block
+    while i < 80 {
+        stb(z, i, 63)
+        i = i + 1
+    }
+    im_zig = z
+    return z
+}
+
+// one block of a file that is not progressive, coefficients of 16 bits in their natural order; 0, or -1 for nonsense
+fn im_block(to, dc, ac, last) {
+    let z = im_zig
+    let size = im_symbol(dc)
+    if size < 0 or size > 15 { return -1 }
+    let v = ld(last, 0) + im_signed(size)
+    st(last, 0, v)
+    im_put16(to, v)
+    var k = 1
+    while k < 64 {
+        // im_symbol and im_signed in one piece: this loop runs for every coefficient of the picture
+        if im_have < 32 { im_fill() }
+        let look = band(shr(im_bits, im_have - 16), 65535)
+        var rs = ld(ac, shr(look, 7) * 8)
+        if rs != 0 {
+            im_have = im_have - shr(rs, 8)
+            rs = band(rs, 255)
+        } else {
+            rs = im_symbol(ac)
+            if rs < 0 { return -1 }
+        }
+        let bits = band(rs, 15)
+        if bits == 0 {
+            if rs != 240 { return 0 }
+            k = k + 16
+        } else {
+            k = k + shr(rs, 4)
+            if k > 63 { return -1 }
+            let have = im_have - bits
+            im_have = have
+            var value = band(shr(im_bits, have), shl(1, bits) - 1)
+            if value < shl(1, bits - 1) { value = value - shl(1, bits) + 1 }
+            let p = to + ldb(z, k) * 2
+            stb(p, 0, value)
+            stb(p, 1, shr(value, 8))
+            k = k + 1
+        }
+    }
+    return 0
+}
+
+// the first look of a progressive file at the coefficients from..upto
+fn im_first(to, ac, from, upto, low) {
+    if im_run > 0 {
+        im_run = im_run - 1
+        return 0
+    }
+    var k = from
+    while k <= upto {
+        let rs = im_symbol(ac)
+        if rs < 0 { return -1 }
+        let size = band(rs, 15)
+        let run = shr(rs, 4)
+        if size == 0 {
+            if run < 15 {
+                im_run = shl(1, run) - 1
+                if run > 0 { im_run = im_run + im_take(run) }
+                return 0
+            }
+            k = k + 16
+        } else {
+            k = k + run
+            if k > 63 { return -1 }
+            im_put16(to + ldb(im_zig, k) * 2, shl(im_signed(size), low))
+            k = k + 1
+        }
+    }
+    return 0
+}
+
+// one bit more for a coefficient that is there already
+fn im_sharper(p, one) {
+    let v = im_get16(p)
+    if im_take(1) == 1 and band(v, one) == 0 {
+        if v > 0 { im_put16(p, v + one) } else { im_put16(p, v - one) }
+    }
+    return 0
+}
+
+fn im_again(to, ac, from, upto, low) {
+    let one = shl(1, low)
+    var k = from
+    if im_run == 0 {
+        while k <= upto {
+            let rs = im_symbol(ac)
+            if rs < 0 { return -1 }
+            let size = band(rs, 15)
+            var run = shr(rs, 4)
+            var fresh = 0
+            if size == 0 {
+                if run < 15 {
+                    im_run = shl(1, run)
+                    if run > 0 { im_run = im_run + im_take(run) }
+                    break
+                }
+            } else {
+                if size != 1 { return -1 }
+                fresh = 0 - one
+                if im_take(1) == 1 { fresh = one }
+            }
+            while k <= upto {
+                let p = to + ldb(im_zig, k) * 2
+                k = k + 1
+                if im_get16(p) != 0 { im_sharper(p, one) } else {
+                    if run == 0 {
+                        if fresh != 0 { im_put16(p, fresh) }
+                        break
+                    }
+                    run = run - 1
+                }
+            }
+        }
+    }
+    if im_run > 0 {
+        while k <= upto {
+            let p = to + ldb(im_zig, k) * 2
+            if im_get16(p) != 0 { im_sharper(p, one) }
+            k = k + 1
+        }
+        im_run = im_run - 1
+    }
+    return 0
+}
+
+// One scan of a JPEG file into the coefficients.
+// numbers: 0 first byte of the data, 1 progressive, 2 from, 3 upto, 4 high, 5 low, 6 blocks between two restarts, 7 how many colors, 8 and 9 the pieces across and down, then for each color:
+//   +0 blocks of a piece across, +1 down, +2 blocks in a row of the coefficients, +3 rows of them, +4 the first block, +5 table of the first coefficient, +6 table of the others
+// buffers: [file, tables, coefficients].  The place behind the data, or -1 nonsense, -2 the file ends in the middle
+fn im_scan() {
+    im_src = im_buf(0)
+    im_end = im_size(0)
+    im_at = im_num(0)
+    if im_at < 0 or im_at > im_end { return rt_fail("std.image: outside of a buffer") }
+    im_need(1, 0, 8, IM_TABLE)
+    im_zigzag()
+    // a table that the file never gave: the search in it has to end too
+    var table = 0
+    while table < 8 {
+        st(im_buf(1) + table * IM_TABLE, 4096 + 17 * 8, 1048576)
+        table = table + 1
+    }
+    let progressive = im_num(1)
+    let from = im_num(2)
+    let upto = im_num(3)
+    let high = im_num(4)
+    let low = im_num(5)
+    let every = im_num(6)
+    let colors = im_num(7)
+    let across = im_num(8)
+    let down = im_num(9)
+    if from < 0 or upto > 63 or from > upto or low < 0 or low > 13 or colors < 1 or colors > 4 or across < 1 or down < 1 or across > 65536 or down > 65536 { return -1 }
+    let coefficients = im_buf(2)
+    let plan = rt_blk_alloc_raw(4 * 72, 1)
+    var c = 0
+    while c < colors {
+        var i = 0
+        while i < 7 {
+            st(plan, c * 72 + i * 8, im_num(10 + c * 7 + i))
+            i = i + 1
+        }
+        let p = plan + c * 72
+        // the last piece still lies in the rows of this color, and they in the buffer
+        if ld(p, 0) < 1 or ld(p, 8) < 1 or ld(p, 0) > 4 or ld(p, 8) > 4 or ld(p, 0) * across > ld(p, 16) or ld(p, 8) * down > ld(p, 24) or ld(p, 40) < 0 or ld(p, 40) > 7 or ld(p, 48) < 0 or ld(p, 48) > 7 or ld(p, 16) > 65536 or ld(p, 24) > 65536 { return rt_fail("std.image: outside of a buffer") }
+        im_need(2, ld(p, 32) * 128, ld(p, 16) * ld(p, 24), 128)
+        st(p, 40, im_buf(1) + ld(p, 40) * IM_TABLE)
+        st(p, 48, im_buf(1) + ld(p, 48) * IM_TABLE)
+        c = c + 1
+    }
+    im_bits = 0
+    im_have = 0
+    im_short = 0
+    im_run = 0
+    var left = every
+    var wrong = 0
+    var y = 0
+    while y < down and wrong == 0 {
+        var x = 0
+        while x < across and wrong == 0 {
+            if every > 0 and left == 0 {
+                // the marker between two parts: whatever is left of the bits goes, everything starts again
+                im_have = 0
+                im_bits = 0
+                im_run = 0
+                im_short = 0
+                while im_at + 1 < im_end and (ldb(im_src, im_at) != 255 or ldb(im_src, im_at + 1) == 0 or ldb(im_src, im_at + 1) == 255) { im_at = im_at + 1 }
+                if im_at + 1 < im_end and band(ldb(im_src, im_at + 1), 248) == 208 { im_at = im_at + 2 }
+                left = every
+                c = 0
+                while c < colors {
+                    st(plan, c * 72 + 56, 0)
+                    c = c + 1
+                }
+            }
+            c = 0
+            while c < colors {
+                let p = plan + c * 72
+                let wide = ld(p, 0)
+                let tall = ld(p, 8)
+                var v = 0
+                while v < tall {
+                    var h = 0
+                    var to = coefficients + (ld(p, 32) + (y * tall + v) * ld(p, 16) + x * wide) * 128
+                    while h < wide {
+                        var done = 0
+                        if progressive == 0 { done = im_block(to, ld(p, 40), ld(p, 48), p + 56) } else if from == 0 {
+                            if high == 0 {
+                                let size = im_symbol(ld(p, 40))
+                                if size < 0 or size > 15 { done = -1 } else {
+                                    st(p, 56, ld(p, 56) + im_signed(size))
+                                    im_put16(to, shl(ld(p, 56), low))
+                                }
+                            } else if im_take(1) == 1 { im_put16(to, bor(im_get16(to), shl(1, low))) }
+                        } else if high == 0 { done = im_first(to, ld(p, 48), from, upto, low) } else { done = im_again(to, ld(p, 48), from, upto, low) }
+                        if done != 0 { wrong = -1 }
+                        to = to + 128
+                        h = h + 1
+                    }
+                    v = v + 1
+                }
+                c = c + 1
+            }
+            left = left - 1
+            if im_short * 8 - im_have > 32 { wrong = -2 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    rt_blk_free(plan, 4 * 72)
+    if wrong != 0 { return wrong }
+    return im_at
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------------------------ from coefficients to samples
+
+fn im_byte(v) {
+    if v < 0 { return 0 }
+    if v > 255 { return 255 }
+    return v
+}
+
+// eight numbers at p, `step` bytes apart, back into samples (the exact integer method of the JPEG group, 13 bits behind the point); in: from, out: to, shifted right by `down` after adding `half`
+fn im_eight(from, fs, to, ts, down, half) {
+    let c2 = ld(from, fs * 2)
+    let c6 = ld(from, fs * 6)
+    let e = (c2 + c6) * 4433
+    let e2 = e - c6 * 15137
+    let e3 = e + c2 * 6270
+    let c0 = ld(from, 0)
+    let c4 = ld(from, fs * 4)
+    let e0 = shl(c0 + c4, 13) + half
+    let e1 = shl(c0 - c4, 13) + half
+    let a0 = e0 + e3
+    let a3 = e0 - e3
+    let a1 = e1 + e2
+    let a2 = e1 - e2
+    let o7 = ld(from, fs * 7)
+    let o5 = ld(from, fs * 5)
+    let o3 = ld(from, fs * 3)
+    let o1 = ld(from, fs)
+    let z5 = (o7 + o3 + o5 + o1) * 9633
+    let z3 = z5 - (o7 + o3) * 16069
+    let z4 = z5 - (o5 + o1) * 3196
+    let z1 = (o7 + o1) * 7373
+    let z2 = (o5 + o3) * 20995
+    let t0 = o7 * 2446 - z1 + z3
+    let t1 = o5 * 16819 - z2 + z4
+    let t2 = o3 * 25172 - z2 + z3
+    let t3 = o1 * 12299 - z1 + z4
+    st(to, 0, sar(a0 + t3, down))
+    st(to, ts * 7, sar(a0 - t3, down))
+    st(to, ts, sar(a1 + t2, down))
+    st(to, ts * 6, sar(a1 - t2, down))
+    st(to, ts * 2, sar(a2 + t1, down))
+    st(to, ts * 5, sar(a2 - t1, down))
+    st(to, ts * 3, sar(a3 + t0, down))
+    st(to, ts * 4, sar(a3 - t0, down))
+    return 0
+}
+
+fn im_four(from, fs, to, ts, down, half) {
+    let c0 = ld(from, 0) * 4096 + half
+    let c2 = ld(from, fs * 2) * 4096
+    let c1 = ld(from, fs)
+    let c3 = ld(from, fs * 3)
+    let o0 = c1 * 5352 + c3 * 2217
+    let o1 = c1 * 2217 - c3 * 5352
+    st(to, 0, sar(c0 + c2 + o0, down))
+    st(to, ts * 3, sar(c0 + c2 - o0, down))
+    st(to, ts, sar(c0 - c2 + o1, down))
+    st(to, ts * 2, sar(c0 - c2 - o1, down))
+    return 0
+}
+
+// The samples of one color.  numbers: 0 the first block, 1 blocks in a row, 2 rows of them, 3 how many samples come of a block across and down (8, 4, 2 or 1).
+// buffers: [coefficients, the 64 divisors as words of 8 bytes in natural order, samples]
+fn im_plane() {
+    let first = im_num(0)
+    let wide = im_num(1)
+    let tall = im_num(2)
+    let n = im_num(3)
+    if wide < 1 or tall < 1 or wide > 65536 or tall > 65536 or (n != 8 and n != 4 and n != 2 and n != 1) { return rt_fail("std.image: outside of a buffer") }
+    im_need(0, first * 128, wide * tall, 128)
+    im_need(1, 0, 64, 8)
+    im_need(2, 0, wide * tall, n * n)
+    let q = im_buf(1)
+    let work = rt_blk_alloc_raw(1024, 1)
+    let half = work + 512
+    let row = wide * n
+    var from = im_buf(0) + first * 128
+    var y = 0
+    while y < tall {
+        var x = 0
+        while x < wide {
+            let to = im_buf(2) + y * n * row + x * n
+            // is there anything but the first coefficient?  32 words of the block
+            var rest = bor(shr(ld(from, 0), 16), ld(from, 8))
+            var i = 16
+            while i < 128 {
+                rest = bor(rest, bor(ld(from, i), ld(from, i + 8)))
+                i = i + 16
+            }
+            if rest == 0 or n == 1 {
+                let v = im_byte(sar(im_get16(from) * ld(q, 0) + 1028, 3))
+                if n == 8 {
+                    let word = v * 72340172838076673
+                    i = 0
+                    while i < 8 {
+                        st(to, i * row, word)
+                        i = i + 1
+                    }
+                } else {
+                    i = 0
+                    while i < n {
+                        var k = 0
+                        while k < n {
+                            stb(to, i * row + k, v)
+                            k = k + 1
+                        }
+                        i = i + 1
+                    }
+                }
+            } else if n == 8 {
+                // columns
+                i = 0
+                while i < 8 {
+                    let p = from + i * 2
+                    let d = q + i * 8
+                    let c0 = sar(shl(ld(p, 0), 48), 48) * ld(d, 0)
+                    let c1 = sar(shl(ld(p, 16), 48), 48)
+                    let c2 = sar(shl(ld(p, 32), 48), 48)
+                    let c3 = sar(shl(ld(p, 48), 48), 48)
+                    let c4 = sar(shl(ld(p, 64), 48), 48)
+                    let c5 = sar(shl(ld(p, 80), 48), 48)
+                    let c6 = sar(shl(ld(p, 96), 48), 48)
+                    let c7 = sar(shl(ld(p, 112), 48), 48)
+                    let w = work + i * 8
+                    if bor(bor(bor(c1, c2), bor(c3, c4)), bor(bor(c5, c6), c7)) == 0 {
+                        let flat = shl(c0, 2)
+                        st(w, 0, flat)
+                        st(w, 64, flat)
+                        st(w, 128, flat)
+                        st(w, 192, flat)
+                        st(w, 256, flat)
+                        st(w, 320, flat)
+                        st(w, 384, flat)
+                        st(w, 448, flat)
+                    } else {
+                        st(half, 0, c0)
+                        st(half, 8, c1 * ld(d, 64))
+                        st(half, 16, c2 * ld(d, 128))
+                        st(half, 24, c3 * ld(d, 192))
+                        st(half, 32, c4 * ld(d, 256))
+                        st(half, 40, c5 * ld(d, 320))
+                        st(half, 48, c6 * ld(d, 384))
+                        st(half, 56, c7 * ld(d, 448))
+                        im_eight(half, 8, w, 64, 11, 1024)
+                    }
+                    i = i + 1
+                }
+                // rows; 128 is added to every sample
+                i = 0
+                while i < 8 {
+                    im_eight(work + i * 64, 8, half, 8, 18, 33685504)
+                    let line = to + i * row
+                    var k = 0
+                    while k < 8 {
+                        let v = ld(half, k * 8)
+                        if v < 0 { stb(line, k, 0) } else if v > 255 { stb(line, k, 255) } else { stb(line, k, v) }
+                        k = k + 1
+                    }
+                    i = i + 1
+                }
+            } else if n == 4 {
+                i = 0
+                while i < 4 {
+                    var k = 0
+                    while k < 4 {
+                        st(half, k * 8, sar(shl(ld(from, (k * 8 + i) * 2), 48), 48) * ld(q, (k * 8 + i) * 8))
+                        k = k + 1
+                    }
+                    im_four(half, 8, work + i * 8, 32, 10, 512)
+                    i = i + 1
+                }
+                i = 0
+                while i < 4 {
+                    im_four(work + i * 32, 8, half, 8, 17, 16842752)
+                    var k = 0
+                    while k < 4 {
+                        stb(to, i * row + k, im_byte(ld(half, k * 8)))
+                        k = k + 1
+                    }
+                    i = i + 1
+                }
+            } else {
+                let a = im_get16(from) * ld(q, 0) + 1028
+                let b = im_get16(from + 2) * ld(q, 8)
+                let c = im_get16(from + 16) * ld(q, 64)
+                let d = im_get16(from + 18) * ld(q, 72)
+                stb(to, 0, im_byte(sar(a + b + c + d, 3)))
+                stb(to, 1, im_byte(sar(a - b + c - d, 3)))
+                stb(to, row, im_byte(sar(a + b - c - d, 3)))
+                stb(to, row + 1, im_byte(sar(a - b - c + d, 3)))
+            }
+            from = from + 128
+            x = x + 1
+        }
+        y = y + 1
+    }
+    rt_blk_free(work, 1024)
+    return 0
+}
+
+// one row of a color that has half as many samples across, and of two rows the nearer one counts three times: to[2 * x], to[2 * x + 1] of `wide` samples
+fn im_softer(near, far, wide, to, less, more) {
+    var last = 3 * ldb(near, 0) + ldb(far, 0)
+    var here = last
+    var x = 0
+    while x < wide {
+        var next = here
+        if x + 1 < wide { next = 3 * ldb(near, x + 1) + ldb(far, x + 1) }
+        stb(to, x * 2, shr(3 * here + last + less, 4))
+        stb(to, x * 2 + 1, shr(3 * here + next + more, 4))
+        last = here
+        here = next
+        x = x + 1
+    }
+    return 0
+}
+
+// The samples of the colors into pixels.  numbers: 0 width, 1 height, 2 what they are (1 grey, 3 brightness and two colors, 4 red green blue, 5 four inks as Adobe turns them round, 6 the
+// same with the first three as brightness and colors), then for each color: +0 samples in a row, +1 rows, +2 how many times fewer across, +3 down (1, 2, 4, 8)
+// buffers: [pixels, samples of each color]
+fn im_colors() {
+    let wide = im_num(0)
+    let tall = im_num(1)
+    let kind = im_num(2)
+    if wide < 1 or tall < 1 or wide > 65536 or tall > 65536 { return rt_fail("std.image: outside of a buffer") }
+    im_need(0, 0, wide * tall, 4)
+    var colors = 3
+    if kind == 1 { colors = 1 }
+    if kind > 4 { colors = 4 }
+    var c = 0
+    var most = 0
+    while c < colors {
+        let row = im_num(3 + c * 4)
+        let rows = im_num(4 + c * 4)
+        let less = im_num(5 + c * 4)
+        let lower = im_num(6 + c * 4)
+        if row < 1 or rows < 1 or less < 1 or lower < 1 or less > 8 or lower > 8 or wdiv(wide - 1, less) >= row or wdiv(tall - 1, lower) >= rows { return rt_fail("std.image: outside of a buffer") }
+        im_need(1 + c, 0, row * rows, 1)
+        if row > most { most = row }
+        c = c + 1
+    }
+    let room = most * 8 + 64
+    let lines = rt_blk_alloc_raw(room * 4, 0)
+    let at = rt_blk_alloc_raw(32, 1)
+    var y = 0
+    while y < tall {
+        c = 0
+        while c < colors {
+            let row = im_num(3 + c * 4)
+            let rows = im_num(4 + c * 4)
+            let less = im_num(5 + c * 4)
+            let lower = im_num(6 + c * 4)
+            let line = wdiv(y, lower)
+            let near = im_buf(1 + c) + line * row
+            if less == 1 { st(at, c * 8, near) } else {
+                let out = lines + c * room
+                if less == 2 and lower < 3 {
+                    var other = line
+                    if lower == 2 {
+                        if band(y, 1) == 1 { other = line + 1 } else { other = line - 1 }
+                        if other < 0 { other = 0 }
+                        if other > wdiv(tall - 1, 2) { other = line }
+                    }
+                    // rounded as the library of the JPEG group does it
+                    if lower == 1 { im_softer(near, near, wdiv(wide + 1, 2), out, 4, 8) } else { im_softer(near, im_buf(1 + c) + other * row, wdiv(wide + 1, 2), out, 8, 7) }
+                } else {
+                    var x = 0
+                    while x < wide {
+                        stb(out, x, ldb(near, wdiv(x, less)))
+                        x = x + 1
+                    }
+                }
+                st(at, c * 8, out)
+            }
+            c = c + 1
+        }
+        let to = im_buf(0) + y * wide * 4
+        let a = ld(at, 0)
+        let b = ld(at, 8)
+        let d = ld(at, 16)
+        let k = ld(at, 24)
+        var x = 0
+        if kind == 1 {
+            while x < wide {
+                st(to, x * 4, bor(ldb(a, x) * 65793, 4278190080))
+                x = x + 1
+            }
+        } else if kind == 4 {
+            while x < wide {
+                st(to, x * 4, bor(bor(ldb(a, x), shl(ldb(b, x), 8)), bor(shl(ldb(d, x), 16), 4278190080)))
+                x = x + 1
+            }
+        } else if kind == 5 {
+            while x < wide {
+                let ink = ldb(k, x)
+                st(to, x * 4, bor(bor(wdiv(ldb(a, x) * ink, 255), shl(wdiv(ldb(b, x) * ink, 255), 8)), bor(shl(wdiv(ldb(d, x) * ink, 255), 16), 4278190080)))
+                x = x + 1
+            }
+        } else {
+            while x < wide {
+                let light = shl(ldb(a, x), 16) + 32768
+                let u = ldb(b, x) - 128
+                let v = ldb(d, x) - 128
+                var red = sar(light + 91881 * v, 16)
+                var green = sar(light - 22554 * u - 46802 * v, 16)
+                var blue = sar(light + 116130 * u, 16)
+                // one question for all three: is there a bit outside of 0..255
+                if band(bor(bor(red, green), blue), -256) != 0 {
+                    red = im_byte(red)
+                    green = im_byte(green)
+                    blue = im_byte(blue)
+                }
+                if kind == 6 {
+                    let ink = ldb(k, x)
+                    red = wdiv(red * ink, 255)
+                    green = wdiv(green * ink, 255)
+                    blue = wdiv(blue * ink, 255)
+                }
+                st(to, x * 4, bor(bor(red, shl(green, 8)), bor(shl(blue, 16), 4278190080)))
+                x = x + 1
+            }
+        }
+        y = y + 1
+    }
+    rt_blk_free(lines, room * 4)
+    rt_blk_free(at, 32)
+    return 0
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------------------------ another size
+
+// Two colors are added up in one word, red below and blue above, 32 bits for each: the sum begins with 2^30 in both, so that neither becomes negative on the way.  (Weights: 14 bits behind
+// the point, positive and negative ones together never more than 2 * 2^14.)
+let IM_START = 4611686019501129728
+
+// four sums back into a pixel
+fn im_pixel(rb, ga) {
+    let r = im_byte(sar(band(rb, 4294967295) - 1073733632, 14))
+    let b = im_byte(sar(shr(rb, 32) - 1073733632, 14))
+    let g = im_byte(sar(band(ga, 4294967295) - 1073733632, 14))
+    let a = im_byte(sar(shr(ga, 32) - 1073733632, 14))
+    return bor(bor(r, shl(g, 8)), bor(shl(b, 16), shl(a, 24)))
+}
+
+// Every row to another width.  numbers: 0 width, 1 height, 2 new width, 3 weights for a pixel.  buffers: [pixels, for every new pixel the first old one (8 bytes), weights (8 bytes each), new pixels]
+fn im_across() {
+    let wide = im_num(0)
+    let tall = im_num(1)
+    let new = im_num(2)
+    let taps = im_num(3)
+    if wide < 1 or tall < 1 or new < 1 or taps < 1 or wide > 65536 or tall > 65536 or new > 65536 or taps > wide { return rt_fail("std.image: outside of a buffer") }
+    im_need(0, 0, wide * tall, 4)
+    im_need(1, 0, new, 8)
+    im_need(2, 0, new * taps, 8)
+    im_need(3, 0, new * tall, 4)
+    let starts = im_buf(1)
+    var x = 0
+    while x < new {
+        if ld(starts, x * 8) < 0 or ld(starts, x * 8) + taps > wide { return rt_fail("std.image: outside of a buffer") }
+        x = x + 1
+    }
+    var to = im_buf(3)
+    var y = 0
+    while y < tall {
+        let row = im_buf(0) + y * wide * 4
+        var w = im_buf(2)
+        x = 0
+        while x < new {
+            var p = row + ld(starts, x * 8) * 4
+            let stop = p + taps * 4
+            var rb = IM_START
+            var ga = IM_START
+            while p < stop {
+                let v = ld(p, 0)
+                let weight = ld(w, 0)
+                rb = rb + bor(band(v, 255), shl(band(v, 16711680), 16)) * weight
+                ga = ga + bor(band(shr(v, 8), 255), shl(band(v, 4278190080), 8)) * weight
+                p = p + 4
+                w = w + 8
+            }
+            st(to, 0, im_pixel(rb, ga))
+            to = to + 4
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return 0
+}
+
+// The same down: 0 width, 1 height, 2 new height, 3 weights
+fn im_down() {
+    let wide = im_num(0)
+    let tall = im_num(1)
+    let new = im_num(2)
+    let taps = im_num(3)
+    if wide < 1 or tall < 1 or new < 1 or taps < 1 or wide > 65536 or tall > 65536 or new > 65536 or taps > tall { return rt_fail("std.image: outside of a buffer") }
+    im_need(0, 0, wide * tall, 4)
+    im_need(1, 0, new, 8)
+    im_need(2, 0, new * taps, 8)
+    im_need(3, 0, wide * new, 4)
+    let row = wide * 4
+    let sums = rt_blk_alloc_raw(wide * 16, 0)
+    var to = im_buf(3)
+    var y = 0
+    while y < new {
+        let first = ld(im_buf(1), y * 8)
+        if first < 0 or first + taps > tall { return rt_fail("std.image: outside of a buffer") }
+        var x = 0
+        while x < wide {
+            st(sums, x * 16, IM_START)
+            st(sums, x * 16 + 8, IM_START)
+            x = x + 1
+        }
+        var k = 0
+        while k < taps {
+            let weight = ld(im_buf(2), (y * taps + k) * 8)
+            var p = im_buf(0) + (first + k) * row
+            let stop = p + row
+            var s = sums
+            while p < stop {
+                let v = ld(p, 0)
+                st(s, 0, ld(s, 0) + bor(band(v, 255), shl(band(v, 16711680), 16)) * weight)
+                st(s, 8, ld(s, 8) + bor(band(shr(v, 8), 255), shl(band(v, 4278190080), 8)) * weight)
+                p = p + 4
+                s = s + 16
+            }
+            k = k + 1
+        }
+        x = 0
+        while x < wide {
+            st(to, 0, im_pixel(ld(sums, x * 16), ld(sums, x * 16 + 8)))
+            to = to + 4
+            x = x + 1
+        }
+        y = y + 1
+    }
+    rt_blk_free(sums, wide * 16)
+    return 0
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------------------------ pixels among themselves
+
+// v / 255 for v up to 65535, rounded
+fn im_part(v) { return shr((v + 128) * 257, 16) }
+
+// numbers: how many pixels; buffers: [pixels].  Every color times its opacity: only so can pixels be added up
+fn im_multiply() {
+    im_need(0, 0, im_num(0), 4)
+    var p = im_buf(0)
+    let stop = p + im_num(0) * 4
+    while p < stop {
+        let v = band(ld(p, 0), 4294967295)
+        let a = shr(v, 24)
+        if a != 255 {
+            stb(p, 0, im_part(band(v, 255) * a))
+            stb(p, 1, im_part(band(shr(v, 8), 255) * a))
+            stb(p, 2, im_part(band(shr(v, 16), 255) * a))
+        }
+        p = p + 4
+    }
+    return 0
+}
+
+// back again
+fn im_divide() {
+    im_need(0, 0, im_num(0), 4)
+    var p = im_buf(0)
+    let stop = p + im_num(0) * 4
+    while p < stop {
+        let v = band(ld(p, 0), 4294967295)
+        let a = shr(v, 24)
+        if a != 255 and a != 0 {
+            let half = shr(a, 1)
+            stb(p, 0, im_byte(wdiv(band(v, 255) * 255 + half, a)))
+            stb(p, 1, im_byte(wdiv(band(shr(v, 8), 255) * 255 + half, a)))
+            stb(p, 2, im_byte(wdiv(band(shr(v, 16), 255) * 255 + half, a)))
+        }
+        p = p + 4
+    }
+    return 0
+}
+
+// 1 when some pixel is not solid
+fn im_is_clear() {
+    im_need(0, 0, im_num(0), 4)
+    var p = im_buf(0)
+    let stop = p + im_num(0) * 4
+    while p < stop {
+        if ldb(p, 3) != 255 { return 1 }
+        p = p + 4
+    }
+    return 0
+}
+
+// Turned the way a camera was held (2 to 8, as Exif counts).  numbers: width, height, way; buffers: [pixels, turned pixels].  In squares of 32: a column of a large picture lies far apart
+fn im_turn() {
+    let wide = im_num(0)
+    let tall = im_num(1)
+    let way = im_num(2)
+    if wide < 1 or tall < 1 or wide > 65536 or tall > 65536 or way < 2 or way > 8 { return rt_fail("std.image: outside of a buffer") }
+    im_need(0, 0, wide * tall, 4)
+    im_need(1, 0, wide * tall, 4)
+    let from = im_buf(0)
+    let to = im_buf(1)
+    var new_wide = wide
+    var new_tall = tall
+    if way > 4 {
+        new_wide = tall
+        new_tall = wide
+    }
+    // the source of the new pixel (x, y): start + x * right + y * under
+    var start = 0
+    var right = 0
+    var under = 0
+    if way == 2 {
+        start = wide - 1
+        right = -1
+        under = wide
+    }
+    if way == 3 {
+        start = wide * tall - 1
+        right = -1
+        under = 0 - wide
+    }
+    if way == 4 {
+        start = wide * (tall - 1)
+        right = 1
+        under = 0 - wide
+    }
+    if way == 5 {
+        right = wide
+        under = 1
+    }
+    if way == 6 {
+        start = wide * (tall - 1)
+        right = 0 - wide
+        under = 1
+    }
+    if way == 7 {
+        start = wide * tall - 1
+        right = 0 - wide
+        under = -1
+    }
+    if way == 8 {
+        start = wide - 1
+        right = wide
+        under = -1
+    }
+    var top = 0
+    while top < new_tall {
+        var end_y = top + 32
+        if end_y > new_tall { end_y = new_tall }
+        var left = 0
+        while left < new_wide {
+            var end_x = left + 32
+            if end_x > new_wide { end_x = new_wide }
+            var y = top
+            while y < end_y {
+                var p = from + (start + left * right + y * under) * 4
+                var q = to + (y * new_wide + left) * 4
+                let stop = to + (y * new_wide + end_x) * 4
+                while q < stop {
+                    // four bytes one by one: a word would write over pixels that are there already
+                    stb(q, 0, ldb(p, 0))
+                    stb(q, 1, ldb(p, 1))
+                    stb(q, 2, ldb(p, 2))
+                    stb(q, 3, ldb(p, 3))
+                    p = p + right * 4
+                    q = q + 4
+                }
+                y = y + 1
+            }
+            left = left + 32
+        }
+        top = top + 32
+    }
+    return 0
+}
+
+// the rectangle of two pictures: 0 width, 1 height of the first, 2, 3 of the second, 4, 5 its place in the first, 6, 7 in the second, 8, 9 its size
+fn im_pair() {
+    let w = im_num(8)
+    let h = im_num(9)
+    var i = 0
+    while i < 10 {
+        if im_num(i) < 0 or im_num(i) > 65536 { return rt_fail("std.image: outside of a buffer") }
+        i = i + 1
+    }
+    if im_num(4) + w > im_num(0) or im_num(5) + h > im_num(1) or im_num(6) + w > im_num(2) or im_num(7) + h > im_num(3) { return rt_fail("std.image: outside of a buffer") }
+    im_need(0, 0, im_num(0) * im_num(1), 4)
+    im_need(1, 0, im_num(2) * im_num(3), 4)
+    return 0
+}
+
+// a rectangle of the first picture into the second
+fn im_copy() {
+    im_pair()
+    var y = 0
+    while y < im_num(9) {
+        memcpy(im_buf(1) + ((im_num(7) + y) * im_num(2) + im_num(6)) * 4, im_buf(0) + ((im_num(5) + y) * im_num(0) + im_num(4)) * 4, im_num(8) * 4)
+        y = y + 1
+    }
+    return 0
+}
+
+// one color with the opacity a (0..255) over the pixel at p
+fn im_lay(p, red, green, blue, a) {
+    if a == 0 { return 0 }
+    let under = ldb(p, 3)
+    if a == 255 or under == 0 {
+        stb(p, 0, red)
+        stb(p, 1, green)
+        stb(p, 2, blue)
+        stb(p, 3, a)
+        return 0
+    }
+    if under == 255 {
+        let rest = 255 - a
+        stb(p, 0, im_part(red * a + ldb(p, 0) * rest))
+        stb(p, 1, im_part(green * a + ldb(p, 1) * rest))
+        stb(p, 2, im_part(blue * a + ldb(p, 2) * rest))
+        return 0
+    }
+    // both can be seen through
+    let share = im_part(under * (255 - a))
+    let all = a + share
+    stb(p, 0, im_byte(wdiv(red * a + ldb(p, 0) * share + shr(all, 1), all)))
+    stb(p, 1, im_byte(wdiv(green * a + ldb(p, 1) * share + shr(all, 1), all)))
+    stb(p, 2, im_byte(wdiv(blue * a + ldb(p, 2) * share + shr(all, 1), all)))
+    stb(p, 3, all)
+    return 0
+}
+
+// a rectangle of the first picture over the second; number 10: how solid the first is (0..255)
+fn im_over() {
+    im_pair()
+    let solid = band(im_num(10), 255)
+    var y = 0
+    while y < im_num(9) {
+        var q = im_buf(1) + ((im_num(7) + y) * im_num(2) + im_num(6)) * 4
+        var p = im_buf(0) + ((im_num(5) + y) * im_num(0) + im_num(4)) * 4
+        let stop = p + im_num(8) * 4
+        while p < stop {
+            var a = ldb(p, 3)
+            if solid != 255 { a = im_part(a * solid) }
+            im_lay(q, ldb(p, 0), ldb(p, 1), ldb(p, 2), a)
+            p = p + 4
+            q = q + 4
+        }
+        y = y + 1
+    }
+    return 0
+}
+
+// numbers: how many pixels, red, green, blue, opacity
+fn im_paint() {
+    im_need(0, 0, im_num(0), 4)
+    let color = bor(bor(band(im_num(1), 255), shl(band(im_num(2), 255), 8)), bor(shl(band(im_num(3), 255), 16), shl(band(im_num(4), 255), 24)))
+    var p = im_buf(0)
+    let stop = p + im_num(0) * 4
+    while p < stop {
+        st(p, 0, color)
+        p = p + 4
+    }
+    return 0
+}
+
+// Every pixel becomes the middle of its neighbours in the row, `reach` on both sides (the last one repeats at the edge).  numbers: width, height, reach; buffers: [pixels, new pixels]
+fn im_smear() {
+    let wide = im_num(0)
+    let tall = im_num(1)
+    let reach = im_num(2)
+    if wide < 1 or tall < 1 or wide > 65536 or tall > 65536 or reach < 0 or reach > 4096 { return rt_fail("std.image: outside of a buffer") }
+    im_need(0, 0, wide * tall, 4)
+    im_need(1, 0, wide * tall, 4)
+    let count = 2 * reach + 1
+    // times instead of a division: 2^24 / count is exact enough for a sum of at most 255 * 8193
+    let times = wdiv(16777216 + reach, count)
+    let last = wide - 1
+    var y = 0
+    while y < tall {
+        let p = im_buf(0) + y * wide * 4
+        let q = im_buf(1) + y * wide * 4
+        // two colors in a word, as in im_across
+        var rb = 0
+        var ga = 0
+        var i = 0 - reach
+        while i <= reach {
+            var at = i
+            if at < 0 { at = 0 }
+            if at > last { at = last }
+            let v = ld(p, at * 4)
+            rb = rb + bor(band(v, 255), shl(band(v, 16711680), 16))
+            ga = ga + bor(band(shr(v, 8), 255), shl(band(v, 4278190080), 8))
+            i = i + 1
+        }
+        var x = 0
+        while x < wide {
+            let r = shr(band(rb, 4294967295) * times + 8388608, 24)
+            let b = shr(shr(rb, 32) * times + 8388608, 24)
+            let g = shr(band(ga, 4294967295) * times + 8388608, 24)
+            let a = shr(shr(ga, 32) * times + 8388608, 24)
+            st(q, x * 4, bor(bor(r, shl(g, 8)), bor(shl(b, 16), shl(a, 24))))
+            var gone = x - reach
+            if gone < 0 { gone = 0 }
+            var next = x + reach + 1
+            if next > last { next = last }
+            let v = ld(p, next * 4)
+            let u = ld(p, gone * 4)
+            rb = rb + bor(band(v, 255), shl(band(v, 16711680), 16)) - bor(band(u, 255), shl(band(u, 16711680), 16))
+            ga = ga + bor(band(shr(v, 8), 255), shl(band(v, 4278190080), 8)) - bor(band(shr(u, 8), 255), shl(band(u, 4278190080), 8))
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return 0
+}
+
+// The corners cut off along a circle.  numbers: width, height, radius; buffers: [pixels]
+fn im_round() {
+    let wide = im_num(0)
+    let tall = im_num(1)
+    let radius = im_num(2)
+    if wide < 1 or tall < 1 or wide > 65536 or tall > 65536 or radius < 0 or 2 * radius > wide + 1 or 2 * radius > tall + 1 { return rt_fail("std.image: outside of a buffer") }
+    im_need(0, 0, wide * tall, 4)
+    let base = im_buf(0)
+    var y = 0
+    while y < radius {
+        var x = 0
+        while x < radius {
+            // how far the middle of this pixel is from the middle of the circle, in half pixels
+            let dx = 2 * (radius - x) - 1
+            let dy = 2 * (radius - y) - 1
+            let far = f2i(fmul(fsqrt(i2f(dx * dx + dy * dy)), i2f(128)))
+            var inside = radius * 256 + 128 - far
+            if inside < 0 { inside = 0 }
+            if inside < 256 {
+                var k = 0
+                while k < 4 {
+                    var px = x
+                    var py = y
+                    if band(k, 1) == 1 { px = wide - 1 - x }
+                    if k > 1 { py = tall - 1 - y }
+                    let p = base + (py * wide + px) * 4
+                    // in the middle line of a circle two corners meet in the same pixel
+                    if (band(k, 1) == 0 or px != x) and (k < 2 or py != y) { stb(p, 3, shr(ldb(p, 3) * inside, 8)) }
+                    k = k + 1
+                }
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return 0
+}
+
+// numbers: place; buffers: [a buffer, a list of bytes that is put there].  0, or -1 when it holds something else
+fn im_bytes() {
+    if im_bufs < 2 { return rt_fail("std.image: a buffer is missing") }
+    let l = ld(im_b, 8)
+    if rt_tag(l) != T_LIST { return -1 }
+    let n = ld(l, 8)
+    im_need(0, im_num(0), n, 1)
+    let to = im_buf(0) + im_num(0)
+    let from = ld(l, 24)
+    var i = 0
+    while i < n {
+        let v = ld(from, i * 8)
+        if band(v, 1) == 0 or v < 1 or v > 511 { return -1 }
+        stb(to, i, sar(v, 1))
+        i = i + 1
+    }
+    return 0
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------------------------ writing JPEG
+
+// Pixels into brightness and two colors.  numbers: 0 width, 1 height, 2 and 3 the size of the planes (not smaller, the last pixel goes on), 4 how many times fewer colors (1 or 2),
+// then for each plane what red, green and blue count and what is added (16 bits behind the point); buffers: [pixels, brightness, first color, second color]
+fn im_split() {
+    let wide = im_num(0)
+    let tall = im_num(1)
+    let row = im_num(2)
+    let rows = im_num(3)
+    let less = im_num(4)
+    if wide < 1 or tall < 1 or row < wide or rows < tall or row > 65600 or rows > 65600 or (less != 1 and less != 2) or band(row, less - 1) != 0 or band(rows, less - 1) != 0 { return rt_fail("std.image: outside of a buffer") }
+    im_need(0, 0, wide * tall, 4)
+    im_need(1, 0, row * rows, 1)
+    im_need(2, 0, wdiv(row, less) * wdiv(rows, less), 1)
+    im_need(3, 0, wdiv(row, less) * wdiv(rows, less), 1)
+    let r1 = im_num(5)
+    let g1 = im_num(6)
+    let b1 = im_num(7)
+    let a1 = im_num(8)
+    var y = 0
+    while y < rows {
+        var line = y
+        if line >= tall { line = tall - 1 }
+        let p = im_buf(0) + line * wide * 4
+        let q = im_buf(1) + y * row
+        var x = 0
+        while x < wide {
+            let v = ld(p, x * 4)
+            stb(q, x, im_byte(sar(band(v, 255) * r1 + band(shr(v, 8), 255) * g1 + band(shr(v, 16), 255) * b1 + a1, 16)))
+            x = x + 1
+        }
+        let last = ldb(q, wide - 1)
+        while x < row {
+            stb(q, x, last)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    let half = less - 1
+    let r2 = im_num(9)
+    let g2 = im_num(10)
+    let b2 = im_num(11)
+    let r3 = im_num(13)
+    let g3 = im_num(14)
+    let b3 = im_num(15)
+    // of four pixels the sum: two bits more
+    let down = 16 + 2 * half
+    let a2 = shl(im_num(12), 2 * half)
+    let a3 = shl(im_num(16), 2 * half)
+    let new = wdiv(row, less)
+    y = 0
+    while y < wdiv(rows, less) {
+        var line = y * less
+        if line >= tall { line = tall - 1 }
+        var under = y * less + half
+        if under >= tall { under = tall - 1 }
+        let p = im_buf(0) + line * wide * 4
+        let u = im_buf(0) + under * wide * 4
+        var x = 0
+        while x < new {
+            var here = x * less
+            if here >= wide { here = wide - 1 }
+            var red = 0
+            var green = 0
+            var blue = 0
+            let v = ld(p, here * 4)
+            if half == 0 {
+                red = band(v, 255)
+                green = band(shr(v, 8), 255)
+                blue = band(shr(v, 16), 255)
+            } else {
+                var beside = x * 2 + 1
+                if beside >= wide { beside = wide - 1 }
+                // four times two colors in one word
+                let a = ld(p, beside * 4)
+                let b = ld(u, here * 4)
+                let c = ld(u, beside * 4)
+                let rb = band(v, 16711935) + band(a, 16711935) + band(b, 16711935) + band(c, 16711935)
+                red = band(rb, 65535)
+                blue = shr(rb, 16)
+                green = shr(band(v, 65280) + band(a, 65280) + band(b, 65280) + band(c, 65280), 8)
+            }
+            stb(im_buf(2), y * new + x, im_byte(sar(red * r2 + green * g2 + blue * b2 + a2, down)))
+            stb(im_buf(3), y * new + x, im_byte(sar(red * r3 + green * g3 + blue * b3 + a3, down)))
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return 0
+}
+
+// eight samples at p, `s` bytes apart, into coefficients (the counterpart of im_eight)
+fn im_forward(p, s, down, half) {
+    let d0 = ld(p, 0)
+    let d1 = ld(p, s)
+    let d2 = ld(p, s * 2)
+    let d3 = ld(p, s * 3)
+    let d4 = ld(p, s * 4)
+    let d5 = ld(p, s * 5)
+    let d6 = ld(p, s * 6)
+    let d7 = ld(p, s * 7)
+    let t10 = d0 + d7 + d3 + d4
+    let t13 = d0 + d7 - d3 - d4
+    let t11 = d1 + d6 + d2 + d5
+    let t12 = d1 + d6 - d2 - d5
+    st(p, 0, sar(shl(t10 + t11, 13) + half, down))
+    st(p, s * 4, sar(shl(t10 - t11, 13) + half, down))
+    let e = (t12 + t13) * 4433 + half
+    st(p, s * 2, sar(e + t13 * 6270, down))
+    st(p, s * 6, sar(e - t12 * 15137, down))
+    let t4 = d3 - d4
+    let t5 = d2 - d5
+    let t6 = d1 - d6
+    let t7 = d0 - d7
+    let z5 = (t4 + t6 + t5 + t7) * 9633 + half
+    let z1 = (t4 + t7) * 7373
+    let z2 = (t5 + t6) * 20995
+    let z3 = z5 - (t4 + t6) * 16069
+    let z4 = z5 - (t5 + t7) * 3196
+    st(p, s * 7, sar(t4 * 2446 - z1 + z3, down))
+    st(p, s * 5, sar(t5 * 16819 - z2 + z4, down))
+    st(p, s * 3, sar(t6 * 25172 - z2 + z3, down))
+    st(p, s, sar(t7 * 12299 - z1 + z4, down))
+    return 0
+}
+
+// `size` bits into the file (im_src, from im_at on); a byte 255 gets a 0 behind it
+fn im_give(value, size) {
+    im_bits = bor(shl(im_bits, size), value)
+    im_have = im_have + size
+    while im_have >= 8 {
+        im_have = im_have - 8
+        let b = band(shr(im_bits, im_have), 255)
+        stb(im_src, im_at, b)
+        im_at = im_at + 1
+        if b == 255 {
+            stb(im_src, im_at, 0)
+            im_at = im_at + 1
+        }
+    }
+    return 0
+}
+
+// how many bits a number has
+fn im_width(v) {
+    var n = 0
+    var rest = v
+    while rest > 15 {
+        rest = shr(rest, 4)
+        n = n + 4
+    }
+    while rest > 0 {
+        rest = shr(rest, 1)
+        n = n + 1
+    }
+    return n
+}
+
+// one block: samples from p (rows `row` apart), divided, written.  times: for every place 2^32 / (8 * divisor), half: 4 * divisor; codes: 256 words (length << 16 | code) for the first
+// coefficient, 256 for the others
+fn im_write_block(p, row, work, times, half, codes, last) {
+    var y = 0
+    while y < 8 {
+        let line = p + y * row
+        let w = work + y * 64
+        var x = 0
+        while x < 8 {
+            st(w, x * 8, ldb(line, x) - 128)
+            x = x + 1
+        }
+        im_forward(w, 8, 11, 1024)
+        y = y + 1
+    }
+    y = 0
+    while y < 8 {
+        im_forward(work + y * 8, 64, 15, 16384)
+        y = y + 1
+    }
+    var k = 0
+    var zeros = 0
+    while k < 64 {
+        let at = ldb(im_zig, k) * 8
+        var v = ld(work, at)
+        var low = 0
+        if v < 0 {
+            v = shr((ld(half, at) - v) * ld(times, at), 32)
+            low = -1
+        } else { v = shr((v + ld(half, at)) * ld(times, at), 32) }
+        if k == 0 {
+            if low != 0 { v = 0 - v }
+            var d = v - ld(last, 0)
+            st(last, 0, v)
+            low = 0
+            if d < 0 {
+                d = 0 - d
+                low = -1
+            }
+            let size = im_width(d)
+            let code = ld(codes, size * 8)
+            im_give(band(code, 65535), shr(code, 16))
+            if size > 0 { im_give(band(bxor(d, low), shl(1, size) - 1), size) }
+        } else if v == 0 { zeros = zeros + 1 } else {
+            while zeros > 15 {
+                let code = ld(codes, 2048 + 240 * 8)
+                im_give(band(code, 65535), shr(code, 16))
+                zeros = zeros - 16
+            }
+            let size = im_width(v)
+            let code = ld(codes, 2048 + band(zeros * 16 + size, 255) * 8)
+            im_give(bor(shl(band(code, 65535), size), band(bxor(v, low), shl(1, size) - 1)), shr(code, 16) + size)
+            zeros = 0
+        }
+        k = k + 1
+    }
+    if zeros > 0 {
+        let code = ld(codes, 2048)
+        im_give(band(code, 65535), shr(code, 16))
+    }
+    return 0
+}
+
+// The scan of a JPEG file.  numbers: 0 size of the planes across, 1 down, 2 how many times fewer colors, 3 where to write; buffers: [file, brightness, color, color, times and halves of
+// both tables (4 x 64 words), codes (2 x 512 words)].  The place behind the scan, or -1 when the file has too little room
+fn im_write_scan() {
+    let row = im_num(0)
+    let rows = im_num(1)
+    let less = im_num(2)
+    if (less != 1 and less != 2) or row < 8 * less or rows < 8 * less or band(row, 8 * less - 1) != 0 or band(rows, 8 * less - 1) != 0 { return rt_fail("std.image: outside of a buffer") }
+    let small = wdiv(row, less)
+    im_need(1, 0, row * rows, 1)
+    im_need(2, 0, small * wdiv(rows, less), 1)
+    im_need(3, 0, small * wdiv(rows, less), 1)
+    im_need(4, 0, 256, 8)
+    im_need(5, 0, 1024, 8)
+    im_need(0, im_num(3), 0, 1)
+    im_src = im_buf(0)
+    im_at = im_num(3)
+    im_bits = 0
+    im_have = 0
+    im_zigzag()
+    // a block has at most 64 codes of 27 bits, every byte of them may need a second one: 432 bytes, six blocks between two looks at the room
+    let end = im_size(0) - 3000
+    let work = rt_blk_alloc_raw(640, 1)
+    let tables = im_buf(4)
+    let codes = im_buf(5)
+    var y = 0
+    while y < rows {
+        var x = 0
+        while x < row {
+            if im_at > end {
+                rt_blk_free(work, 640)
+                return -1
+            }
+            var v = 0
+            while v < less {
+                var h = 0
+                while h < less {
+                    im_write_block(im_buf(1) + (y + v * 8) * row + x + h * 8, row, work, tables, tables + 512, codes, work + 512)
+                    h = h + 1
+                }
+                v = v + 1
+            }
+            let at = wdiv(y, less) * small + wdiv(x, less)
+            im_write_block(im_buf(2) + at, small, work, tables + 1024, tables + 1536, codes + 4096, work + 520)
+            im_write_block(im_buf(3) + at, small, work, tables + 1024, tables + 1536, codes + 4096, work + 528)
+            x = x + 8 * less
+        }
+        y = y + 8 * less
+    }
+    if im_have > 0 { im_give(shl(1, 8 - im_have) - 1, 8 - im_have) }
+    rt_blk_free(work, 640)
+    return im_at
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------------------------ DEFLATE (PNG) and the codes of WebP
+
+// numbers: 0 from, 1 to, 2 how many bytes; buffers: [from, to]
+fn im_move() {
+    im_need(0, im_num(0), im_num(2), 1)
+    im_need(1, im_num(1), im_num(2), 1)
+    memcpy(im_buf(1) + im_num(1), im_buf(0) + im_num(0), im_num(2))
+    return 0
+}
+
+// A code as words: 1024 for the next ten bits (length << 16 | symbol, 0: longer), 16 with how many codes have each length, 2400 symbols in the order of their codes
+let IM_CODE = 27520
+let IM_CODE_COUNTS = 8192
+let IM_CODE_SYMBOLS = 8320
+
+// the lengths of n codes (words) into the table t.  0 when they are no code; what is missing in an incomplete one is found when it is read
+fn im_code(lengths, n, t) {
+    mem_zero(t, IM_CODE_SYMBOLS)
+    var i = 0
+    while i < n {
+        let size = ld(lengths, i * 8)
+        st(t, IM_CODE_COUNTS + size * 8, ld(t, IM_CODE_COUNTS + size * 8) + 1)
+        i = i + 1
+    }
+    st(t, IM_CODE_COUNTS, 0)
+    let first = rt_blk_alloc_raw(256, 1)
+    var left = 1
+    var code = 0
+    var place = 0
+    var size = 1
+    while size < 16 {
+        let count = ld(t, IM_CODE_COUNTS + size * 8)
+        left = left * 2 - count
+        if left < 0 {
+            rt_blk_free(first, 256)
+            return 0
+        }
+        st(first, size * 8, place)
+        st(first, 128 + size * 8, code)
+        place = place + count
+        code = (code + count) * 2
+        size = size + 1
+    }
+    i = 0
+    while i < n {
+        size = ld(lengths, i * 8)
+        if size > 0 {
+            place = ld(first, size * 8)
+            st(first, size * 8, place + 1)
+            st(t, IM_CODE_SYMBOLS + place * 8, i)
+            code = ld(first, 128 + size * 8)
+            st(first, 128 + size * 8, code + 1)
+            if size <= 10 {
+                // the file has the bits of a code the other way round
+                var turned = 0
+                var k = 0
+                while k < size {
+                    turned = bor(shl(turned, 1), band(shr(code, k), 1))
+                    k = k + 1
+                }
+                while turned < 1024 {
+                    st(t, turned * 8, bor(shl(size, 16), i))
+                    turned = turned + shl(1, size)
+                }
+            }
+        }
+        i = i + 1
+    }
+    rt_blk_free(first, 256)
+    return 1
+}
+
+// from here on the oldest bit is the lowest one: at least 56 bits, zeros behind the end (im_have then says how many bits there really are)
+fn im_more() {
+    if im_end - im_at >= 8 {
+        im_bits = bor(im_bits, shl(ld(im_src, im_at), im_have))
+        let n = shr(63 - im_have, 3)
+        im_at = im_at + n
+        im_have = im_have + n * 8
+        return 0
+    }
+    while im_have <= 56 and im_at < im_end {
+        im_bits = bor(im_bits, shl(ldb(im_src, im_at), im_have))
+        im_at = im_at + 1
+        im_have = im_have + 8
+    }
+    return 0
+}
+
+fn im_get(n) {
+    if im_have < n { im_more() }
+    let v = band(im_bits, shl(1, n) - 1)
+    im_bits = shr(im_bits, n)
+    im_have = im_have - n
+    return v
+}
+
+// the next symbol, -1 when no code looks like that
+fn im_letter(t) {
+    if im_have < 15 { im_more() }
+    let fast = ld(t, band(im_bits, 1023) * 8)
+    if fast != 0 {
+        let size = shr(fast, 16)
+        im_bits = shr(im_bits, size)
+        im_have = im_have - size
+        return band(fast, 65535)
+    }
+    var code = 0
+    var first = 0
+    var place = 0
+    var size = 1
+    while size < 16 {
+        code = bor(code, band(shr(im_bits, size - 1), 1))
+        let count = ld(t, IM_CODE_COUNTS + size * 8)
+        if code - count < first {
+            im_bits = shr(im_bits, size)
+            im_have = im_have - size
+            return ld(t, IM_CODE_SYMBOLS + (place + code - first) * 8)
+        }
+        place = place + count
+        first = (first + count) * 2
+        code = code * 2
+        size = size + 1
+    }
+    return -1
+}
+
+fn im_extra_length(symbol) {
+    if symbol < 265 or symbol == 285 { return 0 }
+    return shr(symbol - 261, 2)
+}
+
+fn im_base_length(symbol) {
+    if symbol < 265 { return symbol - 254 }
+    if symbol == 285 { return 258 }
+    let extra = shr(symbol - 261, 2)
+    return 3 + shl(4 + band(symbol - 261, 3), extra)
+}
+
+fn im_base_distance(symbol) {
+    if symbol < 4 { return symbol + 1 }
+    return 1 + shl(2 + band(symbol, 1), shr(symbol, 1) - 1)
+}
+
+// in which order the lengths of the code for lengths stand
+fn im_order(i) {
+    if i < 3 { return 16 + i }
+    if i == 3 { return 0 }
+    if band(i, 1) == 0 { return 8 + shr(i - 4, 1) }
+    return 7 - shr(i - 5, 1)
+}
+
+// A zlib stream without its two first bytes.  numbers: 0 first byte, 1 the end of the stream, 2 bytes wanted; buffers: [stream, out].  How many bytes came; -1 nonsense, -2 more than wanted,
+// -3 the stream ends in the middle
+fn im_inflate() {
+    im_need(0, im_num(0), im_num(1) - im_num(0), 1)
+    im_need(1, 0, im_num(2), 1)
+    im_src = im_buf(0)
+    im_at = im_num(0)
+    im_end = im_num(1)
+    im_bits = 0
+    im_have = 0
+    let out = im_buf(1)
+    let most = im_num(2)
+    let room = IM_CODE * 2 + 2560
+    let long = rt_blk_alloc_raw(room, 1)
+    let far = long + IM_CODE
+    let lengths = far + IM_CODE
+    var o = 0
+    var wrong = 0
+    var last = 0
+    while last == 0 and wrong == 0 {
+        last = im_get(1)
+        let kind = im_get(2)
+        if im_have < 0 { wrong = -3 } else if kind == 3 { wrong = -1 } else if kind == 0 {
+            im_get(band(im_have, 7))
+            let count = im_get(16)
+            let other = im_get(16)
+            if im_have < 0 { wrong = -3 } else if count + other != 65535 { wrong = -1 } else {
+                // the bytes that are waiting already go back
+                im_at = im_at - shr(im_have, 3)
+                im_have = 0
+                im_bits = 0
+                if im_at + count > im_end { wrong = -3 } else if o + count > most { wrong = -2 } else {
+                    memcpy(out + o, im_src + im_at, count)
+                    o = o + count
+                    im_at = im_at + count
+                }
+            }
+        } else {
+            var i = 0
+            if kind == 1 {
+                while i < 288 {
+                    var size = 8
+                    if i > 143 { size = 9 }
+                    if i > 255 { size = 7 }
+                    if i > 279 { size = 8 }
+                    st(lengths, i * 8, size)
+                    i = i + 1
+                }
+                im_code(lengths, 288, long)
+                i = 0
+                while i < 30 {
+                    st(lengths, i * 8, 5)
+                    i = i + 1
+                }
+                im_code(lengths, 30, far)
+            } else {
+                let many = im_get(5) + 257
+                let distances = im_get(5) + 1
+                let few = im_get(4) + 4
+                if many > 286 or distances > 30 { wrong = -1 }
+                mem_zero(lengths, 152)
+                while i < few {
+                    st(lengths, im_order(i) * 8, im_get(3))
+                    i = i + 1
+                }
+                if im_code(lengths, 19, long) == 0 { wrong = -1 }
+                i = 0
+                var before = 0
+                while i < many + distances and wrong == 0 {
+                    let symbol = im_letter(long)
+                    var times = 1
+                    if symbol < 0 { wrong = -1 } else if symbol < 16 { before = symbol } else if symbol == 16 {
+                        if i == 0 { wrong = -1 }
+                        times = 3 + im_get(2)
+                    } else {
+                        before = 0
+                        if symbol == 17 { times = 3 + im_get(3) } else { times = 11 + im_get(7) }
+                    }
+                    if i + times > many + distances { wrong = -1 }
+                    while times > 0 and wrong == 0 {
+                        st(lengths, i * 8, before)
+                        i = i + 1
+                        times = times - 1
+                    }
+                    if im_have < 0 { wrong = -3 }
+                }
+                if wrong == 0 { if im_code(lengths, many, long) == 0 or im_code(lengths + many * 8, distances, far) == 0 { wrong = -1 } }
+            }
+            while wrong == 0 {
+                if im_have < 48 { im_more() }
+                var fast = ld(long, band(im_bits, 1023) * 8)
+                if fast != 0 {
+                    im_bits = shr(im_bits, shr(fast, 16))
+                    im_have = im_have - shr(fast, 16)
+                    fast = band(fast, 65535)
+                } else { fast = im_letter(long) }
+                if fast < 0 { wrong = -1 } else if fast < 256 {
+                    if o >= most { wrong = -2 } else {
+                        stb(out, o, fast)
+                        o = o + 1
+                    }
+                } else if fast == 256 { break } else if fast > 285 { wrong = -1 } else {
+                    let size = im_base_length(fast) + im_get(im_extra_length(fast))
+                    let symbol = im_letter(far)
+                    if symbol < 0 or symbol > 29 { wrong = -1 } else {
+                        var bits = 0
+                        if symbol > 3 { bits = shr(symbol, 1) - 1 }
+                        let back = im_base_distance(symbol) + im_get(bits)
+                        if back > o { wrong = -1 } else if o + size > most { wrong = -2 } else {
+                            var p = out + o
+                            let stop = p + size
+                            if back >= 8 {
+                                while p < stop {
+                                    st(p, 0, ld(p - back, 0))
+                                    p = p + 8
+                                }
+                            } else {
+                                while p < stop {
+                                    stb(p, 0, ldb(p - back, 0))
+                                    p = p + 1
+                                }
+                            }
+                            o = o + size
+                        }
+                    }
+                }
+                if im_have < 0 { wrong = -3 }
+            }
+        }
+    }
+    rt_blk_free(long, room)
+    if wrong != 0 { return wrong }
+    return o
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------------------------ PNG
+
+fn im_paeth(a, b, c) {
+    let p = a + b - c
+    var pa = p - a
+    if pa < 0 { pa = 0 - pa }
+    var pb = p - b
+    if pb < 0 { pb = 0 - pb }
+    var pc = p - c
+    if pc < 0 { pc = 0 - pc }
+    if pa <= pb and pa <= pc { return a }
+    if pb <= pc { return b }
+    return c
+}
+
+// The rows of a PNG file back from their differences, in place.  numbers: 0 the first row, 1 bytes in a row (without the one in front), 2 rows, 3 bytes of a pixel; buffers: [data].
+// 0, or -1 for a kind of row that does not exist
+fn im_rows() {
+    let row = im_num(1)
+    let rows = im_num(2)
+    let size = im_num(3)
+    if row < 1 or size < 1 or size > 8 { return rt_fail("std.image: outside of a buffer") }
+    im_need(0, im_num(0), rows, row + 1)
+    var p = im_buf(0) + im_num(0)
+    var above = rt_blk_alloc_raw(row + 16, 1)
+    let first = above
+    var y = 0
+    while y < rows {
+        let kind = ldb(p, 0)
+        let q = p + 1
+        var i = 0
+        if kind > 4 {
+            rt_blk_free(first, row + 16)
+            return -1
+        }
+        if kind == 1 {
+            i = size
+            while i < row {
+                stb(q, i, ldb(q, i) + ldb(q, i - size))
+                i = i + 1
+            }
+        }
+        if kind == 2 {
+            while i < row {
+                stb(q, i, ldb(q, i) + ldb(above, i))
+                i = i + 1
+            }
+        }
+        if kind == 3 {
+            while i < size and i < row {
+                stb(q, i, ldb(q, i) + shr(ldb(above, i), 1))
+                i = i + 1
+            }
+            while i < row {
+                stb(q, i, ldb(q, i) + shr(ldb(above, i) + ldb(q, i - size), 1))
+                i = i + 1
+            }
+        }
+        if kind == 4 {
+            while i < size and i < row {
+                stb(q, i, ldb(q, i) + ldb(above, i))
+                i = i + 1
+            }
+            while i < row {
+                stb(q, i, ldb(q, i) + im_paeth(ldb(q, i - size), ldb(above, i), ldb(above, i - size)))
+                i = i + 1
+            }
+        }
+        above = q
+        p = p + row + 1
+        y = y + 1
+    }
+    rt_blk_free(first, row + 16)
+    return 0
+}
+
+// Rows into pixels.  numbers: 0 the first row in the data, 1 bytes in a row (without the one in front), 2, 3 pixels across and down, 4 bits of a number (1, 2, 4, 8, 16), 5 kind (0 grey, 2
+// colors, 3 table, 4 grey and opacity, 6 colors and opacity), 6, 7 size of the picture, 8, 9 where the first pixel goes, 10, 11 from one to the next, 12 the color that is not there
+// (red << 32 | green << 16 | blue as in the file) or -1; buffers: [data, table of 256 pixels, picture]
+fn im_unfold() {
+    let row = im_num(1)
+    let across = im_num(2)
+    let down = im_num(3)
+    let bits = im_num(4)
+    let kind = im_num(5)
+    let wide = im_num(6)
+    let tall = im_num(7)
+    let step = im_num(10)
+    let gone = im_num(12)
+    var numbers = 1
+    if kind == 2 { numbers = 3 }
+    if kind == 4 { numbers = 2 }
+    if kind == 6 { numbers = 4 }
+    if across < 1 or down < 1 or across > 65536 or down > 65536 or wide > 65536 or tall > 65536 or bits < 1 or bits > 16 or im_num(8) < 0 or im_num(9) < 0 or step < 1 or im_num(11) < 1 or im_num(8) + (across - 1) * step >= wide or im_num(9) + (down - 1) * im_num(11) >= tall or across * numbers * bits > row * 8 { return rt_fail("std.image: outside of a buffer") }
+    im_need(0, im_num(0), down, row + 1)
+    im_need(1, 0, 256, 4)
+    im_need(2, 0, wide * tall, 4)
+    let table = im_buf(1)
+    var y = 0
+    while y < down {
+        let p = im_buf(0) + im_num(0) + y * (row + 1) + 1
+        var q = im_buf(2) + ((im_num(9) + y * im_num(11)) * wide + im_num(8)) * 4
+        var x = 0
+        while x < across {
+            var r = 0
+            var g = 0
+            var b = 0
+            var a = 255
+            if bits == 8 {
+                let at = p + x * numbers
+                r = ldb(at, 0)
+                if kind == 2 or kind == 6 {
+                    g = ldb(at, 1)
+                    b = ldb(at, 2)
+                    if kind == 6 { a = ldb(at, 3) }
+                } else {
+                    g = r
+                    b = r
+                    if kind == 4 { a = ldb(at, 1) }
+                }
+                if gone >= 0 { if bor(bor(shl(r, 32), shl(g, 16)), b) == gone { a = 0 } }
+            } else if bits == 16 {
+                let at = p + x * numbers * 2
+                r = ldb(at, 0)
+                if kind == 2 or kind == 6 {
+                    g = ldb(at, 2)
+                    b = ldb(at, 4)
+                    if kind == 6 { a = ldb(at, 6) }
+                    if gone >= 0 { if bor(bor(shl(bor(shl(r, 8), ldb(at, 1)), 32), shl(bor(shl(g, 8), ldb(at, 3)), 16)), bor(shl(b, 8), ldb(at, 5))) == gone { a = 0 } }
+                } else {
+                    if gone >= 0 { if bor(shl(r, 8), ldb(at, 1)) * 4295032833 == gone { a = 0 } }
+                    g = r
+                    b = r
+                    if kind == 4 { a = ldb(at, 2) }
+                }
+            } else {
+                r = band(shr(ldb(p, shr(x * bits, 3)), 8 - bits - band(x * bits, 7)), shl(1, bits) - 1)
+                if gone >= 0 { if r * 4295032833 == gone { a = 0 } }
+                if kind != 3 { r = wdiv(r * 255, shl(1, bits) - 1) }
+                g = r
+                b = r
+            }
+            if kind == 3 {
+                let color = ld(table, r * 4)
+                stb(q, 0, color)
+                stb(q, 1, shr(color, 8))
+                stb(q, 2, shr(color, 16))
+                stb(q, 3, shr(color, 24))
+            } else {
+                stb(q, 0, r)
+                stb(q, 1, g)
+                stb(q, 2, b)
+                stb(q, 3, a)
+            }
+            q = q + step * 4
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return 0
+}
+
+fn im_far_from_zero(v) {
+    let b = band(v, 255)
+    if b > 127 { return 256 - b }
+    return b
+}
+
+// Pixels into the rows of a PNG file, each as differences of the kind that looks smallest.  numbers: 0 width, 1 height, 2 bytes of a pixel (3 or 4); buffers: [pixels, rows]
+fn im_differences() {
+    let wide = im_num(0)
+    let tall = im_num(1)
+    let size = im_num(2)
+    if wide < 1 or tall < 1 or wide > 65536 or tall > 65536 or (size != 3 and size != 4) { return rt_fail("std.image: outside of a buffer") }
+    let row = wide * size
+    im_need(0, 0, wide * tall, 4)
+    im_need(1, 0, tall, row + 1)
+    let room = (row + 16) * 2
+    let lines = rt_blk_alloc_raw(room, 1)
+    var here = lines + 8
+    var above = here + row + 16
+    var y = 0
+    while y < tall {
+        let p = im_buf(0) + y * wide * 4
+        var x = 0
+        if size == 4 { memcpy(here, p, row) } else {
+            while x < wide {
+                let v = ld(p, x * 4)
+                let at = here + x * 3
+                stb(at, 0, v)
+                stb(at, 1, shr(v, 8))
+                stb(at, 2, shr(v, 16))
+                x = x + 1
+            }
+        }
+        var none = 0
+        var left = 0
+        var up = 0
+        var both = 0
+        var i = 0
+        while i < row {
+            let v = ldb(here, i)
+            var a = 0
+            var c = 0
+            if i >= size {
+                a = ldb(here, i - size)
+                c = ldb(above, i - size)
+            }
+            let b = ldb(above, i)
+            left = left + im_far_from_zero(v - a)
+            up = up + im_far_from_zero(v - b)
+            both = both + im_far_from_zero(v - im_paeth(a, b, c))
+            i = i + 1
+        }
+        var kind = 4
+        if up <= both { kind = 2 }
+        if left < up and left <= both { kind = 1 }
+        let q = im_buf(1) + y * (row + 1)
+        stb(q, 0, kind)
+        i = 0
+        while i < row {
+            var a = 0
+            var c = 0
+            if i >= size {
+                a = ldb(here, i - size)
+                c = ldb(above, i - size)
+            }
+            var guess = a
+            if kind == 2 { guess = ldb(above, i) }
+            if kind == 4 { guess = im_paeth(a, ldb(above, i), c) }
+            stb(q, i + 1, ldb(here, i) - guess)
+            i = i + 1
+        }
+        let other = above
+        above = here
+        here = other
+        y = y + 1
+    }
+    rt_blk_free(lines, room)
+    return 0
+}
+
+// The lengths of a code for n symbols that were seen freq times (words), none longer than `most`, into `lengths` (words).  At least two symbols get one: some readers want that
+fn im_lengths(freq, n, most, lengths) {
+    // a heap of trees: n leaves and n - 1 knots; parent of each, the weight of each
+    let room = n * 40 + 80
+    let weight = rt_blk_alloc_raw(room, 1)
+    let parent = weight + n * 16 + 16
+    let heap = parent + n * 16 + 16
+    var count = 0
+    var i = 0
+    while i < n {
+        st(lengths, i * 8, 0)
+        if ld(freq, i * 8) > 0 {
+            st(weight, i * 8, ld(freq, i * 8))
+            st(heap, count * 8, i)
+            count = count + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while count < 2 {
+        if ld(weight, i * 8) == 0 {
+            st(weight, i * 8, 1)
+            st(heap, count * 8, i)
+            count = count + 1
+        }
+        i = i + 1
+    }
+    i = shr(count, 1) - 1
+    while i >= 0 {
+        im_sink(heap, count, i, weight)
+        i = i - 1
+    }
+    var next = n
+    while count > 1 {
+        let a = ld(heap, 0)
+        count = count - 1
+        st(heap, 0, ld(heap, count * 8))
+        im_sink(heap, count, 0, weight)
+        let b = ld(heap, 0)
+        st(weight, next * 8, ld(weight, a * 8) + ld(weight, b * 8))
+        st(parent, a * 8, next)
+        st(parent, b * 8, next)
+        st(heap, 0, next)
+        im_sink(heap, count, 0, weight)
+        next = next + 1
+    }
+    // the depth of every leaf; the last knot is the root
+    let root = next - 1
+    let counts = rt_blk_alloc_raw(256, 1)
+    st(weight, root * 8, 0)
+    i = root - 1
+    while i >= n {
+        st(weight, i * 8, ld(weight, ld(parent, i * 8) * 8) + 1)
+        i = i - 1
+    }
+    var over = 0
+    i = 0
+    while i < n {
+        if ld(parent, i * 8) != 0 {
+            var depth = ld(weight, ld(parent, i * 8) * 8) + 1
+            if depth > most { depth = most }
+            st(lengths, i * 8, depth)
+            over = over + shl(1, most - depth)
+        }
+        i = i + 1
+    }
+    // what was cut makes the code too full: the longest codes that can grow do so
+    over = over - shl(1, most)
+    while over > 0 {
+        var best = -1
+        i = 0
+        while i < n {
+            let size = ld(lengths, i * 8)
+            if size > 0 and size < most {
+                if best < 0 { best = i } else if size > ld(lengths, best * 8) or (size == ld(lengths, best * 8) and ld(freq, i * 8) < ld(freq, best * 8)) { best = i }
+            }
+            i = i + 1
+        }
+        let size = ld(lengths, best * 8)
+        st(lengths, best * 8, size + 1)
+        over = over - shl(1, most - size - 1)
+    }
+    // and one step too far is taken back: a code with holes is refused by readers
+    while over < 0 {
+        var best = -1
+        i = 0
+        while i < n {
+            let size = ld(lengths, i * 8)
+            if size > 1 { if shl(1, most - size) <= 0 - over { if best < 0 { best = i } else if size < ld(lengths, best * 8) { best = i } } }
+            i = i + 1
+        }
+        if best < 0 { break }
+        over = over + shl(1, most - ld(lengths, best * 8))
+        st(lengths, best * 8, ld(lengths, best * 8) - 1)
+    }
+    rt_blk_free(counts, 256)
+    rt_blk_free(weight, room)
+    return 0
+}
+
+fn im_sink(heap, count, from, weight) {
+    var i = from
+    let moved = ld(heap, i * 8)
+    let heavy = ld(weight, moved * 8)
+    while i * 2 + 1 < count {
+        var child = i * 2 + 1
+        if child + 1 < count { if ld(weight, ld(heap, child * 8 + 8) * 8) < ld(weight, ld(heap, child * 8) * 8) { child = child + 1 } }
+        if ld(weight, ld(heap, child * 8) * 8) >= heavy { break }
+        st(heap, i * 8, ld(heap, child * 8))
+        i = child
+    }
+    st(heap, i * 8, moved)
+    return 0
+}
+
+// the codes for these lengths, the first bit lowest: (length << 16 | code)
+fn im_codes(lengths, n, codes) {
+    var code = 0
+    var size = 1
+    while size < 16 {
+        var i = 0
+        while i < n {
+            if ld(lengths, i * 8) == size {
+                var turned = 0
+                var k = 0
+                while k < size {
+                    turned = bor(shl(turned, 1), band(shr(code, k), 1))
+                    k = k + 1
+                }
+                st(codes, i * 8, bor(shl(size, 16), turned))
+                code = code + 1
+            }
+            i = i + 1
+        }
+        code = shl(code, 1)
+        size = size + 1
+    }
+    return 0
+}
+
+// `size` bits (at most 48), the lowest first
+fn im_put(value, size) {
+    im_bits = bor(im_bits, shl(value, im_have))
+    im_have = im_have + size
+    while im_have >= 8 {
+        stb(im_src, im_at, im_bits)
+        im_at = im_at + 1
+        im_bits = shr(im_bits, 8)
+        im_have = im_have - 8
+    }
+    return 0
+}
+
+fn im_put_code(codes, symbol) {
+    let c = ld(codes, symbol * 8)
+    return im_put(band(c, 65535), shr(c, 16))
+}
+
+// n lengths in the short form of DEFLATE and of WebP: into `out` words (symbol | extra bits << 8), how many
+fn im_short_form(lengths, n, out) {
+    var o = 0
+    var i = 0
+    while i < n {
+        let size = ld(lengths, i * 8)
+        var run = 1
+        while i + run < n and ld(lengths, (i + run) * 8) == size { run = run + 1 }
+        i = i + run
+        if size == 0 {
+            while run > 2 {
+                var part = run
+                if part > 138 { part = 138 }
+                if part > 10 { st(out, o * 8, bor(18, shl(part - 11, 8))) } else { st(out, o * 8, bor(17, shl(part - 3, 8))) }
+                o = o + 1
+                run = run - part
+            }
+        } else {
+            st(out, o * 8, size)
+            o = o + 1
+            run = run - 1
+            while run > 2 {
+                var part = run
+                if part > 6 { part = 6 }
+                st(out, o * 8, bor(16, shl(part - 3, 8)))
+                o = o + 1
+                run = run - part
+            }
+        }
+        while run > 0 {
+            st(out, o * 8, size)
+            o = o + 1
+            run = run - 1
+        }
+    }
+    return o
+}
+
+fn im_length_symbol(size) {
+    if size < 11 { return size + 254 }
+    if size == 258 { return 285 }
+    let bits = im_width(size - 3) - 3
+    return 257 + bits * 4 + shr(size - 3, bits)
+}
+
+fn im_distance_symbol(back) {
+    if back < 5 { return back - 1 }
+    let bits = im_width(back - 1) - 2
+    return bits * 2 + shr(back - 1, bits)
+}
+
+let IM_WINDOW = 32768
+
+// Bytes into a zlib stream.  numbers: 0 how many bytes, 1 where to write; buffers: [bytes, out].  The place behind it, or -1 when there is too little room
+fn im_deflate() {
+    let n = im_num(0)
+    im_need(0, 0, n, 1)
+    im_need(1, im_num(1), 16, 1)
+    let src = im_buf(0)
+    im_src = im_buf(1)
+    im_at = im_num(1)
+    im_bits = 0
+    im_have = 0
+    im_put(120, 8)
+    im_put(1, 8)
+    let end = im_size(1)
+    // heads of the chains (by the hash of three bytes), the next one of every place, then what a block needs
+    let room = 32768 * 8 + IM_WINDOW * 8 + 32768 * 8 + 16384
+    let head = rt_blk_alloc_raw(room, 1)
+    let chain = head + 262144
+    let tokens = chain + IM_WINDOW * 8
+    let freq = tokens + 262144
+    let far = freq + 288 * 8
+    let lengths = far + 32 * 8
+    let codes = lengths + 320 * 8
+    let form = codes + 320 * 8
+    let few = form + 330 * 8
+    let few_lengths = few + 19 * 8
+    let few_codes = few_lengths + 19 * 8
+    var i = 0
+    var count = 0
+    var wrong = 0
+    var ended = 0
+    mem_zero(freq, 320 * 8)
+    while ended == 0 and wrong == 0 {
+        if i < n {
+            var best = 2
+            var back = 0
+            if i + 3 <= n {
+                let key = shr(band(band(ld(src, i), 16777215) * 2654435761, 4294967295), 17)
+                var at = ld(head, key * 8) - 1
+                st(chain, band(i, 32767) * 8, at)
+                st(head, key * 8, i + 1)
+                var tries = 24
+                var most = n - i
+                if most > 258 { most = 258 }
+                while at >= 0 and i - at < 32768 and tries > 0 {
+                    if ldb(src, at + best) == ldb(src, i + best) or best >= most {
+                        var k = 0
+                        while k + 8 <= most and ld(src, at + k) == ld(src, i + k) { k = k + 8 }
+                        while k < most and ldb(src, at + k) == ldb(src, i + k) { k = k + 1 }
+                        if k > best {
+                            best = k
+                            back = i - at
+                            if k >= most { break }
+                        }
+                    }
+                    let next = ld(chain, band(at, 32767) * 8)
+                    if next >= at { break }
+                    at = next
+                    tries = tries - 1
+                }
+                // three bytes from far away cost more than they save
+                if best == 3 and back > 4096 { back = 0 }
+            }
+            if back > 0 {
+                st(tokens, count * 8, bor(shl(back, 16), best))
+                let a = im_length_symbol(best) * 8
+                st(freq, a, ld(freq, a) + 1)
+                let b = im_distance_symbol(back) * 8
+                st(far, b, ld(far, b) + 1)
+                // the places inside of the match can be found later; of a long one only some
+                var k = i + 1
+                i = i + best
+                var stop = i
+                if stop + 3 > n { stop = n - 3 }
+                while k < stop {
+                    let key = shr(band(band(ld(src, k), 16777215) * 2654435761, 4294967295), 17)
+                    st(chain, band(k, 32767) * 8, ld(head, key * 8) - 1)
+                    st(head, key * 8, k + 1)
+                    k = k + 1
+                }
+            } else {
+                st(tokens, count * 8, ldb(src, i))
+                let a = ldb(src, i) * 8
+                st(freq, a, ld(freq, a) + 1)
+                i = i + 1
+            }
+            count = count + 1
+        }
+        if count == 32768 or i >= n {
+            // one block with its own two codes; a token has at most 48 bits
+            if i >= n { ended = 1 }
+            if im_at + count * 6 + 1200 > end { wrong = -1 } else {
+                st(freq, 256 * 8, 1)
+                im_lengths(freq, 286, 15, lengths)
+                im_lengths(far, 30, 15, lengths + 286 * 8)
+                im_codes(lengths, 286, codes)
+                im_codes(lengths + 286 * 8, 30, codes + 286 * 8)
+                let words = im_short_form(lengths, 316, form)
+                mem_zero(few, 19 * 8)
+                var k = 0
+                while k < words {
+                    let s = band(ld(form, k * 8), 255) * 8
+                    st(few, s, ld(few, s) + 1)
+                    k = k + 1
+                }
+                im_lengths(few, 19, 7, few_lengths)
+                im_codes(few_lengths, 19, few_codes)
+                im_put(ended, 1)
+                im_put(2, 2)
+                im_put(29, 5)
+                im_put(29, 5)
+                im_put(15, 4)
+                k = 0
+                while k < 19 {
+                    im_put(ld(few_lengths, im_order(k) * 8), 3)
+                    k = k + 1
+                }
+                k = 0
+                while k < words {
+                    let v = ld(form, k * 8)
+                    let s = band(v, 255)
+                    im_put_code(few_codes, s)
+                    if s == 16 { im_put(shr(v, 8), 2) }
+                    if s == 17 { im_put(shr(v, 8), 3) }
+                    if s == 18 { im_put(shr(v, 8), 7) }
+                    k = k + 1
+                }
+                k = 0
+                while k < count {
+                    let v = ld(tokens, k * 8)
+                    if v < 256 { im_put_code(codes, v) } else {
+                        let size = band(v, 65535)
+                        let s = im_length_symbol(size)
+                        im_put_code(codes, s)
+                        im_put(size - im_base_length(s), im_extra_length(s))
+                        let away = shr(v, 16)
+                        let d = im_distance_symbol(away)
+                        im_put_code(codes, 286 + d)
+                        if d > 3 { im_put(away - im_base_distance(d), shr(d, 1) - 1) }
+                    }
+                    k = k + 1
+                }
+                im_put_code(codes, 256)
+                mem_zero(freq, 320 * 8)
+                count = 0
+            }
+        }
+    }
+    if im_have > 0 { im_put(0, 8 - im_have) }
+    // Adler-32
+    var a = 1
+    var b = 0
+    i = 0
+    while i < n {
+        var stop = i + 3000
+        if stop > n { stop = n }
+        while i < stop {
+            a = a + ldb(src, i)
+            b = b + a
+            i = i + 1
+        }
+        a = wrem(a, 65521)
+        b = wrem(b, 65521)
+    }
+    im_put(shr(b, 8), 8)
+    im_put(band(b, 255), 8)
+    im_put(shr(a, 8), 8)
+    im_put(band(a, 255), 8)
+    rt_blk_free(head, room)
+    if wrong != 0 { return wrong }
+    return im_at
+}
+
+// CRC-32 of a part of a buffer.  numbers: from, how many
+var im_crcs = 0
+
+fn im_crc() {
+    im_need(0, im_num(0), im_num(1), 1)
+    if im_crcs == 0 {
+        let t = rt_blk_alloc_raw(2048, 0)
+        var i = 0
+        while i < 256 {
+            var c = i
+            var k = 0
+            while k < 8 {
+                if band(c, 1) == 1 { c = bxor(shr(c, 1), 3988292384) } else { c = shr(c, 1) }
+                k = k + 1
+            }
+            st(t, i * 8, c)
+            i = i + 1
+        }
+        im_crcs = t
+    }
+    let t = im_crcs
+    var p = im_buf(0) + im_num(0)
+    let stop = p + im_num(1)
+    var c = 4294967295
+    while p < stop {
+        c = bxor(ld(t, band(bxor(c, ldb(p, 0)), 255) * 8), shr(c, 8))
+        p = p + 1
+    }
+    return bxor(c, 4294967295)
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------------------------ GIF
+
+// The places in the table of colors out of the data of a GIF picture (its pieces already behind each other).  numbers: 0 bytes of data, 1 bits of a color, 2 pixels; buffers: [data, places].
+// How many pixels came (a damaged file has fewer), or -1 for nonsense
+fn im_lzw() {
+    let first = im_num(1)
+    let most = im_num(2)
+    im_need(0, 0, im_num(0), 1)
+    im_need(1, 0, most, 1)
+    if first < 2 or first > 8 { return -1 }
+    im_src = im_buf(0)
+    im_at = 0
+    im_end = im_num(0)
+    im_bits = 0
+    im_have = 0
+    // for every word: the word before it, its last color, its length
+    let table = rt_blk_alloc_raw(4096 * 24, 1)
+    let out = im_buf(1)
+    let clear = shl(1, first)
+    var i = 0
+    while i < clear {
+        st(table, i * 24 + 8, i)
+        st(table, i * 24 + 16, 1)
+        i = i + 1
+    }
+    var next = clear + 2
+    var size = first + 1
+    var before = -1
+    var o = 0
+    while o < most {
+        let word = im_get(size)
+        if im_have < 0 or word == clear + 1 { break }
+        if word == clear {
+            next = clear + 2
+            size = first + 1
+            before = -1
+        } else {
+            if word > next or (word == next and before < 0) or (before < 0 and word >= clear) { break }
+            var from = word
+            var length = 0
+            if word == next {
+                from = before
+                length = ld(table, before * 24 + 16) + 1
+            } else { length = ld(table, word * 24 + 16) }
+            // backwards into its place; what is behind the picture is not written
+            var at = o + length - 1
+            if word == next { at = at - 1 }
+            var color = 0
+            var w = from
+            while at >= o {
+                color = ld(table, w * 24 + 8)
+                if at < most { stb(out, at, color) }
+                w = ld(table, w * 24)
+                at = at - 1
+            }
+            if word == next and o + length - 1 < most { stb(out, o + length - 1, color) }
+            o = o + length
+            if before >= 0 and next < 4096 {
+                st(table, next * 24, before)
+                st(table, next * 24 + 8, color)
+                st(table, next * 24 + 16, ld(table, before * 24 + 16) + 1)
+                next = next + 1
+                if next == shl(1, size) and size < 12 { size = size + 1 }
+            }
+            before = word
+        }
+    }
+    rt_blk_free(table, 4096 * 24)
+    if o > most { return most }
+    return o
+}
+
+// Places into pixels.  numbers: 0, 1 size of the picture, 2, 3 where the piece is, 4, 5 its size, 6 1: its rows are not in order, 7 the place that is not there or -1; buffers: [places, table of
+// 256 pixels, pixels]
+fn im_places() {
+    let wide = im_num(0)
+    let tall = im_num(1)
+    let w = im_num(4)
+    let h = im_num(5)
+    if wide < 1 or tall < 1 or wide > 65536 or tall > 65536 or im_num(2) < 0 or im_num(3) < 0 or w < 0 or h < 0 or im_num(2) + w > wide or im_num(3) + h > tall { return rt_fail("std.image: outside of a buffer") }
+    im_need(0, 0, w * h, 1)
+    im_need(1, 0, 256, 4)
+    im_need(2, 0, wide * tall, 4)
+    let gone = im_num(7)
+    var p = im_buf(0)
+    var pass = 0
+    var line = 0
+    var step = 1
+    if im_num(6) == 1 { step = 8 }
+    var y = 0
+    while y < h {
+        let q = im_buf(2) + ((im_num(3) + line) * wide + im_num(2)) * 4
+        var x = 0
+        while x < w {
+            let at = ldb(p, x)
+            if at != gone {
+                let c = ld(im_buf(1), at * 4)
+                stb(q, x * 4, c)
+                stb(q, x * 4 + 1, shr(c, 8))
+                stb(q, x * 4 + 2, shr(c, 16))
+                stb(q, x * 4 + 3, shr(c, 24))
+            }
+            x = x + 1
+        }
+        p = p + w
+        line = line + step
+        while line >= h and y + 1 < h {
+            pass = pass + 1
+            step = shr(16, pass)
+            line = shr(step, 1)
+        }
+        y = y + 1
+    }
+    return 0
+}
+
+// the first n bytes of a buffer into a file, all or nothing
+fn rt_im_write(p, b, nv) {
+    let name = "std.image.save"
+    if rt_tag(b) != T_BB or band(nv, 1) == 0 or nv < 1 or sar(nv, 1) > ld(b, 8) { return rt_fail("std.image: outside of a buffer") }
+    rt_write_atomic(name, rt_path_arg(p, name), ld(b, 24), sar(nv, 1))
+    return NULL
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------------------------ WebP without loss (VP8L)
+
+// A code of this format: 256 words for the next eight bits (2^40 | length << 16 | symbol, 0: longer), 16 with how many codes have each length, then the symbols in the order of their codes.
+// A code with a single symbol takes no bits.
+let IM_FAST = 1099511627776
+
+fn im_code8(lengths, n, t) {
+    mem_zero(t, 2176)
+    var used = 0
+    var only = 0
+    var i = 0
+    while i < n {
+        let size = ld(lengths, i * 8)
+        if size > 0 {
+            used = used + 1
+            only = i
+            st(t, 2048 + size * 8, ld(t, 2048 + size * 8) + 1)
+        }
+        i = i + 1
+    }
+    if used == 0 { return 0 }
+    if used == 1 {
+        i = 0
+        while i < 256 {
+            st(t, i * 8, bor(IM_FAST, only))
+            i = i + 1
+        }
+        return 1
+    }
+    let first = rt_blk_alloc_raw(256, 1)
+    var left = 1
+    var code = 0
+    var place = 0
+    var size = 1
+    while size < 16 {
+        let count = ld(t, 2048 + size * 8)
+        left = left * 2 - count
+        if left < 0 { size = 100 } else {
+            st(first, size * 8, place)
+            st(first, 128 + size * 8, code)
+            place = place + count
+            code = (code + count) * 2
+            size = size + 1
+        }
+    }
+    if left != 0 {
+        rt_blk_free(first, 256)
+        return 0
+    }
+    i = 0
+    while i < n {
+        size = ld(lengths, i * 8)
+        if size > 0 {
+            place = ld(first, size * 8)
+            st(first, size * 8, place + 1)
+            st(t, 2176 + place * 8, i)
+            code = ld(first, 128 + size * 8)
+            st(first, 128 + size * 8, code + 1)
+            if size <= 8 {
+                var turned = 0
+                var k = 0
+                while k < size {
+                    turned = bor(shl(turned, 1), band(shr(code, k), 1))
+                    k = k + 1
+                }
+                while turned < 256 {
+                    st(t, turned * 8, bor(IM_FAST, bor(shl(size, 16), i)))
+                    turned = turned + shl(1, size)
+                }
+            }
+        }
+        i = i + 1
+    }
+    rt_blk_free(first, 256)
+    return 1
+}
+
+// the next symbol; every code here is complete, so there always is one
+fn im_letter8(t) {
+    if im_have < 15 { im_more() }
+    let fast = ld(t, band(im_bits, 255) * 8)
+    if fast != 0 {
+        let size = band(shr(fast, 16), 255)
+        im_bits = shr(im_bits, size)
+        im_have = im_have - size
+        return band(fast, 65535)
+    }
+    var code = 0
+    var first = 0
+    var place = 0
+    var size = 1
+    while size < 16 {
+        code = bor(code, band(shr(im_bits, size - 1), 1))
+        let count = ld(t, 2048 + size * 8)
+        if code - count < first {
+            im_bits = shr(im_bits, size)
+            im_have = im_have - size
+            return ld(t, 2176 + (place + code - first) * 8)
+        }
+        place = place + count
+        first = (first + count) * 2
+        code = code * 2
+        size = size + 1
+    }
+    return 0
+}
+
+// in which order the lengths of the code for lengths stand
+fn im_order8(i) {
+    if i < 2 { return 17 + i }
+    if i < 7 { return i - 2 }
+    if i == 7 { return 5 }
+    if i == 8 { return 16 }
+    return i - 3
+}
+
+// one code out of the file for n symbols; 0 for nonsense.  lengths: room for 2400 words and a code behind them
+fn im_read_code(n, t, lengths) {
+    mem_zero(lengths, n * 8)
+    if im_get(1) == 1 {
+        let two = im_get(1)
+        var bits = 1
+        if im_get(1) == 1 { bits = 8 }
+        let a = im_get(bits)
+        if a >= n { return 0 }
+        st(lengths, a * 8, 1)
+        if two == 1 {
+            let b = im_get(8)
+            if b >= n { return 0 }
+            st(lengths, b * 8, 1)
+        }
+        return im_code8(lengths, n, t)
+    }
+    let few = im_get(4) + 4
+    let own = lengths + 19200
+    var i = 0
+    mem_zero(lengths, 152)
+    while i < few {
+        st(lengths, im_order8(i) * 8, im_get(3))
+        i = i + 1
+    }
+    if im_code8(lengths, 19, own) == 0 { return 0 }
+    mem_zero(lengths, 152)
+    var left = n
+    if im_get(1) == 1 {
+        let bits = 2 + 2 * im_get(3)
+        left = 2 + im_get(bits)
+        if left > n { return 0 }
+    }
+    var before = 8
+    i = 0
+    while i < n and left > 0 {
+        left = left - 1
+        let s = im_letter8(own)
+        if s < 16 {
+            st(lengths, i * 8, s)
+            i = i + 1
+            if s != 0 { before = s }
+        } else {
+            var times = 0
+            var size = 0
+            if s == 16 {
+                times = 3 + im_get(2)
+                size = before
+            }
+            if s == 17 { times = 3 + im_get(3) }
+            if s == 18 { times = 11 + im_get(7) }
+            if i + times > n { return 0 }
+            while times > 0 {
+                st(lengths, i * 8, size)
+                i = i + 1
+                times = times - 1
+            }
+        }
+        if im_have < 0 { return 0 }
+    }
+    return im_code8(lengths, n, t)
+}
+
+// a number of the kind that lengths and distances are
+fn im_count8(symbol) {
+    if symbol < 4 { return symbol + 1 }
+    let extra = shr(symbol - 2, 1)
+    return shl(2 + band(symbol, 1), extra) + im_get(extra) + 1
+}
+
+// the 120 places near a pixel, the nearest first: rows up << 4 | 8 - columns to the left
+var im_near = 0
+
+fn im_nearby() {
+    if im_near != 0 { return im_near }
+    let t = rt_blk_alloc_raw(128, 1)
+    // by how far they are; of two that are equally far the one with fewer rows up comes later, the left one before the right one
+    var o = 0
+    var far = 1
+    while far <= 113 {
+        var y = 7
+        while y >= 0 {
+            var x = 0
+            while x <= 8 {
+                if x * x + y * y == far {
+                    if y > 0 or x > 0 {
+                        // to the left (or straight up), then to the right
+                        stb(t, o, bor(shl(y, 4), 8 - x))
+                        o = o + 1
+                        if x > 0 and x < 8 and y > 0 {
+                            stb(t, o, bor(shl(y, 4), 8 + x))
+                            o = o + 1
+                        }
+                    }
+                }
+                x = x + 1
+            }
+            y = y - 1
+        }
+        far = far + 1
+    }
+    im_near = t
+    return t
+}
+
+// One picture of the file into `out` (4 bytes a pixel: blue, green, red, opacity).  main: it may have several groups of codes.  0, or a negative number
+fn im_picture8(wide, tall, out, main) {
+    var cache_bits = 0
+    if im_get(1) == 1 {
+        cache_bits = im_get(4)
+        if cache_bits < 1 or cache_bits > 11 { return -1 }
+    }
+    let pixels = wide * tall
+    var groups = 1
+    var block = 0
+    var map = 0
+    var map_wide = 0
+    var map_room = 0
+    if main == 1 {
+        if im_get(1) == 1 {
+            block = im_get(3) + 2
+            map_wide = shr(wide + shl(1, block) - 1, block)
+            let map_tall = shr(tall + shl(1, block) - 1, block)
+            map_room = map_wide * map_tall * 4 + 16
+            map = rt_blk_alloc_raw(map_room, 1)
+            let r = im_picture8(map_wide, map_tall, map, 0)
+            if r != 0 { return r }
+            var i = 0
+            while i < map_wide * map_tall {
+                let g = band(shr(ld(map, i * 4), 8), 65535)
+                if g >= groups { groups = g + 1 }
+                i = i + 1
+            }
+        }
+    }
+    var cache_size = 0
+    if cache_bits > 0 { cache_size = shl(1, cache_bits) }
+    // five codes for a group
+    let green_room = 2176 + (280 + cache_size) * 8
+    let group_room = green_room + 3 * (2176 + 2048) + 2176 + 320
+    let codes_room = groups * group_room
+    if codes_room > 536870912 or rt_mem_can(codes_room + pixels) == 0 { return -4 }
+    let codes = rt_blk_alloc_raw(codes_room, 0)
+    let lengths = rt_blk_alloc_raw(19200 + 2560, 0)
+    var g = 0
+    var wrong = 0
+    while g < groups and wrong == 0 {
+        var t = codes + g * group_room
+        if im_read_code(280 + cache_size, t, lengths) == 0 { wrong = -1 }
+        t = t + green_room
+        var k = 0
+        while k < 3 and wrong == 0 {
+            if im_read_code(256, t, lengths) == 0 { wrong = -1 }
+            t = t + 4224
+            k = k + 1
+        }
+        if wrong == 0 { if im_read_code(40, t, lengths) == 0 { wrong = -1 } }
+        if im_have < 0 { wrong = -3 }
+        g = g + 1
+    }
+    let near = im_nearby()
+    let cache = rt_blk_alloc_raw(8 * 2048 + 16, 1)
+    let shift = 32 - cache_bits
+    var o = 0
+    var x = 0
+    var y = 0
+    let mask = shl(1, block) - 1
+    var t = codes
+    while o < pixels and wrong == 0 {
+        if map != 0 and band(x, mask) == 0 { t = codes + band(shr(ld(map, (shr(y, block) * map_wide + shr(x, block)) * 4), 8), 65535) * group_room }
+        let s = im_letter8(t)
+        var count = 1
+        if s < 256 {
+            let red = im_letter8(t + green_room)
+            let blue = im_letter8(t + green_room + 4224)
+            let solid = im_letter8(t + green_room + 8448)
+            st(out, o * 4, bor(bor(blue, shl(s, 8)), bor(shl(red, 16), shl(solid, 24))))
+        } else if s < 280 {
+            count = im_count8(s - 256)
+            let far = im_count8(im_letter8(t + green_room + 12672))
+            var back = far - 120
+            if far <= 120 {
+                let v = ldb(near, far - 1)
+                back = shr(v, 4) * wide + 8 - band(v, 15)
+                if back < 1 { back = 1 }
+            }
+            if back > o or o + count > pixels { wrong = -1 } else {
+                var i = 0
+                let p = out + o * 4
+                while i < count {
+                    let c = band(ld(p, (i - back) * 4), 4294967295)
+                    st(p, i * 4, c)
+                    i = i + 1
+                }
+            }
+        } else {
+            // the cache has at most `cache_size` places, and the code has no symbol beyond them
+            st(out, o * 4, ld(cache, (s - 280) * 8))
+        }
+        if wrong == 0 {
+            if cache_bits > 0 {
+                var i = 0
+                while i < count {
+                    let c = band(ld(out, (o + i) * 4), 4294967295)
+                    st(cache, shr(band(c * 506832829, 4294967295), shift) * 8, c)
+                    i = i + 1
+                }
+            }
+            o = o + count
+            x = x + count
+            if x >= wide {
+                while x >= wide {
+                    x = x - wide
+                    y = y + 1
+                }
+            }
+            // a run ends inside of another block
+            if count > 1 and map != 0 and band(x, mask) != 0 and o < pixels { t = codes + band(shr(ld(map, (shr(y, block) * map_wide + shr(x, block)) * 4), 8), 65535) * group_room }
+            if im_have < 0 { wrong = -3 }
+        }
+    }
+    rt_blk_free(cache, 8 * 2048 + 16)
+    rt_blk_free(codes, codes_room)
+    rt_blk_free(lengths, 19200 + 2560)
+    if map != 0 { rt_blk_free(map, map_room) }
+    // the bytes behind the last pixel belong to nobody
+    return wrong
+}
+
+// the middle of two pixels, each color for itself
+fn im_middle(a, b) { return band(shr(bxor(a, b), 1), 2139062143) + band(a, b) }
+
+fn im_abs(v) {
+    if v < 0 { return 0 - v }
+    return v
+}
+
+fn im_select(l, t, c) {
+    var a = 0
+    var b = 0
+    var i = 0
+    while i < 32 {
+        let p = band(shr(c, i), 255)
+        a = a + im_abs(band(shr(t, i), 255) - p)
+        b = b + im_abs(band(shr(l, i), 255) - p)
+        i = i + 8
+    }
+    if a < b { return l }
+    return t
+}
+
+// every color l + t - c, held within a byte (half: a + (a - c) / 2)
+fn im_sum(a, b, c, half) {
+    var r = 0
+    var i = 0
+    while i < 32 {
+        let x = band(shr(a, i), 255)
+        let z = band(shr(c, i), 255)
+        var v = 0
+        if half == 0 { v = x + band(shr(b, i), 255) - z } else {
+            var d = x - z
+            if d < 0 { d = 0 - shr(0 - d, 1) } else { d = shr(d, 1) }
+            v = x + d
+        }
+        r = bor(r, shl(im_byte(v), i))
+        i = i + 8
+    }
+    return r
+}
+
+// two pixels added, each color for itself
+fn im_add8(a, b) {
+    return bor(band(band(a, 4278255360) + band(b, 4278255360), 4278255360), band(band(a, 16711935) + band(b, 16711935), 16711935))
+}
+
+fn im_guess8(mode, l, t, tr, tl) {
+    if mode == 1 { return l }
+    if mode == 2 { return t }
+    if mode == 3 { return tr }
+    if mode == 4 { return tl }
+    if mode == 5 { return im_middle(im_middle(l, tr), t) }
+    if mode == 6 { return im_middle(l, tl) }
+    if mode == 7 { return im_middle(l, t) }
+    if mode == 8 { return im_middle(tl, t) }
+    if mode == 9 { return im_middle(t, tr) }
+    if mode == 10 { return im_middle(im_middle(l, tl), im_middle(t, tr)) }
+    if mode == 11 { return im_select(l, t, tl) }
+    if mode == 12 { return im_sum(l, t, tl, 0) }
+    if mode == 13 { return im_sum(im_middle(l, t), 0, tl, 1) }
+    return 4278190080
+}
+
+fn im_signed8(v) {
+    let b = band(v, 255)
+    if b > 127 { return b - 256 }
+    return b
+}
+
+// A VP8L stream.  numbers: 0 first byte (behind the five of the head), 1 end, 2 width, 3 height; buffers: [file, pixels].  0; -1 nonsense, -3 it ends in the middle, -4 too many codes
+fn im_lossless() {
+    let wide = im_num(2)
+    let tall = im_num(3)
+    if wide < 1 or tall < 1 or wide > 16384 or tall > 16384 { return rt_fail("std.image: outside of a buffer") }
+    im_need(0, im_num(0), im_num(1) - im_num(0), 1)
+    im_need(1, 0, wide * tall, 4)
+    im_src = im_buf(0)
+    im_at = im_num(0)
+    im_end = im_num(1)
+    im_bits = 0
+    im_have = 0
+    // the changes that were made to the picture: kind, bits, their own picture, its size
+    let plan = rt_blk_alloc(4 * 32, 1)
+    var steps = 0
+    var seen = 0
+    var w = wide
+    while im_get(1) == 1 {
+        let kind = im_get(2)
+        if band(seen, shl(1, kind)) != 0 or im_have < 0 { return -1 }
+        seen = bor(seen, shl(1, kind))
+        let s = plan + steps * 32
+        st(s, 0, kind)
+        if kind < 2 {
+            let bits = im_get(3) + 2
+            let a = shr(w + shl(1, bits) - 1, bits)
+            let b = shr(tall + shl(1, bits) - 1, bits)
+            let data = rt_blk_alloc_raw(a * b * 4 + 16, 1)
+            st(s, 8, bits)
+            st(s, 16, data)
+            st(s, 24, a)
+            let r = im_picture8(a, b, data, 0)
+            if r != 0 { return r }
+        }
+        if kind == 3 {
+            let count = im_get(8) + 1
+            // 256 places, those behind the last color are empty
+            let data = rt_blk_alloc_raw(256 * 4 + 16, 1)
+            let r = im_picture8(count, 1, data, 0)
+            if r != 0 { return r }
+            st(data, count * 4, 0)
+            var i = 1
+            while i < count {
+                let c = im_add8(band(ld(data, i * 4), 4294967295), band(ld(data, i * 4 - 4), 4294967295))
+                stb(data, i * 4, c)
+                stb(data, i * 4 + 1, shr(c, 8))
+                stb(data, i * 4 + 2, shr(c, 16))
+                stb(data, i * 4 + 3, shr(c, 24))
+                i = i + 1
+            }
+            var bits = 0
+            if count <= 16 { bits = 1 }
+            if count <= 4 { bits = 2 }
+            if count <= 2 { bits = 3 }
+            st(s, 8, bits)
+            st(s, 16, data)
+            st(s, 24, w)
+            w = shr(w + shl(1, bits) - 1, bits)
+        }
+        steps = steps + 1
+        if steps == 4 { break }
+    }
+    if steps == 4 { if im_get(1) == 1 { return -1 } }
+    let out = im_buf(1)
+    let r = im_picture8(w, tall, out, 1)
+    if r != 0 { return r }
+    while steps > 0 {
+        steps = steps - 1
+        let s = plan + steps * 32
+        let kind = ld(s, 0)
+        let bits = ld(s, 8)
+        let data = ld(s, 16)
+        let a = ld(s, 24)
+        let n = w * tall
+        if kind == 2 {
+            var i = 0
+            while i < n {
+                let p = out + i * 4
+                let green = ldb(p, 1)
+                stb(p, 0, ldb(p, 0) + green)
+                stb(p, 2, ldb(p, 2) + green)
+                i = i + 1
+            }
+        }
+        if kind == 1 {
+            var y = 0
+            while y < tall {
+                var x = 0
+                while x < w {
+                    let m = ld(data, (shr(y, bits) * a + shr(x, bits)) * 4)
+                    let p = out + (y * w + x) * 4
+                    let green = im_signed8(ldb(p, 1))
+                    let red = band(ldb(p, 2) + sar(im_signed8(m) * green, 5), 255)
+                    stb(p, 2, red)
+                    stb(p, 0, ldb(p, 0) + sar(im_signed8(shr(m, 8)) * green, 5) + sar(im_signed8(shr(m, 16)) * im_signed8(red), 5))
+                    x = x + 1
+                }
+                y = y + 1
+            }
+        }
+        if kind == 0 {
+            var y = 0
+            while y < tall {
+                var p = out + y * w * 4
+                var x = 0
+                var left = 0
+                let row = w * 4
+                while x < w {
+                    var guess = 0
+                    if y == 0 {
+                        guess = left
+                        if x == 0 { guess = 4278190080 }
+                    } else if x == 0 { guess = band(ld(p - row, 0), 4294967295) } else {
+                        let above = ld(p - row, 0)
+                        guess = im_guess8(band(shr(ld(data, (shr(y, bits) * a + shr(x, bits)) * 4), 8), 15), left, band(above, 4294967295), shr(above, 32), band(ld(p - row - 4, 0), 4294967295))
+                    }
+                    left = im_add8(band(ld(p, 0), 4294967295), guess)
+                    stb(p, 0, left)
+                    stb(p, 1, shr(left, 8))
+                    stb(p, 2, shr(left, 16))
+                    stb(p, 3, shr(left, 24))
+                    p = p + 4
+                    x = x + 1
+                }
+                y = y + 1
+            }
+        }
+        if kind == 3 {
+            // several places in the table stand in one pixel: from the end, so that nothing is lost
+            let each = shr(8, bits)
+            var y = tall - 1
+            while y >= 0 {
+                var x = a - 1
+                while x >= 0 {
+                    let v = ldb(out, (y * w + shr(x, bits)) * 4 + 1)
+                    let place = band(shr(v, band(x, shl(1, bits) - 1) * each), shl(1, each) - 1)
+                    let c = ld(data, place * 4)
+                    let p = out + (y * a + x) * 4
+                    stb(p, 0, c)
+                    stb(p, 1, shr(c, 8))
+                    stb(p, 2, shr(c, 16))
+                    stb(p, 3, shr(c, 24))
+                    x = x - 1
+                }
+                y = y - 1
+            }
+            w = a
+        }
+    }
+    return 0
+}
+
+// blue and red change places: numbers: how many pixels; buffers: [pixels]
+fn im_swap() {
+    im_need(0, 0, im_num(0), 4)
+    var p = im_buf(0)
+    let stop = p + im_num(0) * 4
+    while p < stop {
+        let b = ldb(p, 0)
+        stb(p, 0, ldb(p, 2))
+        stb(p, 2, b)
+        p = p + 4
+    }
+    return 0
+}
+
+// The opacity of a WebP picture with loss.  numbers: 0 first byte of its data, 1 end, 2 width, 3 height, 4 how it was made different (0..3), 5 1: `from` is a picture and its green color counts;
+// buffers: [data, pixels, from].  0, or -3
+fn im_opacity() {
+    let wide = im_num(2)
+    let tall = im_num(3)
+    let how = im_num(4)
+    let green = im_num(5)
+    if wide < 1 or tall < 1 or wide > 65536 or tall > 65536 { return rt_fail("std.image: outside of a buffer") }
+    im_need(1, 0, wide * tall, 4)
+    if green == 1 { im_need(2, 0, wide * tall, 4) } else {
+        im_need(0, im_num(0), im_num(1) - im_num(0), 1)
+        if im_num(1) - im_num(0) < wide * tall { return -3 }
+    }
+    let row = wide * 4
+    var y = 0
+    while y < tall {
+        let q = im_buf(1) + y * row + 3
+        var x = 0
+        while x < wide {
+            var v = 0
+            if green == 1 { v = ldb(im_buf(2), (y * wide + x) * 4 + 1) } else { v = ldb(im_buf(0), im_num(0) + y * wide + x) }
+            let at = q + x * 4
+            var guess = 0
+            if how > 0 {
+                if y == 0 { if x > 0 { guess = ldb(at - 4, 0) } } else if x == 0 { guess = ldb(at, 0 - row) } else if how == 1 { guess = ldb(at - 4, 0) } else if how == 2 { guess = ldb(at, 0 - row) } else {
+                    guess = im_byte(ldb(at - 4, 0) + ldb(at, 0 - row) - ldb(at, 0 - row - 4))
+                }
+            }
+            stb(at, 0, v + guess)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return 0
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------------------------ WebP with loss (VP8, RFC 6386)
+
+// One reader of yes and no: [value, range - 1, bits, place, end, bytes that were missing] (words)
+fn im_ask_new(r, at, end) {
+    st(r, 0, 0)
+    st(r, 8, 254)
+    st(r, 16, -8)
+    st(r, 24, at)
+    st(r, 32, end)
+    st(r, 40, 0)
+    return 0
+}
+
+// one question; `chance` of 256 that the answer is no
+fn im_ask(r, chance) {
+    var bits = ld(r, 16)
+    var value = ld(r, 0)
+    if bits < 0 {
+        var at = ld(r, 24)
+        while bits < 40 {
+            var b = 0
+            if at < ld(r, 32) {
+                b = ldb(im_src, at)
+                at = at + 1
+            } else { st(r, 40, ld(r, 40) + 1) }
+            value = bor(shl(value, 8), b)
+            bits = bits + 8
+        }
+        st(r, 24, at)
+    }
+    var range = ld(r, 8)
+    let split = shr(range * chance, 8)
+    var answer = 0
+    if shr(value, bits) > split {
+        range = range - split
+        value = value - shl(split + 1, bits)
+        answer = 1
+    } else { range = split + 1 }
+    while range < 128 {
+        range = shl(range, 1)
+        bits = bits - 1
+    }
+    st(r, 0, value)
+    st(r, 8, range - 1)
+    st(r, 16, bits)
+    return answer
+}
+
+fn im_ask_number(r, bits) {
+    var v = 0
+    var i = 0
+    while i < bits {
+        v = v * 2 + im_ask(r, 128)
+        i = i + 1
+    }
+    return v
+}
+
+// a number with a sign that is only there when the first question says so
+fn im_ask_change(r, bits) {
+    if im_ask(r, 128) == 0 { return 0 }
+    let v = im_ask_number(r, bits)
+    if im_ask(r, 128) == 1 { return 0 - v }
+    return v
+}
+
+fn im_ask_large(r, p) {
+    if im_ask(r, ldb(p, 3)) == 0 {
+        if im_ask(r, ldb(p, 4)) == 0 { return 2 }
+        return 3 + im_ask(r, ldb(p, 5))
+    }
+    if im_ask(r, ldb(p, 6)) == 0 {
+        if im_ask(r, ldb(p, 7)) == 0 { return 5 + im_ask(r, 159) }
+        let high = im_ask(r, 165)
+        return 7 + 2 * high + im_ask(r, 145)
+    }
+    let a = im_ask(r, ldb(p, 8))
+    let kind = 2 * a + im_ask(r, ldb(p, 9 + a))
+    var v = 0
+    // the chances of the bits, highest first, as bytes of words
+    var one = 0
+    var two = 0
+    if kind == 0 { one = bor(173, bor(shl(148, 8), shl(140, 16))) }
+    if kind == 1 { one = bor(bor(176, shl(155, 8)), bor(shl(140, 16), shl(135, 24))) }
+    if kind == 2 { one = bor(bor(bor(180, shl(157, 8)), bor(shl(141, 16), shl(134, 24))), shl(130, 32)) }
+    if kind == 3 {
+        one = bor(bor(bor(254, shl(254, 8)), bor(shl(243, 16), shl(230, 24))), bor(bor(shl(196, 32), shl(177, 40)), bor(shl(153, 48), shl(140, 56))))
+        two = bor(133, bor(shl(130, 8), shl(129, 16)))
+    }
+    while one != 0 {
+        v = v * 2 + im_ask(r, band(one, 255))
+        one = shr(one, 8)
+        if one == 0 {
+            one = two
+            two = 0
+        }
+    }
+    return v + 3 + shl(8, kind)
+}
+
+fn im_band(n) {
+    if n < 4 { return n }
+    if n == 4 { return 6 }
+    if n == 5 { return 4 }
+    if n == 6 { return 5 }
+    if n == 15 { return 7 }
+    return 6
+}
+
+// The coefficients n.. of a block of four by four into `out` (16 words).  p: the chances of its kind (8 bands x 3 x 11).  Where it ends
+fn im_block4(r, p, context, dc, ac, from, out) {
+    var n = from
+    var q = p + im_band(n) * 33 + context * 11
+    while n < 16 {
+        if im_ask(r, ldb(q, 0)) == 0 { return n }
+        while im_ask(r, ldb(q, 1)) == 0 {
+            n = n + 1
+            if n == 16 { return 16 }
+            q = p + im_band(n) * 33
+        }
+        var v = 1
+        let next = p + im_band(n + 1) * 33
+        if im_ask(r, ldb(q, 2)) == 0 { q = next + 11 } else {
+            v = im_ask_large(r, q)
+            q = next + 22
+        }
+        if im_ask(r, 128) == 1 { v = 0 - v }
+        if n == 0 { v = v * dc } else { v = v * ac }
+        st(out, ldb(im_zag, n) * 8, v)
+        n = n + 1
+    }
+    return 16
+}
+
+var im_zag = 0
+
+fn im_zag4() {
+    if im_zag != 0 { return 0 }
+    let z = rt_blk_alloc_raw(24, 1)
+    stb(z, 1, 1)
+    stb(z, 2, 4)
+    stb(z, 3, 8)
+    stb(z, 4, 5)
+    stb(z, 5, 2)
+    stb(z, 6, 3)
+    stb(z, 7, 6)
+    stb(z, 8, 9)
+    stb(z, 9, 12)
+    stb(z, 10, 13)
+    stb(z, 11, 10)
+    stb(z, 12, 7)
+    stb(z, 13, 11)
+    stb(z, 14, 14)
+    stb(z, 15, 15)
+    im_zag = z
+    return 0
+}
+
+fn im_mul1(a) { return sar(a * 20091, 16) + a }
+fn im_mul2(a) { return sar(a * 35468, 16) }
+
+// four by four coefficients back, added to what is at `to`
+fn im_add4(c, to, row) {
+    let t = im_room4
+    var i = 0
+    while i < 4 {
+        let p = c + i * 8
+        let a = ld(p, 0) + ld(p, 64)
+        let b = ld(p, 0) - ld(p, 64)
+        let e = im_mul2(ld(p, 32)) - im_mul1(ld(p, 96))
+        let d = im_mul1(ld(p, 32)) + im_mul2(ld(p, 96))
+        st(t, i * 32, a + d)
+        st(t, i * 32 + 8, b + e)
+        st(t, i * 32 + 16, b - e)
+        st(t, i * 32 + 24, a - d)
+        i = i + 1
+    }
+    i = 0
+    while i < 4 {
+        let p = t + i * 8
+        let q = to + i * row
+        let first = ld(p, 0) + 4
+        let a = first + ld(p, 64)
+        let b = first - ld(p, 64)
+        let e = im_mul2(ld(p, 32)) - im_mul1(ld(p, 96))
+        let d = im_mul1(ld(p, 32)) + im_mul2(ld(p, 96))
+        stb(q, 0, im_byte(ldb(q, 0) + sar(a + d, 3)))
+        stb(q, 1, im_byte(ldb(q, 1) + sar(b + e, 3)))
+        stb(q, 2, im_byte(ldb(q, 2) + sar(b - e, 3)))
+        stb(q, 3, im_byte(ldb(q, 3) + sar(a - d, 3)))
+        i = i + 1
+    }
+    return 0
+}
+
+var im_room4 = 0
+
+// the sixteen first coefficients of the blocks out of their own block
+fn im_walsh(c, out) {
+    let t = im_room4
+    var i = 0
+    while i < 4 {
+        let p = c + i * 8
+        let a0 = ld(p, 0) + ld(p, 96)
+        let a1 = ld(p, 32) + ld(p, 64)
+        let a2 = ld(p, 32) - ld(p, 64)
+        let a3 = ld(p, 0) - ld(p, 96)
+        st(t, i * 8, a0 + a1)
+        st(t, i * 8 + 64, a0 - a1)
+        st(t, i * 8 + 32, a3 + a2)
+        st(t, i * 8 + 96, a3 - a2)
+        i = i + 1
+    }
+    i = 0
+    while i < 4 {
+        let p = t + i * 32
+        let d = ld(p, 0) + 3
+        let a0 = d + ld(p, 24)
+        let a1 = ld(p, 8) + ld(p, 16)
+        let a2 = ld(p, 8) - ld(p, 16)
+        let a3 = d - ld(p, 24)
+        st(out, i * 512, sar(a0 + a1, 3))
+        st(out, i * 512 + 128, sar(a3 + a2, 3))
+        st(out, i * 512 + 256, sar(a0 - a1, 3))
+        st(out, i * 512 + 384, sar(a3 - a2, 3))
+        i = i + 1
+    }
+    return 0
+}
+
+// A guess for a square of `size` (16 or 8) at p from the row above and the column to the left.  mode: 0 middle, 1 both, 2 from above, 3 from the left
+fn im_guess(p, row, size, mode, x, y) {
+    var i = 0
+    if mode == 0 {
+        var sum = 0
+        var half = size
+        if y > 0 {
+            while i < size {
+                sum = sum + ldb(p, i - row)
+                i = i + 1
+            }
+            half = half + size
+        }
+        i = 0
+        if x > 0 {
+            while i < size {
+                sum = sum + ldb(p, i * row - 1)
+                i = i + 1
+            }
+            half = half + size
+        }
+        // half is now size (nothing there), 2 size (one side) or 3 size (both)
+        var v = 128
+        if half == 2 * size { v = wdiv(sum + shr(size, 1), size) }
+        if half == 3 * size { v = wdiv(sum + size, 2 * size) }
+        i = 0
+        let word = v * 72340172838076673
+        while i < size {
+            st(p, i * row, word)
+            if size == 16 { st(p, i * row + 8, word) }
+            i = i + 1
+        }
+        return 0
+    }
+    if mode == 2 {
+        while i < size {
+            st(p, i * row, ld(p - row, 0))
+            if size == 16 { st(p, i * row + 8, ld(p - row, 8)) }
+            i = i + 1
+        }
+        return 0
+    }
+    if mode == 3 {
+        while i < size {
+            let word = ldb(p, i * row - 1) * 72340172838076673
+            st(p, i * row, word)
+            if size == 16 { st(p, i * row + 8, word) }
+            i = i + 1
+        }
+        return 0
+    }
+    let corner = ldb(p, 0 - row - 1)
+    while i < size {
+        let more = ldb(p, i * row - 1) - corner
+        var k = 0
+        while k < size {
+            stb(p, i * row + k, im_byte(ldb(p, k - row) + more))
+            k = k + 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn im_two(e, i) { return shr(ldb(e, i) + ldb(e, i + 1) + 1, 1) }
+fn im_three(e, i) { return shr(ldb(e, i) + 2 * ldb(e, i + 1) + ldb(e, i + 2) + 2, 2) }
+
+fn im_dot(p, row, y, x, v) {
+    stb(p, y * row + x, v)
+    return 0
+}
+
+// A guess for four by four at p.  e: 4 bytes of the left column from below, the corner, 8 bytes from above, all in one line
+fn im_guess4(p, row, mode, e) {
+    var y = 0
+    if mode == 0 {
+        let v = shr(ldb(e, 0) + ldb(e, 1) + ldb(e, 2) + ldb(e, 3) + ldb(e, 5) + ldb(e, 6) + ldb(e, 7) + ldb(e, 8) + 4, 3)
+        while y < 4 {
+            var x = 0
+            while x < 4 {
+                stb(p, y * row + x, v)
+                x = x + 1
+            }
+            y = y + 1
+        }
+        return 0
+    }
+    if mode < 5 or mode == 6 {
+        while y < 4 {
+            var x = 0
+            while x < 4 {
+                var v = 0
+                if mode == 1 { v = im_byte(ldb(e, 3 - y) + ldb(e, 5 + x) - ldb(e, 4)) }
+                if mode == 2 { v = im_three(e, 4 + x) }
+                if mode == 3 { if y < 3 { v = im_three(e, 2 - y) } else { v = shr(ldb(e, 1) + 3 * ldb(e, 0) + 2, 2) } }
+                if mode == 4 { v = im_three(e, 3 + x - y) }
+                if mode == 6 { if x + y < 6 { v = im_three(e, 5 + x + y) } else { v = shr(ldb(e, 11) + 3 * ldb(e, 12) + 2, 2) } }
+                stb(p, y * row + x, v)
+                x = x + 1
+            }
+            y = y + 1
+        }
+        return 0
+    }
+    if mode == 5 {
+        im_dot(p, row, 3, 0, im_three(e, 1))
+        im_dot(p, row, 2, 0, im_three(e, 2))
+        var x = 0
+        while x < 4 {
+            let two = im_two(e, 4 + x)
+            let three = im_three(e, 3 + x)
+            im_dot(p, row, 0, x, two)
+            im_dot(p, row, 1, x, three)
+            if x < 3 {
+                im_dot(p, row, 2, x + 1, two)
+                im_dot(p, row, 3, x + 1, three)
+            }
+            x = x + 1
+        }
+        return 0
+    }
+    if mode == 7 {
+        var x = 0
+        while x < 4 {
+            im_dot(p, row, 0, x, im_two(e, 5 + x))
+            im_dot(p, row, 1, x, im_three(e, 5 + x))
+            if x < 3 {
+                im_dot(p, row, 2, x, im_two(e, 6 + x))
+                im_dot(p, row, 3, x, im_three(e, 6 + x))
+            }
+            x = x + 1
+        }
+        im_dot(p, row, 2, 3, im_three(e, 9))
+        im_dot(p, row, 3, 3, im_three(e, 10))
+        return 0
+    }
+    if mode == 8 {
+        while y < 4 {
+            let two = im_two(e, 3 - y)
+            let three = im_three(e, 3 - y)
+            im_dot(p, row, y, 0, two)
+            im_dot(p, row, y, 1, three)
+            if y < 3 {
+                im_dot(p, row, y + 1, 2, two)
+                im_dot(p, row, y + 1, 3, three)
+            }
+            y = y + 1
+        }
+        im_dot(p, row, 0, 2, im_three(e, 4))
+        im_dot(p, row, 0, 3, im_three(e, 5))
+        return 0
+    }
+    // the left column goes on to the right
+    let l3 = ldb(e, 0)
+    let l2 = ldb(e, 1)
+    let l1 = ldb(e, 2)
+    let l0 = ldb(e, 3)
+    let a = shr(l1 + l2 + 1, 1)
+    let b = shr(l1 + 2 * l2 + l3 + 2, 2)
+    let c = shr(l2 + l3 + 1, 1)
+    let d = shr(l2 + 3 * l3 + 2, 2)
+    im_dot(p, row, 0, 0, shr(l0 + l1 + 1, 1))
+    im_dot(p, row, 0, 1, shr(l0 + 2 * l1 + l2 + 2, 2))
+    im_dot(p, row, 0, 2, a)
+    im_dot(p, row, 1, 0, a)
+    im_dot(p, row, 0, 3, b)
+    im_dot(p, row, 1, 1, b)
+    im_dot(p, row, 1, 2, c)
+    im_dot(p, row, 2, 0, c)
+    im_dot(p, row, 1, 3, d)
+    im_dot(p, row, 2, 1, d)
+    im_dot(p, row, 2, 2, l3)
+    im_dot(p, row, 2, 3, l3)
+    im_dot(p, row, 3, 0, l3)
+    im_dot(p, row, 3, 1, l3)
+    im_dot(p, row, 3, 2, l3)
+    im_dot(p, row, 3, 3, l3)
+    return 0
+}
+
+// the line of neighbours for im_guess4 at p; over: where the four bytes above to the right are
+fn im_line4(p, row, over, e) {
+    stb(e, 0, ldb(p, 3 * row - 1))
+    stb(e, 1, ldb(p, 2 * row - 1))
+    stb(e, 2, ldb(p, row - 1))
+    stb(e, 3, ldb(p - 1, 0))
+    st(e, 4, ld(p - row - 1, 0))
+    stb(e, 9, ldb(over, 0))
+    stb(e, 10, ldb(over, 1))
+    stb(e, 11, ldb(over, 2))
+    stb(e, 12, ldb(over, 3))
+    return 0
+}
+
+fn im_hold(v, least, most) {
+    if v < least { return least }
+    if v > most { return most }
+    return v
+}
+
+// the edge between p[-step] and p[0], `count` places along it.  kind: 0 between two blocks, 1 inside, 2 the simple way
+fn im_soften(p, step, along, count, edge, inner, sharp, kind) {
+    let most = 2 * edge + 1
+    var i = 0
+    var q = p
+    while i < count {
+        let p0 = ldb(q, 0 - step)
+        let q0 = ldb(q, 0)
+        let p1 = ldb(q, 0 - 2 * step)
+        let q1 = ldb(q, step)
+        if 4 * im_abs(p0 - q0) + im_abs(p1 - q1) <= most {
+            if kind == 2 {
+                let a = 3 * (q0 - p0) + im_hold(p1 - q1, -128, 127)
+                stb(q, 0 - step, im_byte(p0 + im_hold(sar(a + 3, 3), -16, 15)))
+                stb(q, 0, im_byte(q0 - im_hold(sar(a + 4, 3), -16, 15)))
+            } else {
+                let p2 = ldb(q, 0 - 3 * step)
+                let q2 = ldb(q, 2 * step)
+                if im_abs(ldb(q, 0 - 4 * step) - p2) <= inner and im_abs(p2 - p1) <= inner and im_abs(p1 - p0) <= inner and im_abs(ldb(q, 3 * step) - q2) <= inner and im_abs(q2 - q1) <= inner and im_abs(q1 - q0) <= inner {
+                    if im_abs(p1 - p0) > sharp or im_abs(q1 - q0) > sharp {
+                        let a = 3 * (q0 - p0) + im_hold(p1 - q1, -128, 127)
+                        stb(q, 0 - step, im_byte(p0 + im_hold(sar(a + 3, 3), -16, 15)))
+                        stb(q, 0, im_byte(q0 - im_hold(sar(a + 4, 3), -16, 15)))
+                    } else if kind == 1 {
+                        let a = 3 * (q0 - p0)
+                        let a1 = im_hold(sar(a + 4, 3), -16, 15)
+                        let a3 = sar(a1 + 1, 1)
+                        stb(q, 0 - 2 * step, im_byte(p1 + a3))
+                        stb(q, 0 - step, im_byte(p0 + im_hold(sar(a + 3, 3), -16, 15)))
+                        stb(q, 0, im_byte(q0 - a1))
+                        stb(q, step, im_byte(q1 - a3))
+                    } else {
+                        let a = im_hold(3 * (q0 - p0) + im_hold(p1 - q1, -128, 127), -128, 127)
+                        let a1 = sar(27 * a + 63, 7)
+                        let a2 = sar(18 * a + 63, 7)
+                        let a3 = sar(9 * a + 63, 7)
+                        stb(q, 0 - 3 * step, im_byte(p2 + a3))
+                        stb(q, 0 - 2 * step, im_byte(p1 + a2))
+                        stb(q, 0 - step, im_byte(p0 + a1))
+                        stb(q, 0, im_byte(q0 - a1))
+                        stb(q, step, im_byte(q1 - a2))
+                        stb(q, 2 * step, im_byte(q2 - a3))
+                    }
+                }
+            }
+        }
+        q = q + along
+        i = i + 1
+    }
+    return 0
+}
+
+// All edges of a picture.  info: for every square of 16 a word: level | edges inside << 8 | sharpness-dependent limit << 16; y, u, v: the first pixels, their rows
+fn im_soften_all(info, across, down, simple, y, u, v, row, small) {
+    var b = 0
+    while b < down {
+        var a = 0
+        while a < across {
+            let i = ld(info, (b * across + a) * 8)
+            let level = band(i, 255)
+            if level > 0 {
+                let inner = shr(i, 16)
+                let limit = 2 * level + inner
+                var sharp = 0
+                if level >= 15 { sharp = 1 }
+                if level >= 40 { sharp = 2 }
+                let p = y + b * 16 * row + a * 16
+                let q = u + b * 8 * small + a * 8
+                let w = v + b * 8 * small + a * 8
+                let inside = band(shr(i, 8), 1)
+                var k = 4
+                if simple == 1 {
+                    if a > 0 { im_soften(p, 1, row, 16, limit + 4, 0, 0, 2) }
+                    while k < 16 and inside == 1 {
+                        im_soften(p + k, 1, row, 16, limit, 0, 0, 2)
+                        k = k + 4
+                    }
+                    if b > 0 { im_soften(p, row, 1, 16, limit + 4, 0, 0, 2) }
+                    k = 4
+                    while k < 16 and inside == 1 {
+                        im_soften(p + k * row, row, 1, 16, limit, 0, 0, 2)
+                        k = k + 4
+                    }
+                } else {
+                    if a > 0 {
+                        im_soften(p, 1, row, 16, limit + 4, inner, sharp, 0)
+                        im_soften(q, 1, small, 8, limit + 4, inner, sharp, 0)
+                        im_soften(w, 1, small, 8, limit + 4, inner, sharp, 0)
+                    }
+                    if inside == 1 {
+                        while k < 16 {
+                            im_soften(p + k, 1, row, 16, limit, inner, sharp, 1)
+                            k = k + 4
+                        }
+                        im_soften(q + 4, 1, small, 8, limit, inner, sharp, 1)
+                        im_soften(w + 4, 1, small, 8, limit, inner, sharp, 1)
+                    }
+                    if b > 0 {
+                        im_soften(p, row, 1, 16, limit + 4, inner, sharp, 0)
+                        im_soften(q, small, 1, 8, limit + 4, inner, sharp, 0)
+                        im_soften(w, small, 1, 8, limit + 4, inner, sharp, 0)
+                    }
+                    if inside == 1 {
+                        k = 4
+                        while k < 16 {
+                            im_soften(p + k * row, row, 1, 16, limit, inner, sharp, 1)
+                            k = k + 4
+                        }
+                        im_soften(q + 4 * small, small, 1, 8, limit, inner, sharp, 1)
+                        im_soften(w + 4 * small, small, 1, 8, limit, inner, sharp, 1)
+                    }
+                }
+            }
+            a = a + 1
+        }
+        b = b + 1
+    }
+    return 0
+}
+
+fn im_level(level, sharpness) {
+    var inner = level
+    if sharpness > 0 {
+        if sharpness > 4 { inner = shr(inner, 2) } else { inner = shr(inner, 1) }
+        if inner > 9 - sharpness { inner = 9 - sharpness }
+    }
+    if inner < 1 { inner = 1 }
+    return inner
+}
+
+fn im_mode4(r, p) {
+    if im_ask(r, ldb(p, 0)) == 0 { return 0 }
+    if im_ask(r, ldb(p, 1)) == 0 { return 1 }
+    if im_ask(r, ldb(p, 2)) == 0 { return 2 }
+    if im_ask(r, ldb(p, 3)) == 0 {
+        if im_ask(r, ldb(p, 4)) == 0 { return 3 }
+        if im_ask(r, ldb(p, 5)) == 0 { return 4 }
+        return 5
+    }
+    if im_ask(r, ldb(p, 6)) == 0 { return 6 }
+    if im_ask(r, ldb(p, 7)) == 0 { return 7 }
+    if im_ask(r, ldb(p, 8)) == 0 { return 8 }
+    return 9
+}
+
+// places in the tables (selfhost/std/_webp.yus): chances 0, their changes 1056, modes 2112, divisors 3012 and 3140 (two bytes each)
+fn im_dc(t, q) { return ldb(t, 3012 + im_hold(q, 0, 127)) }
+fn im_ac(t, q) { return band(ld(t, 3140 + im_hold(q, 0, 127) * 2), 65535) }
+
+// A row of 128 more bytes stands in front of the planes and 32 bytes beside every row: the guesses look there
+// A key frame of VP8.  numbers: 0 its first byte, 1 its end, 2 width, 3 height (as its head says); buffers: [file, tables, planes (room as in _webp.yus)].  0; -1 nonsense, -3 it ends in the middle
+fn im_lossy() {
+    let wide = im_num(2)
+    let tall = im_num(3)
+    let start = im_num(0)
+    let end = im_num(1)
+    if wide < 1 or tall < 1 or wide > 16383 or tall > 16383 { return rt_fail("std.image: outside of a buffer") }
+    im_need(0, start, end - start, 1)
+    im_need(1, 0, 3396, 1)
+    let across = shr(wide + 15, 4)
+    let down = shr(tall + 15, 4)
+    let row = across * 16 + 32
+    let small = across * 8 + 32
+    im_need(2, 0, row * (down * 16 + 1) + 2 * small * (down * 8 + 1), 1)
+    im_src = im_buf(0)
+    let tables = im_buf(1)
+    if end - start < 10 { return -3 }
+    let head = band(ld(im_src, start), 16777215)
+    if band(head, 1) == 1 { return -1 }
+    let first_end = start + 10 + shr(head, 5)
+    if first_end > end { return -3 }
+    im_zag4()
+    im_room4 = rt_blk_alloc_raw(256, 1)
+    let readers = rt_blk_alloc_raw(9 * 48, 1)
+    let r = readers
+    im_ask_new(r, start + 10, first_end)
+    im_ask(r, 128)
+    im_ask(r, 128)
+    let parts = im_ask(r, 128)
+    var with_map = 0
+    var absolute = 0
+    let segments = rt_blk_alloc_raw(256, 1)     // 4 divisors, 4 levels, 3 chances, then 4 x 6 divisors of the segments
+    st(segments, 64, 255)
+    st(segments, 72, 255)
+    st(segments, 80, 255)
+    var i = 0
+    if parts == 1 {
+        with_map = im_ask(r, 128)
+        if im_ask(r, 128) == 1 {
+            absolute = im_ask(r, 128)
+            while i < 4 {
+                st(segments, i * 8, im_ask_change(r, 7))
+                i = i + 1
+            }
+            i = 0
+            while i < 4 {
+                st(segments, 32 + i * 8, im_ask_change(r, 6))
+                i = i + 1
+            }
+        }
+        i = 0
+        while i < 3 and with_map == 1 {
+            if im_ask(r, 128) == 1 { st(segments, 64 + i * 8, im_ask_number(r, 8)) }
+            i = i + 1
+        }
+    }
+    let simple = im_ask(r, 128)
+    let level = im_ask_number(r, 6)
+    let sharpness = im_ask_number(r, 3)
+    let changes = im_ask(r, 128)
+    var of_key = 0
+    var of_four = 0
+    if changes == 1 {
+        if im_ask(r, 128) == 1 {
+            i = 0
+            while i < 8 {
+                let v = im_ask_change(r, 6)
+                if i == 0 { of_key = v }
+                if i == 4 { of_four = v }
+                i = i + 1
+            }
+        }
+    }
+    let streams = shl(1, im_ask_number(r, 2))
+    var at = first_end + 3 * (streams - 1)
+    if at > end { return -3 }
+    i = 0
+    while i < streams {
+        var stop = end
+        if i + 1 < streams { stop = at + band(ld(im_src, first_end + i * 3), 16777215) }
+        if stop > end { stop = end }
+        im_ask_new(readers + (i + 1) * 48, at, stop)
+        at = stop
+        i = i + 1
+    }
+    let base = im_ask_number(r, 7)
+    let q1 = im_ask_change(r, 4)
+    let q2 = im_ask_change(r, 4)
+    let q3 = im_ask_change(r, 4)
+    let q4 = im_ask_change(r, 4)
+    let q5 = im_ask_change(r, 4)
+    let divisors = rt_blk_alloc_raw(4 * 48, 1)
+    i = 0
+    while i < 4 {
+        var q = base
+        if parts == 1 { if absolute == 1 { q = ld(segments, i * 8) } else { q = base + ld(segments, i * 8) } }
+        let d = divisors + i * 48
+        q = im_hold(q, 0, 127)
+        st(d, 0, im_dc(tables, q + q1))
+        st(d, 8, im_ac(tables, q))
+        st(d, 16, im_dc(tables, q + q2) * 2)
+        st(d, 24, shr(im_ac(tables, q + q3) * 101581, 16))
+        if ld(d, 24) < 8 { st(d, 24, 8) }
+        st(d, 32, im_dc(tables, im_hold(q + q4, 0, 117)))
+        st(d, 40, im_ac(tables, q + q5))
+        i = i + 1
+    }
+    im_ask(r, 128)
+    let chances = rt_blk_alloc_raw(1072, 0)
+    memcpy(chances, tables, 1056)
+    i = 0
+    while i < 1056 {
+        if im_ask(r, ldb(tables, 1056 + i)) == 1 { stb(chances, i, im_ask_number(r, 8)) }
+        i = i + 1
+    }
+    let skips = im_ask(r, 128)
+    var skip_chance = 0
+    if skips == 1 { skip_chance = im_ask_number(r, 8) }
+    // the planes with their borders
+    let y0 = im_buf(2) + row + 8
+    let u0 = im_buf(2) + row * (down * 16 + 1) + small + 8
+    let v0 = u0 + small * (down * 8 + 1)
+    im_border(y0, row, across * 16 + 16, down * 16)
+    im_border(u0, small, across * 8 + 16, down * 8)
+    im_border(v0, small, across * 8 + 16, down * 8)
+    // what stands above and to the left: modes of 4 x 4 (bytes) and whether a block had coefficients
+    let above_room = across * 16 + 16
+    let above = rt_blk_alloc_raw(above_room, 1)
+    let left = rt_blk_alloc_raw(32, 1)
+    let coefficients = rt_blk_alloc_raw(25 * 128, 1)
+    let info = rt_blk_alloc_raw(across * down * 8 + 8, 1)
+    let modes = rt_blk_alloc_raw(32, 1)
+    let e = modes + 16
+    var y = 0
+    var wrong = 0
+    while y < down and wrong == 0 {
+        let tokens = readers + (band(y, streams - 1) + 1) * 48
+        st(left, 0, 0)
+        st(left, 8, 0)
+        st(left, 16, 0)
+        var x = 0
+        while x < across {
+            // which segment, whether it is empty, how it is guessed
+            var segment = 0
+            if with_map == 1 { if im_ask(r, ld(segments, 64)) == 0 { segment = im_ask(r, ld(segments, 72)) } else { segment = 2 + im_ask(r, ld(segments, 80)) } }
+            var skip = 0
+            if skips == 1 { skip = im_ask(r, skip_chance) }
+            let up = above + x * 16
+            var mode = 0
+            var four = 0
+            if im_ask(r, 145) == 1 {
+                if im_ask(r, 156) == 1 { if im_ask(r, 128) == 1 { mode = 1 } else { mode = 3 } } else if im_ask(r, 163) == 1 { mode = 2 }
+                i = 0
+                while i < 4 {
+                    stb(up, i, mode)
+                    stb(left, i, mode)
+                    i = i + 1
+                }
+            } else {
+                four = 1
+                i = 0
+                while i < 16 {
+                    let a = band(i, 3)
+                    let b = shr(i, 2)
+                    let m = im_mode4(r, tables + 2112 + (ldb(up, a) * 10 + ldb(left, b)) * 9)
+                    stb(modes, i, m)
+                    stb(up, a, m)
+                    stb(left, b, m)
+                    i = i + 1
+                }
+            }
+            var color = 0
+            if im_ask(r, 142) == 1 { if im_ask(r, 114) == 0 { color = 2 } else if im_ask(r, 183) == 1 { color = 1 } else { color = 3 } }
+            // coefficients: bytes 4..7 of `up` and `left` for brightness, 8, 9 and 10, 11 for the colors, 12 for the block of first coefficients
+            mem_zero(coefficients, 25 * 128)
+            let d = divisors + segment * 48
+            var some = 0
+            if skip == 0 {
+                var from = 0
+                var kind = chances + 3 * 264
+                if four == 0 {
+                    let n = im_block4(tokens, chances + 264, ldb(up, 12) + ldb(left, 12), ld(d, 16), ld(d, 24), 0, coefficients + 3072)
+                    var full = 0
+                    if n > 0 { full = 1 }
+                    stb(up, 12, full)
+                    stb(left, 12, full)
+                    if n > 0 {
+                        im_walsh(coefficients + 3072, coefficients)
+                        some = 1
+                    }
+                    from = 1
+                    kind = chances
+                }
+                i = 0
+                while i < 16 {
+                    let a = 4 + band(i, 3)
+                    let b = 4 + shr(i, 2)
+                    let n = im_block4(tokens, kind, ldb(up, a) + ldb(left, b), ld(d, 0), ld(d, 8), from, coefficients + i * 128)
+                    var full = 0
+                    if n > from {
+                        full = 1
+                        some = 1
+                    }
+                    stb(up, a, full)
+                    stb(left, b, full)
+                    i = i + 1
+                }
+                while i < 24 {
+                    let a = 8 + band(i, 1) + shr(i - 16, 2) * 2
+                    let b = 8 + band(shr(i, 1), 1) + shr(i - 16, 2) * 2
+                    let n = im_block4(tokens, chances + 528, ldb(up, a) + ldb(left, b), ld(d, 32), ld(d, 40), 0, coefficients + i * 128)
+                    var full = 0
+                    if n > 0 {
+                        full = 1
+                        some = 1
+                    }
+                    stb(up, a, full)
+                    stb(left, b, full)
+                    i = i + 1
+                }
+            } else {
+                i = 4
+                while i < 12 {
+                    stb(up, i, 0)
+                    stb(left, i, 0)
+                    i = i + 1
+                }
+                if four == 0 {
+                    stb(up, 12, 0)
+                    stb(left, 12, 0)
+                }
+            }
+            // how much the edges are softened
+            var l = level
+            if parts == 1 { if absolute == 1 { l = ld(segments, 32 + segment * 8) } else { l = l + ld(segments, 32 + segment * 8) } }
+            if changes == 1 {
+                l = l + of_key
+                if four == 1 { l = l + of_four }
+            }
+            l = im_hold(l, 0, 63)
+            if level == 0 { l = 0 }
+            var inside = 0
+            if four == 1 or some == 1 { inside = 1 }
+            st(info, (y * across + x) * 8, bor(bor(l, shl(inside, 8)), shl(im_level(l, sharpness), 16)))
+            // the pixels
+            let p = y0 + y * 16 * row + x * 16
+            if four == 1 {
+                // above to the right of the last square stands its last pixel again
+                let over = p - row + 16
+                if x == across - 1 and y > 0 {
+                    i = 0
+                    while i < 4 {
+                        stb(over, i, ldb(p, 15 - row))
+                        i = i + 1
+                    }
+                }
+                i = 0
+                while i < 16 {
+                    let q = p + shr(i, 2) * 4 * row + band(i, 3) * 4
+                    var beside = q - row + 4
+                    if band(i, 3) == 3 { beside = over }
+                    im_line4(q, row, beside, e)
+                    im_guess4(q, row, ldb(modes, i), e)
+                    if some == 1 { im_add4(coefficients + i * 128, q, row) }
+                    i = i + 1
+                }
+            } else {
+                im_guess(p, row, 16, mode, x, y)
+                i = 0
+                while i < 16 and some == 1 {
+                    im_add4(coefficients + i * 128, p + shr(i, 2) * 4 * row + band(i, 3) * 4, row)
+                    i = i + 1
+                }
+            }
+            let u = u0 + y * 8 * small + x * 8
+            let v = v0 + y * 8 * small + x * 8
+            im_guess(u, small, 8, color, x, y)
+            im_guess(v, small, 8, color, x, y)
+            i = 16
+            while i < 24 and some == 1 {
+                var q = u
+                if i > 19 { q = v }
+                im_add4(coefficients + i * 128, q + band(shr(i, 1), 1) * 4 * small + band(i, 1) * 4, small)
+                i = i + 1
+            }
+            x = x + 1
+        }
+        if ld(r, 40) > 16 or ld(tokens, 40) > 16 { wrong = -3 }
+        y = y + 1
+    }
+    if wrong == 0 and level > 0 { im_soften_all(info, across, down, simple, y0, u0, v0, row, small) }
+    rt_blk_free(info, across * down * 8 + 8)
+    rt_blk_free(above, above_room)
+    return wrong
+}
+
+// 127 above, 129 to the left (and 127 in the corner)
+fn im_border(p, row, wide, tall) {
+    var i = -1
+    while i < wide {
+        stb(p, i - row, 127)
+        i = i + 1
+    }
+    i = 0
+    while i < tall {
+        stb(p, i * row - 1, 129)
+        i = i + 1
+    }
+    return 0
+}
+
+// The planes of VP8 into pixels.  numbers: 0 width, 1 height; buffers: [planes, pixels]
+fn im_paint_lossy() {
+    let wide = im_num(0)
+    let tall = im_num(1)
+    if wide < 1 or tall < 1 or wide > 16383 or tall > 16383 { return rt_fail("std.image: outside of a buffer") }
+    let across = shr(wide + 15, 4)
+    let down = shr(tall + 15, 4)
+    let row = across * 16 + 32
+    let small = across * 8 + 32
+    im_need(0, 0, row * (down * 16 + 1) + 2 * small * (down * 8 + 1), 1)
+    im_need(1, 0, wide * tall, 4)
+    let y0 = im_buf(0) + row + 8
+    let u0 = im_buf(0) + row * (down * 16 + 1) + small + 8
+    let v0 = u0 + small * (down * 8 + 1)
+    let last = shr(tall - 1, 1)
+    var y = 0
+    while y < tall {
+        // the row of colors that is nearer, and the other one
+        let near = shr(y, 1)
+        var far = near + 1
+        if band(y, 1) == 0 { far = near - 1 }
+        if far < 0 { far = 0 }
+        if far > last { far = last }
+        let un = u0 + near * small
+        let uf = u0 + far * small
+        let vn = v0 + near * small
+        let vf = v0 + far * small
+        let light = y0 + y * row
+        let to = im_buf(1) + y * wide * 4
+        var x = 0
+        while x < wide {
+            let a = shr(x, 1)
+            var b = a + 1
+            if band(x, 1) == 0 { b = a - 1 }
+            var u = 0
+            var v = 0
+            if b < 0 or (b > shr(wide - 1, 1)) {
+                u = shr(3 * ldb(un, a) + ldb(uf, a) + 2, 2)
+                v = shr(3 * ldb(vn, a) + ldb(vf, a) + 2, 2)
+            } else {
+                u = im_blend(ldb(un, a), ldb(un, b), ldb(uf, a), ldb(uf, b))
+                v = im_blend(ldb(vn, a), ldb(vn, b), ldb(vf, a), ldb(vf, b))
+            }
+            let l = shr(ldb(light, x) * 19077, 8)
+            let red = im_byte(sar(l + shr(v * 26149, 8) - 14234, 6))
+            let green = im_byte(sar(l - shr(u * 6419, 8) - shr(v * 13320, 8) + 8708, 6))
+            let blue = im_byte(sar(l + shr(u * 33050, 8) - 17685, 6))
+            st(to, x * 4, bor(bor(red, shl(green, 8)), bor(shl(blue, 16), 4278190080)))
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return 0
+}
+
+// nine parts of the nearest, three of its two neighbours, one of the last, rounded as the reference decoder does
+fn im_blend(near, beside, far, corner) {
+    return shr(near + shr(near + beside + far + corner + 8 + 2 * (beside + far), 3), 1)
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------------------------ writing WebP
+
+// One writer of yes and no: [value, range - 1, bytes 255 that wait for a carry, bits, place] (words); the first byte is at im_at
+fn im_tell_new(w, at) {
+    st(w, 0, 0)
+    st(w, 8, 254)
+    st(w, 16, 0)
+    st(w, 24, -8)
+    st(w, 32, at)
+    return 0
+}
+
+fn im_tell(w, answer, chance) {
+    let range = ld(w, 8)
+    let split = shr(range * chance, 8)
+    var value = ld(w, 0)
+    var r = split + 1
+    if answer != 0 {
+        value = value + split + 1
+        r = range - split
+    }
+    if r < 128 {
+        var bits = ld(w, 24)
+        while r < 128 {
+            r = shl(r, 1)
+            value = shl(value, 1)
+            bits = bits + 1
+        }
+        st(w, 24, bits)
+        st(w, 0, value)
+        if bits > 0 { im_tell_out(w) }
+    } else { st(w, 0, value) }
+    st(w, 8, r - 1)
+    return answer
+}
+
+fn im_tell_out(w) {
+    let s = 8 + ld(w, 24)
+    let value = ld(w, 0)
+    let bits = shr(value, s)
+    var at = ld(w, 32)
+    st(w, 0, value - shl(bits, s))
+    st(w, 24, ld(w, 24) - 8)
+    if band(bits, 255) == 255 {
+        st(w, 16, ld(w, 16) + 1)
+        return 0
+    }
+    var fill = 255
+    if band(bits, 256) != 0 {
+        if at > im_at { stb(im_src, at - 1, ldb(im_src, at - 1) + 1) }
+        fill = 0
+    }
+    var run = ld(w, 16)
+    while run > 0 {
+        stb(im_src, at, fill)
+        at = at + 1
+        run = run - 1
+    }
+    st(w, 16, 0)
+    stb(im_src, at, bits)
+    st(w, 32, at + 1)
+    return 0
+}
+
+fn im_tell_number(w, value, bits) {
+    var i = bits - 1
+    while i >= 0 {
+        im_tell(w, band(shr(value, i), 1), 128)
+        i = i - 1
+    }
+    return 0
+}
+
+fn im_tell_end(w) {
+    im_tell_number(w, 0, 9 - ld(w, 24))
+    st(w, 24, 0)
+    im_tell_out(w)
+    // some readers look one byte further than they need
+    stb(im_src, ld(w, 32), 0)
+    return ld(w, 32) + 1
+}
+
+var im_counts = 0               // while the coefficients are only counted: two words for every chance
+var im_chances = 0
+
+// one answer about a coefficient, written or counted
+fn im_say(w, answer, q, i) {
+    if w != 0 { return im_tell(w, answer, ldb(q, i)) }
+    let c = im_counts + (q - im_chances + i) * 16 + answer * 8
+    st(c, 0, ld(c, 0) + 1)
+    return answer
+}
+
+fn im_yes(v) {
+    if v { return 1 }
+    return 0
+}
+
+// the levels of one block (16 numbers of two bytes in the order of the file) from place n on; 1 when there are some
+fn im_say_block(w, p, context, first, levels) {
+    var last = 15
+    while last >= first and im_get16(levels + last * 2) == 0 { last = last - 1 }
+    var n = first
+    var q = p + im_band(n) * 33 + context * 11
+    if im_say(w, im_yes(last >= first), q, 0) == 0 { return 0 }
+    while n < 16 {
+        let c = im_get16(levels + n * 2)
+        n = n + 1
+        let next = p + im_band(n) * 33
+        if c == 0 {
+            im_say(w, 0, q, 1)
+            q = next
+        } else {
+            im_say(w, 1, q, 1)
+            let v = im_abs(c)
+            if v == 1 {
+                im_say(w, 0, q, 2)
+                q = next + 11
+            } else {
+                im_say(w, 1, q, 2)
+                if v < 5 {
+                    im_say(w, 0, q, 3)
+                    if im_say(w, im_yes(v != 2), q, 4) == 1 { im_say(w, im_yes(v == 4), q, 5) }
+                } else {
+                    im_say(w, 1, q, 3)
+                    if v < 11 {
+                        im_say(w, 0, q, 6)
+                        im_say(w, im_yes(v > 6), q, 7)
+                        if w != 0 {
+                            if v < 7 { im_tell(w, im_yes(v == 6), 159) } else {
+                                im_tell(w, im_yes(v > 8), 165)
+                                im_tell(w, 1 - band(v, 1), 145)
+                            }
+                        }
+                    } else {
+                        im_say(w, 1, q, 6)
+                        var kind = 0
+                        if v >= 19 { kind = 1 }
+                        if v >= 35 { kind = 2 }
+                        if v >= 67 { kind = 3 }
+                        im_say(w, shr(kind, 1), q, 8)
+                        im_say(w, band(kind, 1), q, 9 + shr(kind, 1))
+                        if w != 0 { im_tell_rest(w, v - 3 - shl(8, kind), kind) }
+                    }
+                }
+                q = next + 22
+            }
+            if w != 0 { im_tell(w, im_yes(c < 0), 128) }
+            if n < 16 { if im_say(w, im_yes(n <= last), q, 0) == 0 { return 1 } }
+        }
+    }
+    return 1
+}
+
+fn im_tell_rest(w, v, kind) {
+    var bits = 3 + kind
+    if kind == 3 { bits = 11 }
+    var i = bits - 1
+    while i >= 0 {
+        im_tell(w, band(shr(v, i), 1), im_rest_chance(kind, bits - 1 - i))
+        i = i - 1
+    }
+    return 0
+}
+
+fn im_rest_chance(kind, i) {
+    if kind == 0 { return band(shr(bor(173, bor(shl(148, 8), shl(140, 16))), i * 8), 255) }
+    if kind == 1 { return band(shr(bor(bor(176, shl(155, 8)), bor(shl(140, 16), shl(135, 24))), i * 8), 255) }
+    if kind == 2 { return band(shr(bor(bor(bor(180, shl(157, 8)), bor(shl(141, 16), shl(134, 24))), shl(130, 32)), i * 8), 255) }
+    if i < 8 { return band(shr(bor(bor(bor(254, shl(254, 8)), bor(shl(243, 16), shl(230, 24))), bor(bor(shl(196, 32), shl(177, 40)), bor(shl(153, 48), shl(140, 56)))), i * 8), 255) }
+    return band(shr(bor(133, bor(shl(130, 8), shl(129, 16))), (i - 8) * 8), 255)
+}
+
+// the difference between a picture and its guess, four by four, into 16 coefficients (words)
+fn im_forward4(s, srow, p, row, out) {
+    let t = im_room4
+    var i = 0
+    while i < 4 {
+        let a = s + i * srow
+        let b = p + i * row
+        let d0 = ldb(a, 0) - ldb(b, 0)
+        let d1 = ldb(a, 1) - ldb(b, 1)
+        let d2 = ldb(a, 2) - ldb(b, 2)
+        let d3 = ldb(a, 3) - ldb(b, 3)
+        let a0 = d0 + d3
+        let a1 = d1 + d2
+        let a2 = d1 - d2
+        let a3 = d0 - d3
+        st(t, i * 32, (a0 + a1) * 8)
+        st(t, i * 32 + 8, sar(a2 * 2217 + a3 * 5352 + 1812, 9))
+        st(t, i * 32 + 16, (a0 - a1) * 8)
+        st(t, i * 32 + 24, sar(a3 * 2217 - a2 * 5352 + 937, 9))
+        i = i + 1
+    }
+    i = 0
+    while i < 4 {
+        let q = t + i * 8
+        let a0 = ld(q, 0) + ld(q, 96)
+        let a1 = ld(q, 32) + ld(q, 64)
+        let a2 = ld(q, 32) - ld(q, 64)
+        let a3 = ld(q, 0) - ld(q, 96)
+        st(out, i * 8, sar(a0 + a1 + 7, 4))
+        st(out, i * 8 + 32, sar(a2 * 2217 + a3 * 5352 + 12000, 16) + im_yes(a3 != 0))
+        st(out, i * 8 + 64, sar(a0 - a1 + 7, 4))
+        st(out, i * 8 + 96, sar(a3 * 2217 - a2 * 5352 + 51000, 16))
+        i = i + 1
+    }
+    return 0
+}
+
+// the first coefficients of 16 blocks (128 bytes apart) into a block of their own
+fn im_walsh_forward(c, out) {
+    let t = im_room4
+    var i = 0
+    while i < 4 {
+        let p = c + i * 512
+        let a0 = ld(p, 0) + ld(p, 256)
+        let a1 = ld(p, 128) + ld(p, 384)
+        let a2 = ld(p, 128) - ld(p, 384)
+        let a3 = ld(p, 0) - ld(p, 256)
+        st(t, i * 32, a0 + a1)
+        st(t, i * 32 + 8, a3 + a2)
+        st(t, i * 32 + 16, a3 - a2)
+        st(t, i * 32 + 24, a0 - a1)
+        i = i + 1
+    }
+    i = 0
+    while i < 4 {
+        let p = t + i * 8
+        let a0 = ld(p, 0) + ld(p, 64)
+        let a1 = ld(p, 32) + ld(p, 96)
+        let a2 = ld(p, 32) - ld(p, 96)
+        let a3 = ld(p, 0) - ld(p, 64)
+        st(out, i * 8, sar(a0 + a1, 1))
+        st(out, i * 8 + 32, sar(a3 + a2, 1))
+        st(out, i * 8 + 64, sar(a3 - a2, 1))
+        st(out, i * 8 + 96, sar(a0 - a1, 1))
+        i = i + 1
+    }
+    return 0
+}
+
+// Coefficients (words) from place `first` on into levels (two bytes each, in the order of the file); the words then are what a reader will have.  1 when something is left
+fn im_measure(c, first, dc, ac, dc_more, ac_more, levels) {
+    var some = 0
+    var n = first
+    while n < 16 {
+        let at = ldb(im_zag, n) * 8
+        let v = ld(c, at)
+        var q = ac
+        var more = ac_more
+        if n == 0 {
+            q = dc
+            more = dc_more
+        }
+        var level = im_abs(v)
+        if level + more < q {
+            st(c, at, 0)
+            im_put16(levels + n * 2, 0)
+        } else {
+            level = wdiv(level + more, q)
+            if level > 2047 { level = 2047 }
+            some = 1
+            if v < 0 { level = 0 - level }
+            st(c, at, level * q)
+            im_put16(levels + n * 2, level)
+        }
+        n = n + 1
+    }
+    return some
+}
+
+// how far a square is from its guess, squared
+fn im_far(s, srow, p, row, size) {
+    var sum = 0
+    var y = 0
+    while y < size {
+        let a = s + y * srow
+        let b = p + y * row
+        var x = 0
+        while x < size {
+            let d = ldb(a, x) - ldb(b, x)
+            sum = sum + d * d
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return sum
+}
+
+fn im_tell_mode4(w, p, mode) {
+    if im_tell(w, im_yes(mode != 0), ldb(p, 0)) == 0 { return 0 }
+    if im_tell(w, im_yes(mode != 1), ldb(p, 1)) == 0 { return 0 }
+    if im_tell(w, im_yes(mode != 2), ldb(p, 2)) == 0 { return 0 }
+    if im_tell(w, im_yes(mode > 5), ldb(p, 3)) == 0 {
+        if im_tell(w, im_yes(mode != 3), ldb(p, 4)) == 1 { im_tell(w, im_yes(mode == 5), ldb(p, 5)) }
+        return 0
+    }
+    if im_tell(w, im_yes(mode != 6), ldb(p, 6)) == 0 { return 0 }
+    if im_tell(w, im_yes(mode != 7), ldb(p, 7)) == 0 { return 0 }
+    return im_tell(w, im_yes(mode == 9), ldb(p, 8))
+}
+
+// what the word for a way to guess costs, in 256ths of a bit
+fn im_price4(p, mode, prices) {
+    var sum = 0
+    var i = 0
+    // the answers on the way to this mode, as in im_tell_mode4
+    while i < 9 {
+        var answer = -1
+        if i < 3 { answer = im_yes(mode != i) }
+        if i == 3 { answer = im_yes(mode > 5) }
+        if i == 4 and mode < 6 { answer = im_yes(mode != 3) }
+        if i == 5 and (mode == 4 or mode == 5) { answer = im_yes(mode == 5) }
+        if i == 6 and mode > 5 { answer = im_yes(mode != 6) }
+        if i == 7 and mode > 6 { answer = im_yes(mode != 7) }
+        if i == 8 and mode > 7 { answer = im_yes(mode == 9) }
+        if answer == 0 { sum = sum + ld(prices, ldb(p, i) * 8) }
+        if answer == 1 { sum = sum + ld(prices, (256 - ldb(p, i)) * 8) }
+        if i < 3 and answer == 0 { return sum }
+        i = i + 1
+    }
+    return sum
+}
+
+// All coefficients of the picture, written with w or only counted
+fn im_say_all(w, across, down, facts, levels, chances) {
+    let room = across * 16 + 32
+    let above = rt_blk_alloc_raw(room, 1)
+    let left = above + across * 16
+    var y = 0
+    while y < down {
+        st(left, 0, 0)
+        st(left, 8, 0)
+        var x = 0
+        while x < across {
+            let f = ld(facts, (y * across + x) * 16)
+            let l = levels + (y * across + x) * 800
+            let up = above + x * 16
+            let four = band(f, 1)
+            if band(shr(f, 1), 1) == 0 {
+                var i = 0
+                var first = 0
+                var kind = chances + 792
+                if four == 0 {
+                    let some = im_say_block(w, chances + 264, ldb(up, 12) + ldb(left, 12), 0, l + 768)
+                    stb(up, 12, some)
+                    stb(left, 12, some)
+                    first = 1
+                    kind = chances
+                }
+                while i < 24 {
+                    var a = band(i, 3)
+                    var b = shr(i, 2)
+                    if i > 15 {
+                        a = 4 + band(i, 1) + shr(i - 16, 2) * 2
+                        b = 4 + band(shr(i, 1), 1) + shr(i - 16, 2) * 2
+                        first = 0
+                        kind = chances + 528
+                    }
+                    let some = im_say_block(w, kind, ldb(up, a) + ldb(left, b), first, l + i * 32)
+                    stb(up, a, some)
+                    stb(left, b, some)
+                    i = i + 1
+                }
+            } else {
+                st(up, 0, 0)
+                st(left, 0, 0)
+                if four == 0 {
+                    stb(up, 12, 0)
+                    stb(left, 12, 0)
+                }
+            }
+            x = x + 1
+        }
+        if w != 0 { if ld(w, 32) > im_end {
+            rt_blk_free(above, room)
+            return -1
+        } }
+        y = y + 1
+    }
+    rt_blk_free(above, room)
+    return 0
+}
+
+// A picture with loss.  numbers: 0 width, 1 height, 2 divisor (0..127), 3 how much the edges are softened (0..63), 4 where to write, 5 1: squares may be guessed in 16 parts, 6 what a bit is
+// worth (in squared differences, 256ths); buffers: [file, tables, brightness, color, color (16 and 8 pixels for every square), room for the planes as in im_lossy, the price of every chance].
+// The place behind it; -1 too little room, -5 the first part became too large: without number 5
+fn im_write_lossy() {
+    let across = shr(im_num(0) + 15, 4)
+    let down = shr(im_num(1) + 15, 4)
+    if im_num(0) < 1 or im_num(1) < 1 or im_num(0) > 16383 or im_num(1) > 16383 or im_num(3) < 0 or im_num(3) > 63 { return rt_fail("std.image: outside of a buffer") }
+    let row = across * 16 + 32
+    let small = across * 8 + 32
+    im_need(1, 0, 3396, 1)
+    im_need(2, 0, across * down, 256)
+    im_need(3, 0, across * down, 64)
+    im_need(4, 0, across * down, 64)
+    im_need(5, 0, row * (down * 16 + 1) + 2 * small * (down * 8 + 1), 1)
+    im_need(6, 0, 257, 8)
+    im_need(0, im_num(4), 4096, 1)
+    let tables = im_buf(1)
+    let prices = im_buf(6)
+    im_zag4()
+    im_room4 = rt_blk_alloc_raw(256, 1)
+    let q = im_hold(im_num(2), 0, 127)
+    let d1 = im_dc(tables, q)
+    let a1 = im_ac(tables, q)
+    let d2 = d1 * 2
+    var a2 = shr(a1 * 101581, 16)
+    if a2 < 8 { a2 = 8 }
+    let d3 = im_dc(tables, im_hold(q, 0, 117))
+    let worth = im_num(6)
+    let y0 = im_buf(5) + row + 8
+    let u0 = im_buf(5) + row * (down * 16 + 1) + small + 8
+    let v0 = u0 + small * (down * 8 + 1)
+    im_border(y0, row, across * 16 + 16, down * 16)
+    im_border(u0, small, across * 8 + 16, down * 8)
+    im_border(v0, small, across * 8 + 16, down * 8)
+    let srow = across * 16
+    let ssmall = across * 8
+    // for every square: guessed in parts | empty << 1 | mode << 2 | mode of the colors << 4, and the 16 modes of its parts in 4 bits each
+    let facts = rt_blk_alloc_raw(across * down * 16 + 16, 1)
+    let levels = rt_blk_alloc_raw(across * down * 800 + 16, 0)
+    let c = rt_blk_alloc_raw(25 * 128, 1)
+    let above = rt_blk_alloc_raw(across * 8 + 16, 1)
+    let e = rt_blk_alloc_raw(64, 1)
+    let left = e + 32
+    let kept = rt_blk_alloc_raw(800 + 16, 1)
+    var y = 0
+    while y < down {
+        st(left, 0, 0)
+        var x = 0
+        while x < across {
+            let s = im_buf(2) + y * 16 * srow + x * 16
+            let p = y0 + y * 16 * row + x * 16
+            let l = levels + (y * across + x) * 800
+            // the whole square at once: which of the four ways comes nearest
+            var mode = 0
+            var best = -1
+            var i = 0
+            while i < 4 {
+                if (i != 2 or y > 0) and (i != 3 or x > 0) and (i != 1 or (x > 0 and y > 0)) {
+                    im_guess(p, row, 16, i, x, y)
+                    let far = im_far(s, srow, p, row, 16)
+                    if best < 0 or far < best {
+                        best = far
+                        mode = i
+                    }
+                }
+                i = i + 1
+            }
+            var some = 0
+            var four = 0
+            var modes = 0
+            if im_num(5) == 1 {
+                // in sixteen parts, each guessed from the finished ones before it
+                let over = p - row + 16
+                if x == across - 1 and y > 0 {
+                    i = 0
+                    while i < 4 {
+                        stb(over, i, ldb(p, 15 - row))
+                        i = i + 1
+                    }
+                }
+                let old_above = band(ld(above, x * 4), 4294967295)
+                let old_left = band(ld(left, 0), 4294967295)
+                var sum = worth * 2
+                i = 0
+                while i < 16 and sum < best * 256 {
+                    let a = band(i, 3)
+                    let b = shr(i, 2)
+                    let here = p + b * 4 * row + a * 4
+                    let from = s + b * 4 * srow + a * 4
+                    var beside = here - row + 4
+                    if a == 3 { beside = over }
+                    im_line4(here, row, beside, e)
+                    let chance = tables + 2112 + (ldb(above, x * 4 + a) * 10 + ldb(left, b)) * 9
+                    var part = 0
+                    var least = -1
+                    var m = 0
+                    while m < 10 {
+                        im_guess4(here, row, m, e)
+                        let far = im_far(from, srow, here, row, 4) * 256 + shr(im_price4(chance, m, prices) * worth, 8)
+                        if least < 0 or far < least {
+                            least = far
+                            part = m
+                        }
+                        m = m + 1
+                    }
+                    sum = sum + least
+                    im_guess4(here, row, part, e)
+                    im_forward4(from, srow, here, row, c)
+                    if im_measure(c, 0, d1, a1, shr(d1 * 96, 8), shr(a1 * 110, 8), kept + i * 32) == 1 {
+                        im_add4(c, here, row)
+                        some = 1
+                    }
+                    modes = bor(modes, shl(part, i * 4))
+                    stb(above, x * 4 + a, part)
+                    stb(left, b, part)
+                    i = i + 1
+                }
+                if sum < best * 256 {
+                    four = 1
+                    memcpy(l, kept, 512)
+                    i = 0
+                    while i < 16 {
+                        im_put16(l + 768 + i * 2, 0)
+                        i = i + 1
+                    }
+                } else {
+                    some = 0
+                    st(e, 48, old_left)
+                    i = 0
+                    while i < 4 {
+                        stb(above, x * 4 + i, shr(old_above, i * 8))
+                        stb(left, i, shr(old_left, i * 8))
+                        i = i + 1
+                    }
+                }
+            }
+            if four == 0 {
+                im_guess(p, row, 16, mode, x, y)
+                i = 0
+                while i < 16 {
+                    im_forward4(s + shr(i, 2) * 4 * srow + band(i, 3) * 4, srow, p + shr(i, 2) * 4 * row + band(i, 3) * 4, row, c + i * 128)
+                    i = i + 1
+                }
+                im_walsh_forward(c, c + 3072)
+                some = im_measure(c + 3072, 0, d2, a2, shr(d2 * 96, 8), shr(a2 * 108, 8), l + 768)
+                i = 0
+                while i < 16 {
+                    im_put16(l + i * 32, 0)
+                    if im_measure(c + i * 128, 1, d1, a1, 0, shr(a1 * 110, 8), l + i * 32) == 1 { some = 1 }
+                    i = i + 1
+                }
+                im_walsh(c + 3072, c)
+                i = 0
+                while i < 16 and some == 1 {
+                    im_add4(c + i * 128, p + shr(i, 2) * 4 * row + band(i, 3) * 4, row)
+                    i = i + 1
+                }
+                i = 0
+                while i < 4 {
+                    stb(above, x * 4 + i, mode)
+                    stb(left, i, mode)
+                    i = i + 1
+                }
+            }
+            // the colors
+            let u = u0 + y * 8 * small + x * 8
+            let v = v0 + y * 8 * small + x * 8
+            let su = im_buf(3) + y * 8 * ssmall + x * 8
+            let sv = im_buf(4) + y * 8 * ssmall + x * 8
+            var color = 0
+            best = -1
+            i = 0
+            while i < 4 {
+                if (i != 2 or y > 0) and (i != 3 or x > 0) and (i != 1 or (x > 0 and y > 0)) {
+                    im_guess(u, small, 8, i, x, y)
+                    im_guess(v, small, 8, i, x, y)
+                    let far = im_far(su, ssmall, u, small, 8) + im_far(sv, ssmall, v, small, 8)
+                    if best < 0 or far < best {
+                        best = far
+                        color = i
+                    }
+                }
+                i = i + 1
+            }
+            im_guess(u, small, 8, color, x, y)
+            im_guess(v, small, 8, color, x, y)
+            i = 16
+            while i < 24 {
+                var to = u
+                var from = su
+                if i > 19 {
+                    to = v
+                    from = sv
+                }
+                to = to + band(shr(i, 1), 1) * 4 * small + band(i, 1) * 4
+                im_forward4(from + band(shr(i, 1), 1) * 4 * ssmall + band(i, 1) * 4, ssmall, to, small, c)
+                if im_measure(c, 0, d3, a1, shr(d3 * 110, 8), shr(a1 * 115, 8), l + i * 32) == 1 {
+                    im_add4(c, to, small)
+                    some = 1
+                }
+                i = i + 1
+            }
+            st(facts, (y * across + x) * 16, bor(bor(four, shl(1 - some, 1)), bor(shl(mode, 2), shl(color, 4))))
+            st(facts, (y * across + x) * 16 + 8, modes)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    // which chances are worth being told
+    let chances = rt_blk_alloc_raw(1072, 0)
+    memcpy(chances, tables, 1056)
+    im_chances = chances
+    im_counts = rt_blk_alloc_raw(1056 * 16, 1)
+    im_say_all(0, across, down, facts, levels, chances)
+    let changed = rt_blk_alloc_raw(1056 + 8, 1)
+    var i = 0
+    while i < 1056 {
+        let no = ld(im_counts, i * 16)
+        let yes = ld(im_counts, i * 16 + 8)
+        if no + yes > 0 {
+            var new = 255
+            if yes > 0 { new = 255 - wdiv(yes * 255, no + yes) }
+            if new < 1 { new = 1 }
+            let old = ldb(chances, i)
+            let update = ldb(tables, 1056 + i)
+            let before = no * ld(prices, old * 8) + yes * ld(prices, (256 - old) * 8) + ld(prices, update * 8)
+            let after = no * ld(prices, new * 8) + yes * ld(prices, (256 - new) * 8) + ld(prices, (256 - update) * 8) + 2048
+            if after < before {
+                stb(chances, i, new)
+                stb(changed, i, 1)
+            }
+        }
+        i = i + 1
+    }
+    // the head and the ways to guess
+    im_src = im_buf(0)
+    im_end = im_size(0) - across * 1700 - 64
+    im_at = im_num(4) + 10
+    let start = im_num(4)
+    var result = -1
+    if im_at + across * down * 14 + 2048 < im_end {
+        let w = rt_blk_alloc_raw(64, 1)
+        im_tell_new(w, im_at)
+        im_tell_number(w, 0, 3)                         // colors as usual, no segments
+        im_tell(w, 0, 128)
+        im_tell_number(w, im_num(3), 6)
+        im_tell_number(w, 0, 3 + 1 + 2)                 // sharpness, no changes of the softening, one stream
+        im_tell_number(w, q, 7)
+        im_tell_number(w, 0, 5 + 1)
+        i = 0
+        while i < 1056 {
+            if im_tell(w, ldb(changed, i), ldb(tables, 1056 + i)) == 1 { im_tell_number(w, ldb(chances, i), 8) }
+            i = i + 1
+        }
+        var empty = 0
+        i = 0
+        while i < across * down {
+            empty = empty + band(shr(ld(facts, i * 16), 1), 1)
+            i = i + 1
+        }
+        let full = im_hold(255 - wdiv(empty * 255, across * down), 1, 255)
+        im_tell(w, 1, 128)
+        im_tell_number(w, full, 8)
+        mem_zero(above, across * 8)
+        y = 0
+        while y < down {
+            st(left, 0, 0)
+            var x = 0
+            while x < across {
+                let f = ld(facts, (y * across + x) * 16)
+                let modes = ld(facts, (y * across + x) * 16 + 8)
+                im_tell(w, band(shr(f, 1), 1), full)
+                let mode = band(shr(f, 2), 3)
+                if band(f, 1) == 0 {
+                    im_tell(w, 1, 145)
+                    if im_tell(w, band(mode, 1), 156) == 1 { im_tell(w, im_yes(mode == 1), 128) } else { im_tell(w, im_yes(mode == 2), 163) }
+                    i = 0
+                    while i < 4 {
+                        stb(above, x * 4 + i, mode)
+                        stb(left, i, mode)
+                        i = i + 1
+                    }
+                } else {
+                    im_tell(w, 0, 145)
+                    i = 0
+                    while i < 16 {
+                        let a = x * 4 + band(i, 3)
+                        let b = shr(i, 2)
+                        let m = band(shr(modes, i * 4), 15)
+                        im_tell_mode4(w, tables + 2112 + (ldb(above, a) * 10 + ldb(left, b)) * 9, m)
+                        stb(above, a, m)
+                        stb(left, b, m)
+                        i = i + 1
+                    }
+                }
+                let color = band(shr(f, 4), 3)
+                if im_tell(w, im_yes(color != 0), 142) == 1 { if im_tell(w, im_yes(color != 2), 114) == 1 { im_tell(w, im_yes(color == 1), 183) } }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        let first_end = im_tell_end(w)
+        let size = first_end - im_at
+        let head = im_src + start
+        if size > 524287 { result = -5 } else {
+            let tag = bor(16, shl(size, 5))
+            stb(head, 0, tag)
+            stb(head, 1, shr(tag, 8))
+            stb(head, 2, shr(tag, 16))
+            stb(head, 3, 157)
+            stb(head, 4, 1)
+            stb(head, 5, 42)
+            stb(head, 6, im_num(0))
+            stb(head, 7, shr(im_num(0), 8))
+            stb(head, 8, im_num(1))
+            stb(head, 9, shr(im_num(1), 8))
+            im_at = first_end
+            im_tell_new(w, first_end)
+            if im_say_all(w, across, down, facts, levels, chances) == 0 { result = im_tell_end(w) }
+        }
+    }
+    rt_blk_free(levels, across * down * 800 + 16)
+    rt_blk_free(facts, across * down * 16 + 16)
+    im_counts = 0
+    im_chances = 0
+    return result
+}
+
+// The opacity of a picture in the form without loss.  numbers: 0 width, 1 height, 2 where to write; buffers: [pixels, file].  The place behind it, or -1
+fn im_write_opacity() {
+    let wide = im_num(0)
+    let tall = im_num(1)
+    if wide < 1 or tall < 1 or wide > 65536 or tall > 65536 { return rt_fail("std.image: outside of a buffer") }
+    im_need(0, 0, wide * tall, 4)
+    im_need(1, im_num(2), 2048, 1)
+    let n = wide * tall
+    let s = im_buf(0) + 3
+    let tokens = rt_blk_alloc_raw(n * 4 + 16, 0)
+    let words = rt_blk_alloc_raw(330 * 8 * 4 + 19 * 24, 1)
+    let freq = words
+    let far = words + 280 * 8
+    let lengths = words + 330 * 8
+    let codes = words + 660 * 8
+    let form = words + 990 * 8
+    let few = words + 1320 * 8
+    var count = 0
+    var i = 0
+    // a pixel, or a run: the same as to the left (1) or as above (2), at most 4096 long
+    while i < n {
+        var a = 0
+        var b = 0
+        if i > 0 { while i + a < n and a < 4096 and ldb(s, (i + a) * 4) == ldb(s, (i + a - 1) * 4) { a = a + 1 } }
+        if i >= wide { while i + b < n and b < 4096 and ldb(s, (i + b) * 4) == ldb(s, (i + b - wide) * 4) { b = b + 1 } }
+        var run = a
+        var kind = 1
+        if b > a {
+            run = b
+            kind = 2
+        }
+        var token = 0
+        if run < 3 {
+            token = ldb(s, i * 4)
+            st(freq, token * 8, ld(freq, token * 8) + 1)
+            i = i + 1
+        } else {
+            let f = (256 + im_distance_symbol(run)) * 8
+            st(freq, f, ld(freq, f) + 1)
+            // straight above is the nearest place of all, the left one comes second
+            st(far, (2 - kind) * 8, ld(far, (2 - kind) * 8) + 1)
+            token = bor(shl(kind, 16), run)
+            i = i + run
+        }
+        st(tokens, count * 4, token)
+        count = count + 1
+    }
+    var result = -1
+    im_src = im_buf(1)
+    im_at = im_num(2)
+    im_bits = 0
+    im_have = 0
+    if im_at + 2048 + count * 4 < im_size(1) {
+        im_put(0, 3)                    // no changes, no cache, one group of codes
+        im_lengths(freq, 280, 15, lengths)
+        im_codes(lengths, 280, codes)
+        im_put_lengths(lengths, 280, form, few)
+        im_put(1, 4)
+        im_put(1, 4)
+        im_put(1, 4)
+        im_lengths(far, 40, 15, lengths + 280 * 8)
+        im_codes(lengths + 280 * 8, 40, codes + 280 * 8)
+        im_put_lengths(lengths + 280 * 8, 40, form, few)
+        i = 0
+        while i < count {
+            let v = band(ld(tokens, i * 4), 4294967295)
+            if v < 65536 { im_put_code(codes, v) } else {
+                let run = band(v, 65535)
+                let symbol = im_distance_symbol(run)
+                im_put_code(codes, 256 + symbol)
+                if symbol > 3 { im_put(run - im_base_distance(symbol), shr(symbol, 1) - 1) }
+                im_put_code(codes, 280 + 2 - shr(v, 16))
+            }
+            i = i + 1
+        }
+        if im_have > 0 { im_put(0, 8 - im_have) }
+        result = im_at
+    }
+    rt_blk_free(tokens, n * 4 + 16)
+    rt_blk_free(words, 330 * 8 * 4 + 19 * 24)
+    return result
+}
+
+// the lengths of a code as this format has them
+fn im_put_lengths(lengths, n, form, few) {
+    let words = im_short_form(lengths, n, form)
+    mem_zero(few, 19 * 8)
+    var k = 0
+    while k < words {
+        let s = band(ld(form, k * 8), 255) * 8
+        st(few, s, ld(few, s) + 1)
+        k = k + 1
+    }
+    im_lengths(few, 19, 7, few + 19 * 8)
+    im_codes(few + 19 * 8, 19, few + 38 * 8)
+    im_put(0, 1)
+    im_put(15, 4)
+    k = 0
+    while k < 19 {
+        im_put(ld(few, (19 + im_order8(k)) * 8), 3)
+        k = k + 1
+    }
+    im_put(0, 1)
+    k = 0
+    while k < words {
+        let v = ld(form, k * 8)
+        let s = band(v, 255)
+        im_put_code(few + 38 * 8, s)
+        if s == 16 { im_put(shr(v, 8), 2) }
+        if s == 17 { im_put(shr(v, 8), 3) }
+        if s == 18 { im_put(shr(v, 8), 7) }
+        k = k + 1
+    }
+    return 0
+}
+
+// ------------------------------------------------------------------------------------------------------------------------------------------------ words
+
+// How much of every pixel lies inside of outlines.  numbers: 0 width, 1 height, 2 how many pieces of straight line; buffers: [how solid (a byte a pixel), pieces: x, y, x, y in 256ths of a
+// pixel, 4 bytes each].  Sixteen lines are looked at in every row, across them the border is exact
+fn im_shade() {
+    let wide = im_num(0)
+    let tall = im_num(1)
+    let count = im_num(2)
+    if wide < 1 or tall < 1 { return rt_fail("std.image: outside of a buffer") }
+    im_need(0, 0, wide * tall, 1)
+    im_need(1, 0, count, 16)
+    let row = (wide + 2) * 8
+    let room = row * tall
+    if rt_mem_can(room) == 0 { return rt_fail("out of memory") }
+    let sums = rt_blk_alloc_raw(room, 1)
+    let right = wide * 256
+    let under = tall * 256
+    var i = 0
+    while i < count {
+        let p = im_buf(1) + i * 16
+        var x0 = sar(shl(ld(p, 0), 32), 32)
+        var y0 = sar(ld(p, 0), 32)
+        var x1 = sar(shl(ld(p, 8), 32), 32)
+        var y1 = sar(ld(p, 8), 32)
+        var way = 1
+        if y0 > y1 {
+            way = -1
+            let x = x0
+            x0 = x1
+            x1 = x
+            let y = y0
+            y0 = y1
+            y1 = y
+        }
+        var y = band(y0 + 7, -16) + 8
+        if y < 8 { y = 8 }
+        while y < y1 and y < under {
+            var x = x0 + wdiv((y - y0) * (x1 - x0), y1 - y0)
+            if x < 0 { x = 0 }
+            if x > right { x = right }
+            let at = sums + shr(y, 8) * row + shr(x, 8) * 8
+            let part = band(x, 255) * way
+            st(at, 0, ld(at, 0) + 256 * way - part)
+            st(at, 8, ld(at, 8) + part)
+            y = y + 16
+        }
+        i = i + 1
+    }
+    var y = 0
+    while y < tall {
+        var sum = 0
+        var x = 0
+        while x < wide {
+            sum = sum + ld(sums, y * row + x * 8)
+            var v = im_abs(sum)
+            if v > 4096 { v = 4096 }
+            stb(im_buf(0), y * wide + x, shr(v * 255 + 2048, 12))
+            x = x + 1
+        }
+        y = y + 1
+    }
+    rt_blk_free(sums, room)
+    return 0
+}
+
+// One color through a mask over a picture.  numbers as in im_pair (the mask is the first), then 10 red, 11 green, 12 blue, 13 opacity; buffers: [mask (a byte a pixel), pixels]
+fn im_ink() {
+    var i = 0
+    while i < 10 {
+        if im_num(i) < 0 or im_num(i) > 100000000 { return rt_fail("std.image: outside of a buffer") }
+        i = i + 1
+    }
+    if im_num(4) + im_num(8) > im_num(0) or im_num(5) + im_num(9) > im_num(1) or im_num(6) + im_num(8) > im_num(2) or im_num(7) + im_num(9) > im_num(3) { return rt_fail("std.image: outside of a buffer") }
+    im_need(0, 0, im_num(0) * im_num(1), 1)
+    im_need(1, 0, im_num(2) * im_num(3), 4)
+    let solid = band(im_num(13), 255)
+    var y = 0
+    while y < im_num(9) {
+        let p = im_buf(0) + (im_num(5) + y) * im_num(0) + im_num(4)
+        let q = im_buf(1) + ((im_num(7) + y) * im_num(2) + im_num(6)) * 4
+        var x = 0
+        while x < im_num(8) {
+            let a = ldb(p, x)
+            if a != 0 { im_lay(q + x * 4, im_num(10), im_num(11), im_num(12), im_part(a * solid)) }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return 0
+}

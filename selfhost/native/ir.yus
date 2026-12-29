@@ -1,0 +1,1133 @@
+// YumiScript -> IR lowering for the native backend, written in YumiScript.
+//
+// Input: the syntax tree of the self-hosted parser. Output: IR functions made of basic blocks (a control-flow graph).
+// Everything outside the documented native profile is rejected with "native: unsupported: WHAT at LINE:COL"; the
+// lowering never guesses.
+//
+// IR shape (plain lists and maps, so every pass is an ordinary YumiScript function):
+//   operand      ["v", n] virtual register | ["i", n] 64-bit immediate | ["s", n] string literal (address of a constant)
+//   slot         ["l", n] local of the current function (a frame slot) | ["g", n] global (a bss slot)
+//   instruction  [op, dst, a, b, aux, line, col]
+//                mov    dst, a                     add|sub|mul|mod dst, a, b  (checked 64-bit signed)
+//                neg    dst, a                     not dst, a  (bool)         cmp dst, a, b, cc
+//                load   dst, slot                  store -, slot, a
+//                call   dst|null, name, [args]     pint|pbool -, a            pstr -, ["s", n]     psep   pnl
+//              profile v2 (strings and lists are one machine word: a pointer to an immutable object in the heap or in the
+//              read-only data; string = [byte length][bytes], list = [length][one word per element]):
+//                sadd dst, a, b (concatenation)   slen dst, a (code points)   seq dst, a, b   itos dst, a   pstrv -, a
+//                lnew dst, n   lput -, list, ["i", k], value   lget dst, list, index (bounds-checked, negative counts from the end)
+//                lraw dst, list, index (unchecked, for `for`)   llen dst, list   lset dst, list, index, value (a modified COPY)
+//                lcat dst, a, b (new list holding a then b)
+//   terminator   ["jmp", block] | ["br", cc, a, b, block_if_true, block_if_false] | ["ret", a | null]
+//   function     {"name", "nparams", "ptypes", "ret", "nlocals", "nvregs", "blocks": [{"id", "ins", "term"}]}
+// Virtual registers are defined once and used only inside the block that defines them; values that live longer
+// (variables, the result of `and`/`or`) live in slots.
+import "../values.yus" as syntax
+import std.collections as collections
+import std.string as string
+
+let MAX = 9223372036854775807
+let LIMIT = 9223372036854775808
+let ARGUMENT_REGISTERS = 6
+
+var strings = collections.list_builder()       // string literals used by print
+var fn_table = {}                              // name -> {"params", "ret", "annotated"}
+var provisional = {}                           // name -> call node: its value was used before its return type was known
+var defined = {}                               // functions whose definition has been processed (top-level order)
+var out_functions = collections.list_builder()
+var nglobals = 0
+
+// state of the function being lowered
+var blk_ins = collections.list_builder()
+var blk_term = collections.list_builder()
+var cur = 0
+var nv = 0
+var nlocals = 0
+var scopes = collections.list_builder()
+var loops = collections.list_builder()
+var in_function = false
+var ret_seen = null
+var ret_node = null
+var ret_hint = null
+var v2 = false                                 // profile v2: strings, lists, for loops (opt in with --profile=v2)
+
+let LIST_ELEM = {"list[int]": "int", "list[bool]": "bool", "list[str]": "str"}
+let BUILTINS = ["len", "str", "range", "append"]
+
+fn set_profile(name) {
+    if name == "v2" {
+        v2 = true
+    } else if name == "v1" {
+        v2 = false
+    } else {
+        throw "native: unknown profile " + name + " (v1 or v2)"
+    }
+}
+
+fn is_list_type(t) { return collections.contains(LIST_ELEM, t) }
+
+fn is_bool(v) {
+    try {
+        let x: bool = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn is_int(v) {
+    try {
+        let x: int = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn is_str(v) {
+    try {
+        let x: str = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn unsupported(what, node) {
+    throw "native: unsupported: " + what + " at " + str(node["line"]) + ":" + str(node["col"])
+}
+
+fn internal(what) { throw "native: internal error: " + what }
+
+fn reset() {
+    strings = collections.list_builder()
+    fn_table = {}
+    provisional = {}
+    defined = {}
+    out_functions = collections.list_builder()
+    nglobals = 0
+    in_function = false
+}
+
+// ---------------------------------------------------------------------------------------------- builders
+
+fn new_block() {
+    blk_ins.push(collections.list_builder())
+    blk_term.push(null)
+    return blk_ins.len() - 1
+}
+
+fn new_v() {
+    nv = nv + 1
+    return nv - 1
+}
+
+fn imm(n) { return ["i", n] }
+
+fn ins(op, dst, a, b, aux, node) { return [op, dst, a, b, aux, node["line"], node["col"]] }
+
+fn emit(instruction) { blk_ins.get(cur).push(instruction) }
+
+fn terminated() { return blk_term.get(cur) != null }
+
+// Statements after a return/break land in a fresh (unreachable) block instead of after a terminator.
+fn open() {
+    if terminated() { cur = new_block() }
+}
+
+fn terminate(t) {
+    if terminated() { internal("block terminated twice") }
+    blk_term.set(cur, t)
+}
+
+fn fall_to(block) {
+    if not terminated() { terminate(["jmp", block]) }
+}
+
+fn new_local() {
+    nlocals = nlocals + 1
+    return nlocals - 1
+}
+
+fn add_string(text) {
+    var i = 0
+    while i < strings.len() {
+        if strings.get(i) == text { return i }
+        i = i + 1
+    }
+    strings.push(text)
+    return strings.len() - 1
+}
+
+fn push_scope() { scopes.push({}) }
+
+fn pop_scope() { scopes.pop() }
+
+fn lookup(name) {
+    var i = scopes.len() - 1
+    while i >= 0 {
+        let scope = scopes.get(i)
+        if collections.contains(scope, name) { return scope[name] }
+        i = i - 1
+    }
+    return null
+}
+
+fn declare_name(name, binding, node) {
+    var top = scopes.pop()
+    if collections.contains(top, name) { unsupported("redeclaration of " + name, node) }
+    top[name] = binding
+    scopes.push(top)
+}
+
+fn type_of_note(note, node) {
+    if note == null { return null }
+    let name = note["type"]
+    let targs = note["args"]
+    if len(targs) == 0 and (name == "int" or name == "bool") { return name }
+    if v2 {
+        if len(targs) == 0 and name == "str" { return "str" }
+        if name == "list" and len(targs) == 1 {
+            let inner = targs[0]
+            if len(inner["args"]) == 0 and (inner["type"] == "int" or inner["type"] == "bool" or inner["type"] == "str") {
+                return "list[" + inner["type"] + "]"
+            }
+        }
+    }
+    unsupported("type annotation " + str(name), node)
+}
+
+fn is_list_value(v) {
+    try {
+        let x: list[any] = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn is_map_value(v) {
+    try {
+        let x: map[any, any] = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+// Could lowering this expression split the current basic block (`and` / `or` used as a value)? Conservative scan.
+fn has_logic(x) {
+    if is_list_value(x) {
+        for item in x {
+            if has_logic(item) { return true }
+        }
+        return false
+    }
+    if is_map_value(x) {
+        if syntax.is_node(x) and x["node"] == "binary" and (x["args"][0] == "and" or x["args"][0] == "or") { return true }
+        if syntax.is_node(x) { return has_logic(x["args"]) }
+        for key in x { if has_logic(x[key]) { return true } }
+        return false
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------------------------- expressions
+
+fn is_comparison(op) {
+    return op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">="
+}
+
+fn comparison(op, a, b, node) {
+    let left = a[1]
+    let right = b[1]
+    if left != right { unsupported("comparison of " + left + " and " + right, node) }
+    if left == "bool" and op != "==" and op != "!=" { unsupported("ordering of bool values", node) }
+    if left == "str" and op != "==" and op != "!=" { unsupported("ordering of strings", node) }
+    if is_list_type(left) { unsupported("comparison of lists", node) }
+    return null
+}
+
+// The bool result of `a op b` for two operands of the same (already checked) type.
+fn emit_compare(op, a, b, node) {
+    let dst = new_v()
+    if a[1] == "str" {
+        emit(ins("seq", dst, a[0], b[0], null, node))
+        if op == "!=" {
+            let flipped = new_v()
+            emit(ins("not", flipped, ["v", dst], null, null, node))
+            return [["v", flipped], "bool"]
+        }
+        return [["v", dst], "bool"]
+    }
+    emit(ins("cmp", dst, a[0], b[0], op, node))
+    return [["v", dst], "bool"]
+}
+
+// A value; in profile v1 a string is only allowed as a literal inside print.
+fn lower_value(e) { return lower_value_hinted(e, null) }
+
+fn lower_value_hinted(e, hint) {
+    let r = lower_hinted(e, hint)
+    if r[1] == "str" and not v2 { unsupported("string value outside print", e) }
+    return r
+}
+
+// `hint` is the type the context expects; it is only needed for the empty list literal `[]`.
+fn lower_hinted(e, hint) {
+    if v2 and hint != null and e["node"] == "list" and len(e["args"][0]) == 0 {
+        if not is_list_type(hint) { unsupported("list literal where " + hint + " is expected", e) }
+        return emit_list(hint, [], e)
+    }
+    return lower(e)
+}
+
+// Lower expressions left to right. All results are valid in the CURRENT block even when a later expression
+// contained `and` / `or` (which opens new blocks): earlier virtual registers are parked in hidden locals and reloaded.
+fn lower_values(exprs, hints, allow_str) {
+    var park = false
+    for e in exprs {
+        if has_logic(e) { park = true }
+    }
+    var results = []
+    var slots = []
+    var i = 0
+    while i < len(exprs) {
+        var hint = null
+        if hints != null { hint = hints[i] }
+        let r = lower_hinted(exprs[i], hint)
+        if r[1] == "str" and not v2 and not allow_str { unsupported("string value outside print", exprs[i]) }
+        var slot = -1
+        if park and r[0][0] == "v" {
+            slot = new_local()
+            emit(ins("store", null, ["l", slot], r[0], null, exprs[i]))
+        }
+        results = results + [r]
+        slots = slots + [slot]
+        i = i + 1
+    }
+    if not park { return results }
+    var out = []
+    i = 0
+    while i < len(results) {
+        if slots[i] >= 0 {
+            let dst = new_v()
+            emit(ins("load", dst, ["l", slots[i]], null, null, exprs[i]))
+            out = out + [[["v", dst], results[i][1]]]
+        } else {
+            out = out + [results[i]]
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn int_operand(e) {
+    let r = lower_value(e)
+    if r[1] != "int" { unsupported("arithmetic on " + r[1], e) }
+    return r[0]
+}
+
+fn lower_literal(e) {
+    let v = e["args"][0]
+    if is_bool(v) {
+        if v { return [imm(1), "bool"] }
+        return [imm(0), "bool"]
+    }
+    if is_int(v) {
+        if v > MAX { unsupported("integer literal outside the 64-bit range", e) }
+        return [imm(v), "int"]
+    }
+    if is_str(v) { return [["s", add_string(v)], "str"] }
+    unsupported("literal that is not an int, a bool or a string", e)
+}
+
+fn lower_name(e) {
+    let name = e["args"][0]
+    let binding = lookup(name)
+    if binding == null {
+        if collections.contains(fn_table, name) { unsupported("function " + name + " used as a value", e) }
+        unsupported("unknown name " + name, e)
+    }
+    let dst = new_v()
+    emit(ins("load", dst, [binding[0], binding[1]], null, null, e))
+    return [["v", dst], binding[2]]
+}
+
+fn lower_unary(e) {
+    let op = e["args"][0]
+    let inner = e["args"][1]
+    if op == "-" {
+        if inner["node"] == "literal" and is_int(inner["args"][0]) and not is_bool(inner["args"][0]) {
+            let v = inner["args"][0]
+            if v > LIMIT { unsupported("integer literal outside the 64-bit range", inner) }
+            return [imm(0 - v), "int"]
+        }
+        let a = int_operand(inner)
+        let dst = new_v()
+        emit(ins("neg", dst, a, null, null, e))
+        return [["v", dst], "int"]
+    }
+    if op == "+" { return [int_operand(inner), "int"] }
+    if op == "not" or op == "!" {
+        let r = lower_value(inner)
+        if r[1] != "bool" and r[1] != "int" { unsupported("not applied to " + r[1], e) }
+        let dst = new_v()
+        if r[1] == "bool" {
+            emit(ins("not", dst, r[0], null, null, e))
+        } else {
+            emit(ins("cmp", dst, r[0], imm(0), "==", e))
+        }
+        return [["v", dst], "bool"]
+    }
+    unsupported("unary operator " + op, e)
+}
+
+// `and` / `or` as a value: branch on the condition and keep the result in a hidden local.
+fn lower_logic_value(e) {
+    let slot = new_local()
+    let yes = new_block()
+    let no = new_block()
+    let join = new_block()
+    lower_cond(e, yes, no)
+    cur = yes
+    emit(ins("store", null, ["l", slot], imm(1), null, e))
+    fall_to(join)
+    cur = no
+    emit(ins("store", null, ["l", slot], imm(0), null, e))
+    fall_to(join)
+    cur = join
+    let dst = new_v()
+    emit(ins("load", dst, ["l", slot], null, null, e))
+    return [["v", dst], "bool"]
+}
+
+fn lower_binary(e) {
+    let op = e["args"][0]
+    let left = e["args"][1]
+    let right = e["args"][2]
+    if op == "and" or op == "or" { return lower_logic_value(e) }
+    if op == "+" or op == "-" or op == "*" or op == "%" {
+        let rs = lower_values([left, right], null, false)
+        if op == "+" and rs[0][1] == "str" and rs[1][1] == "str" {
+            let joined = new_v()
+            emit(ins("sadd", joined, rs[0][0], rs[1][0], null, e))
+            return [["v", joined], "str"]
+        }
+        if op == "+" and is_list_type(rs[0][1]) and rs[0][1] == rs[1][1] {
+            let joined = new_v()
+            emit(ins("lcat", joined, rs[0][0], rs[1][0], null, e))
+            return [["v", joined], rs[0][1]]
+        }
+        if rs[0][1] != "int" { unsupported("arithmetic on " + rs[0][1], left) }
+        if rs[1][1] != "int" { unsupported("arithmetic on " + rs[1][1], right) }
+        let a = rs[0][0]
+        let b = rs[1][0]
+        let dst = new_v()
+        var name = "add"
+        if op == "-" { name = "sub" }
+        if op == "*" { name = "mul" }
+        if op == "%" { name = "mod" }
+        emit(ins(name, dst, a, b, null, e))
+        return [["v", dst], "int"]
+    }
+    if is_comparison(op) {
+        let rs = lower_values([left, right], null, false)
+        comparison(op, rs[0], rs[1], e)
+        return emit_compare(op, rs[0], rs[1], e)
+    }
+    if op == "/" { unsupported("division `/` (it is float division in YumiScript; the native profile has integers only)", e) }
+    unsupported("operator " + op, e)
+}
+
+fn lower_call(e, want_value) {
+    let callee = e["args"][0]
+    let args = e["args"][1]
+    if callee["node"] != "name" { unsupported("call of something that is not a function name", e) }
+    let name = callee["args"][0]
+    if name == "print" {
+        if want_value { unsupported("print used as a value", e) }
+        lower_print(args, e)
+        return null
+    }
+    if v2 and collections.contains(BUILTINS, name) and lookup(name) == null and not collections.contains(fn_table, name) {
+        return lower_builtin(name, args, e)
+    }
+    if not collections.contains(fn_table, name) {
+        if lookup(name) != null { unsupported("call of variable " + name, e) }
+        unsupported("call of unknown function " + name, e)
+    }
+    if not in_function and not collections.contains(defined, name) {
+        unsupported("call of " + name + " before its definition", e)
+    }
+    let header = fn_table[name]
+    let ptypes = header["params"]
+    if len(args) != len(ptypes) { unsupported("call of " + name + " with " + str(len(args)) + " arguments instead of " + str(len(ptypes)), e) }
+    let rs = lower_values(args, ptypes, false)
+    var operands = []
+    var i = 0
+    while i < len(args) {
+        let r = rs[i]
+        if r[1] != ptypes[i] { unsupported("argument " + str(i + 1) + " of " + name + " is " + r[1] + ", the parameter is " + ptypes[i] + " (annotate parameters that are not int)", args[i]) }
+        operands = operands + [r[0]]
+        i = i + 1
+    }
+    var rettype = header["ret"]
+    if rettype == null {
+        rettype = "int"
+        if want_value and not collections.contains(provisional, name) { provisional[name] = e }
+    }
+    if want_value and rettype == "void" { unsupported("value of function " + name + " that returns nothing", e) }
+    var dst = null
+    if want_value { dst = new_v() }
+    emit(ins("call", dst, name, operands, null, e))
+    if want_value { return [["v", dst], rettype] }
+    return null
+}
+
+// len(x), str(x), append(xs, x) (profile v2); `range` only exists inside `for`.
+fn lower_builtin(name, args, e) {
+    if name == "range" { unsupported("range outside a for loop", e) }
+    if name == "append" {
+        if len(args) != 2 { unsupported("append with " + str(len(args)) + " arguments", e) }
+        let rs = lower_values(args, null, true)
+        if not is_list_type(rs[0][1]) { unsupported("append to " + rs[0][1], e) }
+        if LIST_ELEM[rs[0][1]] != rs[1][1] { unsupported("append of " + rs[1][1] + " to " + rs[0][1], e) }
+        let single = emit_list(rs[0][1], [rs[1][0]], e)
+        let grown = new_v()
+        emit(ins("lcat", grown, rs[0][0], single[0], null, e))
+        return [["v", grown], rs[0][1]]
+    }
+    if len(args) != 1 { unsupported(name + " with " + str(len(args)) + " arguments", e) }
+    let r = lower_values(args, null, true)[0]
+    let dst = new_v()
+    if name == "len" {
+        if r[1] == "str" {
+            emit(ins("slen", dst, r[0], null, null, e))
+        } else if is_list_type(r[1]) {
+            emit(ins("llen", dst, r[0], null, null, e))
+        } else {
+            unsupported("len of " + r[1], e)
+        }
+        return [["v", dst], "int"]
+    }
+    if r[1] == "int" {
+        emit(ins("itos", dst, r[0], null, null, e))
+        return [["v", dst], "str"]
+    }
+    if r[1] == "str" { return r }
+    unsupported("str of " + r[1], e)
+}
+
+fn lower_print(args, e) {
+    // like the reference: every argument is evaluated first, then everything is printed
+    let rs = lower_values(args, null, true)
+    var i = 0
+    while i < len(rs) {
+        if i > 0 { emit(ins("psep", null, null, null, null, e)) }
+        let r = rs[i]
+        if r[1] == "str" {
+            if r[0][0] == "s" {
+                emit(ins("pstr", null, r[0], null, null, args[i]))
+            } else {
+                emit(ins("pstrv", null, r[0], null, null, args[i]))
+            }
+        } else if r[1] == "bool" {
+            emit(ins("pbool", null, r[0], null, null, args[i]))
+        } else if r[1] == "int" {
+            emit(ins("pint", null, r[0], null, null, args[i]))
+        } else {
+            unsupported("print of " + r[1], args[i])
+        }
+        i = i + 1
+    }
+    emit(ins("pnl", null, null, null, null, e))
+}
+
+// A list value: the elements are stored into a fresh object.
+fn emit_list(type, operands, node) {
+    let dst = new_v()
+    emit(ins("lnew", dst, imm(len(operands)), null, null, node))
+    var i = 0
+    while i < len(operands) {
+        emit(ins("lput", null, ["v", dst], imm(i), operands[i], node))
+        i = i + 1
+    }
+    return [["v", dst], type]
+}
+
+fn lower_list(e) {
+    let items = e["args"][0]
+    if len(items) == 0 { unsupported("empty list literal without a type annotation (list[int], list[bool] or list[str])", e) }
+    let rs = lower_values(items, null, true)
+    let t = rs[0][1]
+    if t != "int" and t != "bool" and t != "str" { unsupported("list of " + t, items[0]) }
+    var operands = []
+    for r in rs {
+        if r[1] != t { unsupported("list with elements of different types (" + t + " and " + r[1] + ")", e) }
+        operands = operands + [r[0]]
+    }
+    return emit_list("list[" + t + "]", operands, e)
+}
+
+fn lower_index(e) {
+    let rs = lower_values([e["args"][0], e["args"][1]], null, true)
+    if not is_list_type(rs[0][1]) {
+        if rs[0][1] == "str" { unsupported("indexing a string", e) }
+        unsupported("index into " + rs[0][1], e)
+    }
+    if rs[1][1] != "int" { unsupported("index of type " + rs[1][1], e["args"][1]) }
+    let dst = new_v()
+    emit(ins("lget", dst, rs[0][0], rs[1][0], null, e))
+    return [["v", dst], LIST_ELEM[rs[0][1]]]
+}
+
+fn lower(e) {
+    let kind = e["node"]
+    if kind == "literal" { return lower_literal(e) }
+    if kind == "name" { return lower_name(e) }
+    if kind == "unary" { return lower_unary(e) }
+    if kind == "binary" { return lower_binary(e) }
+    if kind == "call" { return lower_call(e, true) }
+    if v2 and kind == "list" { return lower_list(e) }
+    if v2 and kind == "index" { return lower_index(e) }
+    unsupported(kind + " expression", e)
+}
+
+// Branch to `yes` when the expression is true, to `no` otherwise (short-circuit for and / or / not).
+fn lower_cond(e, yes, no) {
+    let kind = e["node"]
+    if kind == "literal" {
+        let r = lower_literal(e)
+        if r[1] == "str" { unsupported("string as a condition", e) }
+        if r[0][1] != 0 { terminate(["jmp", yes]) } else { terminate(["jmp", no]) }
+        return null
+    }
+    if kind == "unary" and (e["args"][0] == "not" or e["args"][0] == "!") {
+        lower_cond(e["args"][1], no, yes)
+        return null
+    }
+    if kind == "binary" {
+        let op = e["args"][0]
+        if op == "and" {
+            let mid = new_block()
+            lower_cond(e["args"][1], mid, no)
+            cur = mid
+            lower_cond(e["args"][2], yes, no)
+            return null
+        }
+        if op == "or" {
+            let mid = new_block()
+            lower_cond(e["args"][1], yes, mid)
+            cur = mid
+            lower_cond(e["args"][2], yes, no)
+            return null
+        }
+        if is_comparison(op) {
+            let rs = lower_values([e["args"][1], e["args"][2]], null, false)
+            comparison(op, rs[0], rs[1], e)
+            if rs[0][1] == "str" {
+                let c = emit_compare(op, rs[0], rs[1], e)
+                terminate(["br", "!=", c[0], imm(0), yes, no])
+            } else {
+                terminate(["br", op, rs[0][0], rs[1][0], yes, no])
+            }
+            return null
+        }
+    }
+    let r = lower_value(e)
+    if r[1] != "bool" and r[1] != "int" { unsupported(r[1] + " as a condition", e) }
+    terminate(["br", "!=", r[0], imm(0), yes, no])
+    return null
+}
+
+// ---------------------------------------------------------------------------------------------- statements
+
+fn lower_block(statements) {
+    var i = 0
+    while i < len(statements) {
+        lower_statement(statements[i])
+        i = i + 1
+    }
+}
+
+fn declare_binding(name, kind, type, mutable, node) {
+    if collections.contains(fn_table, name) or name == "print" { unsupported("variable named " + name, node) }
+    if v2 and collections.contains(BUILTINS, name) { unsupported("variable named " + name + " (a v2 builtin)", node) }
+    var slot = 0
+    if kind == "g" {
+        slot = nglobals
+        nglobals = nglobals + 1
+    } else {
+        slot = new_local()
+    }
+    declare_name(name, [kind, slot, type, mutable], node)
+    return slot
+}
+
+fn lower_declare(node) {
+    let name = node["args"][0]
+    let mutable = node["args"][2]
+    let noted = type_of_note(node["args"][3], node)
+    let init = lower_value_hinted(node["args"][1], noted)
+    if noted != null and noted != init[1] { unsupported("annotation " + noted + " on a value of type " + init[1], node) }
+    var kind = "l"
+    if not in_function and scopes.len() == 1 { kind = "g" }
+    let slot = declare_binding(name, kind, init[1], mutable, node)
+    emit(ins("store", null, [kind, slot], init[0], null, node))
+}
+
+fn lower_assign(node) {
+    let name = node["args"][0]
+    let binding = lookup(name)
+    if binding == null { unsupported("assignment to unknown name " + name, node) }
+    if not binding[3] { unsupported("assignment to immutable " + name, node) }
+    let value = lower_value_hinted(node["args"][1], binding[2])
+    if value[1] != binding[2] { unsupported("assigning " + value[1] + " to " + binding[2] + " variable " + name, node) }
+    emit(ins("store", null, [binding[0], binding[1]], value[0], null, node))
+}
+
+fn lower_if(node) {
+    let yes = new_block()
+    let no = new_block()
+    let join = new_block()
+    lower_cond(node["args"][0], yes, no)
+    cur = yes
+    push_scope()
+    lower_block(node["args"][1])
+    pop_scope()
+    fall_to(join)
+    cur = no
+    push_scope()
+    lower_block(node["args"][2])
+    pop_scope()
+    fall_to(join)
+    cur = join
+}
+
+fn lower_while(node) {
+    let head = new_block()
+    let body = new_block()
+    let done = new_block()
+    fall_to(head)
+    cur = head
+    lower_cond(node["args"][0], body, done)
+    cur = body
+    loops.push([head, done])
+    push_scope()
+    lower_block(node["args"][1])
+    pop_scope()
+    loops.pop()
+    fall_to(head)
+    cur = done
+}
+
+// xs[i] = v  (profile v2): lists are values, so this builds a modified COPY and stores it into the variable.
+fn lower_index_assign(node) {
+    if not v2 { unsupported("index_assign statement", node) }
+    let name = node["args"][0]
+    let keys = node["args"][1]
+    let binding = lookup(name)
+    if binding == null { unsupported("assignment to unknown name " + name, node) }
+    if not binding[3] { unsupported("assignment to immutable " + name, node) }
+    if not is_list_type(binding[2]) { unsupported("indexed assignment to " + binding[2] + " variable " + name, node) }
+    if len(keys) != 1 { unsupported("nested indexed assignment", node) }
+    let rs = lower_values([keys[0], node["args"][2]], null, true)
+    if rs[0][1] != "int" { unsupported("index of type " + rs[0][1], keys[0]) }
+    if rs[1][1] != LIST_ELEM[binding[2]] { unsupported("storing " + rs[1][1] + " into " + binding[2] + " " + name, node)}
+    let current = new_v()
+    emit(ins("load", current, [binding[0], binding[1]], null, null, node))
+    let updated = new_v()
+    emit(ins("lset", updated, ["v", current], rs[0][0], rs[1][0], node))
+    emit(ins("store", null, [binding[0], binding[1]], ["v", updated], null, node))
+}
+
+fn is_range_call(seq) {
+    return seq["node"] == "call" and seq["args"][0]["node"] == "name" and seq["args"][0]["args"][0] == "range" and lookup("range") == null
+}
+
+// for NAME in range(n) | range(a, b) | LIST  (profile v2). The bound (and the list) are evaluated once; the loop
+// variable is a fresh immutable binding per iteration. `continue` jumps to the increment block.
+fn lower_for(node) {
+    if not v2 { unsupported("for statement", node) }
+    let name = node["args"][0]
+    let seq = node["args"][1]
+    let body = node["args"][2]
+    if len(node["args"]) > 3 { unsupported("for with two names (use --profile=v3)", node) }
+    let i_slot = new_local()
+    let head = new_block()
+    let body_block = new_block()
+    let incr = new_block()
+    let done = new_block()
+    var elem_type = "int"
+    var list_slot = -1
+    var end_slot = -1
+    if is_range_call(seq) {
+        let rargs = seq["args"][1]
+        if len(rargs) < 1 or len(rargs) > 2 { unsupported("range with " + str(len(rargs)) + " arguments (only range(n) and range(a, b))", seq) }
+        let rs = lower_values(rargs, null, false)
+        for r in rs {
+            if r[1] != "int" { unsupported("range of " + r[1], seq) }
+        }
+        var first = imm(0)
+        var last = rs[0][0]
+        if len(rs) == 2 {
+            first = rs[0][0]
+            last = rs[1][0]
+        }
+        end_slot = new_local()
+        emit(ins("store", null, ["l", i_slot], first, null, node))
+        emit(ins("store", null, ["l", end_slot], last, null, node))
+    } else {
+        let r = lower_value(seq)
+        if r[1] == "str" { unsupported("for over a string", seq) }
+        if not is_list_type(r[1]) { unsupported("for over " + r[1], seq) }
+        elem_type = LIST_ELEM[r[1]]
+        list_slot = new_local()
+        emit(ins("store", null, ["l", list_slot], r[0], null, node))
+        emit(ins("store", null, ["l", i_slot], imm(0), null, node))
+    }
+    fall_to(head)
+    cur = head
+    let at = new_v()
+    emit(ins("load", at, ["l", i_slot], null, null, node))
+    if end_slot >= 0 {
+        let stop = new_v()
+        emit(ins("load", stop, ["l", end_slot], null, null, node))
+        terminate(["br", "<", ["v", at], ["v", stop], body_block, done])
+    } else {
+        let lv = new_v()
+        emit(ins("load", lv, ["l", list_slot], null, null, node))
+        let count = new_v()
+        emit(ins("llen", count, ["v", lv], null, null, node))
+        terminate(["br", "<", ["v", at], ["v", count], body_block, done])
+    }
+    cur = body_block
+    push_scope()
+    let var_slot = declare_binding(name, "l", elem_type, false, node)
+    let index = new_v()
+    emit(ins("load", index, ["l", i_slot], null, null, node))
+    if end_slot >= 0 {
+        emit(ins("store", null, ["l", var_slot], ["v", index], null, node))
+    } else {
+        let lv2 = new_v()
+        emit(ins("load", lv2, ["l", list_slot], null, null, node))
+        let item = new_v()
+        emit(ins("lraw", item, ["v", lv2], ["v", index], null, node))
+        emit(ins("store", null, ["l", var_slot], ["v", item], null, node))
+    }
+    loops.push([incr, done])
+    lower_block(body)
+    loops.pop()
+    pop_scope()
+    fall_to(incr)
+    cur = incr
+    let again = new_v()
+    emit(ins("load", again, ["l", i_slot], null, null, node))
+    let next = new_v()
+    emit(ins("add", next, ["v", again], imm(1), null, node))
+    emit(ins("store", null, ["l", i_slot], ["v", next], null, node))
+    terminate(["jmp", head])
+    cur = done
+}
+
+fn lower_return(node) {
+    var seen = "void"
+    var operand = null
+    if node["args"][0] != null {
+        let r = lower_value_hinted(node["args"][0], ret_hint)
+        seen = r[1]
+        operand = r[0]
+    }
+    if ret_seen != null and ret_seen != seen { unsupported("function returns " + ret_seen + " and " + seen, node) }
+    if ret_seen == null { ret_node = node }
+    ret_seen = seen
+    terminate(["ret", operand])
+}
+
+fn lower_statement(node) {
+    let kind = node["node"]
+    open()
+    if kind == "declare" {
+        lower_declare(node)
+    } else if kind == "assign" {
+        lower_assign(node)
+    } else if kind == "expr" {
+        let inner = node["args"][0]
+        if inner["node"] == "call" { lower_call(inner, false) } else { lower_value(inner) }
+    } else if kind == "if" {
+        lower_if(node)
+    } else if kind == "while" {
+        lower_while(node)
+    } else if kind == "for" {
+        lower_for(node)
+    } else if kind == "index_assign" {
+        lower_index_assign(node)
+    } else if kind == "return" {
+        if not in_function { unsupported("return outside a function", node) }
+        lower_return(node)
+    } else if kind == "break" {
+        terminate(["jmp", loops.last()[1]])
+    } else if kind == "continue" {
+        terminate(["jmp", loops.last()[0]])
+    } else if kind == "fn" or kind == "fn_defaults" {
+        unsupported("function definition inside a block", node)
+    } else {
+        unsupported(kind + " statement", node)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- functions
+
+fn finish_function(name, ptypes, ret) {
+    var blocks = []
+    let count = blk_ins.len()
+    var i = 0
+    while i < count {
+        var term = blk_term.get(i)
+        if term == null { term = ["ret", null] }
+        blocks = blocks + [{"id": i, "ins": blk_ins.get(i).to_list(), "term": term}]
+        i = i + 1
+    }
+    out_functions.push({"name": name, "nparams": len(ptypes), "ptypes": ptypes, "ret": ret,
+                        "nlocals": nlocals, "nvregs": nv, "blocks": blocks})
+}
+
+fn reachable_blocks() {
+    var seen = {0: true}
+    let work = collections.list_builder()
+    work.push(0)
+    while work.len() > 0 {
+        let b = work.pop()
+        var targets = []
+        let term = blk_term.get(b)
+        if term != null {
+            if term[0] == "jmp" { targets = [term[1]] }
+            if term[0] == "br" { targets = [term[4], term[5]] }
+        }
+        for t in targets {
+            if not collections.contains(seen, t) {
+                seen[t] = true
+                work.push(t)
+            }
+        }
+    }
+    return seen
+}
+
+fn lower_function(node) {
+    let name = node["args"][0]
+    let params = node["args"][1]
+    let header = fn_table[name]
+    let saved = [blk_ins, blk_term, cur, nv, nlocals, scopes, loops, in_function, ret_seen, ret_node, ret_hint]
+    // the function sees the module scope as it is now
+    let module_scope = scopes.get(0)
+    blk_ins = collections.list_builder()
+    blk_term = collections.list_builder()
+    nv = 0
+    nlocals = 0
+    scopes = collections.list_builder()
+    scopes.push(module_scope)
+    scopes.push({})
+    loops = collections.list_builder()
+    in_function = true
+    ret_seen = null
+    ret_node = null
+    ret_hint = header["ret"]
+    cur = new_block()
+    var index = 0
+    for pname in params {
+        declare_binding(pname, "l", header["params"][index], false, node)
+        index = index + 1
+    }
+    lower_block(node["args"][2])
+    var seen = "void"
+    if ret_seen != null { seen = ret_seen }
+    if not terminated() and seen != "void" {
+        if collections.contains(reachable_blocks(), cur) { unsupported("function " + name + " can end without returning a value", node) }
+    }
+    var final_type = seen
+    if header["annotated"] {
+        let declared = header["ret"]
+        if declared != seen { unsupported("function " + name + " is declared to return " + declared + " but returns " + seen, node) }
+    } else {
+        fn_table[name] = {"params": header["params"], "ret": final_type, "annotated": false}
+        if collections.contains(provisional, name) and final_type != "int" {
+            unsupported("call of " + name + " before its return type was known: it returns " + final_type + " (add the annotation `-> " + final_type + "`)", provisional[name])
+        }
+    }
+    finish_function("f_" + name, header["params"], final_type)
+    blk_ins = saved[0]
+    blk_term = saved[1]
+    cur = saved[2]
+    nv = saved[3]
+    nlocals = saved[4]
+    scopes = saved[5]
+    loops = saved[6]
+    in_function = saved[7]
+    ret_seen = saved[8]
+    ret_node = saved[9]
+    ret_hint = saved[10]
+}
+
+fn collect_header(node) {
+    let name = node["args"][0]
+    if node["node"] == "fn_defaults" { unsupported("default parameter values", node) }
+    if collections.contains(fn_table, name) { unsupported("function " + name + " defined twice", node) }
+    if name == "print" { unsupported("function named print", node) }
+    if v2 and collections.contains(BUILTINS, name) { unsupported("function named " + name + " (a v2 builtin)", node) }
+    let params = node["args"][1]
+    var ptypes = []
+    var count = 0
+    for pname in params {
+        var t = type_of_note(params[pname], node)
+        if t == null { t = "int" }
+        ptypes = ptypes + [t]
+        count = count + 1
+    }
+    if count > ARGUMENT_REGISTERS { unsupported("more than " + str(ARGUMENT_REGISTERS) + " parameters", node) }
+    let declared = type_of_note(node["args"][3], node)
+    fn_table[name] = {"params": ptypes, "ret": declared, "annotated": declared != null}
+}
+
+// Lower a whole program; the result lists every function ("main" is the top-level code).
+fn lower_program(statements) {
+    reset()
+    for node in statements {
+        if node["node"] == "fn" or node["node"] == "fn_defaults" { collect_header(node) }
+    }
+    blk_ins = collections.list_builder()
+    blk_term = collections.list_builder()
+    nv = 0
+    nlocals = 0
+    scopes = collections.list_builder()
+    scopes.push({})
+    loops = collections.list_builder()
+    in_function = false
+    ret_seen = null
+    ret_hint = null
+    cur = new_block()
+    for node in statements {
+        if node["node"] == "fn" {
+            lower_function(node)
+            defined[node["args"][0]] = true
+        } else {
+            lower_statement(node)
+        }
+    }
+    if not terminated() { terminate(["ret", null]) }
+    finish_function("main", [], "void")
+    return {"functions": out_functions.to_list(), "strings": strings.to_list(), "nglobals": nglobals}
+}
+
+// ---------------------------------------------------------------------------------------------- text form
+
+fn show_operand(o) {
+    if o == null { return "_" }
+    if o[0] == "v" { return "v" + str(o[1]) }
+    if o[0] == "s" { return "s" + str(o[1]) }
+    return str(o[1])
+}
+
+fn show_slot(s) { return s[0] + str(s[1]) }
+
+fn show_instruction(x) {
+    let op = x[0]
+    var text = ""
+    if x[1] != null { text = "v" + str(x[1]) + " = " }
+    if op == "load" { return text + "load " + show_slot(x[2]) }
+    if op == "store" { return "store " + show_slot(x[2]) + ", " + show_operand(x[3]) }
+    if op == "call" or op == "sys" {
+        var shown = []
+        for a in x[3] { shown = shown + [show_operand(a)] }
+        var callee = ""
+        if x[2] != null { callee = " " + x[2] }
+        return text + op + callee + "(" + string.join(", ", shown) + ")"
+    }
+    if op == "icall" {
+        var shown = []
+        for a in x[3] { shown = shown + [show_operand(a)] }
+        return text + "icall " + show_operand(x[2]) + "(" + string.join(", ", shown) + ")"
+    }
+    if op == "faddr" { return text + "faddr " + x[2] }
+    if op == "tryend" { return "tryend " + show_slot(x[2]) }
+    if op == "bin" { return text + x[4] + " " + show_operand(x[2]) + ", " + show_operand(x[3]) }
+    if op == "cmp" { return text + "cmp " + x[4] + " " + show_operand(x[2]) + ", " + show_operand(x[3]) }
+    var parts = []
+    if x[2] != null { parts = parts + [show_operand(x[2])] }
+    if x[3] != null { parts = parts + [show_operand(x[3])] }
+    if (op == "lput" or op == "lset" or op == "lsetx" or op == "stw" or op == "stb" or op == "memcpy") and x[4] != null { parts = parts + [show_operand(x[4])] }
+    return text + op + " " + string.join(", ", parts)
+}
+
+fn show_terminator(t) {
+    if t[0] == "jmp" { return "jmp b" + str(t[1]) }
+    if t[0] == "try" { return "try b" + str(t[1]) + " catch b" + str(t[2]) + " record l" + str(t[3]) }
+    if t[0] == "br" { return "br " + t[1] + " " + show_operand(t[2]) + ", " + show_operand(t[3]) + " ? b" + str(t[4]) + " : b" + str(t[5]) }
+    return "ret " + show_operand(t[1])
+}
+
+fn show_function(f) {
+    var lines = ["function " + f["name"] + "(" + str(f["nparams"]) + ") -> " + f["ret"] + "  locals=" + str(f["nlocals"]) + " vregs=" + str(f["nvregs"])]
+    for b in f["blocks"] {
+        lines = lines + ["  b" + str(b["id"]) + ":"]
+        for x in b["ins"] { lines = lines + ["    " + show_instruction(x)] }
+        lines = lines + ["    " + show_terminator(b["term"])]
+    }
+    return string.join("\n", lines)
+}
+
+// Check the invariants the optimizer and the register allocator rely on.
+fn verify(f) {
+    let count = len(f["blocks"])
+    for b in f["blocks"] {
+        var defined_here = {}
+        for x in b["ins"] {
+            for u in used_vregs(x) {
+                if not collections.contains(defined_here, u) { internal("v" + str(u) + " used outside its block in " + f["name"]) }
+            }
+            if x[1] != null {
+                if collections.contains(defined_here, x[1]) { internal("v" + str(x[1]) + " defined twice in " + f["name"]) }
+                defined_here[x[1]] = true
+            }
+        }
+        let t = b["term"]
+        var ops = []
+        if t[0] == "br" {
+            ops = [t[2], t[3]]
+            if t[4] >= count or t[5] >= count { internal("branch to a missing block in " + f["name"]) }
+        }
+        if t[0] == "jmp" and t[1] >= count { internal("jump to a missing block in " + f["name"]) }
+        if t[0] == "try" and (t[1] >= count or t[2] >= count) { internal("try to a missing block in " + f["name"]) }
+        if t[0] == "ret" and t[1] != null { ops = [t[1]] }
+        for o in ops {
+            if o[0] == "v" and not collections.contains(defined_here, o[1]) { internal("terminator uses v" + str(o[1]) + " from another block in " + f["name"]) }
+        }
+    }
+}
+
+// The operands an instruction reads (the one place that knows each operation's shape; opt and codegen call it).
+fn operands_of(x) {
+    let op = x[0]
+    if op == "call" { return x[3] }
+    if op == "icall" { return [x[2]] + x[3] }
+    if op == "mov" or op == "neg" or op == "not" or op == "pint" or op == "pbool" or op == "pstrv" or op == "slen" or op == "itos" or op == "llen" or op == "lnew" { return [x[2]] }
+    if op == "add" or op == "sub" or op == "mul" or op == "mod" or op == "cmp" or op == "sadd" or op == "seq" or op == "lget" or op == "lraw" or op == "lcat" { return [x[2], x[3]] }
+    if op == "store" { return [x[3]] }
+    if op == "lput" or op == "lset" or op == "lsetx" { return [x[2], x[3], x[4]] }
+    // profile v3 (raw memory, system calls, dynamic-value runtime; see ir3.yus)
+    if op == "sys" { return x[3] }
+    if op == "bin" or op == "ldw" or op == "ldb" or op == "ldx" { return [x[2], x[3]] }
+    if op == "stw" or op == "stb" or op == "stx" or op == "memcpy" { return [x[2], x[3], x[4]] }
+    if op == "alloc" or op == "unwind" or op == "share" or op == "lfree" { return [x[2]] }
+    return []
+}
+
+// The virtual registers an instruction reads.
+fn used_vregs(x) {
+    var found = []
+    for o in operands_of(x) {
+        if o != null and o[0] == "v" { found = found + [o[1]] }
+    }
+    return found
+}

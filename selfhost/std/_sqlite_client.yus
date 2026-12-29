@@ -1,0 +1,475 @@
+// ecosystem/sqlite: SQLite for native YumiScript programs through the yhp-sqlite helper process (protocol YHP1-TSV, docs/SYSLIB_MECHANISM.md).
+// Plain functions and maps only (v3 subset).  Interface notes and the helper discovery PROPOSAL: docs/stages/h.md.
+//
+//   import "ecosystem/sqlite/sqlite.yus" as sqlite
+//   let db = sqlite.open("app.db")                      // finds the helper (see find_helper) and opens the file, or throws
+//   sqlite.script(db, "create table t (id integer primary key, name text)")      // several statements, no parameters
+//   sqlite.exec(db, "insert into t (name) values (?)", ["a"])                    // {"changes": 1, "rowid": 1}
+//   sqlite.query(db, "select id, name from t where id > ?", [0])                 // {"columns": [...], "rows": [[1, "a"]]}
+//   sqlite.query_maps(db, "select id, name from t", [])                          // [{"id": 1, "name": "a"}]
+//   sqlite.begin(db)  ...  sqlite.commit(db)  or  sqlite.rollback(db)
+//   sqlite.close(db)
+// Parameters: int, float, text, null, bool (stored as 0 / 1), list of ints 0..255 (blob).  Results: int, float, text, null, list of ints (blob).
+// Failures are thrown as the text "sqlite error CODE: message" (CODE = SQLite's extended result code; sqlite.error_code(text) extracts it) and never end the session.
+// Limits of the helper: text parameters end at the first NUL, at most 61 parameters, one database per helper (open a second helper for a second file), one statement per exec/query.
+import std.process as process
+import std.string as string
+import std.collections as collections
+import std.system as system
+import std.cli as cli
+import std.files as files
+import std.crypto as nc
+import std.encoding as encoding
+import std._dec as dec
+
+let HEX = "0123456789abcdef"
+let HELPER_NAME = "yhp-sqlite"
+
+// ---------------------------------------------------------------- helper discovery
+// 1. $YUMI_HELPER_DIR/NAME   2. next to the executable (directory of argv[0] and of the real path of the running file), then its helpers/ subdirectory
+// (the layout of `yumiscript dist`)   3. ./helpers/NAME, not on Windows   (the first that exists).  YUMI_HELPER_VERIFY=1: the file must match the line of the SHA256SUMS file next to it.
+// This file travels in the std bundle as _sqlite_client.yus and cannot import its sibling modules, so the same logic (with the same tests) is repeated in
+// ecosystem/helpers/helpers.yus for the HTTP client; tests/apps/test_prebuilt_helpers.py checks that both agree.
+fn dir_of(p) {
+    let at = string.split(p, "/")
+    if len(at) < 2 { return null }
+    var dir = ""
+    var i = 0
+    while i < len(at) - 1 {
+        if i > 0 { dir = dir + "/" }
+        dir = dir + at[i]
+        i = i + 1
+    }
+    if dir == "" { return "/" }
+    return dir
+}
+
+fn join_path(dir, name) {
+    if dir == "/" { return "/" + name }
+    return dir + "/" + name
+}
+
+fn add_unique(list, item) {
+    for x in list {
+        if x == item { return list }
+    }
+    return list + [item]
+}
+
+fn helper_candidates(given) {
+    var name = given
+    // a program of Windows has its ending
+    if system.platform() == "Windows" { name = name + ".exe" }
+    var out = []
+    let env = system.getenv("YUMI_HELPER_DIR")
+    if env != null and env != "" { out = add_unique(out, join_path(env, name)) }
+    var exe_dirs = []
+    let d1 = dir_of(cli.program())
+    if d1 != null { exe_dirs = add_unique(exe_dirs, d1) }
+    var real = null
+    try { real = system.executable() } catch e { real = null }
+    if real != null and real != "" {
+        let d2 = dir_of(real)
+        if d2 != null { exe_dirs = add_unique(exe_dirs, d2) }
+    }
+    for d in exe_dirs {
+        out = add_unique(out, join_path(d, name))
+        out = add_unique(out, join_path(d, "helpers/" + name))
+    }
+    if system.platform() == "Windows" { return out }
+    return add_unique(out, "./helpers/" + name)
+}
+
+fn sums_lookup(text, base) {
+    for line in string.split(text, "\n") {
+        let l = string.trim(line, "\r ")
+        if len(l) > 66 and string.slice(l, 64, 65) == " " {
+            let rest = string.slice(l, 65, len(l))
+            if (string.starts_with(rest, " ") or string.starts_with(rest, "*")) and string.slice(rest, 1, len(rest)) == base { return string.lower(string.slice(l, 0, 64)) }
+        }
+    }
+    return null
+}
+
+fn verify_helper(p) {
+    let dir = dir_of(p)
+    var base = p
+    var sums = "SHA256SUMS"
+    if dir != null {
+        var skip = len(dir) + 1
+        if dir == "/" { skip = 1 }
+        base = string.slice(p, skip, len(p))
+        sums = join_path(dir, "SHA256SUMS")
+    }
+    if not files.exists(sums) { throw "helpers: YUMI_HELPER_VERIFY=1 but " + sums + " does not exist (a helper directory ships with SHA256SUMS)" }
+    let want = sums_lookup(files.read_text(sums), base)
+    if want == null { throw "helpers: " + sums + " has no line for " + base }
+    let actual = nc.sha256_file(p)
+    if not nc.equal(actual, want) {
+        throw "helpers: " + p + " does not match " + sums + " (expected " + string.slice(want, 0, 12) + "..., found " + string.slice(actual, 0, 12) + "...)"
+    }
+    return true
+}
+
+fn find_helper(name) {
+    var tried = []
+    for p in helper_candidates(name) {
+        if files.exists(p) {
+            let v = system.getenv("YUMI_HELPER_VERIFY")
+            if v != null and v != "" and v != "0" { verify_helper(p) }
+            return p
+        }
+        tried = tried + [p]
+    }
+    throw "sqlite: helper " + name + " not found; looked in: " + string.join(", ", tried) + " (set YUMI_HELPER_DIR)"
+}
+
+// ---------------------------------------------------------------- value coding
+fn escape(s) {
+    var t = string.replace(s, "\\", "\\\\")
+    t = string.replace(t, "\t", "\\t")
+    t = string.replace(t, "\n", "\\n")
+    t = string.replace(t, "\r", "\\r")
+    return string.replace(t, "\u0000", "\\0")
+}
+
+fn unescape_marks(s) {
+    let t = string.replace(string.replace(s, "\\t", "\t"), "\\n", "\n")
+    return string.replace(string.replace(t, "\\r", "\r"), "\\0", "\u0000")
+}
+
+fn unescape_text(s) {
+    if not ("\\" in s) { return s }
+    // a doubled sign is one sign, and it must not be taken for the beginning of another: a character that is not in the text stands for it meanwhile
+    for free in ["\u0001", "\u0002", "\u0003"] {
+        if not (free in s) { return string.replace(unescape_marks(string.replace(s, "\\\\", free)), free, "\\") }
+    }
+    let out = collections.list_builder()
+    for part in string.split(s, "\\\\") { out.push(unescape_marks(part)) }
+    return string.join("\\", out.to_list())
+}
+
+// the two signs of a byte and back
+let PAIRS = collections.list_builder()
+var BYTES = {}
+for a in HEX { for b in HEX { PAIRS.push(a + b) } }
+let PAIR = PAIRS.to_list()
+for i in range(256) { BYTES[PAIR[i]] = i }
+
+fn is_int(v) { return v is int and not (v is bool) }
+
+fn encode(v) {
+    if v == null { return "n" }
+    if v is bool { return if v { "i1" } else { "i0" } }
+    if v is int { return "i" + str(v) }
+    if v is float { return "f" + str(v) }
+    if v is str { return "t" + escape(v) }
+    // a decimal value is stored as its exact text (TEXT), like the reference (yumiscript_core/db.py param_value)
+    if dec.is(v) { return "t" + escape(str(v)) }
+    if v is list {
+        let out = collections.string_builder()
+        out.push("x")
+        for b in v {
+            if not is_int(b) or b < 0 or b > 255 { throw "sqlite: a blob parameter must be a list of ints 0..255" }
+            out.push(PAIR[b])
+        }
+        return out.to_string()
+    }
+    throw "sqlite: unsupported parameter type"
+}
+
+fn decode(v) {
+    let c = v[0]
+    let rest = v[1:]
+    if c == "n" { return null }
+    if c == "i" { return int(rest) }
+    if c == "f" { return float(rest) }
+    if c == "x" {
+        let out = collections.list_builder()
+        var i = 0
+        while i + 1 < len(rest) {
+            out.push(BYTES[rest[i:i + 2]])
+            i = i + 2
+        }
+        return out.to_list()
+    }
+    return unescape_text(rest)
+}
+
+// ---------------------------------------------------------------- protocol
+let LONGEST = 67108864             // the longest line std.process reads: one row of an answer
+let LARGEST = 67000000             // the longest value that is written, as it travels: with its number and marks it fits into such a line
+let ROW_LARGE = "a row of the answer is larger than 64 MB (a BLOB counts twice): ask for fewer columns, or for parts with substr()"
+
+// what a statement says that no helper has seen: the process was gone before it took the first byte.  It can be sent to a new one (steady); nothing else is ever sent twice
+let NOT_TAKEN = "sqlite: the helper process ended before it took the statement"
+let WHOLE = 1000                   // signs, at most 4000 bytes: the pipe is empty between two statements, so it takes that many or none
+
+var next_id = 0
+
+fn send(db, verb, args) {
+    // C reads a text to its first character 0: the rest would be dropped without a word, or waited for
+    if verb != "open" and len(args) > 0 and "\u0000" in args[0] { throw "sqlite error 1: the query contains a null character" }
+    next_id = next_id + 1
+    let id = str(next_id)
+    let first = if len(args) > 0 { [id, verb, escape(args[0])] } else { [id, verb] }
+    let line = string.join("\t", first + args[1:]) + "\n"
+    let p = db["proc"]
+    let long = len(line) > WHOLE
+    try { process.write(p, if long { line[:WHOLE] } else { line }) } catch problem {
+        gone(p)
+        throw NOT_TAKEN
+    }
+    if long { try { process.write(p, line[WHOLE:]) } catch problem { broken(db, "the helper process ended") } }
+    return id
+}
+
+// this helper is no more, and that is known at once: the system may take a moment to notice the end of a process, and until then it looks alive
+fn gone(p) {
+    try { process.kill(p, 9) } catch { }
+    try { process.close(p) } catch { }
+    try { process.wait(p) } catch { }
+    return null
+}
+
+// For a program that keeps one helper and has no transaction open: ask(connection), and once more with a new helper when the old one was gone before the statement.
+// current() gives the connection, or makes one; forget() drops it
+fn steady(current, forget, ask) {
+    try { return ask(current()) } catch problem { if str(problem) != NOT_TAKEN { throw problem } }
+    forget()
+    return ask(current())
+}
+
+// after an answer that cannot be read nothing that follows is in its place: this helper ends, and the next statement gets a new one
+fn broken(db, why) {
+    gone(db["proc"])
+    throw "sqlite: " + why
+}
+
+// the next line of the answer; null for one that is too long: its rest is read and dropped, so what follows is in its place
+fn recv(db) {
+    var line = null
+    var whole = true
+    while true {
+        try {
+            line = process.read_line(db["proc"], 1, LONGEST)
+            break
+        } catch problem {
+            if not ("line too long" in str(problem)) { throw problem }
+            whole = false
+        }
+    }
+    if line != null and not whole { return null }
+    if line == null { broken(db, "the helper process ended") }
+    return string.split(line, "\t")
+}
+
+// the response lines of request id up to ok / err
+fn finish(db, id) {
+    let rows = collections.list_builder()
+    var columns = []
+    var large = false
+    while true {
+        let f = recv(db)
+        if f == null {
+            large = true
+            continue
+        }
+        if f[0] != id or len(f) < 2 { broken(db, "out of step (expected " + id + ", got " + f[0][:40] + ")") }
+        if f[1] == "cols" {
+            columns = f
+        } else if f[1] == "row" {
+            rows.push(f)
+        } else if f[1] == "ok" {
+            if large { throw "sqlite error 18: " + ROW_LARGE }
+            return {"cols": columns, "rows": rows.to_list(), "ok": f}
+        } else {
+            throw "sqlite error " + f[2] + ": " + unescape_text(f[3])
+        }
+    }
+    return null
+}
+
+// "sqlite error 19: UNIQUE constraint failed: t.id" -> 19 (0 when the text is not a SQLite error)
+fn error_code(e) {
+    try {
+        let t = str(e)
+        if not string.starts_with(t, "sqlite error ") { return 0 }
+        let parts = string.split(string.slice(t, 13, len(t)), ":", 1)
+        return int(parts[0])
+    } catch x {
+        return 0
+    }
+}
+
+// ---------------------------------------------------------------- API
+// starts a helper and reads its greeting: {"proc", "version"}
+fn greeted(command) {
+    let p = process.spawn(command, {"stderr": "inherit"})
+    var hello = []
+    try {
+        hello = recv({"proc": p})
+    } catch e {
+        gone(p)
+        throw e
+    }
+    if len(hello) < 4 or hello[0] != "HELLO" or hello[2] != "YHP1" {
+        gone(p)
+        throw "sqlite: unexpected greeting of the helper"
+    }
+    return {"proc": p, "version": hello[3]}
+}
+
+// A new database is for its owner only: it holds passwords and keys, and SQLite itself makes files that every user of the computer can read.  An empty file is a new database for SQLite, and
+// its -wal, -shm and -journal get the rights of the file.  One that is there keeps the rights that it has
+fn private_file(name) {
+    if name == "" or name == ":memory:" { return null }
+    try { if not files.exists(name) { files.append_bytes(name, []) } } catch { }          // SQLite says better what is wrong with the place
+    return null
+}
+
+fn opened(db, path) {
+    let p = db["proc"]
+    // SQLite may read "file:x?mode=ro" as an address with settings; here it is the name of a file, whoever gave it
+    let name = if string.starts_with(path, "file:") { "./" + path } else { path }
+    private_file(name)
+    try {
+        finish(db, send(db, "open", [name]))
+    } catch e {
+        try { process.close_stdin(p) } catch { }
+        try { process.close(p) } catch { }
+        try { process.wait(p) } catch { }
+        throw e
+    }
+    return db
+}
+
+fn open_with(helper, path) { return opened(greeted([helper]), path) }
+
+// Beside the helper may stand yhp-sqlite-lib, which calls the SQLite library of the system and is several times faster.  It needs the loader of the system: a Linux with musl has another one
+// than the program names, so there the loader is started with the program as its argument.  Where it does not start or finds no library, yhp-sqlite drives the program sqlite3.
+// $YUMI_SQLITE names that program, so whoever sets it wants it.
+var library_command = null
+var library_asked = false
+
+fn library_commands(helper) {
+    var beside = helper + "-lib"
+    if string.ends_with(helper, ".exe") { beside = string.slice(helper, 0, len(helper) - 4) + "-lib.exe" }
+    let own = system.getenv("YUMI_SQLITE")
+    if own != null and own != "" or not files.exists(beside) { return [] }
+    // the same demand as on yhp-sqlite: YUMI_HELPER_VERIFY=1 takes only the file whose sum was shipped with it
+    let strict = system.getenv("YUMI_HELPER_VERIFY")
+    if strict != null and strict != "" and strict != "0" { verify_helper(beside) }
+    var out = [[beside]]
+    for loader in ["/lib/ld-musl-x86_64.so.1", "/lib/ld-musl-aarch64.so.1"] { if files.exists(loader) { out = out + [[loader, beside]] } }
+    return out
+}
+
+fn open(path) {
+    let helper = find_helper(HELPER_NAME)
+    if library_asked {
+        if library_command == null { return open_with(helper, path) }
+        return opened(greeted(library_command), path)
+    }
+    library_asked = true
+    for command in library_commands(helper) {
+        var db = null
+        try { db = greeted(command) } catch e { continue }
+        if db["version"] != "none" {
+            library_command = command
+            return opened(db, path)
+        }
+        process.close(db["proc"])
+        process.wait(db["proc"])
+    }
+    return open_with(helper, path)
+}
+
+// the bytes of a text, counted in pieces: their list takes eight times the room
+fn size_of(s) {
+    var n = 0
+    for from in range(0, len(s), 100000) { n += len(encoding.utf8(s[from:from + 100000])) }
+    return n
+}
+
+fn params(ps) {
+    let out = collections.list_builder()
+    for p in ps {
+        let one = encode(p)
+        // what is written must be readable again.  A text has at most as many bytes as four times its signs: most are not measured
+        if len(one) * 4 > LARGEST and (len(one) > LARGEST or size_of(one) > LARGEST) { throw "sqlite error 18: a value is larger than SQLite in YumiScript keeps: a text up to 67 million bytes, a BLOB up to 33.5 million; keep it in a file and its name in the database" }
+        out.push(one)
+    }
+    return out.to_list()
+}
+
+fn script(db, sql) {
+    finish(db, send(db, "script", [sql]))
+    return null
+}
+
+fn exec(db, sql, ps) {
+    let r = finish(db, send(db, "exec", [sql] + params(ps)))
+    return {"changes": int(r["ok"][2]), "rowid": int(r["ok"][3])}
+}
+
+fn query(db, sql, ps) {
+    let r = finish(db, send(db, "query", [sql] + params(ps)))
+    let names = collections.list_builder()
+    var i = 2
+    while i < len(r["cols"]) {
+        names.push(unescape_text(r["cols"][i]))
+        i = i + 1
+    }
+    let rows = collections.list_builder()
+    for row in r["rows"] {
+        let vals = collections.list_builder()
+        var j = 2
+        while j < len(row) {
+            vals.push(decode(row[j]))
+            j = j + 1
+        }
+        rows.push(vals.to_list())
+    }
+    return {"columns": names.to_list(), "rows": rows.to_list()}
+}
+
+// rows as maps column name -> value (duplicate column names: the last wins)
+fn query_maps(db, sql, ps) {
+    let r = query(db, sql, ps)
+    let out = collections.list_builder()
+    for row in r["rows"] {
+        var m = {}
+        var i = 0
+        while i < len(r["columns"]) {
+            m[r["columns"][i]] = row[i]
+            i = i + 1
+        }
+        out.push(m)
+    }
+    return out.to_list()
+}
+
+// the first row of a query as a map, or null
+fn query_one(db, sql, ps) {
+    let rows = query_maps(db, sql, ps)
+    if len(rows) == 0 { return null }
+    return rows[0]
+}
+
+fn begin(db) { return exec(db, "begin", []) }
+fn commit(db) { return exec(db, "commit", []) }
+fn rollback(db) { return exec(db, "rollback", []) }
+
+// is the helper process still running?  (process.poll reaps a child that has ended; its handle is gone then, only a new open() helps)
+fn alive(db) {
+    return process.poll(db["proc"]) == null
+}
+
+fn close(db) {
+    try { finish(db, send(db, "close", [])) } catch { }          // it may be gone already
+    try {
+        process.close_stdin(db["proc"])
+        return process.wait(db["proc"])
+    } catch { return null }                                     // null: it had ended by itself
+}

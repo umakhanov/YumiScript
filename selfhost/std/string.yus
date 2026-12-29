@@ -1,0 +1,364 @@
+// std.string in YumiScript.  Same names and behaviour as the reference module (yumiscript_core/stdlib.py: string.*; the
+// reference binds Python's str methods, so the messages of Python's TypeErrors are reproduced).
+//
+// PORTED (pure YumiScript, driven by Unicode tables in _unicode_tables.yus): upper, lower, trim, split, join, replace,
+//   starts_with, ends_with, is_letter, is_digit, is_alnum, is_space, is_identifier, valid_code.
+// PRIMITIVE-BACKED (thin wrappers with the reference's checks; the work is done by the runtime's std.string
+//   primitives, which every YumiScript runtime has): chars, slice.
+//
+// Primitives used by this file: std.string.chars (text to list of one-character strings), std.string.slice,
+// std.collections list/string builders, ord/chr.  Map lookups use `m[key]` inside try/catch (YumiScript has no `in`).
+//
+// Not reproduced: argument-count errors (YumiScript functions have a fixed number of parameters; wrong arity is a
+// YumiScript-level error), keyword use of `chars` for trim (the reference rejects it).
+import std.string as native
+import std.collections as collections
+import "_py.yus" as py
+import "_unicode_tables.yus" as tables
+
+let _MAX_SSIZE = 9223372036854775807
+
+fn _descriptor(name, fn_name, v) {
+    py.fail("string." + name, "descriptor '" + fn_name + "' for 'str' objects doesn't apply to a '" + py.type_name(v) + "' object")
+}
+
+// CPython names the None singleton "None" (not "NoneType") in some argument messages
+fn _arg_type(v) {
+    if v == null { return "None" }
+    return py.type_name(v)
+}
+
+fn _index(name, v) {
+    // an int-like argument (bool counts as int), the way CPython converts a Py_ssize_t parameter
+    if py.is_int(v) {
+        if v > _MAX_SSIZE or v < -_MAX_SSIZE - 1 { py.fail("string." + name, "Python int too large to convert to C ssize_t") }
+        return v
+    }
+    if py.is_bool(v) { return int(v) }
+    py.fail("string." + name, "'" + py.type_name(v) + "' object cannot be interpreted as an integer")
+}
+
+fn _is_space(c) {
+    let code = ord(c)
+    if code < 128 { return code == 32 or (code >= 9 and code <= 13) or (code >= 28 and code <= 31) }
+    return py.in_ranges(tables.SPACE, code)
+}
+
+fn _range_text(chars, a, b) {
+    let out = collections.string_builder()
+    var i = a
+    while i < b {
+        out.push(chars[i])
+        i = i + 1
+    }
+    return out.to_string()
+}
+
+fn upper(s) {
+    if not py.is_str(s) { _descriptor("upper", "upper", s) }
+    let out = collections.string_builder()
+    for c in native.chars(s) {
+        let code = ord(c)
+        if code < 128 {
+            if code >= 97 and code <= 122 { out.push(chr(code - 32)) } else { out.push(c) }
+        } else {
+            out.push(py.lookup(tables.UPPER, c, c))
+        }
+    }
+    return out.to_string()
+}
+
+fn _cased(c) { return py.in_ranges(tables.CASED, ord(c)) }
+
+fn _ignorable(c) { return py.in_ranges(tables.IGNORABLE, ord(c)) }
+
+// Greek capital sigma in the Final_Sigma context (CPython's handle_capital_sigma): lower() gives U+03C2 there
+fn _final_sigma(chars, i) {
+    var j = i - 1
+    while j >= 0 and _ignorable(chars[j]) { j = j - 1 }
+    if j < 0 or not _cased(chars[j]) { return false }
+    j = i + 1
+    let n = len(chars)
+    while j < n and _ignorable(chars[j]) { j = j + 1 }
+    return j == n or not _cased(chars[j])
+}
+
+fn lower(s) {
+    if not py.is_str(s) { _descriptor("lower", "lower", s) }
+    let chars = native.chars(s)
+    let out = collections.string_builder()
+    var i = 0
+    for c in chars {
+        let code = ord(c)
+        if code < 128 {
+            if code >= 65 and code <= 90 { out.push(chr(code + 32)) } else { out.push(c) }
+        } else if code == 931 {
+            if _final_sigma(chars, i) { out.push("ς") } else { out.push("σ") }
+        } else {
+            out.push(py.lookup(tables.LOWER, c, c))
+        }
+        i = i + 1
+    }
+    return out.to_string()
+}
+
+fn trim(s, chars = null) {
+    if not py.is_str(s) { _descriptor("trim", "strip", s) }
+    if chars != null and not py.is_str(chars) { py.fail("string.trim", "strip arg must be None or str") }
+    let cs = native.chars(s)
+    let n = len(cs)
+    var a = 0
+    var b = n
+    if chars == null {
+        while a < b and _is_space(cs[a]) { a = a + 1 }
+        while b > a and _is_space(cs[b - 1]) { b = b - 1 }
+    } else {
+        var table = {}
+        for c in native.chars(chars) { table[c] = true }
+        while a < b and py.has(table, cs[a]) { a = a + 1 }
+        while b > a and py.has(table, cs[b - 1]) { b = b - 1 }
+    }
+    if a == 0 and b == n { return s }
+    return native.slice(s, a, b)
+}
+
+// index of the first occurrence of the characters pat (non-empty) in chars at or after start, or -1
+fn _find(chars, pat, start) {
+    let n = len(chars)
+    let m = len(pat)
+    let first = pat[0]
+    var i = start
+    while i + m <= n {
+        if chars[i] == first {
+            var j = 1
+            while j < m and chars[i + j] == pat[j] { j = j + 1 }
+            if j == m { return i }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn split(s, sep = null, maxsplit = -1) {
+    if not py.is_str(s) { _descriptor("split", "split", s) }
+    let limit = _index("split", maxsplit)
+    if sep != null and not py.is_str(sep) { py.fail("string.split", "must be str or None, not " + py.type_name(sep)) }
+    let cs = native.chars(s)
+    let n = len(cs)
+    let parts = collections.list_builder()
+    if sep == null {
+        var i = 0
+        var splits = 0
+        while true {
+            while i < n and _is_space(cs[i]) { i = i + 1 }
+            if i >= n { break }
+            if limit >= 0 and splits >= limit {
+                // the rest, with its trailing whitespace kept
+                parts.push(_range_text(cs, i, n))
+                return parts.to_list()
+            }
+            let start = i
+            while i < n and not _is_space(cs[i]) { i = i + 1 }
+            parts.push(_range_text(cs, start, i))
+            splits = splits + 1
+        }
+        return parts.to_list()
+    }
+    if sep == "" { py.fail("string.split", "empty separator") }
+    let pat = native.chars(sep)
+    let m = len(pat)
+    var start = 0
+    var splits = 0
+    while limit < 0 or splits < limit {
+        let at = _find(cs, pat, start)
+        if at < 0 { break }
+        parts.push(_range_text(cs, start, at))
+        start = at + m
+        splits = splits + 1
+    }
+    parts.push(_range_text(cs, start, n))
+    return parts.to_list()
+}
+
+fn join(sep, items) {
+    if not py.is_str(sep) { _descriptor("join", "join", sep) }
+    if not (py.is_list(items) or py.is_tuple(items) or py.is_set(items) or py.is_map(items) or py.is_str(items)) {
+        py.fail("string.join", "can only join an iterable")
+    }
+    let out = collections.string_builder()
+    var first = true
+    var index = 0
+    for x in items {
+        if not py.is_str(x) {
+            py.fail("string.join", "sequence item " + str(index) + ": expected str instance, " + py.type_name(x) + " found")
+        }
+        if not first { out.push(sep) }
+        first = false
+        out.push(x)
+        index = index + 1
+    }
+    return out.to_string()
+}
+
+fn replace(s, old, new, count = -1) {
+    if not py.is_str(s) { _descriptor("replace", "replace", s) }
+    if not py.is_str(old) { py.fail("string.replace", "replace() argument 1 must be str, not " + _arg_type(old)) }
+    if not py.is_str(new) { py.fail("string.replace", "replace() argument 2 must be str, not " + _arg_type(new)) }
+    var left = _index("replace", count)
+    if left == 0 { return s }
+    let cs = native.chars(s)
+    let n = len(cs)
+    let out = collections.string_builder()
+    if old == "" {
+        var i = 0
+        while i < n {
+            if left != 0 {
+                out.push(new)
+                left = left - 1
+            }
+            out.push(cs[i])
+            i = i + 1
+        }
+        if left != 0 { out.push(new) }
+        return out.to_string()
+    }
+    let pat = native.chars(old)
+    let m = len(pat)
+    var start = 0
+    while left != 0 {
+        let at = _find(cs, pat, start)
+        if at < 0 { break }
+        var k = start
+        while k < at {
+            out.push(cs[k])
+            k = k + 1
+        }
+        out.push(new)
+        start = at + m
+        left = left - 1
+    }
+    if start == 0 { return s }
+    var k = start
+    while k < n {
+        out.push(cs[k])
+        k = k + 1
+    }
+    return out.to_string()
+}
+
+// a slice bound as CPython's tailmatch sees it: None -> the default, ints clamped to 0..n after counting from the end
+fn _bound(name, v, default, n) {
+    if v == null { return default }
+    var k = 0
+    if py.is_int(v) {
+        k = v
+    } else if py.is_bool(v) {
+        k = int(v)
+    } else {
+        py.fail("string." + name, "slice indices must be integers or None or have an __index__ method")
+    }
+    if k < 0 {
+        k = k + n
+        if k < 0 { k = 0 }
+    }
+    if k > n { k = n }
+    return k
+}
+
+fn _matches_at(cs, n, sub, begin, end, at_start) {
+    let pat = native.chars(sub)
+    let m = len(pat)
+    if end - begin < m { return false }
+    var base = begin
+    if not at_start { base = end - m }
+    var i = 0
+    while i < m {
+        if cs[base + i] != pat[i] { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn _tail(name, py_name, s, prefix, start, end, at_start) {
+    if not py.is_str(s) { _descriptor(name, py_name, s) }
+    let cs = native.chars(s)
+    let n = len(cs)
+    // the bounds are converted (and refused) before the prefix is looked at, as in CPython
+    var begin = 0
+    var finish = n
+    if start != null or end != null {
+        begin = _bound(name, start, 0, n)
+        finish = _bound(name, end, n, n)
+    }
+    if py.is_tuple(prefix) {
+        for p in prefix {
+            if not py.is_str(p) {
+                py.fail("string." + name, "tuple for " + py_name + " must only contain str, not " + py.type_name(p))
+            }
+            if _matches_at(cs, n, p, begin, finish, at_start) { return true }
+        }
+        return false
+    }
+    if not py.is_str(prefix) {
+        py.fail("string." + name, py_name + " first arg must be str or a tuple of str, not " + py.type_name(prefix))
+    }
+    return _matches_at(cs, n, prefix, begin, finish, at_start)
+}
+
+fn starts_with(s, prefix, start = null, end = null) {
+    return _tail("starts_with", "startswith", s, prefix, start, end, true)
+}
+
+fn ends_with(s, suffix, start = null, end = null) {
+    return _tail("ends_with", "endswith", s, suffix, start, end, false)
+}
+
+fn _all_in(name, table, text) {
+    if not py.is_str(text) { py.fail("string." + name, "expected text") }
+    if text == "" { return false }
+    for c in native.chars(text) {
+        if not py.in_ranges(table, ord(c)) { return false }
+    }
+    return true
+}
+
+fn is_letter(text) { return _all_in("is_letter", tables.ALPHA, text) }
+
+fn is_digit(text) { return _all_in("is_digit", tables.DIGIT, text) }
+
+fn is_alnum(text) { return _all_in("is_alnum", tables.ALNUM, text) }
+
+fn is_space(text) { return _all_in("is_space", tables.SPACE, text) }
+
+fn is_identifier(text) {
+    if not py.is_str(text) { py.fail("string.is_identifier", "expected text") }
+    if text == "" { return false }
+    let cs = native.chars(text)
+    let first = cs[0]
+    if not (first == "_" or (py.in_ranges(tables.ALNUM, ord(first)) and not py.in_ranges(tables.DIGIT, ord(first)))) { return false }
+    var i = 1
+    let n = len(cs)
+    while i < n {
+        let c = cs[i]
+        if not (c == "_" or py.in_ranges(tables.ALNUM, ord(c))) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn valid_code(code) {
+    if not py.is_int(code) { py.fail("string.valid_code", "expected an integer") }
+    return code >= 0 and code <= 1114111 and not (code >= 55296 and code <= 57343)
+}
+
+fn chars(text) {
+    if not py.is_str(text) { py.fail("string.chars", "expected text") }
+    return native.chars(text)
+}
+
+fn slice(text, start, stop) {
+    if not py.is_str(text) { py.fail("string.slice", "expected text") }
+    if not py.is_int(start) or not py.is_int(stop) { py.fail("string.slice", "expected integer positions") }
+    if not (0 <= start and start <= stop and stop <= len(text)) { py.fail("string.slice", "slice out of range") }
+    return native.slice(text, start, stop)
+}

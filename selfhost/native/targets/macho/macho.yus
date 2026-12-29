@@ -1,0 +1,463 @@
+// PROTOTYPE (stage I round 2, NOT a supported target): Mach-O arm64 executable writer, written in YumiScript.
+//
+// ROUND 10 (2026-12-06): the first run on a real Apple Silicon Mac (macOS 27.2) showed that the STATIC format below ("static") is killed by the
+// kernel (Killed: 9) although `codesign --verify --strict` accepts the signature.  The default style is now "dyld": the shape ld64 and lld write
+// for every executable that runs on Apple Silicon - MH_PIE | MH_DYLDLINK | MH_TWOLEVEL, LC_LOAD_DYLINKER /usr/lib/dyld, LC_LOAD_DYLIB
+// /usr/lib/libSystem.B.dylib (dyld refuses an executable that does not link libSystem), LC_MAIN instead of LC_UNIXTHREAD, LC_DYLD_INFO_ONLY with an
+// export trie, LC_SYMTAB / LC_DYSYMTAB, LC_UUID, LC_FUNCTION_STARTS, LC_DATA_IN_CODE.  The code itself is unchanged (position independent: ADRP + ADD,
+// raw `svc #0x80`); the code signature now covers __LINKEDIT too.  Styles "static" (the old format) and "static_pie" (the old format plus MH_PIE)
+// are kept ONLY as diagnostics for platform/verify_macho_on_mac.sh: they tell on a Mac which property the kernel needs.
+//
+// The old text, for the "static" style: a statically linked executable with no dyld, no libSystem and no symbol table: mach_header_64, LC_SEGMENT_64 __PAGEZERO,
+// __TEXT (header, load commands, section __text, section __cstring), __LINKEDIT (holds only the code signature), LC_UNIXTHREAD (ARM_THREAD_STATE64:
+// pc = entry), LC_BUILD_VERSION (macOS 11.0), LC_CODE_SIGNATURE with an AD-HOC signature computed here: SuperBlob > CodeDirectory (version 0x20400,
+// flags CS_ADHOC | CS_LINKER_SIGNED, SHA-256 page hashes over 4 KiB pages, exec-segment fields) - the same shape ld64 and lld write.  arm64 macOS kills
+// an unsigned executable, so the signature is part of the format, not an extra.
+// Pages are 16 KiB (Apple Silicon).  Code reaches the OS through `svc #0x80` with the number in x16 (BSD system calls: write 4, exit 1; results and
+// errors: x0 and the carry flag).  Apple documents libSystem, not the system-call numbers, as the stable interface: this is exactly what must be
+// checked on a Mac (platform/verify_macho_on_mac.sh).  Everything here is verified at the level of structure only (tests/platform/test_macho.py: an
+// independent Python reader, llvm-objdump --macho, and field-by-field comparison with the signature that ld64.lld writes).
+import std.collections as collections
+import std.crypto as crypto
+
+let BASE = 4294967296          // 0x100000000, the start of __TEXT (after __PAGEZERO)
+let PAGE = 16384
+let SIGN_PAGE = 4096           // the signature hashes 4 KiB pages
+let MH_MAGIC_64 = 0xfeedfacf
+let CPU_TYPE_ARM64 = 0x0100000c
+let MH_EXECUTE = 2
+let MH_FLAGS = 1               // MH_NOUNDEFS (style "static": no dyld, no MH_DYLDLINK / MH_PIE)
+let MH_FLAGS_DYLD = 2097285    // 0x200085 = MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+let MH_FLAGS_STATIC_PIE = 2097153   // 0x200001 = MH_NOUNDEFS | MH_PIE
+let LC_SEGMENT_64 = 0x19
+let LC_UNIXTHREAD = 0x5
+let LC_BUILD_VERSION = 0x32
+let LC_CODE_SIGNATURE = 0x1d
+let LC_DYLD_INFO_ONLY = 0x80000022
+let LC_SYMTAB = 0x2
+let LC_DYSYMTAB = 0xb
+let LC_LOAD_DYLINKER = 0xe
+let LC_UUID = 0x1b
+let LC_MAIN = 0x80000028
+let LC_LOAD_DYLIB = 0xc
+let LC_FUNCTION_STARTS = 0x26
+let LC_DATA_IN_CODE = 0x29
+let LIBSYSTEM = "/usr/lib/libSystem.B.dylib"
+let LIBSYSTEM_CURRENT = 85983232     // 1311.0.0 = 1311 << 16
+let LIBSYSTEM_COMPAT = 65536         // 1.0.0
+let ARM_THREAD_STATE64 = 6
+let ARM_THREAD_STATE64_COUNT = 68
+let HEADER_SIZE = 32
+let CMDS_SIZE = 704            // style "static": 72 + (72 + 2 * 80) + 72 + 288 + 24 + 16
+let NCMDS = 6
+let CODE_OFFSET = 736          // HEADER_SIZE + CMDS_SIZE, a multiple of 16
+let CMDS_SIZE_DYLD = 736       // style "dyld": 72 + 232 + 72 + 48 + 24 + 80 + 32 + 24 + 24 + 24 + 56 + 16 + 16 + 16
+let NCMDS_DYLD = 14
+let CODE_OFFSET_DYLD = 768     // HEADER_SIZE + CMDS_SIZE_DYLD
+
+var style = "dyld"             // "dyld" (default), "static", "static_pie"
+
+fn use_style(name) {
+    if name != "dyld" and name != "static" and name != "static_pie" { throw "unknown Mach-O style: " + name }
+    style = name
+}
+
+fn code_offset() {
+    if style == "dyld" { return CODE_OFFSET_DYLD }
+    return CODE_OFFSET
+}
+
+fn align_up(n, alignment) { return n + (alignment - n % alignment) % alignment }
+
+// ---- byte helpers (big-endian numbers are for the signature blobs only)
+fn put_be32(out, v) {
+    out.push(int((v - v % 16777216) / 16777216) % 256)
+    out.push(int((v - v % 65536) / 65536) % 256)
+    out.push(int((v - v % 256) / 256) % 256)
+    out.push(v % 256)
+}
+
+fn put_be64(out, v) {
+    let hi = int((v - v % 4294967296) / 4294967296)
+    put_be32(out, hi)
+    put_be32(out, v % 4294967296)
+}
+
+// a fixed-width, NUL padded name field (segment and section names: 16 bytes)
+fn put_name(out, text, width) {
+    var n = 0
+    for b in encoding_utf8(text) {
+        out.push(b)
+        n = n + 1
+    }
+    while n < width {
+        out.push(0)
+        n = n + 1
+    }
+}
+
+fn encoding_utf8(text) {
+    var bytes = []
+    for c in text {
+        bytes = bytes + [ord(c)]       // names are ASCII
+    }
+    return bytes
+}
+
+fn hex_to_bytes(hex) {
+    var out = []
+    var i = 0
+    while i < len(hex) {
+        out = out + [digit(hex[i]) * 16 + digit(hex[i + 1])]
+        i = i + 2
+    }
+    return out
+}
+
+fn digit(c) {
+    let o = ord(c)
+    if o >= 97 { return o - 87 }
+    return o - 48
+}
+
+fn segment(out, name, vmaddr, vmsize, fileoff, filesize, maxprot, initprot, sections) {
+    out.put_u32_le(LC_SEGMENT_64)
+    out.put_u32_le(72 + 80 * len(sections))
+    put_name(out, name, 16)
+    out.put_u64_le(vmaddr)
+    out.put_u64_le(vmsize)
+    out.put_u64_le(fileoff)
+    out.put_u64_le(filesize)
+    out.put_u32_le(maxprot)
+    out.put_u32_le(initprot)
+    out.put_u32_le(len(sections))
+    out.put_u32_le(0)
+    for s in sections {
+        put_name(out, s["name"], 16)
+        put_name(out, name, 16)
+        out.put_u64_le(s["addr"])
+        out.put_u64_le(s["size"])
+        out.put_u32_le(s["offset"])
+        out.put_u32_le(s["align"])
+        out.put_u32_le(0)
+        out.put_u32_le(0)
+        out.put_u32_le(s["flags"])
+        out.put_u32_le(0)
+        out.put_u32_le(0)
+        out.put_u32_le(0)
+    }
+}
+
+// The size of the signature blob for a file whose signed part is `limit` bytes long
+fn signature_size(limit, ident) {
+    let slots = int((limit + SIGN_PAGE - 1 - (limit + SIGN_PAGE - 1) % SIGN_PAGE) / SIGN_PAGE)
+    return 20 + 88 + len(ident) + 1 + ident_padding(ident, slots) + 32 * slots
+}
+
+// zero bytes after the identifier so that the whole blob is a multiple of 16 bytes long (ld64.lld does the same; the hashes start after them)
+fn ident_padding(ident, slots) {
+    let total = 20 + 88 + len(ident) + 1 + 32 * slots
+    return (16 - total % 16) % 16
+}
+
+// SuperBlob { magic 0xfade0cc0, length, count = 1, index [type 0 (code directory), offset 20] } + CodeDirectory (big-endian)
+fn signature(file_prefix, limit, text_size, ident) {
+    let slots = int((limit + SIGN_PAGE - 1 - (limit + SIGN_PAGE - 1) % SIGN_PAGE) / SIGN_PAGE)
+    let pad = ident_padding(ident, slots)
+    let cd_len = 88 + len(ident) + 1 + pad + 32 * slots
+    let out = collections.list_builder()
+    put_be32(out, 0xfade0cc0)
+    put_be32(out, 20 + cd_len)
+    put_be32(out, 1)
+    put_be32(out, 0)
+    put_be32(out, 20)
+    put_be32(out, 0xfade0c02)
+    put_be32(out, cd_len)
+    put_be32(out, 0x20400)
+    put_be32(out, 0x20002)                         // CS_ADHOC | CS_LINKER_SIGNED
+    put_be32(out, 88 + len(ident) + 1 + pad)       // hashOffset
+    put_be32(out, 88)                              // identOffset
+    put_be32(out, 0)                               // nSpecialSlots
+    put_be32(out, slots)
+    put_be32(out, limit)                           // codeLimit
+    out.push(32)                                   // hashSize
+    out.push(2)                                    // hashType: SHA-256
+    out.push(0)                                    // platform
+    out.push(12)                                   // pageSize: log2(4096)
+    put_be32(out, 0)                               // spare2
+    put_be32(out, 0)                               // scatterOffset
+    put_be32(out, 0)                               // teamOffset
+    put_be32(out, 0)                               // spare3
+    put_be64(out, 0)                               // codeLimit64
+    put_be64(out, 0)                               // execSegBase: file offset of __TEXT
+    put_be64(out, text_size)                       // execSegLimit
+    put_be64(out, 1)                               // execSegFlags: CS_EXECSEG_MAIN_BINARY
+    for b in encoding_utf8(ident) { out.push(b) }
+    out.push(0)
+    for i in range(pad) { out.push(0) }
+    var at = 0
+    while at < limit {
+        var stop = at + SIGN_PAGE
+        if stop > limit { stop = limit }
+        let page = collections.list_builder()
+        var i = at
+        while i < stop {
+            page.push(file_prefix[i])
+            i = i + 1
+        }
+        for b in hex_to_bytes(crypto.sha256_bytes(page.to_list())) { out.push(b) }
+        at = stop
+    }
+    return out.to_list()
+}
+
+// The layout of an executable with `code_len` bytes of code (a multiple of 4) and `const_len` bytes of read-only constants.
+fn layout(code_len, const_len) {
+    let start = code_offset()
+    let const_off = start + code_len
+    let text_end = const_off + const_len
+    var place = {"code_off": start, "code_vaddr": BASE + start, "code_len": code_len}
+    place["const_off"] = const_off
+    place["const_vaddr"] = BASE + const_off
+    place["const_len"] = const_len
+    place["text_size"] = align_up(text_end, PAGE)
+    return place
+}
+
+// The whole file: `code` (list of bytes), `constants` (list of bytes), the entry point as an offset into the code, the identifier of the signature.
+fn build(place, code, constants, entry_offset, ident) {
+    if style == "dyld" { return build_dyld(place, code, constants, entry_offset, ident) }
+    return build_static(place, code, constants, entry_offset, ident)
+}
+
+fn build_static(place, code, constants, entry_offset, ident) {
+    let text_size = place["text_size"]
+    let sig_len = signature_size(text_size, ident)
+    let out = collections.byte_buffer()
+    // header
+    out.put_u32_le(MH_MAGIC_64)
+    out.put_u32_le(CPU_TYPE_ARM64)
+    out.put_u32_le(0)                       // cpusubtype: CPU_SUBTYPE_ARM64_ALL
+    out.put_u32_le(MH_EXECUTE)
+    out.put_u32_le(NCMDS)
+    out.put_u32_le(CMDS_SIZE)
+    if style == "static_pie" { out.put_u32_le(MH_FLAGS_STATIC_PIE) } else { out.put_u32_le(MH_FLAGS) }
+    out.put_u32_le(0)
+    segment(out, "__PAGEZERO", 0, BASE, 0, 0, 0, 0, [])
+    let sections = [{"name": "__text", "addr": place["code_vaddr"], "size": place["code_len"], "offset": place["code_off"], "align": 2, "flags": 2147484672},
+                    {"name": "__cstring", "addr": place["const_vaddr"], "size": place["const_len"], "offset": place["const_off"], "align": 0, "flags": 2}]
+    segment(out, "__TEXT", BASE, text_size, 0, text_size, 5, 5, sections)
+    segment(out, "__LINKEDIT", BASE + text_size, align_up(sig_len, PAGE), text_size, sig_len, 1, 1, [])
+    // LC_UNIXTHREAD: ARM_THREAD_STATE64, every register zero except pc (the kernel chooses the stack)
+    out.put_u32_le(LC_UNIXTHREAD)
+    out.put_u32_le(288)
+    out.put_u32_le(ARM_THREAD_STATE64)
+    out.put_u32_le(ARM_THREAD_STATE64_COUNT)
+    var i = 0
+    while i < 64 {
+        out.put_u32_le(0)
+        i = i + 1
+    }
+    out.put_u64_le(place["code_vaddr"] + entry_offset)     // pc
+    out.put_u32_le(0)                                      // cpsr
+    out.put_u32_le(0)
+    // LC_BUILD_VERSION: macOS, minos 11.0, sdk 11.0, no tools
+    out.put_u32_le(LC_BUILD_VERSION)
+    out.put_u32_le(24)
+    out.put_u32_le(1)
+    out.put_u32_le(0x000b0000)
+    out.put_u32_le(0x000b0000)
+    out.put_u32_le(0)
+    // LC_CODE_SIGNATURE
+    out.put_u32_le(LC_CODE_SIGNATURE)
+    out.put_u32_le(16)
+    out.put_u32_le(text_size)
+    out.put_u32_le(sig_len)
+    out.extend(code)
+    out.extend(constants)
+    out.pad_to(text_size)
+    let prefix = out.to_list()
+    out.extend(signature(prefix, text_size, text_size, ident))
+    return out.to_list()
+}
+
+// ---- style "dyld"
+
+fn uleb(v) {
+    var out = []
+    var n = v
+    while true {
+        let low = n % 128
+        n = int((n - low) / 128)
+        if n > 0 {
+            out = out + [low + 128]
+        } else {
+            out = out + [low]
+            break
+        }
+    }
+    return out
+}
+
+fn pad_to_multiple(bytes, unit) {
+    var out = bytes
+    while len(out) % unit != 0 { out = out + [0] }
+    return out
+}
+
+// the export trie ld64 and lld write for an executable with the symbols _start and __mh_execute_header (the entry's offset from the header)
+fn export_trie(entry_off) {
+    let entry = uleb(entry_off)
+    var root = [0, 1, 95, 0, 5]                                    // no terminal, one edge "_" -> node at 5
+    var mid = [0, 2]                                               // no terminal, two edges
+    mid = mid + encoding_utf8("start") + [0, 0]                    // edge "start" -> node (patched below)
+    let start_edge_at = len(mid) - 1
+    mid = mid + encoding_utf8("_mh_execute_header") + [0, 0]       // edge "_mh_execute_header" -> node (patched below)
+    let header_edge_at = len(mid) - 1
+    let node_start = 5 + len(mid)
+    var start_node = [1 + len(entry), 0] + entry + [0]             // terminal: flags 0 (regular), address, no children
+    let node_header = node_start + len(start_node)
+    let header_node = [2, 0, 0, 0]                                 // terminal: flags 0, address 0, no children
+    mid[start_edge_at] = node_start
+    mid[header_edge_at] = node_header
+    return pad_to_multiple(root + mid + start_node + header_node, 8)
+}
+
+fn u32_bytes(v) {
+    return [v % 256, int(v / 256) % 256, int(v / 65536) % 256, int(v / 16777216) % 256]
+}
+
+fn u64_bytes(v) {
+    return u32_bytes(v % 4294967296) + u32_bytes(int(v / 4294967296))
+}
+
+// a deterministic UUID from the code and constants (version 4 / variant bits set, as every writer does)
+fn uuid_bytes(code, constants) {
+    let digest = hex_to_bytes(crypto.sha256_bytes(code + constants))
+    var u = []
+    for i in range(16) { u = u + [digest[i]] }
+    u[6] = u[6] % 16 + 64
+    u[8] = u[8] % 64 + 128
+    return u
+}
+
+fn build_dyld(place, code, constants, entry_offset, ident) {
+    let text_size = place["text_size"]
+    let entry_off = place["code_off"] + entry_offset
+    // __LINKEDIT: export trie, function starts, (data in code: empty), symbol table, string table, signature
+    let trie = export_trie(entry_off)
+    let fstarts = pad_to_multiple(uleb(entry_off) + [0], 8)
+    let strtab = pad_to_multiple([32, 0] + encoding_utf8("_start") + [0] + encoding_utf8("__mh_execute_header") + [0], 8)
+    let trie_off = text_size
+    let fstarts_off = trie_off + len(trie)
+    let symtab_off = fstarts_off + len(fstarts)
+    let symtab_size = 2 * 16
+    let strtab_off = symtab_off + symtab_size
+    let sig_off = align_up(strtab_off + len(strtab), 16)
+    let sig_len = signature_size(sig_off, ident)
+    let linkedit_size = sig_off + sig_len - text_size
+    let out = collections.byte_buffer()
+    // header
+    out.put_u32_le(MH_MAGIC_64)
+    out.put_u32_le(CPU_TYPE_ARM64)
+    out.put_u32_le(0)
+    out.put_u32_le(MH_EXECUTE)
+    out.put_u32_le(NCMDS_DYLD)
+    out.put_u32_le(CMDS_SIZE_DYLD)
+    out.put_u32_le(MH_FLAGS_DYLD)
+    out.put_u32_le(0)
+    segment(out, "__PAGEZERO", 0, BASE, 0, 0, 0, 0, [])
+    let sections = [{"name": "__text", "addr": place["code_vaddr"], "size": place["code_len"], "offset": place["code_off"], "align": 2, "flags": 2147484672},
+                    {"name": "__cstring", "addr": place["const_vaddr"], "size": place["const_len"], "offset": place["const_off"], "align": 0, "flags": 2}]
+    segment(out, "__TEXT", BASE, text_size, 0, text_size, 5, 5, sections)
+    segment(out, "__LINKEDIT", BASE + text_size, align_up(linkedit_size, PAGE), text_size, linkedit_size, 1, 1, [])
+    // LC_DYLD_INFO_ONLY: nothing to rebase or bind; only the export trie
+    out.put_u32_le(LC_DYLD_INFO_ONLY)
+    out.put_u32_le(48)
+    for i in range(8) { out.put_u32_le(0) }
+    out.put_u32_le(trie_off)
+    out.put_u32_le(len(trie))
+    // LC_SYMTAB, LC_DYSYMTAB: two external symbols defined in __text (_start, __mh_execute_header), nothing undefined
+    out.put_u32_le(LC_SYMTAB)
+    out.put_u32_le(24)
+    out.put_u32_le(symtab_off)
+    out.put_u32_le(2)
+    out.put_u32_le(strtab_off)
+    out.put_u32_le(len(strtab))
+    out.put_u32_le(LC_DYSYMTAB)
+    out.put_u32_le(80)
+    out.put_u32_le(0)       // ilocalsym
+    out.put_u32_le(0)       // nlocalsym
+    out.put_u32_le(0)       // iextdefsym
+    out.put_u32_le(2)       // nextdefsym
+    out.put_u32_le(2)       // iundefsym
+    out.put_u32_le(0)       // nundefsym
+    for i in range(12) { out.put_u32_le(0) }
+    // LC_LOAD_DYLINKER
+    out.put_u32_le(LC_LOAD_DYLINKER)
+    out.put_u32_le(32)
+    out.put_u32_le(12)
+    for b in pad_to_multiple(encoding_utf8("/usr/lib/dyld") + [0], 8) { out.push(b) }
+    out.put_u32_le(0)
+    // LC_UUID
+    out.put_u32_le(LC_UUID)
+    out.put_u32_le(24)
+    for b in uuid_bytes(code, constants) { out.push(b) }
+    // LC_BUILD_VERSION: macOS, minos 11.0, sdk 11.0, no tools
+    out.put_u32_le(LC_BUILD_VERSION)
+    out.put_u32_le(24)
+    out.put_u32_le(1)
+    out.put_u32_le(0x000b0000)
+    out.put_u32_le(0x000b0000)
+    out.put_u32_le(0)
+    // LC_MAIN: dyld calls the entry like main(argc, argv, envp, apple) after libSystem has been initialised
+    out.put_u32_le(LC_MAIN)
+    out.put_u32_le(24)
+    out.put_u64_le(entry_off)
+    out.put_u64_le(0)
+    // LC_LOAD_DYLIB libSystem: dyld refuses an executable that does not link it
+    out.put_u32_le(LC_LOAD_DYLIB)
+    out.put_u32_le(56)
+    out.put_u32_le(24)
+    out.put_u32_le(2)
+    out.put_u32_le(LIBSYSTEM_CURRENT)
+    out.put_u32_le(LIBSYSTEM_COMPAT)
+    for b in pad_to_multiple(encoding_utf8(LIBSYSTEM) + [0], 8) { out.push(b) }
+    // LC_FUNCTION_STARTS, LC_DATA_IN_CODE, LC_CODE_SIGNATURE
+    out.put_u32_le(LC_FUNCTION_STARTS)
+    out.put_u32_le(16)
+    out.put_u32_le(fstarts_off)
+    out.put_u32_le(len(fstarts))
+    out.put_u32_le(LC_DATA_IN_CODE)
+    out.put_u32_le(16)
+    out.put_u32_le(symtab_off)
+    out.put_u32_le(0)
+    out.put_u32_le(LC_CODE_SIGNATURE)
+    out.put_u32_le(16)
+    out.put_u32_le(sig_off)
+    out.put_u32_le(sig_len)
+    out.extend(code)
+    out.extend(constants)
+    out.pad_to(text_size)
+    // __LINKEDIT
+    out.extend(trie)
+    out.extend(fstarts)
+    // symbols: n_strx, n_type (N_SECT | N_EXT = 0x0f), n_sect, n_desc, n_value
+    out.put_u32_le(2)
+    out.push(15)
+    out.push(1)
+    out.push(0)
+    out.push(0)
+    out.put_u64_le(BASE + entry_off)
+    out.put_u32_le(9)
+    out.push(15)
+    out.push(1)
+    out.push(16)                 // REFERENCED_DYNAMICALLY (n_desc 0x10)
+    out.push(0)
+    out.put_u64_le(BASE)
+    out.extend(strtab)
+    out.pad_to(16)               // the signature starts on a 16-byte boundary (sig_off)
+    let prefix = out.to_list()
+    out.extend(signature(prefix, sig_off, text_size, ident))
+    return out.to_list()
+}

@@ -1,0 +1,427 @@
+// ecosystem/websocket/client: a WebSocket (RFC 6455) CLIENT in YumiScript over std.net -- connect, send text / binary, receive, ping, close.
+//
+//   import "ecosystem/websocket/client.yus" as wsc
+//   let c = wsc.connect("ws://127.0.0.1:8080/chat")           # headers = {"Authorization": "..."}, timeout (seconds, default 10) and options are optional
+//   let c = wsc.connect(url, null, 10, {"subprotocols": ["chat.v2", "chat.v1"], "deflate": true})   # see "Subprotocols and permessage-deflate" below
+//   wsc.send(c, "hello")                                       # text; wsc.send_binary(c, [1, 2, 3]) for bytes (a list of 0..255)
+//   let ev = wsc.receive(c, 5)                                 # waits up to 5 seconds
+//   # ev is {"type": "text", "data": text} | {"type": "binary", "data": bytes} | {"type": "close", "code": n, "reason": text} | {"type": "timeout"}
+//   wsc.close(c)                                               # sends Close 1000, waits for the answer (at most 2 s), closes the socket
+//
+// Pings from the server are answered with a Pong automatically (and are not reported); unsolicited Pongs are ignored.  A Close from the server is answered with
+// a Close carrying the same code and the connection is then closed: receive keeps returning that "close" event.  A protocol violation (bad frame, invalid UTF-8,
+// message over 1 MiB) sends Close 1002 / 1007 / 1009 and throws "std.websocket: protocol error: ...".  Every frame sent is masked with random bytes (RFC 6455 5.3).
+// Waits happen in the green-thread scheduler, so other green threads (and a std.web server in the same program) keep running while a client waits.
+//
+// Subprotocols and permessage-deflate (stage H3; native only, both OFF unless asked for in the options of connect):
+//   "subprotocols": ["a", "b"]   offered in this order in Sec-WebSocket-Protocol (RFC 7230 tokens, no repeats; anything else throws before connecting).  wsc.protocol(c) is
+//                                the one the server chose (null when it chose none).  An answer that names a protocol that was not offered, more than one value, or a
+//                                value that is no token fails the connection (RFC 6455 4.1: "std.websocket.connect: ...").
+//   "deflate": true              offers permessage-deflate (RFC 7692) with client_no_context_takeover and server_no_context_takeover: every message is compressed on its
+//                                own, no history is kept.  A server that answers without server_no_context_takeover, with an unknown parameter, with client_max_window_bits
+//                                (not offered) or with an extension that was not offered fails the connection.  wsc.compressed(c) tells whether it was agreed.
+//   "deflate_threshold": 256     messages shorter than this are sent as they are;  "deflate_level": 8  hash-chain limit of the compressor (1..4096)
+//   "deflate_max_ratio": 128     a received message inflates to at most max(64 KiB, ratio * compressed size) bytes (0 = only max_message limits it): bombs end with Close 1009
+//   "max_message": 1048576       the largest message in either direction as received (decompressed size; 1..16777216)
+// RSV1 on a continuation or control frame, or when nothing was agreed, is a protocol error (1002); undecodable compressed data is 1007; too much output 1009.
+//
+// wss:// goes through the yhp-tls helper with full certificate checks, host names through the system's resolver (ecosystem/api/wire.yus), exactly like https:// and http:// there.
+// Limits of this version (explicit): no context takeover, no automatic redirects, messages up to 1 MiB (max_message raises it).
+import std.string as string
+import std.collections as collections
+import std.encoding as encoding
+import std.crypto as crypto
+import "../api/wire.yus" as wire
+import "../../selfhost/std/_ws.yus" as ws
+import "../../selfhost/std/_py.yus" as py
+
+let _MAX_MESSAGE = 1048576
+
+fn _fail(name, text) {
+    throw "std.websocket." + name + ": " + text
+}
+
+fn _find2(s, needle) {
+    // index of the first occurrence of the text needle in s, -1 when there is none
+    let n = len(needle)
+    var i = 0
+    while i + n <= len(s) {
+        if string.slice(s, i, i + n) == needle { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+fn _contains(s, sub) {
+    return _find2(s, sub) >= 0
+}
+
+// "ws://host[:port][/path][?query]" -> {"url" (as http:// or https://), "target", "authority"}
+fn _parse(url) {
+    if not py.is_str(url) { _fail("connect", "url must be text") }
+    var plain = ""
+    if string.starts_with(url, "ws://") {
+        plain = "http://" + string.slice(url, 5, len(url))
+    } else if string.starts_with(url, "wss://") {
+        plain = "https://" + string.slice(url, 6, len(url))
+    } else {
+        _fail("connect", "the url must start with ws:// or wss://")
+    }
+    var where = null
+    try {
+        where = wire.split(plain)
+    } catch problem {
+        _fail("connect", _reason(problem))
+    }
+    if where["port"] < 1 { _fail("connect", "bad port in the url") }
+    return {"url": plain, "target": where["target"], "authority": where["authority"]}
+}
+
+// the words of an error of the wire without its own name
+fn _reason(problem) {
+    let parts = string.split(str(problem), ": ", 1)
+    if string.starts_with(str(problem), "std.api.") and len(parts) == 2 { return parts[1] }
+    return str(problem)
+}
+
+fn _seconds(name, t) {
+    if not py.is_real(t) or py.is_bool(t) or t <= 0 or t > 3600 { _fail(name, "timeout must be a number of seconds in (0, 3600]") }
+    return int(t * 1000)
+}
+
+fn _ascii_bytes(s) {
+    let out = collections.list_builder()
+    for c in s { out.push(ord(c)) }
+    return out.to_list()
+}
+
+fn _text_of(bytes) {
+    let out = collections.string_builder()
+    for b in bytes { out.push(chr(b)) }
+    return out.to_string()
+}
+
+fn _pull(conn, ms) {
+    // one read of whatever arrived; returns the new bytes, [] at end of stream, null on timeout
+    return conn.get(0).pull_within(ms)
+}
+
+fn _drop(conn) {
+    if conn.get(4) { return null }
+    conn.set(4, true)
+    conn.get(0).close()
+    return null
+}
+
+fn _write(conn, bytes) {
+    if conn.get(4) { _fail("send", "the connection is closed") }
+    try {
+        conn.get(0).send(bytes)
+    } catch problem {
+        _drop(conn)
+        throw problem
+    }
+    return null
+}
+
+fn _frame(conn, opcode, payload) {
+    return ws.ws_frame_ex(opcode, payload, true, crypto.random_bytes(4))
+}
+
+// a data message: compressed when permessage-deflate was agreed, the message reaches the threshold and compressing makes it shorter
+fn _data_frame(conn, opcode, payload) {
+    let z = conn.get(9)
+    if z != null and len(payload) > 0 and len(payload) >= z["threshold"] {
+        let packed = ws.ws_deflate_message(payload, z["level"], 15)
+        if len(packed) < len(payload) { return ws.ws_frame_rsv(opcode, packed, true, crypto.random_bytes(4), true) }
+    }
+    return _frame(conn, opcode, payload)
+}
+
+// the options of connect checked: {"subprotocols", "deflate", "threshold", "level", "ratio", "max"} (every error a thrown text)
+fn _options(options) {
+    var out = {"subprotocols": [], "deflate": false, "threshold": 256, "level": 8, "ratio": 128, "max": _MAX_MESSAGE}
+    if options == null { return out }
+    if not py.is_map(options) { _fail("connect", "options must be a map") }
+    for k in options {
+        let v = options[k]
+        if k == "subprotocols" {
+            if not py.is_list(v) { _fail("connect", "subprotocols must be a list of names") }
+            var seen = []
+            for name in v {
+                if not ws.ws_is_token(name) { _fail("connect", "a subprotocol name must be a token (letters, digits and !#$%&'*+-.^_`|~): " + str(name)) }
+                for s in seen {
+                    if s == name { _fail("connect", "subprotocol " + name + " is listed twice") }
+                }
+                seen = seen + [name]
+            }
+            out["subprotocols"] = v
+        } else if k == "deflate" {
+            if not py.is_bool(v) { _fail("connect", "deflate must be true or false") }
+            out["deflate"] = v
+        } else if k == "deflate_threshold" {
+            if not py.is_int(v) or py.is_bool(v) or v < 0 { _fail("connect", "deflate_threshold must be an integer >= 0") }
+            out["threshold"] = v
+        } else if k == "deflate_level" {
+            if not py.is_int(v) or py.is_bool(v) or v < 1 or v > 4096 { _fail("connect", "deflate_level must be an integer in 1..4096") }
+            out["level"] = v
+        } else if k == "deflate_max_ratio" {
+            if not py.is_int(v) or py.is_bool(v) or v < 0 { _fail("connect", "deflate_max_ratio must be an integer >= 0") }
+            out["ratio"] = v
+        } else if k == "max_message" {
+            if not py.is_int(v) or py.is_bool(v) or v < 1 or v > 16777216 { _fail("connect", "max_message must be an integer in 1..16777216") }
+            out["max"] = v
+        } else {
+            _fail("connect", "unknown option " + str(k))
+        }
+    }
+    return out
+}
+
+// connect(url, headers = null, timeout = 10, options = null) -> connection; at: the address of the server when it was looked up before (ecosystem/api/wire.yus)
+fn connect(url, headers = null, timeout = 10, options = null, at = null) {
+    let u = _parse(url)
+    let ms = _seconds("connect", timeout)
+    let opt = _options(options)
+    let extra = collections.list_builder()
+    if headers != null {
+        if not py.is_map(headers) { _fail("connect", "headers must be a map of text") }
+        for pair in collections.items(headers) {
+            let k = pair[0]
+            let v = pair[1]
+            if not py.is_str(k) or not py.is_str(v) or k == "" { _fail("connect", "headers must be a map of text") }
+            let low = string.lower(k)
+            if low == "host" or low == "upgrade" or low == "connection" or string.starts_with(low, "sec-websocket-") {
+                _fail("connect", "the header " + k + " is set by the client")
+            }
+            for c in k + v {
+                if ord(c) < 32 or ord(c) >= 127 { _fail("connect", "headers must be printable ASCII") }
+            }
+            if _contains(k, ":") { _fail("connect", "a header name cannot contain a colon") }
+            extra.push(k + ": " + v + "\r\n")
+        }
+    }
+    var h = null
+    try {
+        h = wire.dial(u["url"], timeout, null, null, at)
+    } catch problem {
+        _fail("connect", _reason(problem))
+    }
+    // the connection: a list builder (mutable, has identity) of [handle, timeout ms, unread bytes, read position, dead, Close event, assembler, Close sent]
+    let conn = collections.list_builder()
+    conn.push(h)
+    conn.push(ms)
+    conn.push([])
+    conn.push(0)
+    conn.push(false)
+    conn.push(null)
+    conn.push(ws.ws_assembler(opt["max"]))
+    conn.push(false)
+    // 8: the chosen subprotocol, 9: null | {"threshold", "level"} once permessage-deflate is agreed, 10: the message limit, 11: the inflate ratio limit
+    conn.push(null)
+    conn.push(null)
+    conn.push(opt["max"])
+    conn.push(opt["ratio"])
+    try {
+        let key = encoding.base64(crypto.random_bytes(16))
+        var head = "GET " + u["target"] + " HTTP/1.1\r\nHost: " + u["authority"] + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n"
+        for line in extra.to_list() { head = head + line }
+        if len(opt["subprotocols"]) > 0 { head = head + "Sec-WebSocket-Protocol: " + string.join(", ", opt["subprotocols"]) + "\r\n" }
+        if opt["deflate"] { head = head + "Sec-WebSocket-Extensions: " + ws.ws_deflate_offer() + "\r\n" }
+        head = head + "\r\n"
+        h.send(_ascii_bytes(head))
+        // the answer: read until the blank line
+        var data = []
+        var end = 0 - 1
+        while end < 0 {
+            let chunk = _pull(conn, ms)
+            if chunk == null { _fail("connect", "timed out waiting for the handshake answer") }
+            if len(chunk) == 0 { _fail("connect", "the server closed the connection during the handshake") }
+            data = data + chunk
+            if len(data) > 65536 { _fail("connect", "the handshake answer is too long") }
+            var i = 0
+            while i + 3 < len(data) and end < 0 {
+                if data[i] == 13 and data[i + 1] == 10 and data[i + 2] == 13 and data[i + 3] == 10 { end = i }
+                i = i + 1
+            }
+        }
+        let text = _text_of(string_slice_bytes(data, 0, end))
+        let lines = string.split(text, "\r\n")
+        let status = string.split(lines[0], " ")
+        if len(status) < 2 or not string.starts_with(status[0], "HTTP/") { _fail("connect", "the answer is not HTTP: " + lines[0]) }
+        if status[1] != "101" { _fail("connect", "the server did not switch protocols: " + lines[0]) }
+        var upgrade = ""
+        var connection = ""
+        var accept = ""
+        var protocol_header = null
+        var extensions_header = null
+        var n = 1
+        while n < len(lines) {
+            let colon = _find2(lines[n], ":")
+            if colon > 0 {
+                let name = string.lower(string.slice(lines[n], 0, colon))
+                let value = string.trim(string.slice(lines[n], colon + 1, len(lines[n])))
+                if name == "upgrade" { upgrade = string.lower(value) }
+                if name == "connection" { connection = string.lower(value) }
+                if name == "sec-websocket-accept" { accept = value }
+                if name == "sec-websocket-protocol" {
+                    if protocol_header == null { protocol_header = value } else { protocol_header = protocol_header + ", " + value }
+                }
+                if name == "sec-websocket-extensions" {
+                    if extensions_header == null { extensions_header = value } else { extensions_header = extensions_header + ", " + value }
+                }
+            }
+            n = n + 1
+        }
+        if upgrade != "websocket" or not _contains(connection, "upgrade") { _fail("connect", "the answer lacks Upgrade: websocket / Connection: Upgrade") }
+        if accept != ws.ws_accept_key(key) { _fail("connect", "Sec-WebSocket-Accept does not match the key") }
+        // RFC 6455 4.1: a subprotocol or an extension the client did not offer, or one it cannot use, fails the connection
+        let chosen = ws.ws_check_protocol_response(protocol_header, opt["subprotocols"])
+        if collections.contains(chosen, "error") { _fail("connect", chosen["error"]) }
+        let agreed = ws.ws_check_deflate_response(extensions_header, opt["deflate"])
+        if collections.contains(agreed, "error") { _fail("connect", agreed["error"]) }
+        conn.set(8, chosen["protocol"])
+        if agreed["deflate"] {
+            conn.set(9, {"threshold": opt["threshold"], "level": opt["level"]})
+            conn.set(6, ws.ws_assembler_z(opt["max"], opt["ratio"]))
+        }
+        conn.set(2, string_slice_bytes(data, end + 4, len(data)))
+    } catch problem {
+        _drop(conn)
+        throw problem
+    }
+    return conn
+}
+
+fn string_slice_bytes(bytes, from, to) {
+    let out = collections.list_builder()
+    var i = from
+    while i < to {
+        out.push(bytes[i])
+        i = i + 1
+    }
+    return out.to_list()
+}
+
+fn is_open(conn) {
+    return not conn.get(4) and conn.get(5) == null
+}
+
+// the subprotocol the server chose (text), or null
+fn protocol(conn) {
+    return conn.get(8)
+}
+
+// true when permessage-deflate was agreed
+fn compressed(conn) {
+    return conn.get(9) != null
+}
+
+fn send(conn, text) {
+    if not py.is_str(text) { _fail("send", "expected text (use send_binary for bytes)") }
+    if conn.get(5) != null or conn.get(7) { _fail("send", "the connection is closed") }
+    return _write(conn, _data_frame(conn, 1, encoding.utf8(text)))
+}
+
+fn send_binary(conn, bytes) {
+    if not py.is_list(bytes) { _fail("send_binary", "expected a list of bytes") }
+    for b in bytes {
+        if not py.is_int(b) or b < 0 or b > 255 { _fail("send_binary", "bytes must be integers in 0..255") }
+    }
+    if conn.get(5) != null or conn.get(7) { _fail("send_binary", "the connection is closed") }
+    return _write(conn, _data_frame(conn, 2, bytes))
+}
+
+fn ping(conn, data = []) {
+    if len(data) > 125 { _fail("ping", "a ping carries at most 125 bytes") }
+    if conn.get(5) != null or conn.get(7) { _fail("ping", "the connection is closed") }
+    return _write(conn, _frame(conn, 9, data))
+}
+
+fn _violation(conn, code, message) {
+    if not conn.get(4) and not conn.get(7) {
+        conn.set(7, true)
+        try { conn.get(0).send(_frame(conn, 8, ws.ws_close_payload(code, ""))) } catch problem { }
+    }
+    _drop(conn)
+    throw "std.websocket: protocol error: " + message
+}
+
+// receive(conn, timeout = 10) -> event (see the top of the file)
+fn receive(conn, timeout = 10) {
+    if conn.get(5) != null { return conn.get(5) }
+    if conn.get(4) { _fail("receive", "the connection is closed") }
+    let ms = _seconds("receive", timeout)
+    while true {
+        // frames already buffered
+        var wire_max = conn.get(10)
+        if conn.get(9) != null { wire_max = ws.ws_wire_limit(wire_max) }
+        let frame = ws.ws_decode_ex(conn.get(2), conn.get(3), wire_max, false, conn.get(9) != null)
+        if frame != null {
+            if collections.contains(frame, "error") { _violation(conn, frame["error"], frame["message"]) }
+            conn.set(3, frame["next"])
+            if conn.get(3) == len(conn.get(2)) {
+                conn.set(2, [])
+                conn.set(3, 0)
+            }
+            let ev = ws.ws_push(conn.get(6), frame)
+            if ev != null {
+                if collections.contains(ev, "error") { _violation(conn, ev["error"], ev["message"]) }
+                if ev["type"] == "ping" {
+                    _write(conn, _frame(conn, 10, ev["data"]))
+                } else if ev["type"] == "close" {
+                    var code = ev["code"]
+                    if not conn.get(7) {
+                        conn.set(7, true)
+                        var back = []
+                        if code != 1005 { back = ws.ws_close_payload(code, "") }
+                        try { conn.get(0).send(_frame(conn, 8, back)) } catch problem { }
+                    }
+                    conn.set(5, ev)
+                    _drop(conn)
+                    return ev
+                } else if ev["type"] != "pong" {
+                    return ev
+                }
+            }
+        } else {
+            let chunk = _pull(conn, ms)
+            if chunk == null { return {"type": "timeout"} }
+            if len(chunk) == 0 {
+                _drop(conn)
+                conn.set(5, {"type": "close", "code": 1006, "reason": ""})
+                return conn.get(5)
+            }
+            conn.set(2, string_slice_bytes(conn.get(2), conn.get(3), len(conn.get(2))) + chunk)
+            conn.set(3, 0)
+        }
+    }
+}
+
+// close(conn, code = 1000, reason = "") -> the Close event received in answer (or null)
+fn close(conn, code = 1000, reason = "") {
+    if conn.get(4) { return conn.get(5) }
+    if not ws.ws_valid_send_close_code(code) { _fail("close", "code must be 1000, 1001, 1008, 1011 or 3000..4999") }
+    if not py.is_str(reason) or len(encoding.utf8(reason)) > 123 { _fail("close", "reason must be text of at most 123 bytes") }
+    var answer = null
+    if not conn.get(7) {
+        conn.set(7, true)
+        try { conn.get(0).send(_frame(conn, 8, ws.ws_close_payload(code, reason))) } catch problem { }
+        // wait for the peer's Close for at most 2 seconds; data messages in between are dropped
+        var waited = 0
+        while conn.get(5) == null and not conn.get(4) and waited < 20 {
+            var ev = null
+            try {
+                ev = receive(conn, 0.1)
+            } catch problem {
+                waited = 100
+            }
+            if ev != null and ev["type"] == "timeout" { waited = waited + 1 }
+            if ev != null and ev["type"] == "close" { answer = ev }
+        }
+    } else {
+        answer = conn.get(5)
+    }
+    _drop(conn)
+    return answer
+}

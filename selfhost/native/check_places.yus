@@ -1,0 +1,281 @@
+// DOES EVERY VALUE STAND WHERE IT IS READ?  places.yus decides which register or place in the frame a value gets, out of the first and the last position where it is in use.  An error
+// there is a wrong answer of a built program and no message.  This pass comes behind the code generator and does not know how the places were found: it walks over the function once more,
+// notes what every place holds, and at every read asks for the value that is meant.
+//   * An instruction that has a call in the line of the code destroys all registers that a call does not keep.  Whether it has one is not asked of a table: the assembler counts.
+//   * A call that stands behind the function (slow_call) destroys those that it did not save: the list that was written into the code, not the one that should have been.
+//   * Where two ways come together, a local is there only if it is there on both.
+//   * The parameters are there before the first instruction.
+// (Not seen from here: an instruction that writes its result before it has read everything, and the moves of the parameters.  The random programs of scripts/dev/fuzz_shapes.py look there.)
+import std.collections as collections
+
+// these write nothing but their result and the registers that belong to no value
+let QUIET = {"mov": 1, "add": 1, "sub": 1, "mul": 1, "mod": 1, "neg": 1, "not": 1, "cmp": 1, "load": 1, "store": 1, "bin": 1, "ldw": 1, "ldb": 1, "ldx": 1, "stx": 1, "stw": 1, "stb": 1, "faddr": 1, "lput": 1, "llen": 1, "lraw": 1, "lget": 1, "tryend": 1, "call": 1, "icall": 1}
+let FRAME = 1000                              // a place of a value in the frame: FRAME + number
+let HOME = 1000000                            // a place of a local in the frame: HOME + number
+
+var facts = collections.list_builder()        // position -> 0 no call, null a call in the line, or the registers that the call behind the function saves
+
+fn begin() { facts = collections.list_builder() }
+
+fn called(at) {
+    while facts.len() <= at { facts.push(0) }
+    facts.set(at, null)
+}
+
+fn called_behind(at, saved) {
+    while facts.len() <= at { facts.push(0) }
+    let before = facts.get(at)
+    if before == null { return null }
+    if before == 0 {
+        facts.set(at, saved)
+        return null
+    }
+    var kept = []
+    for r in saved { if collections.contains(before, r) { kept = kept + [r] } }
+    facts.set(at, kept)
+}
+
+// an answer of places.allocate as a number: registers 0 .., registers of doubles 100 ..
+fn number_of(place) {
+    if place == null { return -1 }
+    if place[0] == "r" { return place[1] }
+    if place[0] == "x" { return 100 + place[1] }
+    return FRAME + place[1]
+}
+
+fn next_of(t) {
+    if t[0] == "jmp" { return [t[1]] }
+    if t[0] == "br" { return [t[4], t[5]] }
+    if t[0] == "try" { return [t[1], t[2]] }
+    return []
+}
+
+// The places of the function that is looked at, numbered from 0 (a function has few of them)
+var names = []                                // number -> the place
+var place_of = collections.list_builder()     // value -> number of its place, -1: it has none
+var home_of = collections.list_builder()      // local -> number of its place, -1: it has none
+var locals_at = []                            // number -> the locals of the place
+var loose = []                                // the numbers of the registers that a call destroys
+// What a place holds, in the block that is looked at: a value (its number), a local (-1 - its number), a list of several that are the same, NOTHING, or null: what it held at the beginning
+var holds = collections.list_builder()
+let NOTHING = -1000000000
+var touched = collections.list_builder()      // the places that the block has written
+
+fn hold(place, what) {
+    holds.set(place, what)
+    touched.push(place)
+}
+var registers = collections.list_builder()
+var base = 0
+
+// given: {"locs", "slot_reg", "homes", "callee_used", "kept": registers that a call keeps, "values": places for values in the frame, "home_count"}
+fn check(f, given) {
+    let blocks = f["blocks"]
+    let nlocals = f["nlocals"]
+    var numbers = {}
+    names = []
+    locals_at = []
+    loose = []
+    place_of = collections.list_builder()
+    home_of = collections.list_builder()
+    holds = collections.list_builder()
+    fn number(place) {
+        if place < 0 { return -1 }
+        if collections.contains(numbers, place) { return numbers[place] }
+        let at = len(names)
+        numbers[place] = at
+        names.add(place)
+        locals_at.add([])
+        if place >= FRAME {
+            if place < HOME and place - FRAME >= given["values"] or place >= HOME and place - HOME >= given["home_count"] { wrong(f, 0, 0, null, shown(place) + " lies outside of the frame") }
+        } else if not collections.contains(given["kept"], place) { loose.add(at) } else if not collections.contains(given["callee_used"], place) {
+            wrong(f, 0, 0, null, shown(place) + " is in use, and the function does not save it for its caller")
+        }
+        return at
+    }
+    // (the registers in a list that all functions use, they are asked for most: what is below `base` was written for a function before)
+    if registers.len() == 0 { for r in range(256) { registers.push(-1) } }
+    base = base + 1000
+    for place in given["locs"] {
+        let n = number_of(place)
+        var at = -1
+        if n >= 0 and n < 256 {
+            at = registers.get(n) - base
+            if at < 0 {
+                at = number(n)
+                registers.set(n, base + at)
+            }
+        } else { at = number(n) }
+        place_of.push(at)
+    }
+    let slot_reg = given["slot_reg"]
+    let homes = given["homes"]
+    for k in range(nlocals) {
+        var at = -1
+        if collections.contains(slot_reg, k) { at = number(slot_reg[k]) } else if homes[k] >= 0 { at = number(HOME + homes[k]) }
+        home_of.push(at)
+        if at >= 0 { locals_at[at] = locals_at[at] + [k] }
+    }
+    for n in names { holds.push(null) }
+    touched = collections.list_builder()
+    // What is lost at the beginning of a block: a place -> those of its locals that are still there; a place that is not in the table has lost none (nothing is lost as long as no way says so: a
+    // local that was never written is not asked for).  A register can belong to a thousand locals one after another, and one or two of them are there at a time.
+    let lost_in = collections.list_builder()
+    let waiting = collections.list_builder()
+    let first_at = collections.list_builder()
+    var at = 0
+    for b in blocks {
+        first_at.push(at)
+        at = at + len(b["ins"]) + 1
+        lost_in.push(null)
+        waiting.push(false)
+    }
+    var lost = {}
+    for n, home in locals_at {
+        var given_there = 0
+        for k in home { if k < f["nparams"] { given_there = given_there + 1 } }
+        if given_there > 1 {
+            var kept = []
+            for k in home { if k >= f["nparams"] { kept = kept + [k] } }
+            lost[n] = kept
+        }
+    }
+    lost_in.set(0, lost)
+    waiting.set(0, true)
+    var again = true
+    while again {
+        again = false
+        for i, b in blocks {
+            if not waiting.get(i) { continue }
+            waiting.set(i, false)
+            let out = walk(f, i, b, lost_in.get(i), first_at.get(i))
+            for to in next_of(b["term"]) {
+                let have = lost_in.get(to)
+                var joined = out
+                var new = have == null
+                if have != null {
+                    for n in out {
+                        var both = out[n]
+                        if collections.contains(have, n) {
+                            both = []
+                            for k in have[n] { if collections.contains(out[n], k) { both = both + [k] } }
+                            if len(both) == len(have[n]) { continue }
+                        }
+                        if not new { joined = have }
+                        new = true
+                        joined[n] = both
+                    }
+                }
+                if new {
+                    lost_in.set(to, joined)
+                    waiting.set(to, true)
+                    if to <= i { again = true }
+                }
+            }
+        }
+    }
+}
+
+fn is_lost(lost, k) {
+    let n = home_of.get(k)
+    return collections.contains(lost, n) and not collections.contains(lost[n], k)
+}
+
+// does the place hold this value or local?
+fn has(place, what, lost) {
+    let there = holds.get(place)
+    if there == what { return true }
+    if there == null { return what < 0 and not is_lost(lost, -1 - what) }
+    return there is list and collections.contains(there, what)
+}
+
+// everything that the place holds
+fn inside(place, lost) {
+    let there = holds.get(place)
+    if there is list { return there }
+    if there == NOTHING { return [] }
+    if there != null { return [there] }
+    var out = []
+    for k in collections.get(lost, place, locals_at[place]) { out = out + [-1 - k] }
+    return out
+}
+
+fn read(f, block, at, x, v, lost) {
+    let place = place_of.get(v)
+    if place < 0 { wrong(f, block, at, x, "value " + str(v) + " has no place") }
+    if holds.get(place) != v { if not has(place, v, lost) { wrong(f, block, at, x, "value " + str(v) + " is not in " + shown(names[place]) + " any more") } }
+}
+
+// one block: every read is looked at; -> the locals that are lost behind it
+fn walk(f, block, b, lost, first) {
+    // (only what the block before has touched: a function with a thousand variables in the frame has a thousand places, and few of them stand in one block)
+    for n in touched.to_list() { holds.set(n, null) }
+    touched = collections.list_builder()
+    var at = first
+    for x in b["ins"] {
+        let op = x[0]
+        if op == "load" and x[2][0] == "l" {
+            let slot = x[2][1]
+            let from = home_of.get(slot)
+            if from < 0 { wrong(f, block, at, x, "local " + str(slot) + " has no place") }
+            if not has(from, -1 - slot, lost) { wrong(f, block, at, x, "local " + str(slot) + " is not in " + shown(names[from]) + " any more") }
+            let to = place_of.get(x[1])
+            if to == from { hold(to, inside(from, lost) + [x[1]]) } else if to >= 0 { hold(to, x[1]) }
+        } else if op == "store" {
+            let o = x[3]
+            if o[0] == "v" { read(f, block, at, x, o[1], lost) }
+            if x[2][0] == "l" {
+                let me = -1 - x[2][1]
+                let to = home_of.get(x[2][1])
+                if to >= 0 {
+                    var same = false
+                    if o[0] == "v" { same = place_of.get(o[1]) == to }
+                    if not same { hold(to, me) } else if not has(to, me, lost) { hold(to, inside(to, lost) + [me]) }
+                }
+            }
+        } else {
+            // the operands stand from the third part on, those of a call in a list
+            if op == "bin" {
+                if x[2][0] == "v" { if holds.get(place_of.get(x[2][1])) != x[2][1] { read(f, block, at, x, x[2][1], lost) } }
+                if x[3][0] == "v" { if holds.get(place_of.get(x[3][1])) != x[3][1] { read(f, block, at, x, x[3][1], lost) } }
+            } else if op == "call" { for o in x[3] { if o[0] == "v" { read(f, block, at, x, o[1], lost) } } } else {
+                for k in range(2, 5) {
+                    let o = x[k]
+                    if o is list and len(o) > 0 {
+                        if o[0] is list { for one in o { if one[0] == "v" { read(f, block, at, x, one[1], lost) } } } else if o[0] == "v" { read(f, block, at, x, o[1], lost) }
+                    }
+                }
+            }
+            let saved = if at < facts.len() { facts.get(at) } else { 0 }
+            if saved == null { for r in loose { hold(r, NOTHING) } } else if saved != 0 { for r in loose { if not collections.contains(saved, names[r]) { hold(r, NOTHING) } } } else if not collections.contains(QUIET, op) { for r in loose { hold(r, NOTHING) } }
+            if x[1] != null { if place_of.get(x[1]) >= 0 { hold(place_of.get(x[1]), x[1]) } }
+        }
+        at = at + 1
+    }
+    let t = b["term"]
+    if t[0] == "br" { for o in [t[2], t[3]] { if o[0] == "v" { read(f, block, at, t, o[1], lost) } } }
+    if t[0] == "ret" { if t[1] != null { if t[1][0] == "v" { read(f, block, at, t, t[1][1], lost) } } }
+    if len(next_of(t)) == 0 { return lost }
+    // (the same table when nothing changed, and none is made for nothing)
+    var out = lost
+    for n in touched.to_list() {
+        if len(locals_at[n]) == 0 { continue }
+        var there = []
+        for what in inside(n, lost) { if what < 0 { there = there + [-1 - what] } }
+        if len(there) == len(locals_at[n]) {
+            if collections.contains(out, n) { out.remove(n) }
+        } else if not collections.contains(out, n) { out[n] = there } else if out[n] != there { out[n] = there }
+    }
+    return out
+}
+
+fn shown(place) {
+    if place >= HOME { return "place " + str(place - HOME) + " of the locals" }
+    if place >= FRAME { return "place " + str(place - FRAME) + " of the values" }
+    if place >= 100 { return "the register " + str(place - 100) + " of doubles" }
+    return "register " + str(place)
+}
+
+fn wrong(f, block, at, x, what) {
+    throw "native: internal error: " + f["name"] + ", block " + str(block) + ", position " + str(at) + (if x == null { "" } else { " (" + x[0] + (if x[0] == "call" { " " + x[2] } else { "" }) + ")" }) + ": " + what
+}

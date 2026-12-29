@@ -1,0 +1,226 @@
+// tests/test_native_telegram_miniapp.py without Python: the API program of the native std.telegram (sign_init_data, verify_init_data, sessions, revocation, auth_store, web_app_button) and the upload / menu
+// button program against the native Bot API simulator `yumiscript-sim telegram-sim`.  What the Python reference printed and did is recorded ONCE by devtools/record_telegram_miniapp.py in
+// tests/manifests/telegram_miniapp/ (the programs are api.yus / upload.yus there); here the programs are built NATIVELY (normal, GC stress, --no-opt) and must print the recorded lines (source positions removed),
+// the simulator must see the recorded calls and files.  The two interchange methods: the reference signs at a fixed date and its text is reproduced byte for byte (and the reference's verify error for it is the
+// native one); a native token is checked against an independent HMAC computation (the recipe of the Python test) and the recorded reference tokens are accepted natively.
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import "../../ecosystem/codec.yus" as codec
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.http as http
+import std.json as json
+import std.net as net
+import std.process as process
+import std.regex as regex
+import std.string as string
+import std.system as system
+import std.time as time
+
+let SECRET = "0123456789abcdef0123"
+let TOKEN = "123456:TEST_TOKEN_NOT_REAL"
+
+fn rec() { return json.parse(files.read_text(pl.root() + "/tests/manifests/telegram_miniapp/reference.json")) }
+
+fn dir() {
+    let d = pl.scratch("net5tg")
+    files.mkdir_p(d)
+    return d
+}
+
+fn strip(text) { return regex.replace("[^\\s:]+\\.yus:\\d+:\\d+: ", "", text) }
+
+fn lines(text) { return string.split(strip(text), "\n") }
+
+// the program NAME.yus of the manifest directory built natively: normal, or --no-opt
+fn build(name, flags) {
+    let cc = pl.compiler()
+    if cc == null { mt.skip("no compiler (NOT MEASURED)") }
+    let src = pl.root() + "/tests/manifests/telegram_miniapp/" + name + ".yus"
+    var out = dir() + "/" + name
+    var argv = [cc, "build", src, "-o", out, "--profile=v3"]
+    if len(flags) > 0 {
+        out = out + "_o0"
+        argv = [cc, "build", src, "-o", out, "--profile=v3", "--no-opt"]
+    }
+    let built = procs.run(argv, {"env": {"TMPDIR": pl.scratch_base()}, "merge": true, "timeout_ms": 600000})
+    mt.assert_equal(built["code"], 0, built["out"])
+    return out
+}
+
+fn test_api_matches_the_reference() {
+    pl.need_sqlite3()
+    let want = rec()["api"]
+    let normal = build("api", [])
+    let o0 = build("api", ["--no-opt"])
+    var n = 0
+    for variant in [["normal", normal, null], ["stress", normal, "3"], ["no-opt", o0, null]] {
+        n = n + 1
+        tl.tool("yhp-sqlite")
+        var env = {"TEST_STORE": dir() + "/store_native_" + str(n), "YUMI_HELPER_DIR": tl.tools_dir()}
+        if variant[2] != null { env["YUMI_GC_STRESS"] = variant[2] }
+        let done = procs.run([variant[1]], {"env": env, "cwd": "/", "timeout_ms": 600000})
+        mt.assert_equal(done["code"], 0, done["err"])
+        mt.assert_equal(lines(done["out"]), want, variant[0])
+    }
+    var out = string.join("\n", want)
+    mt.assert_true(len(want) - 1 >= 130, "lines: " + str(len(want)))
+    mt.assert_true(collections.contains(out, "verify good [{id: 5, first_name: Ann, username: ann_x}, ref-1, AAH, sender, true]"))
+    mt.assert_true(collections.contains(out, "replay second ERR"))
+    mt.assert_true(collections.contains(out, "initData was already used"))
+    mt.assert_true(collections.contains(out, "file second store ERR"))
+}
+
+fn run_text(text, name, env) {
+    let exe = pl.build_text(dir(), name, text)
+    let done = procs.run([exe], {"env": env, "cwd": "/", "timeout_ms": 300000})
+    mt.assert_equal(done["code"], 0, done["err"])
+    return string.trim(done["out"])
+}
+
+fn test_sign_init_data_is_a_valid_input_for_the_other_side() {
+    let r = rec()["sign"]
+    let sign = "import std.telegram as tg\nprint(tg.sign_init_data(\"" + TOKEN + "\", {\"id\": 5, \"first_name\": \"Zoë\"}, 1700000000, {\"start_param\": \"x y\"}))\n"
+    let verify = "import std.telegram as tg\nimport std.system as sys\ntry { let r = tg.verify_init_data(sys.getenv(\"INIT\"), \"" + TOKEN + "\"); print(r[\"user\"][\"first_name\"], r[\"start_param\"]) } catch e { print(\"ERR\", e) }\n"
+    // the text signed by the reference at a fixed date is the text signed natively; the reference's verdict on it (too old) is the native verdict
+    let native_signed = run_text(sign, "tg_sign", {})
+    mt.assert_equal(native_signed, r["signed"])
+    mt.assert_true(string.starts_with(native_signed, "auth_date="), native_signed)
+    mt.assert_equal(strip(run_text(verify, "tg_verify", {"INIT": r["signed"]})), r["verify_error"])
+    // a text signed natively just now is accepted natively with the user and the start parameter
+    let fresh = "import std.telegram as tg\nimport std.time as time\nprint(tg.sign_init_data(\"" + TOKEN + "\", {\"id\": 5, \"first_name\": \"Zoë\"}, int(time.unix()), {\"start_param\": \"x y\"}))\n"
+    let data = run_text(fresh, "tg_sign_now", {})
+    mt.assert_true(string.starts_with(data, "auth_date="), data)
+    mt.assert_equal(run_text(verify, "tg_verify", {"INIT": data}), "Zoë x y")
+}
+
+fn mac(body) {
+    let key = codec.from_hex(crypto.sha256("yumiscript-miniapp-session-v1:" + SECRET))
+    return crypto.hmac_sha256(key, body)
+}
+
+fn test_a_token_made_natively_is_accepted_by_the_reference_and_back() {
+    let r = rec()["fixed_tokens"]
+    let make = "import std.telegram as tg\nprint(tg.session_token(\"" + SECRET + "\", 77, 600))\n"
+    let check = "import std.telegram as tg\nimport std.system as sys\nprint(tg.check_session(\"" + SECRET + "\", sys.getenv(\"TOKEN\")))\n"
+    let token = run_text(make, "tg_make", {})
+    mt.assert_true(string.starts_with(token, "v2.77."), token)
+    // the independent check (the Python test's recipe): body and the HMAC under the key derived from the secret
+    let parts = string.split(token, ".")
+    mt.assert_equal(len(parts), 6)
+    mt.assert_equal(parts[5], mac(string.join(".", [parts[0], parts[1], parts[2], parts[3], parts[4]])))
+    mt.assert_equal(run_text(check, "tg_check", {"TOKEN": token}), "77")
+    // tokens built by the Python recipe (recorded) are accepted by the native check
+    mt.assert_equal(run_text(check, "tg_check", {"TOKEN": r["v2"]}), "7")
+    mt.assert_equal(run_text(check, "tg_check", {"TOKEN": r["v1"]}), "7")
+}
+
+// ---------------------------------------------------------------------------------------------- upload and menu button against yumiscript-sim
+fn free_port() {
+    let l = net.listen("127.0.0.1", 0)
+    let port = net.local_port(l)
+    net.close(l)
+    return port
+}
+
+fn sim_call(url, path) {
+    try {
+        let r = http.request("GET", url + path, null, {}, 10)
+        return [r["status"], json.parse(r["body"])]
+    } catch e { return ["drop", str(e)] }
+}
+
+fn repeat(text, n) {
+    var out = ""
+    var piece = text
+    var k = n
+    while k > 0 {
+        if k % 2 == 1 { out = out + piece }
+        piece = piece + piece
+        k = int(k / 2)
+    }
+    return out
+}
+
+fn bytes_range(n) {
+    var out = []
+    var i = 0
+    while i < n {
+        out = out + [i % 256]
+        i = i + 1
+    }
+    return out
+}
+
+fn test_upload_and_menu_button_match_the_reference() {
+    let want = rec()["upload"]
+    let folder = dir() + "/files"
+    files.mkdir_p(folder)
+    var pic = []
+    var r = 0
+    while r < 4 {
+        pic = pic + bytes_range(256)
+        r = r + 1
+    }
+    files.write_bytes(folder + "/pic.png", pic)
+    files.write_text(folder + "/notes.txt", "hello\nworld\n")
+    files.write_bytes(folder + "/weird name (1).mp4", [118, 105, 100, 101, 111, 0, 100, 97, 116, 97])
+    files.write_bytes(folder + "/" + repeat("x", 150) + ".bin", encoding.utf8("long"))
+    files.write_bytes(folder + "/long.bin", encoding.utf8("x"))
+    files.write_bytes(folder + "/empty.bin", [])
+    files.write_bytes(folder + "/bytes.bin", [0, 255, 13, 10, 45, 45, 128])
+    // one byte more than the 50 MB that Telegram takes of a bot
+    let part = encoding.utf8(repeat("\u0000", 1024 * 1024))
+    files.write_bytes(folder + "/big.bin", [0])
+    for i in range(50) { files.append_bytes(folder + "/big.bin", part) }
+    let exe = build("upload", [])
+    let sim = tl.tool("yumiscript-sim")
+    let sdir = tl.fresh("tgsim5")
+    let port = free_port()
+    files.write_text(sdir + "/scenario.json", json.encode({"updates": [], "strict": false}))
+    let h = tl.start([sim, "telegram-sim", sdir + "/scenario.json", "--port", str(port)], {"PATH": "/usr/bin:/bin"}, sdir, true)
+    let url = "http://127.0.0.1:" + str(port)
+    var up = false
+    var tries = 0
+    while not up and tries < 200 {
+        if sim_call(url, "/_sim/history")[0] == 200 { up = true } else { time.sleep(0.05) }
+        tries = tries + 1
+    }
+    try {
+        mt.assert_true(up, "yumiscript-sim did not answer")
+        let done = procs.run([exe], {"env": {"TELEGRAM_API_URL": url, "TEST_DIR": folder, "YUMI_HELPER_DIR": tl.tools_dir()}, "cwd": "/", "timeout_ms": 300000})
+        mt.assert_equal(done["code"], 0, done["err"])
+        let out = regex.replace("date: \\d+", "date: T", strip(done["out"]))
+        mt.assert_equal(string.split(out, "\n"), want["stdout"])
+        let hist = sim_call(url, "/_sim/history")[1]
+        var calls = []
+        for c in hist["calls"] { calls = calls + [[c["method"], c["data"]]] }
+        mt.assert_equal(calls, want["calls"])
+        var sent_files = []
+        for m in hist["media"] {
+            if len(m["files"]) > 0 {
+                var fl = []
+                for f in m["files"] { fl = fl + [[f["field"], f["filename"], f["bytes"]]] }
+                sent_files = sent_files + [[m["method"], fl]]
+            }
+        }
+        mt.assert_equal(sent_files, want["files"])
+        mt.assert_equal(len(sent_files), 7)
+        mt.assert_true(collections.contains(out, "exceeds size limit"))
+    } catch e {
+        try { process.kill(h, 15) } catch e2 { }
+        throw e
+    }
+    try { process.kill(h, 15) } catch e { }
+    try { process.wait(h) } catch e { }
+}
+
+mt.test("test_api_matches_the_reference", test_api_matches_the_reference)
+mt.test("test_sign_init_data_is_a_valid_input_for_the_other_side", test_sign_init_data_is_a_valid_input_for_the_other_side)
+mt.test("test_a_token_made_natively_is_accepted_by_the_reference_and_back", test_a_token_made_natively_is_accepted_by_the_reference_and_back)
+mt.test("test_upload_and_menu_button_match_the_reference", test_upload_and_menu_button_match_the_reference)
+system.exit(mt.run())

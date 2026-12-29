@@ -1,0 +1,149 @@
+// tgbot: a Telegram bot in YumiScript (std.telegram), state in SQLite, in one of two modes.
+//   TELEGRAM_BOT_TOKEN=... [TELEGRAM_API_URL=...] [TELEGRAM_ADMIN_IDS=1,2] tgbot --mode polling|webhook [options]      (--help lists the options, each also as BOT_<NAME>)
+//   polling: getUpdates in a loop (offset kept in SQLite: a restart neither repeats nor loses an update); prints READY when it is set up.
+//   webhook: an HTTP server on 127.0.0.1:PORT with POST /webhook (header X-Telegram-Bot-Api-Secret-Token must equal BOT_WEBHOOK_SECRET, otherwise 403); the program tells
+//            Telegram the public URL with setWebhook (--webhook-url, https, behind a reverse proxy); prints http://127.0.0.1:PORT when it listens.  GET /health, GET /metrics.
+// The token and the webhook secret are never printed or logged.  TELEGRAM_API_URL defaults to https://api.telegram.org; for tests it points at the local simulator.
+import std.cli as cli
+import std.json as json
+import std.system as system
+import std.telegram as tg
+import std.time as time
+import std.web as web
+import "../../../../ecosystem/appconfig.yus" as appconfig
+import "store.yus" as store
+import "handlers.yus" as handlers
+
+let SPEC = [
+    {"name": "mode", "kind": "choice", "choices": ["polling", "webhook"], "default": "polling", "help": "how updates arrive"},
+    {"name": "db", "kind": "str", "default": "bot.db", "help": "SQLite file (the bot's tables and the library's state, offset and handled updates)"},
+    {"name": "port", "kind": "int", "default": 8081, "min": 0, "max": 65535, "help": "webhook mode: TCP port on 127.0.0.1 (0 = any)"},
+    {"name": "webhook-url", "kind": "str", "default": "", "help": "webhook mode: the public https URL of /webhook that setWebhook announces"},
+    {"name": "webhook-secret", "kind": "str", "default": "", "secret": true, "help": "webhook mode: secret token of setWebhook (1..256 of A-Z a-z 0-9 _ -)"},
+    {"name": "poll-timeout", "kind": "int", "default": 25, "min": 0, "max": 50, "help": "polling mode: seconds Telegram holds a getUpdates request"},
+    {"name": "send-rate", "kind": "int", "default": 1, "min": 1, "max": 1000, "help": "messages per second to one chat"},
+    {"name": "send-burst", "kind": "int", "default": 3, "min": 1, "max": 1000, "help": "burst of messages to one chat"},
+    {"name": "flood-limit", "kind": "int", "default": 8, "min": 1, "max": 100000, "help": "updates of one user per flood window before the rest is ignored"},
+    {"name": "flood-window", "kind": "int", "default": 10, "min": 1, "max": 3600, "help": "length of the flood window, seconds"},
+    {"name": "max-notes", "kind": "int", "default": 20, "min": 1, "max": 1000, "help": "notes per user"},
+    {"name": "print-config", "kind": "flag", "help": "print the effective configuration (secrets as ***) and exit"},
+    {"name": "help", "kind": "flag", "help": "print this list and exit"}
+]
+
+var cfg = {}
+var started = 0
+
+fn fatal(text, code) {
+    print("tgbot: " + text)
+    system.exit(code)
+}
+
+fn load_config() {
+    let r = appconfig.load(SPEC, cli.args(), "BOT")
+    if "help" in r["values"] and r["values"]["help"] {
+        print("tgbot options (environment variable BOT_<NAME> works too; TELEGRAM_BOT_TOKEN, TELEGRAM_API_URL and TELEGRAM_ADMIN_IDS are read by the Telegram library):")
+        print(appconfig.usage(SPEC, "BOT"))
+        system.exit(0)
+    }
+    var errors = r["errors"]
+    if len(errors) == 0 and r["values"]["mode"] == "webhook" {
+        if r["values"]["webhook-secret"] == "" { errors = errors + ["webhook mode needs --webhook-secret (or BOT_WEBHOOK_SECRET)"] }
+        if r["values"]["webhook-url"] == "" { errors = errors + ["webhook mode needs --webhook-url (or BOT_WEBHOOK_URL)"] }
+    }
+    if len(errors) > 0 {
+        for e in errors { print("tgbot: " + e) }
+        print("tgbot: run with --help for the list of options")
+        system.exit(2)
+    }
+    cfg = r["values"]
+    if cfg["print-config"] {
+        print(json.encode(appconfig.redacted(SPEC, cfg)))
+        system.exit(0)
+    }
+    return null
+}
+
+fn make_bot() {
+    var b = null
+    try {
+        b = tg.bot(null, null, cfg["db"], null)
+    } catch e {
+        // the library's text names the problem without echoing the value
+        fatal(str(e), 2)
+    }
+    tg.limits(b, cfg["send-rate"], cfg["send-burst"], 30.0, 1)
+    handlers.register(b, {"max-notes": cfg["max-notes"], "flood-limit": cfg["flood-limit"], "flood-window": cfg["flood-window"], "dedupe": cfg["mode"] == "webhook"})
+    return b
+}
+
+// tells the user's Telegram client which commands exist (the menu next to the input field)
+fn publish_commands(b) {
+    let list = [{"command": "start", "description": "Start"}, {"command": "help", "description": "What I can do"}, {"command": "note", "description": "Save a note"}, {"command": "notes", "description": "Your notes"}, {"command": "counter", "description": "A counter"}, {"command": "name", "description": "Tell me your name"}, {"command": "lang", "description": "Language"}, {"command": "stats", "description": "Your numbers"}, {"command": "cancel", "description": "Cancel"}, {"command": "ping", "description": "Am I alive"}]
+    try {
+        tg.call(b, "setMyCommands", {"commands": list})
+    } catch e {
+        print("tgbot: setMyCommands failed: " + str(e))
+    }
+    return null
+}
+
+fn check_token(b) {
+    try {
+        tg.call(b, "getMe")
+    } catch e {
+        fatal("Telegram did not accept the token or could not be reached: " + str(e), 1)
+    }
+    return null
+}
+
+fn run_polling(b) {
+    try {
+        tg.call(b, "deleteWebhook", {"drop_pending_updates": false})
+    } catch e {
+        fatal("deleteWebhook failed: " + str(e), 1)
+    }
+    publish_commands(b)
+    print("READY")
+    try {
+        tg.run(b, cfg["poll-timeout"])
+    } catch e {
+        store.close()
+        fatal("polling stopped: " + str(e), 1)
+    }
+    store.close()
+    print("STOPPED")
+    return null
+}
+
+fn health(req) {
+    return web.json({"ok": true})
+}
+
+fn metrics(req) {
+    var out = handlers.stats()
+    out["uptime"] = int(time.unix()) - started
+    return web.json(out)
+}
+
+fn run_webhook(b) {
+    let app = web.app()
+    web.route(app, "POST", "/webhook", tg.webhook(b, cfg["webhook-secret"]))
+    web.get(app, "/health", health)
+    web.get(app, "/metrics", metrics)
+    web.on_shutdown(app, fn() => store.close())
+    publish_commands(b)
+    try {
+        tg.call(b, "setWebhook", {"url": cfg["webhook-url"], "secret_token": cfg["webhook-secret"], "allowed_updates": ["message", "callback_query"], "max_connections": 40})
+    } catch e {
+        fatal("setWebhook failed: " + str(e), 1)
+    }
+    web.run(app, cfg["port"])
+    return null
+}
+
+load_config()
+started = int(time.unix())
+store.open(cfg["db"])
+let bot = make_bot()
+check_token(bot)
+if cfg["mode"] == "polling" { run_polling(bot) } else { run_webhook(bot) }

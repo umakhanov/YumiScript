@@ -1,0 +1,503 @@
+// The package manager commands that write a project: init, clean, add, remove, install, update and publish, ports of yumiscript_core.ypm.initialize
+// and yumiscript_core.ypm.dispatch (the resolver, lock and snapshots are in sync.yus).  Everything they print and every file they write is the
+// reference's (differential tests: tests/test_ypm_commands.py).  Exit 3 with a reason: a registry given as a URL, malformed UTF-8/JSON input,
+// `init --template` without the template files.
+import "../build/zipwriter.yus" as bytes_of
+import "package.yus" as pkg
+import "fsutil.yus" as fs
+import "sync.yus" as sync
+import "../host.yus" as host
+import std.cli as cli
+import std.collections as collections
+import std.files as files
+import std.io as io
+import std.path as path
+import std.string as string
+import std.system as system
+
+let TEMPLATES = ["notes", "api", "website", "automation", "game", "ai", "telegram", "fullstack", "miniapp", "platform", "ui", "desktop", "mobile", "game2d", "game3d", "landing"]
+let PROG_USAGE = "usage: yumiscript [-h] {init,add,remove,install,update,publish,clean} ...\n"
+let INIT_USAGE = "usage: yumiscript init [-h] [--name NAME]\n                       [--template {notes,api,website,automation,game,ai,telegram,fullstack,miniapp,platform,ui,desktop,mobile,game2d,game3d,landing}]\n                       [directory]\n"
+let CLEAN_USAGE = "usage: yumiscript clean [-h] [--registry REGISTRY]\n"
+let INIT_HELP = INIT_USAGE + "\npositional arguments:\n  directory\n\noptions:\n  -h, --help            show this help message and exit\n  --name NAME\n  --template {notes,api,website,automation,game,ai,telegram,fullstack,miniapp,platform,ui,desktop,mobile,game2d,game3d,landing}\n"
+let CLEAN_HELP = CLEAN_USAGE + "\noptions:\n  -h, --help           show this help message and exit\n  --registry REGISTRY  registry directory or HTTPS URL\n"
+
+fn not_ported(command, why) {
+    io.write_err("yumiscript " + command + ": not available in the YumiScript package manager: " + why + " (use `python3 yumiscript.py " + command + "`)\n")
+    system.exit(3)
+}
+
+fn arg_error(usage, prog, message) {
+    io.write_err(usage + prog + ": error: " + message + "\n")
+    system.exit(2)
+}
+
+
+
+// Path.absolute(): the working directory plus the given path, "." parts and repeated slashes removed, ".." kept
+
+
+
+// the write lock file of the reference is created (empty) and left in place
+
+
+fn lower_name(given) {
+    return string.replace(string.lower(path.name(given)), "-", "_")
+}
+
+// where the template files are: YUMI_TEMPLATES, else `templates` in YUMI_HOME or next to this executable (a copy of yumiscript_core/templates)
+fn templates_root() {
+    var given = system.getenv("YUMI_TEMPLATES", "")
+    if given == "" {
+        var home = system.getenv("YUMI_HOME", "")
+        if home == "" {
+            let me = host.own_path()
+            if me != "" { home = path.parent(me) }
+        }
+        if home != "" { given = path.join(home, "templates") }
+    }
+    if given == "" or fs.kind_of(given, true) != "dir" {
+        pkg.unsupported("the template files are Python package data (yumiscript_core/templates): copy that directory next to yumiscript-ypm as `templates` or set YUMI_TEMPLATES")
+    }
+    return given
+}
+
+// the files below `dir` in the order of Python's sorted(Path.rglob("*")): by name, directories in place; [{"full", "relative"}]
+fn walk_files(dir, prefix, found) {
+    for name in collections.sorted(files.list_dir(dir)) {
+        let full = path.join(dir, name)
+        var relative = name
+        if prefix != "" { relative = prefix + "/" + name }
+        let kind = fs.kind_of(full, true)
+        if kind == "dir" {
+            walk_files(full, relative, found)
+        } else if kind == "file" {
+            found.push({"full": full, "relative": relative})
+        }
+    }
+}
+
+fn template_list(template) {
+    let base = path.join(templates_root(), template)
+    let found = collections.list_builder()
+    if fs.kind_of(base, true) == "dir" { walk_files(base, "", found) }
+    let items = found.to_list()
+    fs.require(len(items) > 0, "template files are missing")
+    return items
+}
+
+fn initialize(directory, name, template) {
+    let target = fs.py_absolute(directory)
+    var chosen = name
+    if chosen == null or chosen == "" { chosen = lower_name(target) }
+    pkg.safe_name(chosen)
+    var template_files = null
+    if template != null { template_files = template_list(template) }
+    let existing = fs.kind_of(target, true)
+    if existing != "missing" and existing != "dir" { throw {"error": "[Errno 17] File exists: " + pkg.pyrepr(target)} }
+    files.mkdir_p(target)
+    let state = fs.make_directory(target, ".yumiscript")
+    fs.take_lock(state)
+    fs.require(fs.kind_of(path.join(target, "yumiscript.toml"), true) == "missing", "project already initialized")
+    let src = fs.make_directory(target, "src")
+    let entry = path.join(src, "main.yus")
+    fs.require(fs.kind_of(entry, false) != "symlink", "invalid entry")
+    let info = pkg.normalize({"name": chosen, "version": "0.1.0", "entry": "src/main.yus"}, {})
+    if template != null {
+        // every file is checked (and its directories made) before the first one is written, like the reference
+        var targets = []
+        for item in template_files {
+            let parts = string.split(item["relative"], "/")
+            var parent = target
+            var k = 0
+            while k < len(parts) - 1 {
+                parent = fs.make_directory(parent, parts[k])
+                k = k + 1
+            }
+            let file = path.join(parent, parts[len(parts) - 1])
+            fs.require(fs.kind_of(file, true) == "missing" and fs.kind_of(file, false) != "symlink", "template would overwrite " + file)
+            targets = targets + [{"from": item["full"], "to": file}]
+        }
+        for t in targets {
+            fs.require(fs.kind_of(t["to"], false) != "symlink", "symlink prohibited: " + t["to"])
+            bytes_of.copy_file(t["from"], t["to"])
+        }
+    } else if fs.kind_of(entry, true) == "missing" {
+        let tests = fs.make_directory(target, "tests")
+        let test = path.join(tests, "test_main.yus")
+        if fs.kind_of(test, true) == "missing" and fs.kind_of(test, false) != "symlink" {
+            fs.atomic(test, "import std.testing as test\ntest.equal(2 + 2, 4)\n")
+        }
+        fs.atomic(entry, "print(\"Hello, YumiScript!\")\n")
+    }
+    fs.atomic(path.join(target, "yumiscript.toml"), fs.manifest_text(info))
+    return target
+}
+
+
+fn registry_is_url(given) {
+    var value = given
+    if value == null or value == "" { value = system.getenv("YUMI_REGISTRY", "") }
+    return value != "" and collections.contains(value, "://")
+}
+
+fn clean(registry) {
+    let root = pkg.root_of(".")
+    if registry_is_url(registry) { registry_path(registry) }
+    let state = fs.make_directory(root, ".yumiscript")
+    fs.take_lock(state)
+    sync.recover(root, state)
+    pkg.parse_manifest(pkg.read_regular(path.join(root, "yumiscript.toml"), pkg.MAX_MANIFEST))
+    let cache = path.join(state, "cache")
+    fs.require(fs.kind_of(cache, false) != "symlink", "invalid cache")
+    if fs.kind_of(cache, true) == "dir" { fs.remove_tree(cache) }
+    print("YPM cache cleared")
+}
+
+// `value` of an option written `--name VALUE` or `--name=VALUE`; returns [value, next index] or null when `a` is another option
+fn option_value(a, flag, args, i, usage, prog) {
+    if a == flag {
+        if i + 1 >= len(args) { arg_error(usage, prog, "argument " + flag + ": expected one argument") }
+        return [args[i + 1], i + 2]
+    }
+    if string.starts_with(a, flag + "=") { return [string.slice(a, len(flag) + 1, len(a)), i + 1] }
+    return null
+}
+
+fn run(command, args) {
+    if command == "init" {
+        var directory = null
+        var name = null
+        var template = null
+        var i = 0
+        var extra = []
+        var only = false
+        while i < len(args) {
+            let a = args[i]
+            var taken = null
+            if not only and (a == "-h" or a == "--help") {
+                io.write(INIT_HELP)
+                system.exit(0)
+            }
+            if not only and a == "--" {
+                only = true
+                i = i + 1
+                continue
+            }
+            if not only { taken = option_value(a, "--name", args, i, INIT_USAGE, "yumiscript init") }
+            if taken != null {
+                name = taken[0]
+                i = taken[1]
+                continue
+            }
+            if not only { taken = option_value(a, "--template", args, i, INIT_USAGE, "yumiscript init") }
+            if taken != null {
+                if not collections.contains(TEMPLATES, taken[0]) {
+                    var shown = []
+                    for t in TEMPLATES { shown = shown + ["'" + t + "'"] }
+                    arg_error(INIT_USAGE, "yumiscript init", "argument --template: invalid choice: " + pkg.pyrepr(taken[0]) + " (choose from " + string.join(", ", shown) + ")")
+                }
+                template = taken[0]
+                i = taken[1]
+                continue
+            }
+            if not only and string.starts_with(a, "-") and a != "-" {
+                extra = extra + [a]
+            } else if directory == null {
+                directory = a
+            } else {
+                extra = extra + [a]
+            }
+            i = i + 1
+        }
+        if len(extra) > 0 { arg_error(PROG_USAGE, "yumiscript", "unrecognized arguments: " + string.join(" ", extra)) }
+        if directory == null { directory = "." }
+        try {
+            print(host.shown_in(initialize(directory, name, template)))
+        } catch e {
+            finish(e)
+        }
+    } else if command == "clean" {
+        var registry = null
+        var i = 0
+        var extra = []
+        while i < len(args) {
+            let a = args[i]
+            if a == "-h" or a == "--help" {
+                io.write(CLEAN_HELP)
+                system.exit(0)
+            }
+            let taken = option_value(a, "--registry", args, i, CLEAN_USAGE, "yumiscript clean")
+            if taken != null {
+                registry = taken[0]
+                i = taken[1]
+            } else {
+                extra = extra + [a]
+                i = i + 1
+            }
+        }
+        if len(extra) > 0 { arg_error(PROG_USAGE, "yumiscript", "unrecognized arguments: " + string.join(" ", extra)) }
+        try {
+            clean(registry)
+        } catch e {
+            finish(e)
+        }
+    } else {
+        try {
+            run_deps(command, args)
+        } catch e {
+            finish(e)
+        }
+    }
+    system.exit(0)
+}
+
+let DEP_USAGE = {"add": "usage: yumiscript add [-h] [--path PATH] [--registry REGISTRY] name [version]\n", "remove": "usage: yumiscript remove [-h] [--registry REGISTRY] name\n"}
+
+fn dep_usage(command) {
+    if collections.contains(DEP_USAGE, command) { return DEP_USAGE[command] }
+    return "usage: yumiscript " + command + " [-h] [--registry REGISTRY]\n"
+}
+
+fn dep_help(command) {
+    let options = "\noptions:\n  -h, --help           show this help message and exit\n"
+    let registry = "  --registry REGISTRY  registry directory or HTTPS URL\n"
+    if command == "add" { return dep_usage(command) + "\npositional arguments:\n  name\n  version\n" + options + "  --path PATH\n" + registry }
+    if command == "remove" { return dep_usage(command) + "\npositional arguments:\n  name\n" + options + registry }
+    return dep_usage(command) + options + registry
+}
+
+// RemoteRegistry.__init__ of the reference: the same checks of the URL (urlsplit rules for scheme, user information, host, query, fragment); the
+// registry is then the URL text without trailing slashes.  The requests (sync.yus) go over plain http to a loopback IPv4 host with std.net; an https
+// registry (or another host name) goes through std.http and the yhp-tls helper, and is refused with exit 3 only when the helper is missing.
+fn remote_registry(value) {
+    let bad = "registry requires an HTTPS URL (loopback HTTP allowed)"
+    let marker = string.split(value, "://")
+    var scheme = ""
+    var rest = ""
+    if len(marker) >= 2 {
+        var ok = len(marker[0]) > 0
+        var first = true
+        for c in string.chars(marker[0]) {
+            let letter = (c >= "a" and c <= "z") or (c >= "A" and c <= "Z")
+            let other = string.is_digit(c) or c == "+" or c == "-" or c == "."
+            if first and not letter { ok = false }
+            if not first and not (letter or other) { ok = false }
+            first = false
+        }
+        if ok {
+            scheme = string.lower(marker[0])
+            rest = string.slice(value, len(marker[0]) + 3, len(value))
+        }
+    }
+    var hostname = ""
+    var forbidden = false
+    if scheme != "" {
+        var netloc = rest
+        var tail = ""
+        var k = 0
+        for c in string.chars(rest) {
+            if tail == "" and (c == "/" or c == "?" or c == "#") { tail = string.slice(rest, k, len(rest)) }
+            k = k + 1
+        }
+        if tail != "" { netloc = string.slice(rest, 0, len(rest) - len(tail)) }
+        let hash = string.split(tail, "#")
+        if len(hash) > 1 and string.join("#", slice_after(hash, 1)) != "" { forbidden = true }
+        let question = string.split(hash[0], "?")
+        if len(question) > 1 and string.join("?", slice_after(question, 1)) != "" { forbidden = true }
+        var hostport = netloc
+        let at = string.split(netloc, "@")
+        if len(at) > 1 {
+            hostport = at[len(at) - 1]
+            let userinfo = string.join("@", slice_before_last(at))
+            let parts = string.split(userinfo, ":")
+            if parts[0] != "" or (len(parts) > 1 and string.join(":", slice_after(parts, 1)) != "") { forbidden = true }
+        }
+        if string.starts_with(hostport, "[") {
+            let close = string.split(hostport, "]")
+            hostname = string.slice(close[0], 1, len(close[0]))
+        } else {
+            let colon = string.split(hostport, ":")
+            hostname = colon[0]
+        }
+        hostname = string.lower(hostname)
+    }
+    let loopback = hostname == "127.0.0.1" or hostname == "::1" or hostname == "localhost"
+    if hostname == "" or not (scheme == "https" or (scheme == "http" and loopback)) or forbidden { pkg.fail(bad) }
+    var url = value
+    while string.ends_with(url, "/") { url = string.slice(url, 0, len(url) - 1) }
+    return scheme + "://" + string.slice(url, len(marker[0]) + 3, len(url))
+}
+
+fn slice_after(items, from) {
+    var out = []
+    var i = from
+    while i < len(items) {
+        out = out + [items[i]]
+        i = i + 1
+    }
+    return out
+}
+
+fn slice_before_last(items) {
+    var out = []
+    var i = 0
+    while i < len(items) - 1 {
+        out = out + [items[i]]
+        i = i + 1
+    }
+    return out
+}
+
+// registry_path of the reference: the option, YUMI_REGISTRY or ~/.yumiscript-registry
+fn registry_path(given) {
+    var value = given
+    if value == null or value == "" { value = system.getenv("YUMI_REGISTRY", "") }
+    if value == "" {
+        let home = system.getenv("HOME", "")
+        // without HOME the default directory is unknown: only a command that really needs the registry stops (exit 3), the others go on
+        if home == "" { return "" }
+        value = path.join(home, ".yumiscript-registry")
+    }
+    if collections.contains(value, "://") { return remote_registry(value) }
+    return fs.py_absolute(value)
+}
+
+// os.path.relpath(target, start) of two absolute paths
+fn relative_path(target, start) {
+    var a = []
+    for p in string.split(path.normalize(target), "/") {
+        if p != "" { a = a + [p] }
+    }
+    var b = []
+    for p in string.split(path.normalize(start), "/") {
+        if p != "" { b = b + [p] }
+    }
+    var common = 0
+    while common < len(a) and common < len(b) and a[common] == b[common] { common = common + 1 }
+    var parts = []
+    var i = common
+    while i < len(b) {
+        parts = parts + [".."]
+        i = i + 1
+    }
+    i = common
+    while i < len(a) {
+        parts = parts + [a[i]]
+        i = i + 1
+    }
+    if len(parts) == 0 { return "." }
+    return string.join("/", parts)
+}
+
+fn run_deps(command, args) {
+    var name = null
+    var version_given = null
+    var local_path = null
+    var registry = null
+    var extra = []
+    var only = false
+    var i = 0
+    let usage = dep_usage(command)
+    let prog = "yumiscript " + command
+    while i < len(args) {
+        let a = args[i]
+        var taken = null
+        if not only and (a == "-h" or a == "--help") {
+            io.write(dep_help(command))
+            system.exit(0)
+        }
+        if not only and a == "--" {
+            only = true
+            i = i + 1
+            continue
+        }
+        if not only { taken = option_value(a, "--registry", args, i, usage, prog) }
+        if taken != null {
+            registry = taken[0]
+            i = taken[1]
+            continue
+        }
+        if not only and command == "add" { taken = option_value(a, "--path", args, i, usage, prog) }
+        if taken != null {
+            local_path = taken[0]
+            i = taken[1]
+            continue
+        }
+        if not only and string.starts_with(a, "-") and a != "-" {
+            extra = extra + [a]
+        } else if (command == "add" or command == "remove") and name == null {
+            name = a
+        } else if command == "add" and version_given == null {
+            version_given = a
+        } else {
+            extra = extra + [a]
+        }
+        i = i + 1
+    }
+    if (command == "add" or command == "remove") and name == null { arg_error(usage, prog, "the following arguments are required: name") }
+    if len(extra) > 0 { arg_error(PROG_USAGE, "yumiscript", "unrecognized arguments: " + string.join(" ", extra)) }
+    let root = pkg.root_of(".")
+    let registry_dir = registry_path(registry)
+    let state = fs.make_directory(root, ".yumiscript")
+    fs.take_lock(state)
+    sync.recover(root, state)
+    var info = sync.manifest_of(root)
+    if command == "publish" {
+        print(sync.publish(root, registry_dir))
+        return 0
+    }
+    if command == "add" {
+        let dep = pkg.safe_name(name)
+        var spec = version_given
+        if spec == null { spec = "*" }
+        if local_path != null {
+            fs.require(spec == "*", "choose a version or --path")
+            var given = local_path
+            if given == "" { given = "." }
+            spec = "path:" + relative_path(fs.py_absolute_resolved(given), root)
+        }
+        pkg.spec_ok(spec)
+        var rows = {}
+        var present = false
+        for pair in collections.items(info["dependencies"]) {
+            if pair[0] == dep {
+                rows[dep] = spec
+                present = true
+            } else {
+                rows[pair[0]] = pair[1]
+            }
+        }
+        if not present { rows[dep] = spec }
+        info["dependencies"] = rows
+    }
+    if command == "remove" {
+        fs.require(collections.contains(info["dependencies"], name), "dependency not declared")
+        var rows = {}
+        for pair in collections.items(info["dependencies"]) {
+            if pair[0] != name { rows[pair[0]] = pair[1] }
+        }
+        info["dependencies"] = rows
+    }
+    let lock = sync.sync(root, state, info, registry_dir, command)
+    print(str(len(lock["packages"])) + " packages locked")
+    return 0
+}
+
+// a thrown {"error"} is the reference's PackageError text, {"unsupported"} a case that is not ported; anything else is an I/O failure
+fn finish(e) {
+    if pkg.is_text(e) {
+        io.write_err("YPM error: " + e + "\n")
+        system.exit(1)
+    }
+    if collections.contains(e, "error") {
+        io.write_err("YPM error: " + e["error"] + "\n")
+        system.exit(1)
+    }
+    if collections.contains(e, "unsupported") {
+        io.write_err("yumiscript: not available in the YumiScript package manager: " + e["unsupported"] + "\n")
+        system.exit(3)
+    }
+    io.write_err("YPM error: " + str(e) + "\n")
+    system.exit(1)
+}

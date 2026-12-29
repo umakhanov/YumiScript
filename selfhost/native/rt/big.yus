@@ -1,0 +1,1134 @@
+// Profile v3 runtime, part 7: big integers (tag T_BIGINT = 8).  Written in the RAW subset (see ir3.yus).
+//
+// DESIGN (decisions taken by the numeric work of 0.5.0, documented here because the brief left them open)
+//   * A small int is the tagged word (n << 1) | 1 (63-bit range); it is the fast path and is never touched here.  Every
+//     operation whose exact result leaves the 63-bit range is boxed as a T_BIGINT object, and every result that fits the
+//     63-bit range again is demoted to a tagged word (so a bigint object is ALWAYS outside -2^62 .. 2^62-1: equality of
+//     two ints is therefore "same word" for small ints, and a small int never equals a bigint).
+//   * Object layout: [header][limb 0][limb 1]...  header = 8 | (negative ? H_NEG : 0) | (limb count << 16).
+//     Magnitude = sum(limb[i] * 2^(31 * i)), little endian, top limb != 0, sign in the header (zero is never boxed).
+//   * LIMB SIZE: 31 bits, stored one per 64-bit word.  With 31-bit limbs every intermediate (limb * limb + limb + carry)
+//     stays below 2^63, so the signed 64-bit `wmul` / `wdiv` of the raw subset are enough: no 128-bit instruction and no
+//     new multiply / divide intrinsic is needed (the schoolbook multiply and Knuth algorithm D use only + - * wdiv shl shr band).
+//   * Scratch arrays come from the size-class free lists (rt_blk_alloc / rt_blk_free of core.yus) and are freed again, the
+//     result object is exactly sized, so only the final result stays allocated.
+//   * WORK IS DONE ON DIGITS OF 62 BITS.  A product and a quotient are computed with two limbs in one word (bg_pack): a quarter of the multiplications, with the upper half of a product
+//     from rt_mulh (one instruction on x86-64 and AArch64).  What other parts of the runtime see are always limbs of 31 bits.
+//   * Multiplication is schoolbook below KARATSUBA limbs and Karatsuba above (O(n^1.585)); division is Knuth's algorithm D (O(n^2)).
+//
+// Internal convention: a "magnitude" is (pointer to limbs, limb count n, normalised so that n == 0 or top limb != 0).
+
+let LBITS = 31
+let LMASK = 2147483647
+let LBASE = 2147483648
+
+var bg_n = 0
+var bg_neg = 0
+var bg_qn = 0
+var bg_rn = 0
+
+// the upper 64 bits of the product of two unsigned 64-bit words (the code generators expand the call; this is what the others run)
+fn rt_mulh(a, b) {
+    let al = band(a, 4294967295)
+    let ah = shr(a, 32)
+    let bl = band(b, 4294967295)
+    let bh = shr(b, 32)
+    let low = al * bl
+    let m1 = ah * bl + shr(low, 32)
+    let m2 = al * bh + band(m1, 4294967295)
+    return ah * bh + shr(m1, 32) + shr(m2, 32)
+}
+
+let DBITS = 62
+let DMASK = 4611686018427387903
+
+// Work space for short numbers: BG_PARTS parts of BG_PART words that stay for the whole run (no part of it lives across a call of another operation); a longer one is allocated.
+let BG_PART = 160
+let BG_PARTS = 8
+var bg_area = 0
+
+fn bg_tmp(k, words) {
+    if words > BG_PART { return rt_blk_alloc_raw(words * 8, 0) }
+    if bg_area == 0 { bg_area = rt_blk_alloc_raw(BG_PART * BG_PARTS * 8, 0) }
+    return bg_area + k * BG_PART * 8
+}
+
+fn bg_tmp_free(p, words) {
+    if words > BG_PART { rt_blk_free(p, words * 8) }
+    return 0
+}
+
+// n limbs of 31 bits as digits of 62 bits; returns their number
+fn bg_pack(a, n, d) {
+    let half = shr(n, 1)
+    var i = 0
+    while i < half {
+        st(d, i * 8, bor(ld(a, i * 16), shl(ld(a, i * 16 + 8), LBITS)))
+        i = i + 1
+    }
+    if band(n, 1) == 1 {
+        st(d, half * 8, ld(a, half * 16))
+        return half + 1
+    }
+    return half
+}
+
+// the first n limbs of the digits at d
+fn bg_unpack(d, r, n) {
+    let half = shr(n, 1)
+    var i = 0
+    while i < half {
+        let w = ld(d, i * 8)
+        st(r, i * 16, band(w, LMASK))
+        st(r, i * 16 + 8, shr(w, LBITS))
+        i = i + 1
+    }
+    if band(n, 1) == 1 { st(r, half * 16, band(ld(d, half * 8), LMASK)) }
+    return n
+}
+
+fn bg_bitlen(x) {
+    var n = 0
+    var t = x
+    while t != 0 {
+        n = n + 1
+        t = shr(t, 1)
+    }
+    return n
+}
+
+// a whole number, small or big?
+fn rt_is_whole(v) {
+    if band(v, 1) == 1 { return 1 }
+    if v < 4096 { return 0 }
+    return band(ld(v, 0), 255) == T_BIGINT
+}
+
+fn bg_strip(p, n) {
+    var m = n
+    while m > 0 and ld(p, (m - 1) * 8) == 0 { m = m - 1 }
+    return m
+}
+
+// Load the int value v (tagged small int or T_BIGINT object) as a magnitude.  Returns the limb pointer and sets bg_n,
+// bg_neg.  A small int is expanded into `tmp` (at least 4 words).
+fn bg_load(v, tmp) {
+    if band(v, 1) == 1 {
+        var x = sar(v, 1)
+        var neg = 0
+        if x < 0 {
+            neg = 1
+            x = 0 - x
+        }
+        var n = 0
+        while x != 0 {
+            st(tmp, n * 8, band(x, LMASK))
+            x = shr(x, LBITS)
+            n = n + 1
+        }
+        bg_n = n
+        bg_neg = neg
+        return tmp
+    }
+    let h = ld(v, 0)
+    bg_n = shr(h, 16)
+    bg_neg = band(shr(h, 10), 1)
+    return v + 8
+}
+
+// the int word x (a full 64-bit signed word) as a value: tagged when it fits, else a bigint object
+fn rt_big_from_word(x) {
+    if x <= SMALL_MAX and x >= SMALL_MIN { return shl(x, 1) + 1 }
+    var neg = 0
+    var m = x
+    if x < 0 {
+        neg = 1
+        m = 0 - x
+    }
+    let buf = rt_blk_alloc(32, 0)
+    var n = 0
+    while m != 0 {
+        st(buf, n * 8, band(m, LMASK))
+        m = shr(m, LBITS)
+        n = n + 1
+    }
+    return bg_finish(buf, 4, n, neg)
+}
+
+// Normalise the magnitude in buf (allocated with rt_blk_alloc(cap * 8, _)), build the value (small int when it fits, else a
+// bigint object) and free buf.
+fn bg_finish(buf, cap, n0, neg) {
+    var n = bg_strip(buf, n0)
+    if n <= 2 {
+        var x = 0
+        if n > 0 { x = ld(buf, 0) }
+        if n == 2 { x = x + shl(ld(buf, 8), LBITS) }
+        rt_blk_free(buf, cap * 8)
+        if neg == 1 { x = 0 - x }
+        return shl(x, 1) + 1
+    }
+    if n == 3 and neg == 1 and ld(buf, 16) == 1 and ld(buf, 8) == 0 and ld(buf, 0) == 0 {
+        rt_blk_free(buf, cap * 8)
+        return -9223372036854775807
+    }
+    let obj = alloc(8 + n * 8)
+    var h = 8 + shl(n, 16)
+    if neg == 1 { h = h + H_NEG }
+    st(obj, 0, h)
+    memcpy(obj + 8, buf, n * 8)
+    rt_blk_free(buf, cap * 8)
+    return obj
+}
+
+fn bg_cmp_mag(a, na, b, nb) {
+    if na != nb {
+        if na < nb { return -1 }
+        return 1
+    }
+    var i = na - 1
+    while i >= 0 {
+        let x = ld(a, i * 8)
+        let y = ld(b, i * 8)
+        if x != y {
+            if x < y { return -1 }
+            return 1
+        }
+        i = i - 1
+    }
+    return 0
+}
+
+// r = a + b; r holds max(na, nb) + 1 limbs.  Returns the limb count (not normalised).
+fn bg_add_mag(a, na, b, nb, r) {
+    if na < nb { return bg_add_mag(b, nb, a, na, r) }
+    var i = 0
+    var carry = 0
+    while i < nb {
+        let s = ld(a, i * 8) + ld(b, i * 8) + carry
+        st(r, i * 8, band(s, LMASK))
+        carry = shr(s, LBITS)
+        i = i + 1
+    }
+    while i < na and carry != 0 {
+        let s = ld(a, i * 8) + 1
+        st(r, i * 8, band(s, LMASK))
+        carry = shr(s, LBITS)
+        i = i + 1
+    }
+    if i < na { memcpy(r + i * 8, a + i * 8, (na - i) * 8) }
+    st(r, na * 8, carry)
+    return na + 1
+}
+
+// r = a - b for a >= b; r holds na limbs.  Returns na (not normalised).
+fn bg_sub_mag(a, na, b, nb, r) {
+    var i = 0
+    var borrow = 0
+    while i < nb {
+        let d = ld(a, i * 8) - ld(b, i * 8) - borrow
+        borrow = shr(d, 63)
+        st(r, i * 8, band(d, LMASK))
+        i = i + 1
+    }
+    while i < na and borrow != 0 {
+        let d = ld(a, i * 8) - 1
+        borrow = shr(d, 63)
+        st(r, i * 8, band(d, LMASK))
+        i = i + 1
+    }
+    if i < na { memcpy(r + i * 8, a + i * 8, (na - i) * 8) }
+    return na
+}
+
+// r = a * b; r holds na + nb limbs and must be zero-filled.  Returns na + nb (not normalised).
+fn bg_mul_mag(a, na, b, nb, r) {
+    // the longer number in the inner loop
+    if na < nb { return bg_mul_mag(b, nb, a, na, r) }
+    if nb > 3 { return bg_mul_digits(a, na, b, nb, r) }
+    var i = 0
+    while i < nb {
+        let bi = ld(b, i * 8)
+        let row = r + i * 8
+        var carry = 0
+        var j = 0
+        while j < na {
+            let t = ld(row, j * 8) + bi * ld(a, j * 8) + carry
+            st(row, j * 8, band(t, LMASK))
+            carry = shr(t, LBITS)
+            j = j + 1
+        }
+        st(row, na * 8, carry)
+        i = i + 1
+    }
+    return na + nb
+}
+
+// the same with digits of 62 bits
+fn bg_mul_digits(a, na, b, nb, r) {
+    let wa = shr(na, 1) + 1
+    let wb = shr(nb, 1) + 1
+    let x = bg_tmp(0, wa)
+    let y = bg_tmp(1, wb)
+    let z = bg_tmp(2, wa + wb)
+    let xn = bg_pack(a, na, x)
+    let yn = bg_pack(b, nb, y)
+    sys(-4, z, xn + yn)
+    bg_mul_rows(x, xn, y, yn, z)
+    // the digits may be one more than the limbs need
+    if xn + yn < shr(na + nb + 1, 1) { st(z, (xn + yn) * 8, 0) }
+    bg_unpack(z, r, na + nb)
+    bg_tmp_free(x, wa)
+    bg_tmp_free(y, wb)
+    bg_tmp_free(z, wa + wb)
+    return na + nb
+}
+
+// z = x * y in digits of 62 bits; z is all zeros before
+fn bg_mul_rows(x, xn, y, yn, z) {
+    var i = 0
+    while i < yn {
+        let d = ld(y, i * 8)
+        let row = z + i * 8
+        var carry = 0
+        var j = 0
+        while j < xn {
+            let e = ld(x, j * 8)
+            let low = d * e
+            // three numbers below 2 ** 62: the sum fits an unsigned word
+            let t = band(low, DMASK) + ld(row, j * 8) + carry
+            st(row, j * 8, band(t, DMASK))
+            carry = shl(rt_mulh(d, e), 2) + shr(low, DBITS) + shr(t, DBITS)
+            j = j + 1
+        }
+        st(row, xn * 8, carry)
+        i = i + 1
+    }
+    return xn + yn
+}
+
+// ---- Karatsuba multiplication (SEC-07: 10 ** 1000000 took 31 s with the schoolbook product alone).  Products of operands of at least
+// KARATSUBA limbs are split in halves: a*b = z2 B^2m + z1 B^m + z0 with z1 = (a0+a1)(b0+b1) - z0 - z2 (three half products instead of
+// four, O(n^1.585)).  Small or very unbalanced products use the schoolbook loop (in chunks of the shorter operand).
+let KARATSUBA = 60          // limbs of the shorter number
+let KDIGITS = 30            // the same in digits of 62 bits: the halves are digits from here on
+
+// d[0..dn) += s[0..sn) in digits, carries stay inside d (the caller knows the exact sum fits); digits of s past dn must be zero
+fn bg_add_in(d, dn, s, sn) {
+    var i = 0
+    var carry = 0
+    while i < dn {
+        var x = ld(d, i * 8) + carry
+        if i < sn { x = x + ld(s, i * 8) }
+        st(d, i * 8, band(x, DMASK))
+        carry = shr(x, DBITS)
+        if i >= sn and carry == 0 { return 0 }
+        i = i + 1
+    }
+    return 0
+}
+
+// d[0..dn) -= s[0..sn) for d >= s
+fn bg_sub_in(d, dn, s, sn) {
+    var i = 0
+    var borrow = 0
+    while i < dn {
+        var x = ld(d, i * 8) - borrow
+        if i < sn { x = x - ld(s, i * 8) }
+        borrow = shr(x, 63)
+        st(d, i * 8, band(x, DMASK))
+        if i >= sn and borrow == 0 { return 0 }
+        i = i + 1
+    }
+    return 0
+}
+
+// r = a * b; r holds na + nb limbs and must be zero-filled.  Returns na + nb (not normalised).
+fn bg_kmul(a, na, b, nb, r) {
+    if na < KARATSUBA or nb < KARATSUBA { return bg_mul_mag(a, na, b, nb, r) }
+    let wa = shr(na, 1) + 1
+    let wb = shr(nb, 1) + 1
+    let x = rt_blk_alloc_raw(wa * 8, 0)
+    let y = rt_blk_alloc_raw(wb * 8, 0)
+    let z = rt_blk_alloc_raw((wa + wb) * 8, 1)
+    bg_kmul_digits(x, bg_pack(a, na, x), y, bg_pack(b, nb, y), z)
+    bg_unpack(z, r, na + nb)
+    rt_blk_free(x, wa * 8)
+    rt_blk_free(y, wb * 8)
+    rt_blk_free(z, (wa + wb) * 8)
+    return na + nb
+}
+
+// r = a + b in digits for na >= nb; returns their number (na + 1)
+fn bg_add_digits(a, na, b, nb, r) {
+    var i = 0
+    var carry = 0
+    while i < na {
+        var s = ld(a, i * 8) + carry
+        if i < nb { s = s + ld(b, i * 8) }
+        st(r, i * 8, band(s, DMASK))
+        carry = shr(s, DBITS)
+        i = i + 1
+    }
+    st(r, na * 8, carry)
+    return na + 1
+}
+
+// the same in digits
+fn bg_kmul_digits(a, na, b, nb, r) {
+    if na < nb { return bg_kmul_digits(b, nb, a, na, r) }
+    if nb < KDIGITS { return bg_mul_rows(a, na, b, nb, r) }
+    if nb * 2 <= na + 1 {
+        // unbalanced: chunks of a as long as b, each product added at its offset
+        let t = rt_blk_alloc_raw((nb + nb) * 8, 1)
+        var off = 0
+        while off < na {
+            var len = nb
+            if off + len > na { len = na - off }
+            var z = 0
+            while z < len + nb {
+                st(t, z * 8, 0)
+                z = z + 1
+            }
+            bg_kmul_digits(a + off * 8, len, b, nb, t)
+            bg_add_in(r + off * 8, na + nb - off, t, len + nb)
+            off = off + nb
+        }
+        rt_blk_free(t, (nb + nb) * 8)
+        return na + nb
+    }
+    let m = shr(na + 1, 1)
+    let na1 = na - m
+    let nb1 = nb - m
+    // z0 = a0 * b0 in r[0 .. 2m), z2 = a1 * b1 in r[2m .. na + nb)
+    bg_kmul_digits(a, m, b, m, r)
+    bg_kmul_digits(a + m * 8, na1, b + m * 8, nb1, r + 2 * m * 8)
+    let sa = rt_blk_alloc_raw((m + 1) * 8, 1)
+    let sb = rt_blk_alloc_raw((m + 1) * 8, 1)
+    let ls = bg_add_digits(a, m, a + m * 8, na1, sa)
+    let lt = bg_add_digits(b, m, b + m * 8, nb1, sb)
+    let z1 = rt_blk_alloc_raw((ls + lt) * 8, 1)
+    bg_kmul_digits(sa, ls, sb, lt, z1)
+    bg_sub_in(z1, ls + lt, r, 2 * m)
+    bg_sub_in(z1, ls + lt, r + 2 * m * 8, na1 + nb1)
+    bg_add_in(r + m * 8, na + nb - m, z1, ls + lt)
+    rt_blk_free(sa, (m + 1) * 8)
+    rt_blk_free(sb, (m + 1) * 8)
+    rt_blk_free(z1, (ls + lt) * 8)
+    return na + nb
+}
+
+// p = p / d in place (d < 2^31); returns the remainder
+fn bg_divsmall(p, n, d) {
+    var rem = 0
+    var i = n - 1
+    while i >= 0 {
+        let cur = shl(rem, LBITS) + ld(p, i * 8)
+        let q = wdiv(cur, d)
+        st(p, i * 8, q)
+        rem = cur - q * d
+        i = i - 1
+    }
+    return rem
+}
+
+// r = a << s for 0 <= s < 31; r holds n + 1 limbs.
+fn bg_shl_small(a, n, s, r) {
+    var carry = 0
+    var i = 0
+    while i < n {
+        let t = shl(ld(a, i * 8), s) + carry
+        st(r, i * 8, band(t, LMASK))
+        carry = shr(t, LBITS)
+        i = i + 1
+    }
+    st(r, n * 8, carry)
+    return n + 1
+}
+
+// r = a >> s for 0 <= s < 31, n limbs of the result
+fn bg_shr_small(a, n, s, r) {
+    var i = 0
+    while i < n {
+        var hi = 0
+        if i + 1 < n { hi = ld(a, (i + 1) * 8) }
+        st(r, i * 8, band(shr(ld(a, i * 8), s) + shl(hi, LBITS - s), LMASK))
+        i = i + 1
+    }
+    return n
+}
+
+// r = a << s (any bit count); r holds n + s / 31 + 1 limbs.  Returns the limb count (not normalised).
+fn bg_shl_mag(a, n, s, r) {
+    let q = wdiv(s, LBITS)
+    let b = s - q * LBITS
+    var i = 0
+    while i < q {
+        st(r, i * 8, 0)
+        i = i + 1
+    }
+    var carry = 0
+    i = 0
+    while i < n {
+        let t = shl(ld(a, i * 8), b) + carry
+        st(r, (q + i) * 8, band(t, LMASK))
+        carry = shr(t, LBITS)
+        i = i + 1
+    }
+    st(r, (q + n) * 8, carry)
+    return q + n + 1
+}
+
+// number of bits of the magnitude
+fn bg_bits(a, n) {
+    if n == 0 { return 0 }
+    return (n - 1) * LBITS + bg_bitlen(ld(a, (n - 1) * 8))
+}
+
+// bit number b (0 = least significant) of the magnitude
+fn bg_bit(a, n, b) {
+    let q = wdiv(b, LBITS)
+    if q >= n { return 0 }
+    return band(shr(ld(a, q * 8), b - q * LBITS), 1)
+}
+
+// 1 when any bit below position s is set
+fn bg_low_nonzero(a, n, s) {
+    let q = wdiv(s, LBITS)
+    let b = s - q * LBITS
+    var i = 0
+    while i < q and i < n {
+        if ld(a, i * 8) != 0 { return 1 }
+        i = i + 1
+    }
+    if q < n and b > 0 {
+        if band(ld(a, q * 8), shl(1, b) - 1) != 0 { return 1 }
+    }
+    return 0
+}
+
+var bg_rem = 0
+
+// (hi * 2 ** 62 + lo) / d for hi < d and 2 ** 61 <= d < 2 ** 62: the digit, and what is left in bg_rem.  Two steps of 31 bits.
+fn bg_div_two(hi, lo, d) {
+    let dh = shr(d, LBITS)
+    let dl = band(d, LMASK)
+    var q1 = wdiv(hi, dh)
+    var r = hi - q1 * dh
+    let l1 = shr(lo, LBITS)
+    while q1 >= LBASE or q1 * dl > shl(r, LBITS) + l1 {
+        q1 = q1 - 1
+        r = r + dh
+        if r >= LBASE { break }
+    }
+    // (modulo 2 ** 64: the value itself is below d)
+    let mid = shl(hi, LBITS) + l1 - q1 * d
+    var q0 = wdiv(mid, dh)
+    r = mid - q0 * dh
+    let l0 = band(lo, LMASK)
+    while q0 >= LBASE or q0 * dl > shl(r, LBITS) + l0 {
+        q0 = q0 - 1
+        r = r + dh
+        if r >= LBASE { break }
+    }
+    bg_rem = shl(mid, LBITS) + l0 - q0 * d
+    return shl(q1, LBITS) + q0
+}
+
+// r = a << s for 0 <= s < 62, n digits and one more
+fn bg_shl_digits(a, n, s, r) {
+    var low = 0
+    var i = 0
+    while i < n {
+        let w = ld(a, i * 8)
+        st(r, i * 8, band(bor(shl(w, s), low), DMASK))
+        low = 0
+        if s > 0 { low = shr(w, DBITS - s) }
+        i = i + 1
+    }
+    st(r, n * 8, low)
+    return n + 1
+}
+
+// Knuth's algorithm D with digits of 62 bits: the limbs of the quotient go to q (na - nb + 1 of them), those of the rest to r (nb)
+fn bg_div_digits(a, na, b, nb, q, r) {
+    let wu = shr(na, 1) + 3
+    let wv = shr(nb, 1) + 3
+    let u = bg_tmp(3, wu)
+    let v = bg_tmp(4, wv)
+    let w = bg_tmp(5, wu)
+    let un = bg_pack(a, na, w)
+    let vn0 = bg_pack(b, nb, v)
+    let sh = DBITS - bg_bitlen(ld(v, (vn0 - 1) * 8))
+    bg_shl_digits(w, un, sh, u)
+    // v in place, from the top
+    var i = vn0 - 1
+    while i >= 0 {
+        var low = 0
+        if i > 0 and sh > 0 { low = shr(ld(v, (i - 1) * 8), DBITS - sh) }
+        st(v, i * 8, band(bor(shl(ld(v, i * 8), sh), low), DMASK))
+        i = i - 1
+    }
+    let n = vn0
+    let v1 = ld(v, (n - 1) * 8)
+    var v2 = 0
+    if n > 1 { v2 = ld(v, (n - 2) * 8) }
+    var j = un - n
+    // the digits of the quotient take the place of the packed dividend
+    while j >= 0 {
+        let top = u + j * 8
+        let hi = ld(top, n * 8)
+        let next = ld(top, (n - 1) * 8)
+        var qhat = DMASK
+        var rhat = next + v1
+        if hi < v1 {
+            qhat = bg_div_two(hi, next, v1)
+            rhat = bg_rem
+        }
+        if n > 1 {
+            let below = ld(top, (n - 2) * 8)
+            while rhat <= DMASK {
+                // qhat * v2 > rhat * 2 ** 62 + below ?
+                let low = qhat * v2
+                let ph = shl(rt_mulh(qhat, v2), 2) + shr(low, DBITS)
+                if ph < rhat or ph == rhat and band(low, DMASK) <= below { break }
+                qhat = qhat - 1
+                rhat = rhat + v1
+            }
+        }
+        var carry = 0
+        var borrow = 0
+        i = 0
+        while i < n {
+            let e = ld(v, i * 8)
+            let low = qhat * e
+            let p = band(low, DMASK) + carry
+            let t = ld(top, i * 8) - band(p, DMASK) - borrow
+            carry = shl(rt_mulh(qhat, e), 2) + shr(low, DBITS) + shr(p, DBITS)
+            borrow = shr(t, 63)
+            st(top, i * 8, band(t, DMASK))
+            i = i + 1
+        }
+        let t2 = hi - carry - borrow
+        st(top, n * 8, band(t2, DMASK))
+        if t2 < 0 {
+            // one too many: add the divisor back
+            qhat = qhat - 1
+            var c = 0
+            i = 0
+            while i < n {
+                let s = ld(top, i * 8) + ld(v, i * 8) + c
+                st(top, i * 8, band(s, DMASK))
+                c = shr(s, DBITS)
+                i = i + 1
+            }
+            st(top, n * 8, band(ld(top, n * 8) + c, DMASK))
+        }
+        st(w, j * 8, qhat)
+        j = j - 1
+    }
+    let qn = na - nb + 1
+    if shl(un - n + 1, 1) < qn { st(w, (un - n + 1) * 8, 0) }
+    bg_unpack(w, q, qn)
+    bg_qn = bg_strip(q, qn)
+    // the rest, shifted back
+    i = 0
+    while i < n {
+        var high = 0
+        if sh > 0 { high = band(shl(ld(u, (i + 1) * 8), DBITS - sh), DMASK) }
+        if i == n - 1 and sh > 0 { high = 0 }
+        st(v, i * 8, bor(shr(ld(u, i * 8), sh), high))
+        i = i + 1
+    }
+    bg_unpack(v, r, nb)
+    bg_rn = bg_strip(r, nb)
+    bg_tmp_free(u, wu)
+    bg_tmp_free(v, wv)
+    bg_tmp_free(w, wu)
+    return 0
+}
+
+// Knuth algorithm D.  q holds na - nb + 1 limbs (at least 1), r holds nb + 1 limbs; na >= 1, nb >= 1, both normalised, b != 0.
+// Sets bg_qn and bg_rn (normalised counts).
+fn bg_divrem(a, na, b, nb, q, r) {
+    if bg_cmp_mag(a, na, b, nb) < 0 {
+        memcpy(r, a, na * 8)
+        bg_qn = 0
+        bg_rn = na
+        return 0
+    }
+    if nb == 1 {
+        let tmp = rt_blk_alloc(na * 8, 0)
+        memcpy(tmp, a, na * 8)
+        let rem = bg_divsmall(tmp, na, ld(b, 0))
+        memcpy(q, tmp, na * 8)
+        bg_qn = bg_strip(q, na)
+        st(r, 0, rem)
+        bg_rn = bg_strip(r, 1)
+        rt_blk_free(tmp, na * 8)
+        return 0
+    }
+    return bg_div_digits(a, na, b, nb, q, r)
+}
+
+// ---------------------------------------------------------------------------------------------- value level operations
+// Every function below takes ints (tagged small ints or T_BIGINT objects) and returns an int value.
+
+// a + b (flip = 0) or a - b (flip = 1)
+fn bg_addsub(a, b, flip) {
+    let t1 = bg_tmp(6, 4)
+    let t2 = bg_tmp(6, 4) + 32
+    let pa = bg_load(a, t1)
+    let na = bg_n
+    let sa = bg_neg
+    let pb = bg_load(b, t2)
+    let nb = bg_n
+    var sb = bg_neg
+    if flip == 1 and nb > 0 { sb = 1 - sb }
+    var c = 1
+    if sa != sb {
+        c = bg_cmp_mag(pa, na, pb, nb)
+        if c == 0 { return 1 }
+    }
+    var m = na
+    if nb > na { m = nb }
+    // the result is made where it stays
+    let r = alloc(8 + (m + 1) * 8)
+    st(r, 0, 8)
+    var n = 0
+    var sign = sa
+    if sa == sb { n = bg_add_mag(pa, na, pb, nb, r + 8) } else if c > 0 { n = bg_sub_mag(pa, na, pb, nb, r + 8) } else {
+        n = bg_sub_mag(pb, nb, pa, na, r + 8)
+        sign = sb
+    }
+    return bg_value(r, n, m + 1, sign)
+}
+
+// the value of the magnitude that was made in the object r (room for `room` limbs)
+fn bg_value(r, n0, room, neg) {
+    let n = bg_strip(r + 8, n0)
+    if n <= 2 {
+        var x = 0
+        if n > 0 { x = ld(r, 8) }
+        if n == 2 { x = x + shl(ld(r, 16), LBITS) }
+        if neg == 1 { x = 0 - x }
+        return shl(x, 1) + 1
+    }
+    if n == 3 and neg == 1 { if ld(r, 24) == 1 and ld(r, 16) == 0 and ld(r, 8) == 0 { return -9223372036854775807 } }
+    var h = 8 + shl(n, 16)
+    if neg == 1 { h = h + H_NEG }
+    if n * 2 + 8 < room {
+        // most of it went away: a small object for a small number
+        let o = alloc(8 + n * 8)
+        st(o, 0, h)
+        memcpy(o + 8, r + 8, n * 8)
+        return o
+    }
+    st(r, 0, h)
+    return r
+}
+
+fn rt_big_add(a, b) { return bg_addsub(a, b, 0) }
+
+fn rt_big_sub(a, b) { return bg_addsub(a, b, 1) }
+
+fn rt_big_neg(a) { return bg_addsub(1, a, 1) }
+
+// a big number times another big number, one of them short: the product is computed in the result itself
+fn rt_big_mul_short(pa, na, pb, nb, neg) {
+    let r = alloc(8 + (na + nb) * 8)
+    let n = bg_strip(r + 8, bg_mul_mag(pa, na, pb, nb, r + 8))
+    var h = 8 + shl(n, 16)
+    if neg == 1 { h = h + H_NEG }
+    st(r, 0, h)
+    return r
+}
+
+fn rt_big_mul(a, b) {
+    if band(a, 1) == 0 or band(b, 1) == 0 {
+        // a big number has at least three limbs, a small one at most three
+        var big = a
+        var other = b
+        if band(a, 1) == 1 {
+            big = b
+            other = a
+        }
+        let pb = bg_load(big, 0)
+        let nb = bg_n
+        let sb = bg_neg
+        if band(other, 1) == 1 {
+            var x = sar(other, 1)
+            var s = 0
+            if x < 0 {
+                x = 0 - x
+                s = 1
+            }
+            if x == 0 { return 1 }
+            if x <= LMASK {
+                let r = alloc(16 + nb * 8)
+                var carry = 0
+                var i = 0
+                while i < nb {
+                    let t = x * ld(pb, i * 8) + carry
+                    st(r + 8, i * 8, band(t, LMASK))
+                    carry = shr(t, LBITS)
+                    i = i + 1
+                }
+                var n = nb
+                if carry != 0 {
+                    st(r + 8, nb * 8, carry)
+                    n = nb + 1
+                }
+                var h = 8 + shl(n, 16)
+                if s != sb { h = h + H_NEG }
+                if n == 3 and s != sb { if ld(r, 24) == 1 and ld(r, 16) == 0 and ld(r, 8) == 0 { return -9223372036854775807 } }
+                st(r, 0, h)
+                return r
+            }
+        } else {
+            let po = bg_load(other, 0)
+            let no = bg_n
+            if no < KARATSUBA or nb < KARATSUBA { return rt_big_mul_short(pb, nb, po, no, bxor(sb, bg_neg)) }
+        }
+    }
+    let t1 = bg_tmp(6, 4)
+    let t2 = bg_tmp(6, 4) + 32
+    let pa = bg_load(a, t1)
+    let na = bg_n
+    let sa = bg_neg
+    let pb = bg_load(b, t2)
+    let nb = bg_n
+    let sb = bg_neg
+    if na == 0 or nb == 0 {
+                return 1
+    }
+    let r = alloc(8 + (na + nb) * 8)
+    st(r, 0, 8)
+    return bg_value(r, bg_kmul(pa, na, pb, nb, r + 8), na + nb, bxor(sa, sb))
+}
+
+// Python modulo (the result has the sign of the divisor); b must not be zero
+fn rt_big_mod(a, b) {
+    if b == 1 { return rt_fail("integer modulo by zero") }
+    let t1 = bg_tmp(6, 4)
+    let t2 = bg_tmp(6, 4) + 32
+    let pa = bg_load(a, t1)
+    let na = bg_n
+    let sa = bg_neg
+    let pb = bg_load(b, t2)
+    let nb = bg_n
+    let sb = bg_neg
+    if na == 0 { return 1 }
+    if sa == sb and bg_cmp_mag(pa, na, pb, nb) < 0 { return a }
+    if sa == 0 and sb == 0 and nb <= na {
+        // a power of two (a hash of 64 bits, for example) keeps the lower bits
+        let top = ld(pb, (nb - 1) * 8)
+        if band(top, top - 1) == 0 and bg_strip(pb, nb - 1) == 0 {
+            let r = alloc(8 + nb * 8)
+            st(r, 0, 8)
+            memcpy(r + 8, pa, nb * 8)
+            st(r, nb * 8, band(ld(r, nb * 8), top - 1))
+            return bg_value(r, nb, nb, 0)
+        }
+    }
+    let q = bg_tmp(7, na + 1)
+    // (a dividend below the divisor is copied to the rest as it is)
+    let r = alloc(8 + (nb + 1) * 8)
+    st(r, 0, 8)
+    bg_divrem(pa, na, pb, nb, q, r + 8)
+    let rn = bg_rn
+    bg_tmp_free(q, na + 1)
+    if rn == 0 { return 1 }
+    if sa == sb { return bg_value(r, rn, nb + 1, sb) }
+    let n = bg_sub_mag(pb, nb, r + 8, rn, r + 8)
+    return bg_value(r, n, nb + 1, sb)
+}
+
+// a / b for an a that b divides
+fn rt_big_exact(a, b) {
+    let t1 = bg_tmp(6, 4)
+    let t2 = bg_tmp(6, 4) + 32
+    let pa = bg_load(a, t1)
+    let na = bg_n
+    let sa = bg_neg
+    let pb = bg_load(b, t2)
+    let nb = bg_n
+    let sb = bg_neg
+    var out = 1
+    if na != 0 {
+        let q = rt_blk_alloc((na + 1) * 8, 0)
+        let r = rt_blk_alloc((nb + 1) * 8, 0)
+        bg_divrem(pa, na, pb, nb, q, r)
+        rt_blk_free(r, (nb + 1) * 8)
+        out = bg_finish(q, na + 1, na + 1, bxor(sa, sb))
+    }
+    return out
+}
+
+// -1, 0, 1
+fn rt_big_cmp(a, b) {
+    let t1 = bg_tmp(6, 4)
+    let t2 = bg_tmp(6, 4) + 32
+    let pa = bg_load(a, t1)
+    let na = bg_n
+    let sa = bg_neg
+    let pb = bg_load(b, t2)
+    let nb = bg_n
+    let sb = bg_neg
+    var c = 0
+    if sa != sb {
+        if sa == 1 { c = -1 } else { c = 1 }
+    } else {
+        c = bg_cmp_mag(pa, na, pb, nb)
+        if sa == 1 { c = 0 - c }
+    }
+    return c
+}
+
+// sign of an int value: -1, 0, 1
+fn rt_big_sign(a) {
+    if band(a, 1) == 1 {
+        let x = sar(a, 1)
+        if x < 0 { return -1 }
+        if x > 0 { return 1 }
+        return 0
+    }
+    if band(ld(a, 0), H_NEG) != 0 { return -1 }
+    return 1
+}
+
+fn rt_big_hash(v) {
+    let h = ld(v, 0)
+    let n = shr(h, 16)
+    var x = rt_hash_bytes(v + 8, n * 8)
+    if band(h, H_NEG) != 0 { x = bxor(x, 1234567891) }
+    return x
+}
+
+// the decimal text of a magnitude (p, n): limb by limb from the top, digits = digits * 2 ** 31 + limb, in base 10 ** 9
+fn bg_dec_str(p, n) {
+    if n == 0 { return "0" }
+    // a limb of 31 bits is 1.0369 digits of base 10 ** 9: one more for every 26 limbs (n / 27 is the least that is enough)
+    let room = n + wdiv(n, 26) + 2
+    let d = rt_blk_alloc_raw(room * 8, 1)
+    var m = 0
+    var i = n - 1
+    while i >= 0 {
+        var carry = ld(p, i * 8)
+        var j = 0
+        while j < m {
+            let t = shl(ld(d, j * 8), LBITS) + carry
+            carry = wdiv(t, 1000000000)
+            st(d, j * 8, t - carry * 1000000000)
+            j = j + 1
+        }
+        while carry != 0 {
+            let q = wdiv(carry, 1000000000)
+            st(d, m * 8, carry - q * 1000000000)
+            carry = q
+            m = m + 1
+        }
+        i = i - 1
+    }
+    let cap = m * 9
+    let out = rt_blk_alloc_raw(cap, 0)
+    var pos = cap
+    i = 0
+    while i < m {
+        var r = ld(d, i * 8)
+        i = i + 1
+        var k = 0
+        while k < 9 {
+            if i == m and r == 0 { break }
+            let q = wdiv(r, 10)
+            pos = pos - 1
+            stb(out, pos, 48 + r - q * 10)
+            r = q
+            k = k + 1
+        }
+    }
+    let s = rt_str_from(out + pos, cap - pos)
+    rt_blk_free(d, room * 8)
+    rt_blk_free(out, cap)
+    return s
+}
+
+// str() of a bigint
+fn rt_big_str(v) {
+    let h = ld(v, 0)
+    let n = shr(h, 16)
+    // CPython's limit for int -> text conversions (4300 digits); 14400 bits are always more than that
+    if bg_bits(v + 8, n) > 14400 { return rt_fail("Exceeds the limit (4300 digits) for integer string conversion; split the number into parts first") }
+    let digits = bg_dec_str(v + 8, n)
+    if shr(ld(digits, 0), 16) > 4300 { return rt_fail("Exceeds the limit (4300 digits) for integer string conversion; split the number into parts first") }
+    if band(h, H_NEG) == 0 { return digits }
+    return rt_concat("-", digits)
+}
+
+// Parse the decimal digits ldb(p, i) .. ldb(p, end - 1) (all '0'..'9', at least one) into a fresh magnitude buffer.  Returns
+// the buffer (rt_blk_alloc of capacity cap = bg_cap_dec(digits)) and sets bg_n.
+fn bg_cap_dec(nd) { return wdiv(nd, 9) + 3 }
+
+fn bg_parse_dec(p, i0, end) {
+    var i = i0
+    let cap = bg_cap_dec(end - i0)
+    let buf = rt_blk_alloc(cap * 8, 1)
+    var n = 0
+    while i < end {
+        var k = 0
+        var chunk = 0
+        var mul = 1
+        while k < 9 and i < end {
+            chunk = chunk * 10 + (ldb(p, i) - 48)
+            mul = mul * 10
+            i = i + 1
+            k = k + 1
+        }
+        var carry = chunk
+        var j = 0
+        while j < n {
+            let t = ld(buf, j * 8) * mul + carry
+            st(buf, j * 8, band(t, LMASK))
+            carry = shr(t, LBITS)
+            j = j + 1
+        }
+        if carry != 0 {
+            st(buf, n * 8, carry)
+            n = n + 1
+        }
+    }
+    bg_n = n
+    return buf
+}
+
+// the int value of decimal digits (checked by the caller)
+fn rt_big_parse(p, i, end, neg) {
+    let cap = bg_cap_dec(end - i)
+    let buf = bg_parse_dec(p, i, end)
+    return bg_finish(buf, cap, bg_n, neg)
+}
+
+// 1 when the two int values are equal (at least one of them is a bigint)
+fn rt_big_eq(a, b) {
+    if band(a, 1) == 1 or band(b, 1) == 1 { return 0 }
+    return rt_big_cmp(a, b) == 0
+}
+
+// ---------------------------------------------------------------------------------------------- bytes
+// 1 when the big int value v (outside the small range) fits a 64-bit unsigned (signed = 0) or signed (signed = 1) integer
+fn rt_big_fits64(v, signed) {
+    let h = ld(v, 0)
+    let n = shr(h, 16)
+    let bits = bg_bits(v + 8, n)
+    let neg = band(h, H_NEG) != 0
+    if signed == 0 {
+        if neg { return 0 }
+        return bits <= 64
+    }
+    if bits <= 63 { return 1 }
+    if neg and n == 3 and ld(v, 24) == 2 and ld(v, 16) == 0 and ld(v, 8) == 0 { return 1 }
+    return 0
+}
+
+// the low 64 bits (two's complement) of a big int value
+fn rt_big_low_word(v) {
+    let h = ld(v, 0)
+    let n = shr(h, 16)
+    var w = ld(v, 8)
+    if n > 1 { w = w + shl(ld(v, 16), LBITS) }
+    if n > 2 { w = w + shl(ld(v, 24), 62) }
+    if band(h, H_NEG) != 0 { w = 0 - w }
+    return w
+}
+
+fn rt_order_big(order, who) {
+    if order == 0 { return 0 }
+    if rt_tag(order) == T_STR {
+        if rt_str_eq(order, "little") == 1 { return 0 }
+        if rt_str_eq(order, "big") == 1 { return 1 }
+    }
+    return rt_fail(rt_concat(who, "byte order must be \"little\" or \"big\""))
+}
+
+fn rt_int_to_bytes(value, size, order, signed) {
+    let who = "std.encoding.int_to_bytes: "
+    if band(size, 1) == 0 or size < 3 or size > 17 { return rt_fail(rt_concat(who, "size must be an integer in 1..8")) }
+    let big = rt_order_big(order, who)
+    if signed != TRUE and signed != FALSE { return rt_fail(rt_concat(who, "signed must be true or false")) }
+    let isint = band(value, 1) == 1 or rt_tag(value) == T_BIGINT
+    if isint == 0 { return rt_fail(rt_concat(who, "expected an integer")) }
+    let n = sar(size, 1)
+    let bits = n * 8
+    var ok = 1
+    var w = 0
+    let sg = signed == TRUE
+    if band(value, 1) == 1 {
+        w = sar(value, 1)
+        if sg == 0 {
+            if w < 0 { ok = 0 }
+            if n < 8 and w >= shl(1, bits) { ok = 0 }
+        } else if n < 8 {
+            if w < 0 - shl(1, bits - 1) or w >= shl(1, bits - 1) { ok = 0 }
+        }
+    } else {
+        if n != 8 { ok = 0 } else { ok = rt_big_fits64(value, sg) }
+        if ok == 1 { w = rt_big_low_word(value) }
+    }
+    if ok == 0 {
+        var m = rt_concat(who, "value out of range for ")
+        if sg { m = rt_concat(m, "signed ") } else { m = rt_concat(m, "unsigned ") }
+        m = rt_concat(m, rt_itos(bits))
+        return rt_fail(rt_concat(m, "-bit integer"))
+    }
+    let r = rt_list_new(n)
+    var i = 0
+    while i < n {
+        var at = i
+        if big == 1 { at = n - 1 - i }
+        st(ld(r, 24), at * 8, shl(band(shr(w, i * 8), 255), 1) + 1)
+        i = i + 1
+    }
+    return r
+}
+
+fn rt_bytes_to_int(items, order, signed) {
+    let who = "std.encoding.bytes_to_int: "
+    if signed != TRUE and signed != FALSE { return rt_fail(rt_concat(who, "signed must be true or false")) }
+    let big = rt_order_big(order, who)
+    var ok = 0
+    var n = 0
+    if rt_tag(items) == T_LIST {
+        ok = 1
+        n = ld(items, 8)
+        var i = 0
+        while i < n {
+            let b = ld(ld(items, 24), i * 8)
+            if band(b, 1) == 0 or b < 1 or b > 511 { ok = 0 }
+            i = i + 1
+        }
+    }
+    if ok == 0 { return rt_fail(rt_concat(who, "expected list of bytes (integers in 0..255)")) }
+    if n == 0 { return rt_fail(rt_concat(who, "expected at least one byte")) }
+    // byte k (0 = most significant)
+    var top = 0
+    var k = 0
+    var acc = 1
+    var raw = 0
+    while k < n {
+        var at = k
+        if big == 0 { at = n - 1 - k }
+        let b = sar(ld(ld(items, 24), at * 8), 1)
+        if k == 0 { top = b }
+        if n <= 7 {
+            raw = shl(raw, 8) + b
+        } else {
+            acc = rt_big_add(rt_big_mul(acc, 513), shl(b, 1) + 1)
+        }
+        k = k + 1
+    }
+    if n <= 7 {
+        if signed == TRUE and top >= 128 { raw = raw - shl(1, n * 8) }
+        return shl(raw, 1) + 1
+    }
+    if signed == TRUE and top >= 128 { acc = rt_big_sub(acc, rt_int_pow(5, n * 8)) }
+    return acc
+}

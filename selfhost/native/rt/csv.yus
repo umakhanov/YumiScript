@@ -1,0 +1,195 @@
+// Profile v3 runtime: std.csv (profile of Python's csv module as the reference uses it: dialect excel, strict, line terminator "\r\n").
+//
+//   csv.parse(text)  -> list of rows (lists of strings).  The state machine of CPython's _csv.c, fed line by line (a line ends with "\n", "\r\n" or
+//                       "\r"); an empty line is the row [], a quoted field may span lines, a quote inside an unquoted field is literal.
+//                       Errors: "',' expected after '\"'" (anything but , or a line end after a closing quote), "unexpected end of data"
+//                       (a quote that never closes).  Not done: the field size limit (131072 characters) error.
+//   csv.encode(rows) -> text; every row a list, fields str / int / float / bool ("True" / "False") / null (empty); a field with , " \r \n is
+//                       quoted with doubled quotes, a row of one empty field is `""`.  A field that is a list, map, tuple, set or
+//                       function: lists, tuples and maps of plain values are written as Python's repr shows them; sets and functions give the error
+//                       "std.csv.encode: unsupported value".
+
+// the fields of one row as a list
+fn rt_csv_row(fields) {
+    let n = ld(fields, 8)
+    let row = rt_list_new(n)
+    let from = ld(fields, 24)
+    var i = 0
+    while i < n {
+        st(row + 32, i * 8, ld(from, i * 8))
+        i = i + 1
+    }
+    st(fields, 8, 0)
+    return row
+}
+
+// The machine of CPython's _csv.c for this dialect, by hand: a row ends with "\n", "\r\n" or "\r"; a field that does not begin with a quote goes on to the next comma or line end, whatever
+// is in it; one in quotes may hold commas, line ends and doubled quotes, and what follows its last quote is a comma or a line end.
+fn rt_csv_parse(text) {
+    if rt_tag(text) != T_STR {
+        return rt_fail(rt_concat("std.csv.parse: initial_value must be str or None, not ", rt_type_name(text)))
+    }
+    let p = text + 8
+    let n = shr(ld(text, 0), 16)
+    let rows = rt_lb_new()
+    let fields = rt_lb_new()
+    var fb = 0
+    var pos = 0
+    while pos < n {
+        var c = ldb(p, pos)
+        // an empty line is the row []
+        var more = c != 10 and c != 13
+        while more {
+            var start = pos
+            if pos < n and ldb(p, pos) == 34 {
+                pos = pos + 1
+                start = pos
+                while pos < n and ldb(p, pos) != 34 { pos = pos + 1 }
+                if pos + 1 < n and ldb(p, pos + 1) == 34 {
+                    // doubled quotes: the pieces between them, each with one quote
+                    if fb == 0 { fb = rt_bb_new() }
+                    st(fb, 8, 0)
+                    while pos + 1 < n and ldb(p, pos + 1) == 34 {
+                        rt_bytes_put(fb, p + start, pos + 1 - start)
+                        pos = pos + 2
+                        start = pos
+                        while pos < n and ldb(p, pos) != 34 { pos = pos + 1 }
+                    }
+                    if pos >= n { return rt_fail("std.csv.parse: unexpected end of data") }
+                    rt_bytes_put(fb, p + start, pos - start)
+                    rt_lb_push(fields, rt_str_from(ld(fb, 24), ld(fb, 8)))
+                } else {
+                    if pos >= n { return rt_fail("std.csv.parse: unexpected end of data") }
+                    rt_lb_push(fields, rt_str_part(p + start, pos - start))
+                }
+                pos = pos + 1
+                c = 10
+                if pos < n { c = ldb(p, pos) }
+                if c != 44 and c != 10 and c != 13 { return rt_fail("std.csv.parse: ',' expected after '\"'") }
+            } else {
+                c = 10
+                while pos < n {
+                    c = ldb(p, pos)
+                    if c <= 44 and (c == 44 or c == 10 or c == 13) { break }
+                    pos = pos + 1
+                }
+                if pos >= n { c = 10 }
+                rt_lb_push(fields, rt_str_part(p + start, pos - start))
+            }
+            more = c == 44
+            if more { pos = pos + 1 }
+        }
+        rt_lb_push(rows, rt_csv_row(fields))
+        // the line end
+        if pos < n {
+            pos = pos + 1
+            if c == 13 and pos < n and ldb(p, pos) == 10 { pos = pos + 1 }
+        }
+    }
+    return rt_lb_take(rows)
+}
+
+// Python's repr of a value (what str() of a list or dict cell gives in the reference): None, True, False, numbers, strings with quotes, lists,
+// tuples and dicts of those
+fn rt_py_repr_into(b, v) {
+    if v == 0 { return rt_disp_lit(b, "None") }
+    if v == TRUE { return rt_disp_lit(b, "True") }
+    if v == FALSE { return rt_disp_lit(b, "False") }
+    let t = rt_tag(v)
+    if band(v, 1) == 1 or t == T_BIGINT or t == T_FLOAT { return rt_disp_into(b, v) }
+    if t == T_STR { return rt_disp_into(b, rt_repr(v)) }
+    if t == T_LIST {
+        let tuple = band(ld(v, 0), 1024) != 0
+        if tuple { rt_bytes_byte(b, 40) } else { rt_bytes_byte(b, 91) }
+        let n = ld(v, 8)
+        var i = 0
+        while i < n {
+            if i > 0 { rt_disp_lit(b, ", ") }
+            rt_py_repr_into(b, ld(ld(v, 24), i * 8))
+            i = i + 1
+        }
+        if tuple and n == 1 { rt_bytes_byte(b, 44) }
+        if tuple { return rt_bytes_byte(b, 41) }
+        return rt_bytes_byte(b, 93)
+    }
+    if t == T_MAP and band(ld(v, 0), 2048) == 0 {
+        rt_bytes_byte(b, 123)
+        let n = ld(v, 8)
+        var i = 0
+        while i < n {
+            if i > 0 { rt_disp_lit(b, ", ") }
+            let ent = ld(v, 24) + i * 24
+            rt_py_repr_into(b, ld(ent, 0))
+            rt_disp_lit(b, ": ")
+            rt_py_repr_into(b, ld(ent, 8))
+            i = i + 1
+        }
+        return rt_bytes_byte(b, 125)
+    }
+    return rt_fail("std.csv.encode: unsupported value")
+}
+
+fn rt_csv_cell(v) {
+    if v == 0 { return rt_str_new(0) }
+    if v == TRUE { return "True" }
+    if v == FALSE { return "False" }
+    let t = rt_tag(v)
+    if band(v, 1) == 1 or t == T_STR or t == T_BIGINT or t == T_FLOAT { return rt_str(v) }
+    let b = rt_bb_new()
+    rt_py_repr_into(b, v)
+    let s = rt_str_from(ld(b, 24), ld(b, 8))
+    rt_blk_free(ld(b, 24), ld(b, 16))
+    return s
+}
+
+fn rt_csv_encode(rows) {
+    if rt_tag(rows) != T_LIST or band(ld(rows, 0), 1024) != 0 { return rt_fail("std.csv.encode: expected a list of rows") }
+    let nrows = ld(rows, 8)
+    var r = 0
+    while r < nrows {
+        let row = ld(ld(rows, 24), r * 8)
+        if rt_tag(row) != T_LIST or band(ld(row, 0), 1024) != 0 { return rt_fail("std.csv.encode: expected a list of rows") }
+        r = r + 1
+    }
+    let out = rt_bb_new()
+    r = 0
+    while r < nrows {
+        let row = ld(ld(rows, 24), r * 8)
+        let nf = ld(row, 8)
+        var f = 0
+        while f < nf {
+            let s = rt_csv_cell(ld(ld(row, 24), f * 8))
+            let len = shr(ld(s, 0), 16)
+            let sp = s + 8
+            var quote = 0
+            var k = 0
+            while k < len {
+                let ch = ldb(sp, k)
+                if ch == 44 or ch == 34 or ch == 10 or ch == 13 { quote = 1 }
+                k = k + 1
+            }
+            if nf == 1 and len == 0 { quote = 1 }
+            if f > 0 { rt_bytes_byte(out, 44) }
+            if quote == 1 {
+                rt_bytes_byte(out, 34)
+                k = 0
+                while k < len {
+                    let ch = ldb(sp, k)
+                    if ch == 34 { rt_bytes_byte(out, 34) }
+                    rt_bytes_byte(out, ch)
+                    k = k + 1
+                }
+                rt_bytes_byte(out, 34)
+            } else {
+                rt_bytes_put(out, sp, len)
+            }
+            f = f + 1
+        }
+        rt_bytes_byte(out, 13)
+        rt_bytes_byte(out, 10)
+        r = r + 1
+    }
+    let s = rt_str_from(ld(out, 24), ld(out, 8))
+    rt_blk_free(ld(out, 24), ld(out, 16))
+    return s
+}

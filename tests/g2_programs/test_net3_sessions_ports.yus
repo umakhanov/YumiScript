@@ -1,0 +1,150 @@
+// Direct YumiScript ports of test_sessions methods (SessionCases.test_lifetime_settings_are_validated, SessionStoreTests x2) with the NATIVE std.web, and of two LoginGuardTests methods
+// (the Python tests passed their own clock to the guard; here the guard runs on REAL time, a lockout of 2 s and sleeps take the place of the clock; the waits that the Python test
+// computed from the clock (99, 98) are the remaining lockout of a 100 s lock after 1.2 s and 2.4 s).
+// The session table of the native std.web is bounded at 10000 live sessions (the Python test lowers app.session_max to 3): the same sequence is made over HTTP against the fixture
+// tests/fixtures/sessionapp run by the native `yumiscript run` (10001 sessions; the Python test also compares the two internal tables, which cannot be read from a program).
+// Run: testrun --yus tests/g2_programs
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.web as web
+import std.collections as collections
+import std.files as files
+import std.http as http
+import std.json as json
+import std.process as process
+import std.string as string
+import std.time as time
+import std.system as system
+
+var COUNT = 0
+
+fn test_lifetime_settings_are_validated() {
+    let site = web.app()
+    mt.assert_raises(fn() => web.session_lifetime(site, 0))
+    mt.assert_raises(fn() => web.session_lifetime(site, 100, 50))
+    mt.assert_raises(fn() => web.session_lifetime(site, "10"))
+}
+
+let HOLDER = "import std.http as http\nimport std.system as sys\ntry {\n    let r = http.request(\"POST\", sys.getenv(\"URL\") + \"/put\", \"{\\\"key\\\": \\\"a\\\", \\\"value\\\": 1, \\\"delay\\\": 25}\", {\"Cookie\": \"yumiscript_sid=\" + sys.getenv(\"SID\"), \"Content-Type\": \"application/json\"}, 60)\n    print(\"STATUS \" + str(r[\"status\"]))\n    print(\"COOKIE \" + str(r[\"headers\"]))\n} catch e {\n    print(\"STATUS error \" + str(e))\n}\n"
+
+fn start_app() {
+    if not files.exists("/proc/self/fd") { mt.skip("needs /proc: NOT MEASURED") }
+    tl.tools(["yumiscript", "yumic", "yumiscript-vm", "yumiscript-ypm", "yhp-sqlite"])
+    let d = tl.fresh("sessions")
+    files.write_text(d + "/app.yus", files.read_text(pl.root() + "/tests/fixtures/sessionapp/app.yus"))
+    var env = tl.environment(d)
+    env["MODE"] = "dev"
+    env["YUMI_HELPER_DIR"] = tl.tools_dir()
+    let h = tl.start([tl.tools_dir() + "/yumiscript", "run", "app.yus"], env, d, false)
+    let first = process.read_line(h, 1)
+    if first == null or not string.starts_with(string.trim(first), "http://") {
+        try { process.kill(h, 9) } catch e { }
+        mt.fail("the server printed no URL: " + str(first))
+    }
+    return [h, string.trim(first), d]
+}
+
+fn stop(s) {
+    try { process.kill(s[0], 15) } catch e { }
+    try { process.wait(s[0], 25000) } catch e { try { process.kill(s[0], 9) } catch e2 { } }
+}
+
+fn sid_of(r) {
+    var c = ""
+    for k in r["headers"] {
+        if string.lower(k) == "set-cookie" { c = r["headers"][k] }
+    }
+    return string.split(string.split(c, "yumiscript_sid=")[1], ";")[0]
+}
+
+// a new session (a visit without a cookie): its id
+fn new_session(url) {
+    let r = http.request("POST", url + "/visit", "{}", {"Content-Type": "application/json"}, 10)
+    return sid_of(r)
+}
+
+fn visited(url, sid) {
+    let r = http.request("GET", url + "/me", null, {"Cookie": "yumiscript_sid=" + sid}, 10)
+    return json.parse(r["body"])["visited"]
+}
+
+fn test_the_store_is_bounded_and_drops_the_least_recently_used_session() {
+    let s = start_app()
+    try {
+        let url = s[1]
+        var ids = []
+        var n = 0
+        while n < 10000 {
+            ids = ids + [new_session(url)]
+            n = n + 1
+        }
+        mt.assert_equal(visited(url, ids[0]), true)
+        let newest = new_session(url)
+        mt.assert_equal(visited(url, newest), true)
+        mt.assert_equal(visited(url, ids[1]), false, "the least recently used session was dropped")
+        mt.assert_equal(visited(url, ids[0]), true, "the most recently used one stays")
+        mt.assert_equal(visited(url, ids[2]), true)
+        mt.assert_equal(visited(url, ids[9999]), true)
+    } catch e {
+        stop(s)
+        throw e
+    }
+    stop(s)
+}
+
+fn test_an_evicted_session_is_reported_as_ended_to_the_request_holding_it() {
+    let s = start_app()
+    try {
+        let url = s[1]
+        let sid = new_session(url)
+        let d = s[2]
+        let bin = pl.build_text(d, "holder", HOLDER)
+        let holder = process.spawn([bin], {"env": {"URL": url, "SID": sid, "PATH": "/usr/bin:/bin"}, "stdin": "null", "stdout": "pipe", "stderr": "stdout"})
+        time.sleep(1.0)
+        var n = 0
+        while n < 10001 {
+            new_session(url)
+            n = n + 1
+        }
+        let out = tl.read_all(holder, 1)
+        process.wait(holder, 60000)
+        mt.assert_true(collections.contains(out, "STATUS 200"), "holder: " + out)
+        mt.assert_true(collections.contains(out, "yumiscript_sid=;"), "the request that held the evicted session is told to clear its cookie: " + out)
+        mt.assert_true(collections.contains(out, "Max-Age=0"), out)
+        mt.assert_equal(visited(url, sid), false)
+    } catch e {
+        stop(s)
+        throw e
+    }
+    stop(s)
+}
+
+fn output(body) {
+    COUNT = COUNT + 1
+    let head = "import std.web as web\nimport std.time as time\n"
+    let bin = pl.build_text(pl.scratch("net3sess"), "net3_sess_" + str(COUNT), head + body)
+    let r = procs.run([bin], {"env": {}, "timeout_ms": 300000, "merge": true})
+    mt.assert_equal(r["code"], 0, r["out"])
+    return r["out"]
+}
+
+// test_sessions.LoginGuardTests.test_locks_after_the_limit_and_reports_the_wait
+fn test_locks_after_the_limit_and_reports_the_wait() {
+    let out = output("let g = web.login_guard(3, 60, 100)\nprint(web.login_failed(g, \"a\"))\nprint(web.login_failed(g, \"a\"))\nprint(web.login_failed(g, \"a\"))\nprint(web.login_blocked(g, \"a\"))\ntime.sleep(1.2)\nprint(web.login_blocked(g, \"a\"))\ntime.sleep(1.2)\nprint(web.login_failed(g, \"a\"))\nlet h = web.login_guard(3, 60, 2)\nweb.login_failed(h, \"a\")\nweb.login_failed(h, \"a\")\nprint(web.login_failed(h, \"a\"))\ntime.sleep(2.5)\nprint(web.login_blocked(h, \"a\"))\nprint(web.login_failed(h, \"a\"))\nprint(web.login_failed(h, \"a\"))\nprint(web.login_failed(h, \"a\"))\n")
+    mt.assert_equal(out, "0\n0\n100\n100\n99\n98\n2\n0\n0\n0\n2\n")
+}
+
+// test_sessions.LoginGuardTests.test_other_keys_are_not_affected
+fn test_other_keys_are_not_affected() {
+    let out = output("let g = web.login_guard(3, 60, 100)\nvar t = 0\nwhile t < 3 {\n    web.login_failed(g, \"attacker|admin\")\n    t = t + 1\n}\nprint(web.login_blocked(g, \"attacker|admin\") > 0)\nprint(web.login_blocked(g, \"someone-else|admin\"))\n")
+    mt.assert_equal(out, "true\n0\n")
+}
+
+mt.test("test_lifetime_settings_are_validated", test_lifetime_settings_are_validated)
+mt.test("test_the_store_is_bounded_and_drops_the_least_recently_used_session", test_the_store_is_bounded_and_drops_the_least_recently_used_session)
+mt.test("test_an_evicted_session_is_reported_as_ended_to_the_request_holding_it", test_an_evicted_session_is_reported_as_ended_to_the_request_holding_it)
+mt.test("test_locks_after_the_limit_and_reports_the_wait", test_locks_after_the_limit_and_reports_the_wait)
+mt.test("test_other_keys_are_not_affected", test_other_keys_are_not_affected)
+system.exit(mt.run())

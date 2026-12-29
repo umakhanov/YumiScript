@@ -1,0 +1,422 @@
+// The harness checks of tests/test_native_manifest_net.py, class Mutation, as a YumiScript test program: selfhost/build/replay_net.yus is built with the seed; three small replayable
+// sessions of the recorded network manifests (tests/manifests/net/*.json, the `sample` / `trio` selection of the Python module) are written into a scratch manifest with one
+// mutation (a changed byte of the request the program must send, a missing message of the peer, a changed expected exit status, a changed expected output); the replay must turn
+// exactly the changed session red, the two others stay ok, exit 1.  Same selection, mutations and expectations as the Python methods.
+// Also: a changed first byte of an answer the peer sends (the session must not stay skipped, the two others ok), a peer whose answers and closes are removed (the
+// replay ends the session by the no-progress ceiling, red), and class Stability: the `sample(8)` sessions replayed three times in a row, then three replays at the
+// same time while two busy loops (sh) load the processors: every time each session ok.
+import "../../selfhost/build/mtest.yus" as mt
+import "harness_lib.yus" as h
+import "../../selfhost/build/procs.yus" as procs
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.string as string
+import std.system as system
+
+var SAMPLE = []
+var COUNTER = 0
+
+fn replay_tool() { return h.tool("selfhost/build/replay_net.yus", "replay_net") }
+
+fn is_bool(v) {
+    try {
+        let x: bool = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn is_int(v) {
+    try {
+        let x: int = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn is_str(v) {
+    try {
+        let x: str = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+fn is_list(v) {
+    try {
+        let x: list[any] = v
+        return true
+    } catch problem {
+        return false
+    }
+}
+
+// the length of a text as Python's json.dumps writes it (ensure_ascii: quotes, backslash escapes, \uXXXX for control and non-ASCII characters, a surrogate pair above U+FFFF)
+fn text_len(s, budget) {
+    var n = 2
+    for ch in string.chars(s) {
+        let c = ord(ch)
+        if c == 34 or c == 92 or c == 10 or c == 13 or c == 9 or c == 8 or c == 12 {
+            n = n + 2
+        } else if c < 32 or c == 127 {
+            n = n + 6
+        } else if c < 127 {
+            n = n + 1
+        } else if c >= 65536 {
+            n = n + 12
+        } else {
+            n = n + 6
+        }
+        if n > budget { return n }
+    }
+    return n
+}
+
+// len(json.dumps(value)) of Python (separators ", " and ": "), counted only up to `budget` (a larger result means "more than budget")
+fn pylen(v, budget) {
+    if v == null { return 4 }
+    if is_bool(v) {
+        if v { return 4 }
+        return 5
+    }
+    if is_int(v) { return len(str(v)) }
+    if is_str(v) { return text_len(v, budget) }
+    if is_list(v) {
+        var n = 2
+        var first = true
+        for x in v {
+            if not first { n = n + 2 }
+            first = false
+            n = n + pylen(x, budget - n)
+            if n > budget { return n }
+        }
+        return n
+    }
+    var n = 2
+    var first = true
+    for pair in collections.items(v) {
+        if not first { n = n + 2 }
+        first = false
+        n = n + text_len(pair[0], budget - n) + 2 + pylen(pair[1], budget - n)
+        if n > budget { return n }
+    }
+    return n
+}
+
+fn replayable(s) { return s["unsupported"] == null and s["replay"] == true and runnable_here(s) }
+
+// a session whose program needs a helper drives a system program (yhp-sqlite: sqlite3, yhp-tls: openssl); where that program is not installed (the isolated root of
+// the independence run) the session cannot run and is left out of the sample: the harness is checked with the sessions that can
+let HELPER_PROGRAMS = {"yhp-sqlite": "sqlite3", "yhp-tls": "openssl"}
+
+fn runnable_here(s) {
+    if s["helpers"] == null { return true }
+    for helper in s["helpers"] {
+        if collections.contains(HELPER_PROGRAMS, helper) and procs.exists_program(HELPER_PROGRAMS[helper]) == null { return false }
+    }
+    return true
+}
+
+fn manifest_paths() { return h.sorted_json(h.root() + "/tests/manifests/net") }
+
+fn all_sessions() {
+    var found = []
+    for p in manifest_paths() {
+        for s in h.load_plain(p)["sessions"] { found = found + [s] }
+    }
+    return found
+}
+
+fn sort_key(s) {
+    var big = "0"
+    if len(s["conns"]) > 3 { big = "1" }
+    return big + "|" + s["id"]
+}
+
+// the smallest replayable sessions (a few connections each, no 9 MB bodies), spread over the manifests: the `sample` of the Python module
+fn sample(n) {
+    let everything = all_sessions()
+    let full = system.getenv("YUMI_NET_FULL")
+    if full != null and full != "" {
+        var all_ok = []
+        for s in everything {
+            if replayable(s) { all_ok = all_ok + [s] }
+        }
+        return all_ok
+    }
+    var pool = []
+    for s in everything {
+        if replayable(s) and pylen(s, 60000) < 60000 { pool = pool + [s] }
+    }
+    // sorted by (more than 3 connections, id): the ids are unique, so the text keys sort the same way
+    var by_key = {}
+    var keys = []
+    for s in pool {
+        by_key[sort_key(s)] = s
+        keys = keys + [sort_key(s)]
+    }
+    pool = []
+    for k in collections.sorted(keys) { pool = pool + [by_key[k]] }
+    var seen = []
+    var out = []
+    for s in pool {
+        if len(out) < n {
+            let key = string.split(s["id"], ".")[0]
+            if not collections.contains(seen, key) or len(out) >= len(pool) {
+                out = out + [s]
+                seen = seen + [key]
+            }
+        }
+    }
+    return out
+}
+
+// [thread, event, item] of every literal expect item with at least 4 bytes
+fn expect_literals(session) {
+    var found = []
+    var ti = 0
+    for th in session["threads"] {
+        var ei = 0
+        for ev in th {
+            if ev[0] == "expect" {
+                var ii = 0
+                for it in ev[2] {
+                    if it[0] == "b" and len(encoding.unbase64(it[1])) >= 4 { found = found + [[ti, ei, ii]] }
+                    ii = ii + 1
+                }
+            }
+            ei = ei + 1
+        }
+        ti = ti + 1
+    }
+    return found
+}
+
+fn has_send(session) {
+    for th in session["threads"] {
+        for ev in th {
+            if ev[0] == "send" { return true }
+        }
+    }
+    return false
+}
+
+fn trio() {
+    if len(SAMPLE) == 0 { SAMPLE = sample(40) }
+    var pool = []
+    for s in SAMPLE {
+        if len(expect_literals(s)) > 0 and has_send(s) { pool = pool + [s] }
+    }
+    mt.assert_true(len(pool) >= 3, "fewer than 3 sessions with literal expectations and sends: " + str(len(pool)))
+    return h.copy([pool[0], pool[1], pool[2]])
+}
+
+fn xor1(b) {
+    if b % 2 == 1 { return b - 1 }
+    return b + 1
+}
+
+fn verdicts(text) { return h.verdict_map(text, fn(n) => h.ends_with_number(n, ".n")) }
+
+fn run_trio(sessions) {
+    COUNTER = COUNTER + 1
+    let p = h.write_json_escaped({"format": 4, "modules": [], "python": "x", "sessions": sessions, "methods": {}}, "trio-" + str(COUNTER) + ".json")
+    let done = h.run([replay_tool(), p, "--compiler", h.seed(), "--root", h.root(), "--ceiling-ms", "30000"], h.root(), 6000000)
+    mt.assert_false(done["timed_out"], "the replay timed out")
+    return done
+}
+
+// only the victim may turn red: not ok, not skipped, not missing; the others ok; exit 1
+fn check(sessions, victim) {
+    let done = run_trio(sessions)
+    let seen = verdicts(done["out"])
+    mt.assert_true(collections.contains(seen, victim), "no verdict for the changed session " + victim + ":\n" + h.tail_of(done["out"], 1500))
+    mt.assert_true(seen[victim] != "ok" and seen[victim] != "skipped", "the changed session did not turn red:\n" + h.tail_of(done["out"], 1500))
+    for s in sessions {
+        if s["id"] != victim {
+            mt.assert_true(collections.contains(seen, s["id"]), "no verdict for " + s["id"] + ":\n" + h.tail_of(done["out"], 1500))
+            mt.assert_equal(seen[s["id"]], "ok", "an untouched session turned " + seen[s["id"]] + ":\n" + h.tail_of(done["out"], 1500))
+        }
+    }
+    mt.assert_equal(done["code"], 1)
+}
+
+fn test_a_changed_byte_of_the_request_is_red() {
+    var sessions = trio()
+    let where = expect_literals(sessions[1])[0]
+    var raw = encoding.unbase64(sessions[1]["threads"][where[0]][where[1]][2][where[2]][1])
+    let mid = int(len(raw) / 2)
+    raw[mid] = xor1(raw[mid])
+    sessions[1]["threads"][where[0]][where[1]][2][where[2]][1] = encoding.base64(raw)
+    check(sessions, sessions[1]["id"])
+}
+
+fn test_a_missing_message_is_red() {
+    var sessions = trio()
+    var done = false
+    var ti = 0
+    for th in sessions[2]["threads"] {
+        if not done {
+            var first_send = -1
+            var i = 0
+            for ev in th {
+                if first_send < 0 and ev[0] == "send" { first_send = i }
+                i = i + 1
+            }
+            if first_send >= 0 {
+                var kept = []
+                var j = 0
+                for ev in th {
+                    if j != first_send { kept = kept + [ev] }
+                    j = j + 1
+                }
+                sessions[2]["threads"][ti] = kept
+                done = true
+            }
+        }
+        ti = ti + 1
+    }
+    check(sessions, sessions[2]["id"])
+}
+
+fn test_a_changed_exit_status_or_output_is_red() {
+    var sessions = trio()
+    sessions[0]["end"]["code"] = sessions[0]["end"]["code"] + 3
+    check(sessions, sessions[0]["id"])
+    var again = trio()
+    var victim = -1
+    var i = 1
+    while i < len(again) {
+        let end = again[i]["end"]
+        if victim < 0 and end["complete"] == true and end["stdout"] != null and end["stdout"] != "" { victim = i }
+        i = i + 1
+    }
+    // The Python method takes the victim from the trio only and SKIPS when none of trio[1:] ends with a complete recorded output, which is the case with the
+    // recorded manifests (cli_yumiscript.n0002 has no output, miniapp.n0001 and native_body_stream.n0001 end by a signal).  Here the third session of the trio is then
+    // replaced by the first session of the same sample (same order, literal expectations and sends) whose recorded end is complete with an output, so the
+    // check runs for real (TESTING.md); it is still a SKIP (NOT MEASURED, never a pass) when the whole sample has no such session.
+    if victim < 0 {
+        for s in SAMPLE {
+            let end = s["end"]
+            if victim < 0 and s["id"] != again[0]["id"] and s["id"] != again[1]["id"] and len(expect_literals(s)) > 0 and has_send(s) and end["complete"] == true and end["stdout"] != null and end["stdout"] != "" {
+                var three = [again[0], again[1], h.copy([s])[0]]
+                again = three
+                victim = 2
+            }
+        }
+    }
+    if victim < 0 { mt.skip("no session with a complete recorded output in the sample (NOT MEASURED)") }
+    again[victim]["end"]["stdout"] = again[victim]["end"]["stdout"] + "x"
+    check(again, again[victim]["id"])
+}
+
+// the first literal item of the first send of the first session (an answer of the peer) gets its first byte changed
+fn test_a_changed_byte_of_the_answer_is_red() {
+    var sessions = trio()
+    var done = false
+    var ti = 0
+    for th in sessions[0]["threads"] {
+        var ei = 0
+        for ev in th {
+            if ev[0] == "send" and not done {
+                var ii = 0
+                for it in ev[2] {
+                    if it[0] == "b" and not done {
+                        var raw = encoding.unbase64(it[1])
+                        raw[0] = xor1(raw[0])
+                        sessions[0]["threads"][ti][ei][2][ii][1] = encoding.base64(raw)
+                        done = true
+                    }
+                    ii = ii + 1
+                }
+            }
+            ei = ei + 1
+        }
+        ti = ti + 1
+    }
+    mt.assert_true(done)
+    let out = run_trio(sessions)
+    let seen = verdicts(out["out"])
+    // a changed first byte of a sent answer makes the program fail or print something else; at the least the session must not stay green silently
+    mt.assert_true(not collections.contains(seen, sessions[0]["id"]) or seen[sessions[0]["id"]] != "skipped", "the changed session was skipped:\n" + h.tail_of(out["out"], 1500))
+    var i = 1
+    while i < len(sessions) {
+        mt.assert_true(collections.contains(seen, sessions[i]["id"]), "no verdict for " + sessions[i]["id"] + ":\n" + h.tail_of(out["out"], 1500))
+        mt.assert_equal(seen[sessions[i]["id"]], "ok", h.tail_of(out["out"], 1500))
+        i = i + 1
+    }
+}
+
+// the peer's recorded answer removed AND the connection kept open: the program waits; the replay ends it by the no-progress ceiling (30 s here)
+fn test_a_peer_that_never_answers_ends_by_the_ceiling_not_by_time() {
+    var sessions = trio()
+    var threads = []
+    for th in sessions[1]["threads"] {
+        var kept = []
+        for ev in th {
+            if ev[0] != "send" and ev[0] != "close" and ev[0] != "reset" and ev[0] != "shutdown" { kept = kept + [ev] }
+        }
+        threads = threads + [kept]
+    }
+    sessions[1]["threads"] = threads
+    let done = run_trio(sessions)
+    let seen = verdicts(done["out"])
+    let victim = sessions[1]["id"]
+    mt.assert_true(collections.contains(seen, victim), "no verdict for " + victim + ":\n" + h.tail_of(done["out"], 1500))
+    mt.assert_true(seen[victim] != "ok" and seen[victim] != "skipped", h.tail_of(done["out"], 1500))
+}
+
+// class Stability: sample(8) in a scratch manifest
+fn stability_sessions() {
+    let pool = sample(8)
+    mt.assert_true(len(pool) >= 1)
+    let p = h.write_json_escaped({"format": 4, "modules": [], "python": "x", "sessions": h.copy(pool), "methods": {}}, "stability.json")
+    return [p, pool]
+}
+
+fn all_ok(pool) {
+    var want = {}
+    for s in pool { want[s["id"]] = "ok" }
+    return want
+}
+
+fn test_three_runs_in_a_row() {
+    let got = stability_sessions()
+    var run = 0
+    while run < 3 {
+        let done = h.run([replay_tool(), got[0], "--compiler", h.seed(), "--root", h.root(), "--ceiling-ms", "300000"], h.root(), 6000000)
+        mt.assert_equal(verdicts(done["out"]), all_ok(got[1]), "run " + str(run) + ":\n" + h.tail_of(done["out"], 3000))
+        run = run + 1
+    }
+}
+
+// two busy loops load the processors (the Python method: two threads summing squares) while three replays of the same manifest run at the same time
+fn test_under_parallel_load() {
+    if not files.exists("/bin/sh") { mt.skip("no /bin/sh to start the replays at the same time (NOT MEASURED)") }
+    let got = stability_sessions()
+    let dir = h.work() + "/parallel"
+    files.mkdir_p(dir)
+    let script = "burn() { while :; do :; done; }\nburn & b1=$!\nburn & b2=$!\nfor i in 1 2 3; do \"$1\" \"$2\" --compiler \"$3\" --root \"$4\" --ceiling-ms 300000 > \"$5/run$i.txt\" 2>&1 & eval p$i=\\$!; done\nwait $p1 $p2 $p3\nkill $b1 $b2\n"
+    let done = h.run(["/bin/sh", "-c", script, "sh", replay_tool(), got[0], h.seed(), h.root(), dir], h.root(), 6000000)
+    mt.assert_false(done["timed_out"], "the replays timed out")
+    var results = []
+    for i in [1, 2, 3] {
+        let p = dir + "/run" + str(i) + ".txt"
+        if files.exists(p) { results = results + [files.read_text(p)] }
+    }
+    mt.assert_equal(len(results), 3)
+    for out in results { mt.assert_equal(all_ok(got[1]), verdicts(out), h.tail_of(out, 3000)) }
+}
+
+mt.test("test_a_changed_byte_of_the_request_is_red", test_a_changed_byte_of_the_request_is_red)
+mt.test("test_a_missing_message_is_red", test_a_missing_message_is_red)
+mt.test("test_a_changed_exit_status_or_output_is_red", test_a_changed_exit_status_or_output_is_red)
+mt.test("test_a_changed_byte_of_the_answer_is_red", test_a_changed_byte_of_the_answer_is_red)
+mt.test("test_a_peer_that_never_answers_ends_by_the_ceiling_not_by_time", test_a_peer_that_never_answers_ends_by_the_ceiling_not_by_time)
+mt.test("test_three_runs_in_a_row", test_three_runs_in_a_row)
+mt.test("test_under_parallel_load", test_under_parallel_load)
+system.exit(mt.run())

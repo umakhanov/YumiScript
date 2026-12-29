@@ -1,0 +1,258 @@
+// Windows x86-64 runtime layer (stage I round 4, PARTIAL): the OS-facing routines a YumiScript program on the PE target needs, as x86-64 code built with the encoder of
+// ../../x86.yus (stage G's file, used, not changed) and linked to the import table of pe.yus.  Never executed on Windows; run under Wine
+// (tests/platform/test_pe_runtime.py) and by platform/verify_pe_on_windows.ps1 for an owner.
+//
+// What exists: heap (HeapAlloc / HeapFree on the process heap, zeroed memory like an anonymous mapping), console and pipe input/output (WriteFile / ReadFile on the standard
+// handles, loops over short writes), process exit, decimal printing.  What does NOT exist: the compiler's code generator for this target (selfhost/native/codegen.yus emits
+// Linux system calls; a Windows back end would translate the runtime's `sys(...)` calls to these routines the way codegen_a64.yus does for AArch64), the collector's stack
+// scan, files, sockets, processes, time, exceptions.  See docs/PLATFORMS.md section 6.2.
+//
+// Convention (the Microsoft x64 one, so the routines can be called from anywhere): arguments rcx rdx r8 r9, result rax, rax rcx rdx r8-r11 clobbered, rbx rbp rsi rdi r12-r15
+// preserved, rsp 16-byte aligned at each call instruction (so 8 mod 16 on entry).
+//   w_alloc(rcx = bytes) -> rax = zeroed memory, 0 on failure     w_free(rcx = pointer)
+//   w_write(rcx = fd 0..2, rdx = buffer, r8 = length) -> rax = 0, or -1 on an error     w_read(rcx = fd, rdx = buffer, r8 = capacity) -> rax = bytes read (0 at the end of input, and on an error)
+//   w_print_int(rcx = signed integer): its decimal text on standard output     w_exit(rcx = status): does not return
+import "../../x86.yus" as x
+
+let IMPORTS = [["KERNEL32.dll", ["ExitProcess", "GetStdHandle", "WriteFile", "ReadFile", "GetProcessHeap", "HeapAlloc", "HeapFree"]]]
+let HEAP_ZERO_MEMORY = 8
+let RAX = 0
+let RCX = 1
+let RDX = 2
+let RBX = 3
+let RSP = 4
+let RSI = 6
+let RDI = 7
+let R8 = 8
+let R9 = 9
+let R12 = 12
+let R13 = 13
+
+var place = null                       // null in the sizing pass, else the record of pe.layout
+var w_exit = 0
+var w_alloc = 0
+var w_free = 0
+var w_write = 0
+var w_read = 0
+var w_print_int = 0
+
+fn begin(p) {
+    place = p
+    w_exit = x.new_label()
+    w_alloc = x.new_label()
+    w_free = x.new_label()
+    w_write = x.new_label()
+    w_read = x.new_label()
+    w_print_int = x.new_label()
+}
+
+// call [IAT slot]: the slot's address is an offset from the start of .rdata (where the constants begin), reached with the RIP-relative data reference of x86.yus
+fn call_import(name) {
+    var offset = 0
+    if place != null { offset = place["iat"][name] - place["const_rva"] }
+    x.lea_data(RAX, 0, offset)
+    x.mov_rm(RAX, RAX, 0)
+    x.call_r(RAX)
+}
+
+fn sub_rsp(n) { x.alu_ri(x.SUB, RSP, n) }
+fn add_rsp(n) { x.alu_ri(x.ADD, RSP, n) }
+
+fn emit_exit() {
+    x.bind(w_exit)
+    sub_rsp(40)
+    call_import("ExitProcess")
+    x.ret()
+}
+
+// the process heap, in rax
+fn process_heap() { call_import("GetProcessHeap") }
+
+fn emit_alloc() {
+    x.bind(w_alloc)
+    x.push(RBX)
+    sub_rsp(32)
+    x.mov_rr(RBX, RCX)
+    process_heap()
+    x.mov_rr(RCX, RAX)
+    x.mov_ri(RDX, HEAP_ZERO_MEMORY)
+    x.mov_rr(R8, RBX)
+    call_import("HeapAlloc")
+    add_rsp(32)
+    x.pop(RBX)
+    x.ret()
+}
+
+fn emit_free() {
+    x.bind(w_free)
+    x.push(RBX)
+    sub_rsp(32)
+    x.mov_rr(RBX, RCX)
+    process_heap()
+    x.mov_rr(RCX, RAX)
+    x.mov_ri(RDX, 0)
+    x.mov_rr(R8, RBX)
+    call_import("HeapFree")
+    add_rsp(32)
+    x.pop(RBX)
+    x.ret()
+}
+
+// the standard handle of fd (0, 1, 2 = STD_INPUT_HANDLE -10, STD_OUTPUT_HANDLE -11, STD_ERROR_HANDLE -12), left in rbx
+fn std_handle_into_rbx() {
+    x.mov_ri(RAX, -10)
+    x.alu_rr(x.SUB, RAX, RCX)
+    x.mov_rr(RCX, RAX)
+    call_import("GetStdHandle")
+    x.mov_rr(RBX, RAX)
+}
+
+// the write loop: rbx = handle, rsi = buffer, rdi = remaining.  Frame: 32 shadow + [rsp+32] the fifth argument + [rsp+40] the byte count the call reports
+fn emit_transfer(entry, import_name, loop_label, done_label, fail_label) {
+    x.bind(entry)
+    x.push(RBX)
+    x.push(RSI)
+    x.push(RDI)
+    sub_rsp(48)
+    x.mov_rr(RSI, RDX)
+    x.mov_rr(RDI, R8)
+    std_handle_into_rbx()
+    x.bind(loop_label)
+    x.test_rr(RDI, RDI)
+    x.jcc(x.CC_E, done_label)
+    x.mov_ri(RAX, 0)
+    x.mov_mr(RSP, 32, RAX)                 // lpOverlapped = NULL
+    x.mov_mr(RSP, 40, RAX)                 // the count (a DWORD) starts at zero
+    x.mov_rr(RCX, RBX)
+    x.mov_rr(RDX, RSI)
+    x.mov_rr(R8, RDI)
+    x.lea_rm(R9, RSP, 40)
+    call_import(import_name)
+    x.shl_ri(RAX, 32)                      // BOOL is the low 32 bits of rax
+    x.test_rr(RAX, RAX)
+    x.jcc(x.CC_E, fail_label)
+    x.mov_rm(RAX, RSP, 40)
+    x.test_rr(RAX, RAX)
+    x.jcc(x.CC_E, fail_label)
+    x.alu_rr(x.ADD, RSI, RAX)
+    x.alu_rr(x.SUB, RDI, RAX)
+    x.jmp(loop_label)
+}
+
+fn emit_write() {
+    let loop = x.new_label()
+    let done = x.new_label()
+    let failed = x.new_label()
+    emit_transfer(w_write, "WriteFile", loop, done, failed)
+    x.bind(done)
+    x.mov_ri(RAX, 0)
+    let out = x.new_label()
+    x.bind(out)
+    add_rsp(48)
+    x.pop(RDI)
+    x.pop(RSI)
+    x.pop(RBX)
+    x.ret()
+    x.bind(failed)
+    x.mov_ri(RAX, -1)
+    x.jmp(out)
+}
+
+// one ReadFile call; rax = the count it reports, 0 for the end of input and for an error (a closed pipe is an error of ReadFile, and the end of input to a program)
+fn emit_read() {
+    let loop = x.new_label()
+    let done = x.new_label()
+    let failed = x.new_label()
+    x.bind(w_read)
+    x.push(RBX)
+    x.push(RSI)
+    x.push(RDI)
+    sub_rsp(48)
+    x.mov_rr(RSI, RDX)
+    x.mov_rr(RDI, R8)
+    std_handle_into_rbx()
+    x.bind(loop)
+    x.mov_ri(RAX, 0)
+    x.mov_mr(RSP, 32, RAX)
+    x.mov_mr(RSP, 40, RAX)
+    x.mov_rr(RCX, RBX)
+    x.mov_rr(RDX, RSI)
+    x.mov_rr(R8, RDI)
+    x.lea_rm(R9, RSP, 40)
+    call_import("ReadFile")
+    x.shl_ri(RAX, 32)
+    x.test_rr(RAX, RAX)
+    x.jcc(x.CC_E, failed)
+    x.mov_rm(RAX, RSP, 40)
+    x.jmp(done)
+    x.bind(failed)
+    x.mov_ri(RAX, 0)
+    x.bind(done)
+    add_rsp(48)
+    x.pop(RDI)
+    x.pop(RSI)
+    x.pop(RBX)
+    x.ret()
+}
+
+// w_print_int(rcx): sign, digits by repeated unsigned division by 10 into a 32-byte stack buffer written backwards, then w_write(1, start, length)
+fn emit_print_int() {
+    let positive = x.new_label()
+    let digits = x.new_label()
+    let unsigned = x.new_label()
+    x.bind(w_print_int)
+    x.push(RBX)
+    x.push(RSI)
+    x.push(RDI)
+    sub_rsp(32)
+    x.mov_rr(RAX, RCX)
+    x.lea_rm(RDI, RSP, 31)
+    x.mov_ri(RSI, 0)
+    x.test_rr(RAX, RAX)
+    x.jcc(x.CC_NS, positive)
+    x.neg(RAX)
+    x.mov_ri(RSI, 1)
+    x.bind(positive)
+    x.mov_ri(RBX, 10)
+    x.bind(digits)
+    x.mov_ri(RDX, 0)
+    x.div(RBX)
+    x.alu_ri(x.ADD, RDX, 48)
+    x.mov_m8r(RDI, 0, RDX)
+    x.alu_ri(x.SUB, RDI, 1)
+    x.test_rr(RAX, RAX)
+    x.jcc(x.CC_NE, digits)
+    x.test_rr(RSI, RSI)
+    x.jcc(x.CC_E, unsigned)
+    x.mov_ri(RAX, 45)
+    x.mov_m8r(RDI, 0, RAX)
+    x.alu_ri(x.SUB, RDI, 1)
+    x.bind(unsigned)
+    x.lea_rm(RDX, RDI, 1)
+    x.lea_rm(R8, RSP, 32)
+    x.alu_rr(x.SUB, R8, RDX)
+    x.mov_ri(RCX, 1)
+    x.call(w_write)
+    add_rsp(32)
+    x.pop(RDI)
+    x.pop(RSI)
+    x.pop(RBX)
+    x.ret()
+}
+
+fn emit_all() {
+    emit_exit()
+    emit_alloc()
+    emit_free()
+    emit_write()
+    emit_read()
+    emit_print_int()
+}
+
+// write(1, constant, length) for a message in .rdata at `offset`
+fn print_constant(offset, length) {
+    x.mov_ri(RCX, 1)
+    x.lea_data(RDX, 0, offset)
+    x.mov_ri(R8, length)
+    x.call(w_write)
+}

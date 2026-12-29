@@ -1,0 +1,149 @@
+// test_stability.Sustained (test_single_process, test_two_workers; G.3 "network" group) on the NATIVE tools: `yumiscript run app.yus [--workers 2]` of the fixture tests/fixtures/sessionapp
+// in production mode is hammered for 20 s by 6 client programs (login with and without session rotation, /me, logout, /ping, /attempt, a 404: the Python `hammer`); a
+// connection that fails is a failure.  Same thresholds as the Python method: no failure, the server alive, the proportional set size of the server and its children grows by
+// less than 4.0 + 0.002 * 20 MB between the first warm sample (35% of the run) and the last (at least 3 warm samples), the open descriptors after the load are at most the
+// baseline + 4.  /proc is read like the Python test (smaps_rollup, fd, task/N/children); without /proc the test is a SKIP.   Run: testrun --yus tests/g2_programs
+import "../../selfhost/build/mtest.yus" as mt
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.files as files
+import std.process as process
+import std.string as string
+import std.system as system
+import std.time as time
+
+let DURATION = 20.0
+
+let CLIENT = "import std.http as http\nimport std.collections as collections\nimport std.json as json\nimport std.system as sys\nimport std.time as time\nimport std.string as string\nfn call(base, verb, path, body, sid) {\n    var headers = {\"Content-Type\": \"application/json\"}\n    if sid != \"\" { headers[\"Cookie\"] = \"yumiscript_sid=\" + sid }\n    var text = null\n    if body != null { text = json.encode(body) }\n    return http.request(verb, base + path, text, headers, 15)\n}\nfn cookie_of(r) {\n    for pair in collections.items(r[\"headers\"]) {\n        if string.lower(pair[0]) == \"set-cookie\" {\n            let first = string.split(pair[1], \";\")[0]\n            return string.split(first, \"=\")[1]\n        }\n    }\n    return \"\"\n}\nlet base = sys.getenv(\"BASE\")\nlet index = int(sys.getenv(\"INDEX\"))\nlet stop_at = time.monotonic() + float(sys.getenv(\"SECONDS\"))\nvar n = 0\nvar failures = 0\nwhile time.monotonic() < stop_at {\n    n = n + 1\n    try {\n        let r = call(base, \"POST\", \"/login\", {\"user\": \"u\" + str((index * 7 + n) % 40), \"rotate\": n % 2 == 1}, \"\")\n        let sid = cookie_of(r)\n        call(base, \"GET\", \"/me\", null, sid)\n        call(base, \"POST\", \"/logout\", null, sid)\n        call(base, \"GET\", \"/ping\", null, \"\")\n        call(base, \"POST\", \"/attempt\", {\"key\": \"k\" + str(n % 10)}, \"\")\n        call(base, \"GET\", \"/nothing-here\", null, \"\")\n    } catch e {\n        failures = failures + 1\n        print(\"FAILURE at \" + str(time.monotonic() - stop_at) + \" \" + str(e))\n        time.sleep(0.05)\n    }\n}\nprint(\"DONE \" + str(n) + \" \" + str(failures))\nsys.exit(failures)\n"
+
+fn children_of(pid) {
+    try {
+        let text = files.read_text("/proc/" + str(pid) + "/task/" + str(pid) + "/children")
+        var out = []
+        for part in string.split(string.trim(text), " ") { if tl.is_number(part) { out = out + [int(part)] } }
+        return out
+    } catch e {
+        return []
+    }
+}
+
+fn tree(pid) {
+    var found = [pid]
+    var at = 0
+    while at < len(found) {
+        found = found + children_of(found[at])
+        at = at + 1
+    }
+    return found
+}
+
+fn pss_mb(pid) {
+    var total = 0
+    for p in tree(pid) {
+        try {
+            for row in string.split(files.read_text("/proc/" + str(p) + "/smaps_rollup"), "\n") {
+                if string.starts_with(row, "Pss:") {
+                    var parts = []
+                    for piece in string.split(row, " ") { if piece != "" { parts = parts + [piece] } }
+                    total = total + int(parts[1])
+                }
+            }
+        } catch e { }
+    }
+    return float(total) / 1024.0
+}
+
+fn open_fds(pid) {
+    var n = 0
+    for p in tree(pid) {
+        try { n = n + len(files.list_dir("/proc/" + str(p) + "/fd")) } catch e { }
+    }
+    return n
+}
+
+fn run_load(workers) {
+    if not files.exists("/proc/self/fd") { mt.skip("needs /proc: NOT MEASURED") }
+    tl.tools(["yumiscript", "yumic", "yumiscript-vm", "yumiscript-ypm", "yhp-sqlite"])
+    let client = pl.build_text(tl.fresh("stabclient"), "net3_stability_client", CLIENT)
+    let d = tl.fresh("stab")
+    files.write_text(d + "/app.yus", files.read_text(pl.root() + "/tests/fixtures/sessionapp/app.yus"))
+    var env = tl.environment(d)
+    // the native std.web has the production server only with workers (a single process serves with web.serve, which the fixture does in any other mode)
+    if workers > 1 { env["MODE"] = "production" }
+    env["YUMI_HELPER_DIR"] = tl.tools_dir()
+    var argv = [tl.tools_dir() + "/yumiscript", "run", "app.yus"]
+    if workers > 1 { argv = argv + ["--workers", str(workers)] }
+    let server = tl.start(argv, env, d, false)
+    let spid = process.pid(server)
+    var clients = []
+    try {
+        // the first output line is the URL
+        let first = process.read_line(server, 1)
+        mt.assert_true(first != null and string.starts_with(string.trim(first), "http://"), "the server printed no URL: " + str(first))
+        let base = string.trim(first)
+        // warm-up like the Python test's 30 calls: 30 short client runs (each logs in, so it opens a session). Every worker opens its shared session store (an
+        // yhp-sqlite helper and its sqlite3: 13 descriptors) at its first request, and SO_REUSEPORT spreads connections over the workers, so a warm-up of a
+        // single short client often reached one worker only and the baseline lacked the other worker's store (descriptors 29 -> 42, stable afterwards)
+        var warmup = 0
+        while warmup < 30 {
+            let h = process.spawn([client], {"env": {"PATH": "/usr/bin:/bin", "BASE": base, "INDEX": "0", "SECONDS": "0.05"}, "stdin": "null", "stdout": "pipe", "stderr": "stdout"})
+            tl.read_all(h, 1)
+            process.wait(h)
+            warmup = warmup + 1
+        }
+        time.sleep(1.0)
+        let baseline = open_fds(spid)
+        let started = time.monotonic()
+        for i in [0, 1, 2, 3, 4, 5] {
+            clients = clients + [process.spawn([client], {"env": {"PATH": "/usr/bin:/bin", "BASE": base, "INDEX": str(i), "SECONDS": str(DURATION)}, "stdin": "null", "stdout": "pipe", "stderr": "stdout"})]
+        }
+        var samples = []
+        while time.monotonic() - started < DURATION + 1.0 {
+            time.sleep(1.0)
+            samples = samples + [[time.monotonic() - started, pss_mb(spid), open_fds(spid)]]
+        }
+        var failures = []
+        for h in clients {
+            let out = tl.read_all(h, 1)
+            let code = process.wait(h, 120000)
+            if code != 0 { failures = failures + [out] }
+        }
+        clients = []
+        time.sleep(1.5)
+        let settled = open_fds(spid)
+        if len(failures) > 0 {
+            // what the server said about it
+            try { process.kill(server, 15) } catch e2 { }
+            failures = failures + ["server stderr: " + tl.read_all(server, 2)]
+        }
+        mt.assert_equal(failures, [], "client failures")
+        mt.assert_true(pl_alive(spid), "the server died under load")
+        var warm = []
+        for s in samples { if s[0] >= DURATION * 0.35 and s[0] <= DURATION { warm = warm + [s[1]] } }
+        mt.assert_true(len(warm) >= 3, "warm samples: " + str(samples))
+        let growth = warm[len(warm) - 1] - warm[0]
+        let limit = 4.0 + 0.002 * DURATION
+        mt.assert_true(growth < limit, "resident memory grew by " + str(growth) + " MB after warm-up (limit " + str(limit) + "); samples " + str(samples))
+        mt.assert_true(settled <= baseline + 4, "descriptors " + str(baseline) + " -> " + str(settled))
+    } catch e {
+        for h in clients { try { process.kill(h, 9) } catch e2 { } }
+        try { process.kill(server, 15) } catch e2 { }
+        try { process.wait(server, 25000) } catch e2 { }
+        throw e
+    }
+    try { process.kill(server, 15) } catch e2 { }
+    try { process.wait(server, 25000) } catch e2 { try { process.kill(server, 9) } catch e3 { } }
+}
+
+fn pl_alive(pid) { return files.exists("/proc/" + str(pid)) }
+
+// test_stability.Sustained.test_single_process
+fn test_single_process() { run_load(1) }
+
+// test_stability.Sustained.test_two_workers
+fn test_two_workers() { run_load(2) }
+
+mt.test("test_single_process", test_single_process)
+mt.test("test_two_workers", test_two_workers)
+system.exit(mt.run())

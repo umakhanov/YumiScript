@@ -1,0 +1,626 @@
+// ecosystem/templates: an HTML template engine for native YumiScript programs (v3 subset: functions and maps, no closures).
+//
+//   import "ecosystem/templates/templates.yus" as templates
+//   let html = templates.render("<h1>{{ title }}</h1>", {"title": "A & B"}, {"dir": "templates"})     // "<h1>A &amp; B</h1>"
+//   templates.render_file("page.html", context, {"dir": "templates"})                                  // reads templates/page.html
+//
+// Syntax
+//   {{ expr }}                      value, HTML-ESCAPED (& < > " ' become entities).  expr: a path (user.name, items.0, loop.index), a "string", 'string',
+//                                   a number, true, false or null.  Filters: {{ x|upper }}  |lower  |len  |trim  |urlencode  |default("text")  |raw
+//   {{ x|raw }}                     NOT escaped: only for HTML that the program itself made safe.  Escaping is the default and cannot be switched off globally.
+//   {% if cond %} .. {% elif cond %} .. {% else %} .. {% endif %}      cond: operands joined by and / or / not and == != < <= > >=, parentheses
+//   {% for x in items %} .. {% else %} .. {% endfor %}                  loop.index (1-based), loop.index0, loop.first, loop.last, loop.length; maps iterate over their keys
+//   {% include "name.html" %}       the file name must be a relative path without ".." and without a leading "/"; nesting depth <= 8; same context
+//   {% raw %} .. {% endraw %}       text copied as is;   {# comment #}
+// Undefined names render as empty text (opts["strict"] = true throws instead).  Errors are thrown as "template error: message (line N)".
+// opts: "dir" (base directory of include / render_file, default "."), "strict" (bool), "max_output" (bytes of output, default 4 MiB).
+// Safety: only {{ }} output of text values is escaped; the template text itself is trusted (it is part of the program, never user input).  Attribute values MUST be quoted
+// in the template ("{{ x }}"): the escaping covers both quote characters, but an unquoted attribute can be broken out of with a space.  Inside <script> and <style>
+// HTML escaping is NOT the right escaping: pass data there as JSON in a data attribute instead.
+import std.collections as collections
+import std.string as string
+import std.files as files
+import std.json as json
+import std.encoding as encoding
+import "../codec.yus" as codec
+
+fn is_str(v) {
+    try {
+        let x: str = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_int(v) {
+    try {
+        let x: int = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_float(v) { return v is float }
+
+fn is_bool(v) {
+    try {
+        let x: bool = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_list(v) {
+    try {
+        let x: list[any] = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn is_map(v) {
+    try {
+        let x: map[any, any] = v
+        return true
+    } catch e {
+        return false
+    }
+}
+
+fn fail(message, line) {
+    throw "template error: " + message + " (line " + str(line) + ")"
+}
+
+fn escape(s) {
+    var t = string.replace(s, "&", "&amp;")
+    t = string.replace(t, "<", "&lt;")
+    t = string.replace(t, ">", "&gt;")
+    t = string.replace(t, "\"", "&quot;")
+    return string.replace(t, "'", "&#39;")
+}
+
+fn url_encode(s) {
+    let hex = "0123456789ABCDEF"
+    let out = collections.string_builder()
+    for b in encoding.utf8(s) {
+        let keep = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 45 or b == 95 or b == 46 or b == 126
+        if keep {
+            out.push(codec.ascii_char(b))
+        } else {
+            out.push("%")
+            out.push(string.slice(hex, int(b / 16), int(b / 16) + 1))
+            out.push(string.slice(hex, b % 16, b % 16 + 1))
+        }
+    }
+    return out.to_string()
+}
+
+// ---------------------------------------------------------------- tokenizer: text, {{ }}, {% %}
+// tokens: {"k": "text"|"var"|"tag", "s": text, "line": n}
+fn tokenize(src) {
+    let toks = collections.list_builder()
+    var i = 0
+    var line = 1
+    let n = len(src)
+    var text_start = 0
+    while i < n {
+        var close = ""
+        var kind = ""
+        if src[i] == "{" and i + 1 < n {
+            let d = src[i + 1]
+            if d == "{" {
+                close = "}}"
+                kind = "var"
+            } else if d == "%" {
+                close = "%}"
+                kind = "tag"
+            } else if d == "#" {
+                close = "#}"
+                kind = "comment"
+            }
+        }
+        if kind == "" {
+            if src[i] == "\n" { line = line + 1 }
+            i = i + 1
+            continue
+        }
+        if i > text_start { toks.push({"k": "text", "s": string.slice(src, text_start, i), "line": line}) }
+        // find the closing delimiter
+        var j = i + 2
+        var found = -1
+        while j + 1 < n {
+            if src[j] == close[0] and src[j + 1] == close[1] {
+                found = j
+                break
+            }
+            j = j + 1
+        }
+        if found < 0 { fail("unclosed " + kind + " tag", line) }
+        let inner = string.slice(src, i + 2, found)
+        if kind != "comment" { toks.push({"k": kind, "s": string.trim(inner), "line": line}) }
+        for c in inner {
+            if c == "\n" { line = line + 1 }
+        }
+        i = found + 2
+        text_start = i
+    }
+    if text_start < n { toks.push({"k": "text", "s": string.slice(src, text_start, n), "line": line}) }
+    return toks.to_list()
+}
+
+// ---------------------------------------------------------------- expressions
+// lexer for expressions: names / numbers / strings / operators / parentheses / pipes
+fn lex_expr(s, line) {
+    let out = collections.list_builder()
+    var i = 0
+    let n = len(s)
+    while i < n {
+        let c = s[i]
+        if c == " " or c == "\t" or c == "\n" or c == "\r" {
+            i = i + 1
+        } else if c == "\"" or c == "'" {
+            var j = i + 1
+            let sb = collections.string_builder()
+            while j < n and s[j] != c {
+                if s[j] == "\\" and j + 1 < n {
+                    j = j + 1
+                    if s[j] == "n" { sb.push("\n") } else { sb.push(s[j]) }
+                } else {
+                    sb.push(s[j])
+                }
+                j = j + 1
+            }
+            if j >= n { fail("unterminated string in an expression", line) }
+            out.push({"t": "str", "v": sb.to_string()})
+            i = j + 1
+        } else if c == "(" or c == ")" or c == "|" or c == "," {
+            out.push({"t": "op", "v": c})
+            i = i + 1
+        } else if c == "=" or c == "!" or c == "<" or c == ">" {
+            if i + 1 < n and s[i + 1] == "=" {
+                out.push({"t": "op", "v": c + "="})
+                i = i + 2
+            } else if c == "<" or c == ">" {
+                out.push({"t": "op", "v": c})
+                i = i + 1
+            } else {
+                fail("unexpected character " + c + " in an expression", line)
+            }
+        } else if (c >= "0" and c <= "9") or (c == "-" and i + 1 < n and s[i + 1] >= "0" and s[i + 1] <= "9") {
+            var j = i + 1
+            while j < n and ((s[j] >= "0" and s[j] <= "9") or s[j] == ".") { j = j + 1 }
+            let text = string.slice(s, i, j)
+            if len(string.split(text, ".")) > 1 { out.push({"t": "num", "v": float(text)}) } else { out.push({"t": "num", "v": int(text)}) }
+            i = j
+        } else if (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "_" {
+            var j = i + 1
+            while j < n and ((s[j] >= "a" and s[j] <= "z") or (s[j] >= "A" and s[j] <= "Z") or (s[j] >= "0" and s[j] <= "9") or s[j] == "_" or s[j] == ".") { j = j + 1 }
+            out.push({"t": "name", "v": string.slice(s, i, j)})
+            i = j
+        } else {
+            fail("unexpected character " + c + " in an expression", line)
+        }
+    }
+    return out.to_list()
+}
+
+// recursive descent over the token list; the position lives in a one-element builder.  Result: an expression node.
+fn peek(toks, pos) {
+    if pos.get(0) < len(toks) { return toks[pos.get(0)] }
+    return null
+}
+
+fn take(pos) {
+    pos.set(0, pos.get(0) + 1)
+}
+
+fn is_op(t, v) {
+    return t != null and t["t"] == "op" and t["v"] == v
+}
+
+fn is_word(t, v) {
+    return t != null and t["t"] == "name" and t["v"] == v
+}
+
+fn parse_primary(toks, pos, line) {
+    let t = peek(toks, pos)
+    if t == null { fail("expression ends too early", line) }
+    if is_op(t, "(") {
+        take(pos)
+        let e = parse_or(toks, pos, line)
+        if not is_op(peek(toks, pos), ")") { fail("missing )", line) }
+        take(pos)
+        return e
+    }
+    if is_word(t, "not") {
+        take(pos)
+        return {"n": "not", "a": parse_primary(toks, pos, line)}
+    }
+    take(pos)
+    if t["t"] == "str" or t["t"] == "num" { return {"n": "lit", "v": t["v"]} }
+    if t["t"] == "name" {
+        if t["v"] == "true" { return {"n": "lit", "v": true} }
+        if t["v"] == "false" { return {"n": "lit", "v": false} }
+        if t["v"] == "null" or t["v"] == "none" { return {"n": "lit", "v": null} }
+        return {"n": "path", "p": t["v"]}
+    }
+    fail("unexpected " + str(t["v"]) + " in an expression", line)
+    return null
+}
+
+fn parse_cmp(toks, pos, line) {
+    var left = parse_primary(toks, pos, line)
+    let t = peek(toks, pos)
+    if t != null and t["t"] == "op" and (t["v"] == "==" or t["v"] == "!=" or t["v"] == "<" or t["v"] == "<=" or t["v"] == ">" or t["v"] == ">=") {
+        take(pos)
+        let right = parse_primary(toks, pos, line)
+        left = {"n": "cmp", "op": t["v"], "a": left, "b": right}
+    }
+    return left
+}
+
+fn parse_and(toks, pos, line) {
+    var left = parse_cmp(toks, pos, line)
+    while is_word(peek(toks, pos), "and") {
+        take(pos)
+        left = {"n": "and", "a": left, "b": parse_cmp(toks, pos, line)}
+    }
+    return left
+}
+
+fn parse_or(toks, pos, line) {
+    var left = parse_and(toks, pos, line)
+    while is_word(peek(toks, pos), "or") {
+        take(pos)
+        left = {"n": "or", "a": left, "b": parse_and(toks, pos, line)}
+    }
+    return left
+}
+
+// "expr|filter|filter(arg)" for {{ }}: {"e": expr, "filters": [[name, arg or null]]}
+fn parse_output(text, line) {
+    let toks = lex_expr(text, line)
+    if len(toks) == 0 { fail("empty {{ }}", line) }
+    let pos = collections.list_builder()
+    pos.push(0)
+    let e = parse_primary(toks, pos, line)
+    var filters = []
+    while is_op(peek(toks, pos), "|") {
+        take(pos)
+        let f = peek(toks, pos)
+        if f == null or f["t"] != "name" { fail("a filter name must follow |", line) }
+        take(pos)
+        var arg = null
+        if is_op(peek(toks, pos), "(") {
+            take(pos)
+            let a = peek(toks, pos)
+            if a == null or (a["t"] != "str" and a["t"] != "num") { fail("a filter argument must be a string or a number", line) }
+            arg = a["v"]
+            take(pos)
+            if not is_op(peek(toks, pos), ")") { fail("missing ) after a filter argument", line) }
+            take(pos)
+        }
+        filters = filters + [[f["v"], arg]]
+    }
+    if peek(toks, pos) != null { fail("unexpected text after the expression", line) }
+    return {"e": e, "filters": filters}
+}
+
+fn parse_condition(text, line) {
+    let toks = lex_expr(text, line)
+    if len(toks) == 0 { fail("empty condition", line) }
+    let pos = collections.list_builder()
+    pos.push(0)
+    let e = parse_or(toks, pos, line)
+    if peek(toks, pos) != null { fail("unexpected text after the condition", line) }
+    return e
+}
+
+// ---------------------------------------------------------------- parser: tokens -> node tree
+// parse_block reads nodes until one of the stop words ("endif", "else", ...) and returns {"nodes": [...], "stop": word, "stop_text": tag text, "stop_line": n}
+fn parse_block(toks, pos, stops) {
+    let nodes = collections.list_builder()
+    while pos.get(0) < len(toks) {
+        let t = toks[pos.get(0)]
+        take(pos)
+        if t["k"] == "text" {
+            nodes.push({"n": "text", "s": t["s"]})
+        } else if t["k"] == "var" {
+            nodes.push({"n": "out", "o": parse_output(t["s"], t["line"]), "line": t["line"]})
+        } else {
+            let words = string.split(t["s"], " ", 1)
+            let w = words[0]
+            var rest = ""
+            if len(words) == 2 { rest = string.trim(words[1]) }
+            var stopped = false
+            for s in stops {
+                if s == w { stopped = true }
+            }
+            if stopped { return {"nodes": nodes.to_list(), "stop": w, "stop_text": rest, "stop_line": t["line"]} }
+            if w == "if" {
+                var branches = []
+                var cond = parse_condition(rest, t["line"])
+                var other = []
+                var done = false
+                while not done {
+                    let b = parse_block(toks, pos, ["elif", "else", "endif"])
+                    if b["stop"] == "" { fail("{% if %} is not closed by {% endif %}", t["line"]) }
+                    branches = branches + [{"cond": cond, "nodes": b["nodes"]}]
+                    if b["stop"] == "elif" {
+                        cond = parse_condition(b["stop_text"], b["stop_line"])
+                    } else if b["stop"] == "else" {
+                        let e = parse_block(toks, pos, ["endif"])
+                        if e["stop"] == "" { fail("{% if %} is not closed by {% endif %}", t["line"]) }
+                        other = e["nodes"]
+                        done = true
+                    } else {
+                        done = true
+                    }
+                }
+                nodes.push({"n": "if", "branches": branches, "else": other})
+            } else if w == "for" {
+                // for NAME in EXPR
+                let parts = string.split(rest, " in ", 1)
+                if len(parts) != 2 or len(string.trim(parts[0])) == 0 { fail("a for tag needs: for name in expression", t["line"]) }
+                let var_name = string.trim(parts[0])
+                for c in var_name {
+                    if not ((c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_") { fail("bad loop variable name", t["line"]) }
+                }
+                let subject = parse_output(parts[1], t["line"])
+                let body = parse_block(toks, pos, ["else", "endfor"])
+                if body["stop"] == "" { fail("{% for %} is not closed by {% endfor %}", t["line"]) }
+                var empty = []
+                if body["stop"] == "else" {
+                    let e = parse_block(toks, pos, ["endfor"])
+                    if e["stop"] == "" { fail("{% for %} is not closed by {% endfor %}", t["line"]) }
+                    empty = e["nodes"]
+                }
+                nodes.push({"n": "for", "var": var_name, "subject": subject, "body": body["nodes"], "else": empty, "line": t["line"]})
+            } else if w == "include" {
+                let a = lex_expr(rest, t["line"])
+                if len(a) != 1 or a[0]["t"] != "str" { fail("include needs a quoted file name", t["line"]) }
+                nodes.push({"n": "include", "name": a[0]["v"], "line": t["line"]})
+            } else if w == "raw" {
+                // everything up to {% endraw %} is text
+                let sb = collections.string_builder()
+                var closed = false
+                while pos.get(0) < len(toks) and not closed {
+                    let r = toks[pos.get(0)]
+                    take(pos)
+                    if r["k"] == "tag" and r["s"] == "endraw" {
+                        closed = true
+                    } else if r["k"] == "text" {
+                        sb.push(r["s"])
+                    } else if r["k"] == "var" {
+                        sb.push("{{ " + r["s"] + " }}")
+                    } else {
+                        sb.push("{% " + r["s"] + " %}")
+                    }
+                }
+                if not closed { fail("{% raw %} is not closed by {% endraw %}", t["line"]) }
+                nodes.push({"n": "text", "s": sb.to_string()})
+            } else {
+                fail("unknown or misplaced tag: " + w, t["line"])
+            }
+        }
+    }
+    return {"nodes": nodes.to_list(), "stop": "", "stop_text": "", "stop_line": 0}
+}
+
+fn parse(src) {
+    let toks = tokenize(src)
+    let pos = collections.list_builder()
+    pos.push(0)
+    let b = parse_block(toks, pos, [])
+    return b["nodes"]
+}
+
+// ---------------------------------------------------------------- evaluation
+// {"found": bool, "v": value}
+fn lookup(ctx, path) {
+    let parts = string.split(path, ".")
+    var cur = ctx
+    for part in parts {
+        if is_map(cur) {
+            if not collections.contains(cur, part) { return {"found": false, "v": null} }
+            cur = cur[part]
+        } else if is_list(cur) {
+            var numeric = len(part) > 0
+            for c in part {
+                if c < "0" or c > "9" { numeric = false }
+            }
+            if not numeric or len(part) > 9 { return {"found": false, "v": null} }
+            let idx = int(part)
+            if idx >= len(cur) { return {"found": false, "v": null} }
+            cur = cur[idx]
+        } else {
+            return {"found": false, "v": null}
+        }
+    }
+    return {"found": true, "v": cur}
+}
+
+fn truthy(v) {
+    if v == null { return false }
+    if is_bool(v) { return v }
+    if is_int(v) or is_float(v) { return v != 0 }
+    if is_str(v) { return len(v) > 0 }
+    if is_list(v) or is_map(v) { return len(v) > 0 }
+    return true
+}
+
+fn eval_expr(e, ctx, strict, line) {
+    let n = e["n"]
+    if n == "lit" { return e["v"] }
+    if n == "path" {
+        let r = lookup(ctx, e["p"])
+        if not r["found"] and strict { fail("undefined name " + e["p"], line) }
+        return r["v"]
+    }
+    if n == "not" { return not truthy(eval_expr(e["a"], ctx, strict, line)) }
+    if n == "and" { return truthy(eval_expr(e["a"], ctx, strict, line)) and truthy(eval_expr(e["b"], ctx, strict, line)) }
+    if n == "or" { return truthy(eval_expr(e["a"], ctx, strict, line)) or truthy(eval_expr(e["b"], ctx, strict, line)) }
+    // comparison
+    let a = eval_expr(e["a"], ctx, strict, line)
+    let b = eval_expr(e["b"], ctx, strict, line)
+    let op = e["op"]
+    if op == "==" { return a == b }
+    if op == "!=" { return a != b }
+    // ordering only between numbers or between texts; anything else is false
+    var comparable = false
+    if (is_int(a) or is_float(a)) and (is_int(b) or is_float(b)) { comparable = true }
+    if is_str(a) and is_str(b) { comparable = true }
+    if not comparable { return false }
+    if op == "<" { return a < b }
+    if op == "<=" { return a <= b }
+    if op == ">" { return a > b }
+    return a >= b
+}
+
+fn to_text(v) {
+    if v == null { return "" }
+    if is_str(v) { return v }
+    if is_bool(v) {
+        if v { return "true" }
+        return "false"
+    }
+    if is_list(v) or is_map(v) { return json.encode(v) }
+    return str(v)
+}
+
+// the output text of {{ }}; escaped unless the raw filter is present
+fn eval_output(o, ctx, strict, line) {
+    var v = eval_expr(o["e"], ctx, strict, line)
+    var raw = false
+    for f in o["filters"] {
+        let name = f[0]
+        let arg = f[1]
+        if name == "raw" {
+            raw = true
+        } else if name == "upper" {
+            v = string.upper(to_text(v))
+        } else if name == "lower" {
+            v = string.lower(to_text(v))
+        } else if name == "trim" {
+            v = string.trim(to_text(v))
+        } else if name == "len" {
+            if is_str(v) or is_list(v) or is_map(v) { v = len(v) } else { v = 0 }
+        } else if name == "urlencode" {
+            v = url_encode(to_text(v))
+        } else if name == "default" {
+            if not truthy(v) { v = arg }
+        } else {
+            fail("unknown filter " + name, line)
+        }
+    }
+    let t = to_text(v)
+    if raw { return t }
+    return escape(t)
+}
+
+fn emit(out, rt, text) {
+    let cnt = rt["cnt"]
+    cnt.set(0, cnt.get(0) + len(text))
+    if cnt.get(0) > rt["limit"] { throw "template error: output larger than max_output" }
+    out.push(text)
+}
+
+fn safe_name(name) {
+    if name == "" or name[0] == "/" { return false }
+    for c in name {
+        if c == "\\" or c < " " { return false }
+    }
+    for seg in string.split(name, "/") {
+        if seg == ".." { return false }
+    }
+    return true
+}
+
+fn load_template(rt, name, line) {
+    if not safe_name(name) { fail("illegal template name " + name, line) }
+    var text = ""
+    try {
+        text = files.read_text(rt["dir"] + "/" + name)
+    } catch e {
+        fail("cannot read template " + name, line)
+    }
+    return text
+}
+
+fn render_nodes(nodes, ctx, out, rt, depth) {
+    for node in nodes {
+        let n = node["n"]
+        if n == "text" {
+            emit(out, rt, node["s"])
+        } else if n == "out" {
+            emit(out, rt, eval_output(node["o"], ctx, rt["strict"], node["line"]))
+        } else if n == "if" {
+            var done = false
+            for br in node["branches"] {
+                if not done and truthy(eval_expr(br["cond"], ctx, rt["strict"], 0)) {
+                    render_nodes(br["nodes"], ctx, out, rt, depth)
+                    done = true
+                }
+            }
+            if not done { render_nodes(node["else"], ctx, out, rt, depth) }
+        } else if n == "for" {
+            let subject = eval_expr(node["subject"]["e"], ctx, rt["strict"], node["line"])
+            var items = []
+            if is_list(subject) {
+                items = subject
+            } else if is_map(subject) {
+                let keys = collections.list_builder()
+                for k in subject { keys.push(k) }
+                items = keys.to_list()
+            }
+            if len(items) == 0 {
+                render_nodes(node["else"], ctx, out, rt, depth)
+            } else {
+                var i = 0
+                while i < len(items) {
+                    rt["cnt"].set(1, rt["cnt"].get(1) + 1)
+                    if rt["cnt"].get(1) > 1000000 { throw "template error: too many loop iterations" }
+                    var inner = ctx
+                    inner[node["var"]] = items[i]
+                    inner["loop"] = {"index": i + 1, "index0": i, "first": i == 0, "last": i == len(items) - 1, "length": len(items)}
+                    render_nodes(node["body"], inner, out, rt, depth)
+                    i = i + 1
+                }
+            }
+        } else if n == "include" {
+            if depth >= 8 { fail("includes nested deeper than 8", node["line"]) }
+            let text = load_template(rt, node["name"], node["line"])
+            render_nodes(parse(text), ctx, out, rt, depth + 1)
+        }
+    }
+    return null
+}
+
+fn make_rt(opts) {
+    var dir = "."
+    var strict = false
+    var limit = 4194304
+    if collections.contains(opts, "dir") { dir = opts["dir"] }
+    if collections.contains(opts, "strict") { strict = opts["strict"] }
+    if collections.contains(opts, "max_output") { limit = opts["max_output"] }
+    let cnt = collections.list_builder()
+    cnt.extend([0, 0])
+    return {"dir": dir, "strict": strict, "limit": limit, "cnt": cnt}
+}
+
+fn render(src, ctx, opts) {
+    let out = collections.string_builder()
+    render_nodes(parse(src), ctx, out, make_rt(opts), 0)
+    return out.to_string()
+}
+
+fn render_file(name, ctx, opts) {
+    let rt = make_rt(opts)
+    let out = collections.string_builder()
+    render_nodes(parse(load_template(rt, name, 0)), ctx, out, rt, 0)
+    return out.to_string()
+}

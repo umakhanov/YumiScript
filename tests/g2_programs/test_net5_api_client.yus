@@ -1,0 +1,103 @@
+// tests/test_api_client.py without Python: the client program of the test is built NATIVELY by the seed compiler and run against a YumiScript loopback server (api_client_server.yus, the test's Handler
+// ported to ecosystem/http).  What the Python reference printed and the server counted is recorded ONCE by devtools/record_api_client.py in tests/manifests/api_client.json:
+// the native output must be the expected text of the test AND the reference's output, and the native requests must be counted exactly as the reference's were.
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.http as http
+import std.json as json
+import std.process as process
+import std.regex as regex
+import std.string as string
+import std.system as system
+import std.time as time
+
+var RUN = null
+
+fn rec() { return json.parse(files.read_text(pl.root() + "/tests/manifests/api_client.json")) }
+
+fn now_ms() { return int(time.monotonic() * 1000) }
+
+// the reference puts `file:line:col: ` in front of an error text, the native build does not
+fn plain(text) { return regex.replace("/\\S+\\.yus:\\d+:\\d+: ", "", text) }
+
+// builds the server and the client program, runs the client against the server once: {"code", "out", "err", "hits"}
+fn run_once() {
+    if RUN != null { return RUN }
+    let d = pl.scratch("net5apiclient")
+    files.mkdir_p(d)
+    let server = pl.build_program(d, "tests/g2_programs/api_client_server.yus", "api_client_server")
+    let proc = process.spawn([server], {"stdin": "null", "stdout": "pipe", "stderr": "pipe", "env": {"PATH": "/usr/bin:/bin"}, "cwd": d, "die_with_parent": true})
+    var out = ""
+    let begin = now_ms()
+    while not collections.contains(out, "\n") {
+        if now_ms() - begin > 60000 { mt.fail("the server printed no address: " + out) }
+        let chunk = process.read_some(proc, 65536, 1)
+        if chunk == null { mt.fail("the server ended: " + out) }
+        if len(chunk) > 0 { out = out + encoding.text(chunk) } else { time.sleep(0.02) }
+    }
+    let url = string.trim(string.split(out, "\n")[0])
+    let port = string.split(url, ":")[2]
+    var text = rec()["program"]
+    var up = ""
+    for part in string.split(files.realpath(d), "/") { if part != "" { up = up + "../" } }
+    text = string.replace(text, "%(module)s", up + string.slice(files.realpath(pl.root()), 1, len(files.realpath(pl.root()))) + "/ecosystem/api/client.yus", -1)
+    text = string.replace(text, "%(port)d", port, -1)
+    text = string.replace(text, "%(tag)s", "nat", -1)
+    var result = null
+    try {
+        let exe = pl.build_text(d, "api_client_prog", text, paths = "absolute")
+        let done = procs.run([exe], {"env": {}, "cwd": d, "timeout_ms": 300000})
+        let hits = json.parse(http.request("GET", url + "/__hits", null, {}, 10)["body"])
+        result = {"code": done["code"], "out": done["out"], "err": done["err"], "hits": hits}
+    } catch e {
+        try { process.kill(proc, 15) } catch e2 { }
+        throw e
+    }
+    try { process.kill(proc, 15) } catch e { }
+    try { process.wait(proc) } catch e { }
+    RUN = result
+    return result
+}
+
+fn test_reference() {
+    // the recorded reference run is the expected text of the test; the native program prints it too
+    let r = rec()
+    mt.assert_equal(r["reference_stdout"], r["expected"])
+    let got = run_once()
+    mt.assert_equal(got["code"], 0, got["err"])
+    mt.assert_equal(plain(got["out"]), r["expected"])
+}
+
+fn test_native_equals_reference() {
+    let got = run_once()
+    mt.assert_equal(got["code"], 0, got["err"])
+    // the native error texts carry `file:line:col: ` like the reference's (the Python test's comment that the native build has none is out of date): equal once both are plain
+    mt.assert_equal(plain(got["out"]), rec()["reference_stdout"])
+}
+
+fn test_try_counts_on_the_server() {
+    let got = run_once()
+    let r = rec()
+    let hits = got["hits"]
+    for pair in [["GET", "/v1/flaky", 3], ["GET", "/v1/down", 1], ["GET", "/v1/limited", 2], ["POST", "/v1/unsafe", 1], ["POST", "/v1/unsafe2", 2]] {
+        mt.assert_equal(hits["nat|" + pair[0] + "|" + pair[1]], pair[2], pair[1])
+        mt.assert_equal(r["hits_reference"]["ref|" + pair[0] + "|" + pair[1]], pair[2], "reference " + pair[1])
+    }
+    // every request the reference made was made natively the same number of times
+    var count = 0
+    for entry in collections.items(r["hits_reference"]) {
+        let key = "nat|" + string.slice(entry[0], len("ref|"), len(entry[0]))
+        mt.assert_equal(hits[key], entry[1], key)
+        count = count + 1
+    }
+    mt.assert_equal(len(collections.items(hits)), count)
+}
+
+mt.test("test_reference", test_reference)
+mt.test("test_native_equals_reference", test_native_equals_reference)
+mt.test("test_try_counts_on_the_server", test_try_counts_on_the_server)
+system.exit(mt.run())

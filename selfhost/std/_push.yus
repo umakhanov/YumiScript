@@ -1,0 +1,64 @@
+// Web Push for web.notices: a message for one browser (RFC 8291, aes128gcm of RFC 8188) and the name of the sender (VAPID, RFC 8292).  The page and the worker: selfhost/ui/more_push.js, web.yus.
+import std.crypto as crypto
+import std.encoding as encoding
+import std.string as string
+import std.time as time
+import "_p256.yus" as p256
+import "../../ecosystem/codec.yus" as codec
+import "../../ecosystem/http/http.yus" as http
+
+fn _mac(key, data) { return codec.from_hex(crypto.hmac_sha256(key, data)) }
+
+// the body of the request.  code: the public key of the browser, secret: its 16 bytes; own and salt are new for every message
+fn encrypt(data, code, secret, own, salt) {
+    let public = p256.public(own)
+    let common = _mac(_mac(secret, p256.shared(own, code)), encoding.utf8("WebPush: info") + [0] + code + public + [1])
+    let base = _mac(salt, common)
+    let key = _mac(base, encoding.utf8("Content-Encoding: aes128gcm") + [0, 1])[0:16]
+    let nonce = _mac(base, encoding.utf8("Content-Encoding: nonce") + [0, 1])[0:12]
+    // one record of 4096 bytes: the salt, its size, the length of the key, the key
+    return salt + [0, 0, 16, 0, 65] + public + p256.seal(key, nonce, encoding.utf8(data) + [2])
+}
+
+fn site_of(address) { return string.join("/", string.split(address, "/")[0:3]) }
+
+var _names = {}
+// "vapid t=..., k=...": good for this service and for half a day
+fn _name(keys, contact, site) {
+    let now = int(time.unix())
+    if site in _names and _names[site][1] > now { return _names[site][0] }
+    let made = "vapid t=" + p256.token(keys["secret"], {"typ": "JWT"}, {"aud": site, "exp": now + 43200, "sub": contact}) + ", k=" + encoding.base64url(keys["public"])
+    if len(_names) > 100 { _names = {} }
+    _names[site] = [made, now + 21600]
+    return made
+}
+
+// -> "sent", "gone" (the browser does not want it any more) or what went wrong.  seconds: how long the service keeps it for a device that is off
+fn send(keys, contact, address, code, secret, data, seconds) {
+    let body = encrypt(data, code, secret, p256.key_pair()["secret"], crypto.random_bytes(16))
+    for turn in range(3) {
+        var answer = null
+        try {
+            answer = http.request("POST", address, {"Authorization": _name(keys, contact, site_of(address)), "Content-Encoding": "aes128gcm", "Content-Type": "application/octet-stream", "TTL": str(seconds), "Urgency": "normal"}, body, {"timeout_ms": 15000, "max_body": 65536})
+        } catch problem {
+            if turn == 2 { return "no answer: " + str(problem) }
+            time.sleep(1)
+            continue
+        }
+        let status = answer["status"]
+        if status >= 200 and status < 300 { return "sent" }
+        if status == 404 or status == 410 { return "gone" }
+        if status != 429 and status < 500 or turn == 2 { return "status " + str(status) }
+        var pause = 2
+        try { pause = int(answer["headers"]["retry-after"]) } catch problem { }
+        time.sleep(max(1, min(20, pause)))
+    }
+    return "no answer"
+}
+
+fn key_from(text) { return encoding.unbase64url(string.trim(text, "=")) }
+fn is_code(code) {
+    try { return p256.shared([0] * 31 + [1], code) != null } catch problem { return false }
+}
+fn key_pair() { return p256.key_pair() }
+fn public(secret) { return p256.public(secret) }

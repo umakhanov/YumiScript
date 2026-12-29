@@ -1,0 +1,246 @@
+// Products with their stock and discounts, suppliers and purchases.
+import std.web as web
+import std.ui as ui
+import std.http as http
+import "../core/form.yus" as form
+import "../core/money.yus" as money
+import "../core/problems.yus" as problems
+import "../customers/customers.yus" as customers
+import "../products/products.yus" as products
+import "../products/prices.yus" as prices
+import "../stock/stock.yus" as stock
+import "../purchases/suppliers.yus" as suppliers
+import "../purchases/purchases.yus" as purchases
+import "asked.yus" as asked
+import "layout.yus" as layout
+import "look.yus" as look
+
+// ---------------------------------------------------------------- products
+fn _list(a) {
+    let words = a.query("q")
+    let category = a.query("category")
+    let only = if a.query("only") == "low" { "low" } else { "" }
+    let found = products.search(words, category, only, a.page())
+    let rows = found.rows.map(fn(p) {
+        let free = p["on_hand"] - p["reserved"]
+        return [ui.link(p["name"], f"/products/${p["id"]}"), p["sku"], p["category"], look.amount(p["price"]), str(p["on_hand"]), if free < p["low_stock"] { ui.row([ui.span(str(free)), look.badge("low")], {"gap": 8}) } else { str(free) }]
+    })
+    let address = f"/products?q=${http.quote(words)}&category=${http.quote(category)}&only=$only&page="
+    let actions = [look.quiet("Discounts", "/discounts")] + (if a.may("products.change") { [look.go("New product", "/products/new")] } else { [] })
+    return web.page(layout.page(a, "Products", [
+        layout.search("/products", words, [
+            ui.choice("Category", [["", "All"]] + products.categories().map(fn(c) => [c, c]), category, name = "category"),
+            ui.choice("Show", [["", "All"], ["low", "To order again"]], only, name = "only")
+        ]),
+        look.card("", [look.table(["Name", "Article", "Category", "Price", "In stock", "Free"], rows, "Nothing was found."), layout.pager(found, address)])
+    ], actions))
+}
+
+fn _form(a, id: int, f, status: int = 200) {
+    let p = if id == 0 { products.blank() } else { products.by_id(id) }
+    let shown = look.with(p, {"price": money.plain(p["price"]), "cost": money.plain(p["cost"]), "vat": money.plain(p["vat"])})
+    let parts = [["sku", "Article number"], ["name", "Name"], ["category", "Category"], ["price", "Price without VAT"], ["cost", "Cost"], ["vat", "VAT in percent"], ["low_stock", "Order again below"]]
+    return web.page(layout.page(a, if id == 0 { "New product" } else { p["name"] }, [look.card("", [
+        layout.form(a, if id == 0 { "/products/new" } else { f"/products/$id/edit" }, [
+            ui.grid(parts.map(fn(pair) => layout.field(f, shown, pair[0], pair[1])), {"columns": 240}),
+            ui.row([ui.submit("Save", look.BUTTON)], {"margin": "14px 0 0"})
+        ])
+    ])]), status)
+}
+
+fn _save(a, id: int) {
+    let f = a.form()
+    let values = products.read(f, id)
+    if not f.good() { return _form(a, id, f, 422) }
+    if id != 0 { products.change(a.user, id, values) ; a.say("Saved.") ; return f"/products/$id" }
+    return f"/products/${products.create(a.user, values)}"
+}
+
+fn _show(a) {
+    let id = a.id()
+    let p = products.by_id(id)
+    let actions = if a.may("products.change") { [look.quiet("Change", f"/products/$id/edit"), layout.button(a, if p["archived"] == 1 { "Sell again" } else { "Stop selling" }, f"/products/$id/archive")] } else { [] }
+    let on_hand = stock.on_hand(id)
+    let promised = stock.reserved(id)
+    var parts = [ui.grid([
+        look.card("Product", [look.facts([["Article", p["sku"]], ["Category", p["category"]], ["Price", look.amount(p["price"])], ["VAT", money.percent(p["vat"])], ["Average cost", look.amount(stock.average_cost(id, p["cost"]))]])]),
+        look.card("Stock", [look.facts([["On the shelf", ui.mark(ui.span(str(on_hand)), "on-hand")], ["Promised", str(promised)], ["Free", str(on_hand - promised)], ["Order again below", str(p["low_stock"])]])])
+    ], {"columns": 320})]
+    if a.may("stock.change") {
+        parts.add(ui.grid([
+            look.card("Count the shelf", [layout.form(a, f"/products/$id/count", [ui.row([ui.field("Pieces found", "", name = "count", rules = {"required": true}), ui.submit("Save", look.QUIET)], {"align": "end"})])]),
+            look.card("In or out", [layout.form(a, f"/products/$id/move", [ui.row([
+                ui.field("Pieces (-3: out)", "", name = "count", rules = {"required": true}),
+                ui.choice("Why", [["damage", "Damaged"], ["return", "Returned"], ["start", "First stock"]], "damage", name = "reason"),
+                ui.submit("Save", look.QUIET)
+            ], {"align": "end"})])])
+        ], {"columns": 320}))
+    }
+    let rows = stock.history(id, 50).map(fn(m) => [m["moment"], if m["count"] > 0 { "+" + str(m["count"]) } else { str(m["count"]) }, str(m["left"]), stock.REASONS[m["reason"]], m["reference"], m["who"]])
+    parts.add(look.card("Movements", [look.table(["When", "Pieces", "Left", "Why", "For", "Who"], rows, "Nothing has moved yet.")]))
+    return web.page(layout.page(a, p["name"], parts, actions))
+}
+
+fn _archive(a) -> str {
+    let id = a.id()
+    products.archive(a.user, id, products.by_id(id)["archived"] == 0)
+    return f"/products/$id"
+}
+
+fn _count(a) -> str {
+    let f = a.form()
+    let found = f.whole("count", 0)
+    if not f.good() { problems.refused(f.told()) }
+    let difference = stock.counted(a.user, a.id(), found)
+    a.say(if difference == 0 { "The number was right." } else { f"Corrected by $difference." })
+    return f"/products/${a.id()}"
+}
+
+fn _move(a) -> str {
+    let f = a.form()
+    let count = f.whole("count", -1000000)
+    let reason = f.one_of("reason", ["damage", "return", "start"])
+    if not f.good() { problems.refused(f.told()) }
+    stock.move(a.user, a.id(), count, reason)
+    return f"/products/${a.id()}"
+}
+
+// ---------------------------------------------------------------- discounts
+fn _discounts(a) {
+    let change = a.may("products.change")
+    let rows = prices.all().map(fn(d) => [d["price_list"], if d["category"] == "" { "everything" } else { d["category"] }, f"${d["from_count"]} pieces", money.percent(d["rate"]), if change { layout.button(a, "Remove", f"/discounts/${d["id"]}/remove") } else { "" }])
+    let form = if change { [look.card("Set a discount", [layout.form(a, "/discounts", [ui.row([
+        ui.choice("Price list", customers.PRICE_LISTS, "partner", name = "price_list"),
+        ui.choice("Category", [["", "Everything"]] + products.categories().map(fn(c) => [c, c]), "", name = "category"),
+        ui.field("From pieces", "1", name = "from_count"),
+        ui.field("Discount in percent", "", name = "rate", rules = {"required": true}),
+        ui.submit("Set", look.BUTTON)
+    ], {"align": "end"})])])] } else { [] }
+    return web.page(layout.page(a, "Discounts", [look.card("", [look.table(["Price list", "Category", "From", "Discount", ""], rows, "No discounts.")])] + form))
+}
+
+fn _set_discount(a) -> str {
+    let f = a.form()
+    let values = prices.read(f)
+    if not f.good() { problems.refused(f.told()) }
+    prices.set(a.user, values)
+    return "/discounts"
+}
+
+// ---------------------------------------------------------------- purchases
+fn _purchases(a) {
+    let rows = purchases.all().map(fn(p) => [ui.link(f"${p["id"]}", f"/purchases/${p["id"]}"), p["supplier"], look.badge(p["status"]), look.day(p["day"]), look.day(p["expected"]), look.amount(p["total"])])
+    var parts = [look.card("", [look.table(["Purchase", "Supplier", "State", "Written", "Expected", "Cost"], rows, "No purchases yet.")])]
+    if a.may("purchases.change") {
+        let all = suppliers.all()
+        if len(all) > 0 {
+            parts.add(look.card("New purchase", [layout.form(a, "/purchases", [ui.row([
+                ui.choice("Supplier", all.map(fn(s) => [s["id"], s["name"]]), all[0]["id"], name = "supplier"),
+                ui.submit("Empty", look.QUIET),
+                ui.submit("With everything that is low", look.BUTTON, name = "low", value = "1")
+            ], {"align": "end"})])]))
+        }
+        parts.add(look.card("New supplier", [layout.form(a, "/suppliers", [ui.row([
+            ui.field("Name", "", name = "name", rules = {"required": true}), ui.field("E-mail", "", name = "email"), ui.field("Delivers in days", "7", name = "lead_days"), ui.submit("Add", look.QUIET)
+        ], {"align": "end"})])]))
+    }
+    return web.page(layout.page(a, "Purchases", parts))
+}
+
+fn _new_purchase(a) -> str {
+    let f = a.form()
+    let supplier = f.whole("supplier", 1, 1000000000)
+    let id = if f.yes("low") { purchases.from_low_stock(a.user, supplier) } else { purchases.create(a.user, supplier) }
+    return f"/purchases/$id"
+}
+
+fn _new_supplier(a) -> str {
+    let f = a.form()
+    let values = suppliers.read(f)
+    if not f.good() { problems.refused(f.told()) }
+    suppliers.save(a.user, 0, values)
+    return "/purchases"
+}
+
+fn _purchase(a) {
+    let id = a.id()
+    let p = purchases.by_id(id)
+    let lines = purchases.lines(id)
+    let state = p["status"]
+    let change = a.may("purchases.change")
+    var actions = []
+    if change and state == "draft" { actions.add(layout.button(a, "Send", f"/purchases/$id/send", look.BUTTON)) }
+    if change and state in ["draft", "sent"] { actions.add(layout.button(a, "Cancel", f"/purchases/$id/cancel", look.DANGER, "Cancel this purchase?")) }
+    let rows = lines.map(fn(l) => [ui.link(l["name"], f"/products/${l["product_id"]}"), l["sku"], str(l["count"]), str(l["received"]), look.amount(l["cost"]), look.amount(l["sum"])])
+    var parts = [look.card("", [
+        look.facts([["Supplier", suppliers.by_id(p["supplier_id"])["name"]], ["State", look.badge(state)], ["Expected", look.day(p["expected"])], ["Cost", look.amount(purchases.total(id))]]),
+        look.table(["Product", "Article", "Pieces", "Arrived", "Cost of one", "Sum"], rows, "Nothing on the list yet.")
+    ])]
+    if change and state == "draft" {
+        parts.add(look.card("Add or change a line", [layout.form(a, f"/purchases/$id/lines", [ui.row([
+            product_choice(), ui.field("Pieces (0: remove)", "1", name = "count"), ui.field("Cost of one", "", name = "cost", rules = {"required": true}), ui.submit("Set", look.QUIET)
+        ], {"align": "end"})])]))
+    }
+    if change and state == "sent" {
+        let open = lines.keep(fn(l) => l["received"] < l["count"])
+        parts.add(look.card("What has arrived", [layout.form(a, f"/purchases/$id/receive", open.map(fn(l) => ui.field(l["name"], str(l["count"] - l["received"]), name = f"p${l["product_id"]}")) + [ui.submit("Put on the shelf", look.BUTTON)])]))
+    }
+    return web.page(layout.page(a, f"Purchase $id", parts, actions))
+}
+
+fn product_choice() {
+    let all = products.names()
+    return ui.choice("Product", all.map(fn(p) => [p["id"], f"${p["name"]} (${p["sku"]})"]), if len(all) == 0 { "" } else { all[0]["id"] }, name = "product")
+}
+
+fn _purchase_line(a) -> str {
+    let f = a.form()
+    let product = f.whole("product", 1, 1000000000)
+    let count = f.whole("count", 0)
+    let cost = f.money("cost", 0, 0)
+    if not f.good() { problems.refused(f.told()) }
+    purchases.set_line(a.user, a.id(), product, count, cost)
+    return f"/purchases/${a.id()}"
+}
+
+fn _receive(a) -> str {
+    let id = a.id()
+    let f = a.form()
+    var arrived = {}
+    for line in purchases.lines(id) {
+        let count = f.whole(f"p${line["product_id"]}", 0, 1000000, 0)
+        if count > 0 { arrived[line["product_id"]] = count }
+    }
+    if not f.good() { problems.refused(f.told()) }
+    purchases.receive(a.user, id, arrived)
+    a.say("The goods are on the shelf.")
+    return f"/purchases/$id"
+}
+
+// a step of a thing: the action, then its page again
+fn _step(work, address: str) {
+    return fn(a) { work(a.user, a.id()) ; return address + str(a.id()) }
+}
+
+fn routes(app) {
+    web.get(app, "/products", asked.show("products", _list))
+    web.get(app, "/products/new", asked.show("products.change", fn(a) => _form(a, 0, form.Form({}))))
+    web.post(app, "/products/new", asked.act("products.change", fn(a) => _save(a, 0)))
+    web.get(app, "/products/:id", asked.show("products", _show))
+    web.get(app, "/products/:id/edit", asked.show("products.change", fn(a) => _form(a, a.id(), form.Form({}))))
+    web.post(app, "/products/:id/edit", asked.act("products.change", fn(a) => _save(a, a.id())))
+    web.post(app, "/products/:id/archive", asked.act("products.change", _archive))
+    web.post(app, "/products/:id/count", asked.act("stock.change", _count))
+    web.post(app, "/products/:id/move", asked.act("stock.change", _move))
+    web.get(app, "/discounts", asked.show("products", _discounts))
+    web.post(app, "/discounts", asked.act("products.change", _set_discount))
+    web.post(app, "/discounts/:id/remove", asked.act("products.change", fn(a) { prices.remove(a.user, a.id()) ; return "/discounts" }))
+    web.get(app, "/purchases", asked.show("purchases", _purchases))
+    web.post(app, "/purchases", asked.act("purchases.change", _new_purchase))
+    web.post(app, "/suppliers", asked.act("purchases.change", _new_supplier))
+    web.get(app, "/purchases/:id", asked.show("purchases", _purchase))
+    web.post(app, "/purchases/:id/lines", asked.act("purchases.change", _purchase_line))
+    web.post(app, "/purchases/:id/send", asked.act("purchases.change", _step(purchases.send, "/purchases/")))
+    web.post(app, "/purchases/:id/cancel", asked.act("purchases.change", _step(purchases.cancel, "/purchases/")))
+    web.post(app, "/purchases/:id/receive", asked.act("purchases.change", _receive))
+}

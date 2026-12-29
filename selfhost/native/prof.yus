@@ -1,0 +1,121 @@
+// Compile-time profiler of the native toolchain (`yumic build FILE --stats`): phase marks with the CPU time of the process, its resident set and, when the
+// compiler itself runs as a native program, the allocation counters of its runtime.  Nothing is recorded unless `enable()` was called, so a build without
+// --stats is the same program as before (the marks are early returns).
+//
+//   enable()       start recording (clears the marks)
+//   mark(name)     record "the phase `name` ended now"
+//   report()       the text of the table: per mark the CPU milliseconds since the previous mark, the resident set (MiB), and for a native compiler
+//                  the bytes allocated since the previous mark, the number of allocations and the GC cycles
+//
+// CPU time is the first field of /proc/self/schedstat (nanoseconds on the CPU; no wall clock: a shared machine makes wall time useless), the resident
+// set is VmRSS / VmHWM of /proc/self/status.  The allocation counters come from native_mem_stats(), which exists only in a native program (profile v3);
+// under the reference or a VM the call fails and the memory columns stay empty.
+import std.files as files
+import std.string as string
+import std.collections as collections
+
+var enabled = false
+var marks = []
+
+fn cpu_ns() {
+    try {
+        let fields = string.split(files.read_text("/proc/self/schedstat"), " ")
+        return int(fields[0])
+    } catch problem {
+        return 0
+    }
+}
+
+fn status_kb(field) {
+    try {
+        for line in string.split(files.read_text("/proc/self/status"), "\n") {
+            if string.starts_with(line, field + ":") {
+                let parts = string.split(string.trim(string.slice(line, len(field) + 1, len(line))), " ")
+                return int(parts[0])
+            }
+        }
+    } catch problem {
+        return 0
+    }
+    return 0
+}
+
+fn mem_counters() {
+    try {
+        return native_mem_stats()
+    } catch problem {
+        return null
+    }
+}
+
+fn enable() {
+    enabled = true
+    marks = []
+}
+
+fn mark(name) {
+    if not enabled { return 0 }
+    marks = marks + [{"name": name, "cpu": cpu_ns(), "rss": status_kb("VmRSS"), "hwm": status_kb("VmHWM"), "mem": mem_counters()}]
+    return 0
+}
+
+fn pad(text, width) {
+    var out = text
+    while len(out) < width { out = out + " " }
+    return out
+}
+
+fn lpad(text, width) {
+    var out = text
+    while len(out) < width { out = " " + out }
+    return out
+}
+
+// floor(a / b) for non-negative ints (`//` starts a comment in YumiScript, `/` is a float division)
+fn div(a, b) { return int(a / b) }
+
+// x / unit with one decimal, as text
+fn tenths(x, unit) {
+    return str(div(x, unit)) + "." + str(div((x % unit) * 10, unit))
+}
+
+// milliseconds with two decimals, as text
+fn millis(ns) {
+    let hundredths = div(ns, 10000)
+    var frac = str(hundredths % 100)
+    if len(frac) < 2 { frac = "0" + frac }
+    return str(div(hundredths, 100)) + "." + frac
+}
+
+fn report() {
+    var lines = []
+    var native = len(marks) > 0 and marks[0]["mem"] != null
+    var header = pad("phase", 34) + lpad("cpu ms", 9) + lpad("rss MiB", 9)
+    if native { header = header + lpad("alloc MiB", 11) + lpad("allocs", 10) + lpad("gc", 5) }
+    lines = lines + [header]
+    var i = 1
+    var total_cpu = 0
+    while i < len(marks) {
+        let a = marks[i - 1]
+        let b = marks[i]
+        let ns = b["cpu"] - a["cpu"]
+        total_cpu = total_cpu + ns
+        var row = pad(b["name"], 34) + lpad(millis(ns), 9) + lpad(tenths(b["rss"], 1024), 9)
+        if native {
+            row = row + lpad(tenths(b["mem"]["allocated_bytes"] - a["mem"]["allocated_bytes"], 1048576), 11)
+            row = row + lpad(str(b["mem"]["alloc_count"] - a["mem"]["alloc_count"]), 10) + lpad(str(b["mem"]["gc_cycles"] - a["mem"]["gc_cycles"]), 5)
+        }
+        lines = lines + [row]
+        i = i + 1
+    }
+    if len(marks) > 0 {
+        let last = marks[len(marks) - 1]
+        var tail = pad("total (first mark to last)", 34) + lpad(millis(total_cpu), 9) + lpad(tenths(last["hwm"], 1024), 9)
+        if native {
+            tail = tail + lpad(tenths(last["mem"]["allocated_bytes"] - marks[0]["mem"]["allocated_bytes"], 1048576), 11)
+            tail = tail + lpad(str(last["mem"]["alloc_count"] - marks[0]["mem"]["alloc_count"]), 10) + lpad(str(last["mem"]["gc_cycles"] - marks[0]["mem"]["gc_cycles"]), 5)
+        }
+        lines = lines + [tail, "(rss column: resident set after the phase; the total row shows the peak, VmHWM)"]
+    }
+    return string.join("\n", lines)
+}

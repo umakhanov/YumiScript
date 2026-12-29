@@ -1,0 +1,157 @@
+// Direct YumiScript port of tests/test_yumic_v3.py (G.3): `yumic build --profile=v3` through the main driver.  The Python test runs selfhost/yumic.yus as a Rust-VM
+// bundle (`yumiscript build` of the optional Rust CLI); the product is the same source built natively, so here yumic is selfhost/yumic.yus built by the seed
+// (tools_lib.yus) and run with the same empty environment.  The expected output of test_several_modules_match_the_reference was recorded once from the Python
+// reference (`python3 yumiscript.py run main.yus`, CPython 3.13): REFERENCE_OUT below.  readelf(1) is the documented system program the Python test names.
+// One YumiScript test per Python method, with the same name.   Run: testrun --yus tests/g2_programs/test_tools_yumic_v3.yus
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.files as files
+import std.string as string
+import std.system as system
+
+let ENV = {"PATH": "/nonexistent", "LANG": "C.UTF-8"}
+let MAIN = "import \"lib/shapes.yus\" as shapes\nimport \"lib/stats.yus\" as stats\nimport \"lib/shapes.yus\" as again\nlet items = [shapes.square(3), shapes.square(4), again.square(5)]\nprint(items)\nprint(stats.total(items))\nvar counts = {\"a\": 1, \"b\": 2}\ncounts[\"c\"] = stats.total(items)\nprint(counts)\ntry {\n    print(shapes.fail(7))\n} catch problem {\n    print(\"caught\", problem)\n}\nprint(shapes.CALLS)\n"
+let SHAPES = "import \"stats.yus\" as stats\nvar CALLS = 0\nfn square(x) {\n    CALLS = CALLS + 1\n    return x * x\n}\nfn fail(x) {\n    throw \"bad \" + str(x)\n}\n"
+let STATS = "print(\"stats initialised\")\nfn total(xs) {\n    var t = 0\n    for x in xs { t = t + x }\n    return t\n}\n"
+// recorded once from the Python reference: exit status 0 and this standard output
+let REFERENCE_OUT = "stats initialised\n[9, 16, 25]\n50\n{a: 1, b: 2, c: 50}\ncaught bad 7\n3\n"
+
+var ROOTDIR = ""
+
+fn root() {
+    if ROOTDIR == "" { ROOTDIR = tl.fresh("v3-") }
+    return ROOTDIR
+}
+
+fn runtime_args() { return ["--runtime-dir=" + pl.root() + "/selfhost/native/rt"] }
+
+fn write(name, text) {
+    let p = root() + "/" + name
+    let parts = string.split(p, "/")
+    var dir = ""
+    var i = 1
+    while i < len(parts) - 1 {
+        dir = dir + "/" + parts[i]
+        i = i + 1
+    }
+    files.mkdir_p(dir)
+    files.write_text(p, text)
+    return p
+}
+
+fn driver(args) { return procs.run([tl.tool("yumic")] + args, {"env": ENV, "cwd": root(), "timeout_ms": 300000}) }
+
+fn run_binary(path) { return procs.run([path], {"env": ENV, "timeout_ms": 60000}) }
+
+fn multi(dir) {
+    let main = write(dir + "/main.yus", MAIN)
+    write(dir + "/lib/shapes.yus", SHAPES)
+    write(dir + "/lib/stats.yus", STATS)
+    return main
+}
+
+fn test_several_modules_match_the_reference() {
+    let main = multi("multi")
+    let out = root() + "/multi/app"
+    let done = driver(["build", main, "--profile=v3", "-o", out] + runtime_args())
+    mt.assert_equal([done["code"], done["out"], done["err"]], [0, "", ""])
+    let r = run_binary(out)
+    mt.assert_equal([r["code"], r["out"]], [0, REFERENCE_OUT])
+    mt.assert_equal(tl.count_of(r["out"], "stats initialised"), 1, "an imported module is initialised once")
+    mt.assert_in("caught bad 7", r["out"])
+}
+
+fn test_output_is_deterministic_and_options_keep_working() {
+    let main = multi("det")
+    var images = []
+    for pair in [["a", []], ["b", []], ["noopt", ["--no-opt"]]] {
+        let out = root() + "/det/" + pair[0]
+        let done = driver(["build", main, "--profile=v3", "-o", out] + pair[1] + runtime_args())
+        mt.assert_equal(done["code"], 0, done["err"])
+        images = images + [files.read_bytes(out)]
+    }
+    mt.assert_true(images[0] == images[1], "the same sources give the same bytes")
+    mt.assert_false(images[0] == images[2], "--no-opt changes the code")
+    mt.assert_equal(run_binary(root() + "/det/noopt")["out"], run_binary(root() + "/det/a")["out"])
+}
+
+fn test_heap_limit_traps_out_of_memory() {
+    let main = write("heap/main.yus", "import std.collections as collections\nlet lb = collections.list_builder()\nvar i = 0\nwhile i < 5000000 {\n    lb.push(i)\n    i = i + 1\n}\nprint(lb.len())\n")
+    let out = root() + "/heap/app"
+    let done = driver(["build", main, "--profile=v3", "--heap-limit=4194304", "-o", out] + runtime_args())
+    mt.assert_equal(done["code"], 0, done["err"])
+    let r = run_binary(out)
+    mt.assert_equal(r["code"], 1)
+    mt.assert_in("out of memory", r["err"])
+}
+
+fn test_profiles_v1_and_v2_still_build() {
+    let v1 = write("old/v1.yus", "fn f(n) {\n    if n < 2 { return n }\n    return f(n - 1) + f(n - 2)\n}\nprint(f(20))\n")
+    let v2 = write("old/v2.yus", "let xs = [1, 2, 3]\nvar t = 0\nfor x in xs { t = t + x }\nprint(\"sum \" + str(t))\n")
+    for c in [[v1, [], "6765\n", "v1"], [v2, ["--profile=v2"], "sum 6\n", "v2"]] {
+        let out = root() + "/old/" + c[3] + "_app"
+        let done = driver(["build", c[0]] + c[1] + ["-o", out])
+        mt.assert_equal(done["code"], 0, done["err"])
+        mt.assert_equal(run_binary(out)["out"], c[2])
+    }
+}
+
+fn test_errors_and_exit_codes() {
+    let bad = write("err/bad.yus", "let x = 1 +\n")
+    var done = driver(["build", bad, "--profile=v3", "-o", root() + "/err/o1"] + runtime_args())
+    mt.assert_equal(done["code"], 1)
+    mt.assert_in("E001", done["out"])
+    mt.assert_in("bad.yus:2:1:", done["out"])      // an expression goes on after an operator (YEP-0003): it is missed where the next line should begin
+    let unsupported = write("err/unsup.yus", "let f = 1.5\nprint(f)\nfn g(n) {\n    class A(v: int) { fn m() { return n } }\n}\n")
+    let out = root() + "/err/o2"
+    done = driver(["build", unsupported, "--profile=v3", "-o", out] + runtime_args())
+    mt.assert_equal(done["code"], 1, done["out"] + done["err"])
+    mt.assert_in("native:", done["out"])
+    done = driver(["build", unsupported, "--profile=v9", "-o", out])
+    mt.assert_equal(done["code"], 2)
+    let missing = driver(["build", root() + "/nope.yus", "--profile=v3", "-o", out] + runtime_args())
+    mt.assert_equal(missing["code"], 3)
+    let norun = write("err/ok.yus", "print(1)\n")
+    done = driver(["build", norun, "--profile=v3", "-o", root() + "/err/o3", "--runtime-dir=" + root() + "/nonexistent"])
+    mt.assert_equal(done["code"], 3)
+    mt.assert_in("runtime sources", done["out"])
+}
+
+fn test_import_errors_are_reported() {
+    let main = write("imp/main.yus", "import \"broken.yus\" as broken\nprint(1)\n")
+    write("imp/broken.yus", "let = 3\n")
+    var done = driver(["build", main, "--profile=v3", "-o", root() + "/imp/o"] + runtime_args())
+    mt.assert_equal(done["code"], 1)
+    mt.assert_in("syntax error in", done["out"])
+    mt.assert_in("broken.yus", done["out"])
+    let cyc = write("cyc/a.yus", "import \"b.yus\" as b\nprint(1)\n")
+    write("cyc/b.yus", "import \"a.yus\" as a\nprint(2)\n")
+    done = driver(["build", cyc, "--profile=v3", "-o", root() + "/cyc/o"] + runtime_args())
+    mt.assert_equal(done["code"], 1)
+    mt.assert_in("import cycle", done["out"])
+}
+
+fn test_elf_is_static_and_not_writable_executable() {
+    let main = write("elf/main.yus", "print(1)\n")
+    let out = root() + "/elf/app"
+    mt.assert_equal(driver(["build", main, "--profile=v3", "-o", out] + runtime_args())["code"], 0)
+    let readelf = tl.need_program("readelf")
+    let headers = procs.run([readelf, "-lW", out], {"env": {"PATH": "/usr/bin:/bin"}})
+    mt.assert_equal(headers["code"], 0, headers["err"])
+    mt.assert_equal(len(string.split(headers["out"], "INTERP")), 1, headers["out"])
+    mt.assert_equal(len(string.split(headers["out"], "RWE")), 1, headers["out"])
+    mt.assert_equal(files.stat(out)["mode"] % 512, 493)
+    mt.assert_equal(run_binary(out)["out"], "1\n")
+}
+
+mt.test("test_several_modules_match_the_reference", test_several_modules_match_the_reference)
+mt.test("test_output_is_deterministic_and_options_keep_working", test_output_is_deterministic_and_options_keep_working)
+mt.test("test_heap_limit_traps_out_of_memory", test_heap_limit_traps_out_of_memory)
+mt.test("test_profiles_v1_and_v2_still_build", test_profiles_v1_and_v2_still_build)
+mt.test("test_errors_and_exit_codes", test_errors_and_exit_codes)
+mt.test("test_import_errors_are_reported", test_import_errors_are_reported)
+mt.test("test_elf_is_static_and_not_writable_executable", test_elf_is_static_and_not_writable_executable)
+system.exit(mt.run())

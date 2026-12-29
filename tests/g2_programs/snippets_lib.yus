@@ -1,0 +1,227 @@
+// Replay of the runs recorded by devtools/record_snippets.py (not a test: the name does not start with test_).  A run is a PORTED program of a Python method that gave program
+// text to the reference in process; the Python CLI answered it while recording.  Here the files are written into a fresh directory, the NATIVE `yumiscript` (built from this tree
+// with yumic, yumiscript-vm, yumiscript-ypm, yumiscript-sim, yumiscript-edit, yhp-sqlite next to it) runs the same arguments with the same standard input, and exit status, standard output and standard error must be the recorded
+// ones (the directory masked as {DIR}; a run with "err_has" requires only that part of standard error).  A run that names "build" is also built with the native `yumiscript build`:
+// "want" ok -> the build succeeds and the executable gives the recorded status and output; "want" error -> the build refuses it, or the executable ends with a non-zero status
+// after the recorded output.
+import "../../selfhost/build/zipwriter.yus" as large
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "check_words.yus" as words
+import std.collections as collections
+import std.crypto as crypto
+import std.encoding as encoding
+import std.files as files
+import std.json as json
+import std.string as string
+
+var DIR = ""
+var TOOLS = ""
+var COUNTER = 0
+
+fn manifest_name(method) {
+    if len(method) <= 90 { return method }
+    return string.slice(method, 0, 70) + "." + string.slice(crypto.sha256(method), 0, 12)
+}
+
+fn scratch() {
+    if DIR == "" { DIR = pl.scratch("snippets") }
+    return DIR
+}
+
+fn tools() {
+    if TOOLS == "" {
+        let d = scratch() + "/tools"
+        files.mkdir_p(d)
+        for pair in [["yumiscript", "cli/yumiscript.yus"], ["yumiscript-ypm", "ypm/main.yus"], ["yumic", "yumic.yus"], ["yumiscript-vm", "vm/yumiscript_vm.yus"], ["yumiscript-sim", "cli/sim.yus"], ["yhp-sqlite", "helpers/yhp_sqlite.yus"], ["yumiscript-edit", "cli/edit.yus"]] {
+            let built = pl.build_program(d, "selfhost/" + pair[1], pair[0])
+            mt.assert_true(files.exists(built))
+        }
+        // `init --template` finds the templates next to yumiscript-ypm (the place `yumiscript dist` copies them to)
+        copy_tree(pl.root() + "/yumiscript_core/templates", d + "/templates")
+        TOOLS = d
+    }
+    return TOOLS
+}
+
+fn copy_tree(from, to) {
+    files.mkdir_p(to)
+    for name in files.list_dir(from) {
+        let p = from + "/" + name
+        if files.lstat(p)["kind"] == "dir" {
+            copy_tree(p, to + "/" + name)
+        } else {
+            large.copy_file(p, to + "/" + name)
+        }
+    }
+}
+
+fn head(text, n) {
+    if len(text) <= n { return text }
+    return string.slice(text, 0, n)
+}
+
+fn parent_of(path) {
+    let parts = string.split(path, "/")
+    var out = []
+    var i = 0
+    while i < len(parts) - 1 {
+        out = out + [parts[i]]
+        i = i + 1
+    }
+    return string.join("/", out)
+}
+
+fn env() { return {"PATH": "/usr/bin:/bin", "TMPDIR": pl.scratch_base(), "LANG": "C.UTF-8"} }
+
+var MASK_PORT = false
+
+fn is_digit(c) { return c >= "0" and c <= "9" }
+
+// the directory as {DIR}; with MASK_PORT the port of every 127.0.0.1:PORT as {PORT} (devtools/record_snippets.py)
+fn masked(text, dir) {
+    let t = string.replace(text, dir, "{DIR}", -1)
+    if not MASK_PORT { return t }
+    let parts = string.split(t, "127.0.0.1:")
+    var out = parts[0]
+    var i = 1
+    while i < len(parts) {
+        let p = parts[i]
+        var k = 0
+        while k < len(p) and is_digit(string.slice(p, k, k + 1)) { k = k + 1 }
+        if k > 0 {
+            out = out + "127.0.0.1:{PORT}" + string.slice(p, k, len(p))
+        } else {
+            out = out + "127.0.0.1:" + p
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// {relative path: "dir" | "link" | sha-256 of the file with the directory masked} below dir (devtools/record_snippets.py state)
+fn state_of(dir, rel, work) {
+    var out = {}
+    for name in collections.sorted(files.list_dir(dir)) {
+        let p = dir + "/" + name
+        var r = name
+        if rel != "" { r = rel + "/" + name }
+        let kind = files.lstat(p)["kind"]
+        if kind == "symlink" {
+            out[r] = "link"
+        } else if kind == "dir" {
+            out[r] = "dir"
+            for pair in collections.items(state_of(p, r, work)) { out[pair[0]] = pair[1] }
+        } else {
+            let data = large.read_whole(p)
+            var text = null
+            try { text = encoding.text(data) } catch problem { text = null }
+            if text == null {
+                out[r] = crypto.sha256_bytes(data)
+            } else {
+                out[r] = crypto.sha256_bytes(encoding.utf8(masked(text, work)))
+            }
+        }
+    }
+    return out
+}
+
+fn has(row, key) { return collections.contains(row, key) and row[key] != null }
+
+fn run_one(method, row, number) {
+    COUNTER = COUNTER + 1
+    let work = files.realpath(scratch()) + "/w" + str(COUNTER)
+    files.mkdir_p(work)
+    for pair in collections.items(row["files"]) {
+        let p = work + "/" + pair[0]
+        files.mkdir_p(parent_of(p))
+        files.write_text(p, pair[1])
+    }
+    var stdin = ""
+    if row["stdin"] != null { stdin = row["stdin"] }
+    let label = method + " run " + str(number)
+    MASK_PORT = collections.contains(row, "mask_port") and row["mask_port"] == true
+    if has(row, "before") {
+        var k = 0
+        for step in row["before"] {
+            if collections.contains(step, "write") or collections.contains(step, "remove") {
+                if collections.contains(step, "write") {
+                    for pair in collections.items(step["write"]) { files.write_text(work + "/" + pair[0], pair[1]) }
+                }
+                if collections.contains(step, "remove") { files.remove(work + "/" + step["remove"]) }
+                k = k + 1
+                continue
+            }
+            var at = work
+            if collections.contains(step, "cwd") { at = work + "/" + step["cwd"] }
+            files.mkdir_p(at)
+            let did = procs.run([tools() + "/yumiscript"] + step["argv"], {"env": env(), "cwd": at, "stdin": "", "timeout_ms": 120000})
+            let want = row["before_results"][k]
+            let what = label + " set-up `yumiscript " + string.join(" ", step["argv"]) + "`"
+            mt.assert_equal(did["code"], want["code"], what + ": exit status; stderr: " + head(did["err"], 400))
+            mt.assert_equal(masked(did["out"], work), want["stdout"], what + ": standard output")
+            mt.assert_equal(masked(did["err"], work), want["stderr"], what + ": standard error")
+            k = k + 1
+        }
+    }
+    var cwd = work
+    if has(row, "cwd") and row["cwd"] != "." { cwd = work + "/" + row["cwd"] }
+    let got = procs.run([tools() + "/yumiscript"] + row["argv"], {"env": env(), "cwd": cwd, "stdin": stdin, "timeout_ms": 120000})
+    mt.assert_equal(got["code"], row["code"], label + ": exit status of `yumiscript " + string.join(" ", row["argv"]) + "`; stderr: " + head(got["err"], 400))
+    if row["argv"][0] == "check" {
+        words.compare_check(masked(got["out"], work), row["stdout"], label + ": standard output")
+    } else {
+        mt.assert_equal(masked(got["out"], work), row["stdout"], label + ": standard output")
+    }
+    let err = masked(got["err"], work)
+    if row["err_has"] != null {
+        mt.assert_in(row["err_has"], err, label + ": standard error")
+    } else {
+        mt.assert_equal(err, row["stderr"], label + ": standard error")
+    }
+    if has(row, "after") {
+        let now = state_of(work, "", work)
+        for pair in collections.items(row["after"]) {
+            mt.assert_true(collections.contains(now, pair[0]), label + ": afterwards the directory lacks " + pair[0])
+            mt.assert_equal(now[pair[0]], pair[1], label + ": afterwards " + pair[0])
+        }
+        for pair in collections.items(now) {
+            mt.assert_true(collections.contains(row["after"], pair[0]), label + ": afterwards the directory has " + pair[0] + " that the reference did not make")
+        }
+    }
+    if row["build"] == null { return null }
+    let exe = work + "/native-program"
+    let built = procs.run([tools() + "/yumiscript", "build", row["build"], "-o", exe], {"env": env(), "cwd": work, "merge": true, "timeout_ms": 600000})
+    if row["want"] == "ok" {
+        mt.assert_equal(built["code"], 0, label + ": native build: " + head(built["out"], 400))
+    } else if built["code"] != 0 {
+        mt.assert_true(not files.exists(exe), label + ": a refused build left an executable")
+        return null
+    }
+    let ran = procs.run([exe], {"env": env(), "cwd": work, "stdin": stdin, "timeout_ms": 120000})
+    mt.assert_equal(masked(ran["out"], work), row["stdout"], label + ": standard output of the native executable; stderr: " + head(ran["err"], 300))
+    if row["want"] == "ok" {
+        mt.assert_equal(ran["code"], row["code"], label + ": exit status of the native executable; stderr: " + head(ran["err"], 300))
+    } else {
+        mt.assert_true(ran["code"] != 0, label + ": the native executable ended with status 0 where the reference failed")
+    }
+    return null
+}
+
+// methods whose programs run the telegram template bot, which keeps its state with std.database: the helper yhp-sqlite drives the system program sqlite3.
+// Where sqlite3 is not installed (the isolated root of the independence run) they are a SKIP naming it (NOT MEASURED, never a pass)
+let NEEDS_SQLITE3 = ["test_telegram_sim.CommandTests.test_run_prints_the_conversation_and_passes_expectations_and_idempotency", "test_telegram_sim.CommandTests.test_run_fails_with_exit_code_1_when_an_expectation_is_not_met", "test_telegram_sim.CommandTests.test_run_survives_injected_429_and_502_from_the_bot_api"]
+
+fn replay(dir, method) {
+    if collections.contains(NEEDS_SQLITE3, method) and procs.exists_program("sqlite3") == null { mt.skip("the telegram template bot needs the system program sqlite3, which is not installed here: NOT MEASURED") }
+    let data = json.parse(files.read_text(pl.root() + "/" + dir + "/" + manifest_name(method) + ".json"))
+    mt.assert_equal(data["schema"], 1)
+    mt.assert_equal(data["method"], method)
+    mt.assert_true(len(data["runs"]) > 0, method + ": no runs")
+    var n = 0
+    for row in data["runs"] {
+        n = n + 1
+        run_one(method, row, n)
+    }
+}

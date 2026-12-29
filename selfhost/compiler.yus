@@ -1,0 +1,780 @@
+// YumiScript bytecode compiler written in YumiScript (self-hosting, stage 3).
+//
+// compile(tree, file) takes the syntax tree made by parser.yus and returns the text of an YBC v3 payload (the bytes
+// of an .ybc file are "YUMISCBC\x03\n" followed by this text): the same instructions, chunk order, positions and
+// formatting as the reference compiler (yumiscript_core/bytecode.py) and the Rust one (native_runtime/src/compiler.rs).
+// A program that breaks a limit of the format makes compile() throw {"detail": text, "line": 0, "col": 0}.
+import std.collections as collections
+import std.encoding as encoding
+import std.string as string
+import "values.yus" as values
+
+// the verifier envelope shared with yumiscript_core/bytecode.py and native_runtime/src/vm.rs (0.4.9, reports/YBC_LIMITS_0.4.9.md)
+let MAX_INSNS = 500000
+let MAX_CHUNKS = 16384
+let MAX_BYTES = 16777216
+// integer arithmetic on two literals is folded only while both are narrower than 128 bits (below 2 ** 127)
+let FOLD_LIMIT = 170141183460469231731687303715884105728
+
+// a jump target is {"label": n}; label_at[n] is the instruction index it was marked at
+var label_at = collections.list_builder()
+var chunk_names = collections.list_builder()
+var chunk_params = collections.list_builder()
+var chunk_results = collections.list_builder()
+var chunk_codes = collections.list_builder()
+var chunk_regions = collections.list_builder()
+// the chunk being built
+var cur = 0
+var depth = 0
+var loops = []
+var region = false
+// does the function being built promise list[float]?
+var promised = false
+
+// What the file says about places that take list[float] (docs/yep/YEP-0027-whole-numbers-for-float.md): a call, an assignment or a result that writes a list there marks it, and
+// only such a one.  The same rule as `Facts` in yumiscript_core/bytecode.py.
+var takers = {}         // name -> has one of that name a parameter or a field that takes list[float]?
+var variables = {}      // names that hold values
+var float_lists = {}    // variables that take list[float]
+var library = {}        // names of modules of the library
+let METHOD_NAMES = {"split": 1, "lines": 1, "trim": 1, "upper": 1, "lower": 1, "replace": 1, "starts": 1, "ends": 1, "find": 1, "has": 1, "add": 1, "insert": 1, "remove": 1, "sort": 1, "top": 1, "reverse": 1, "map": 1, "keep": 1, "join": 1, "first": 1, "last": 1, "get": 1, "keys": 1, "values": 1, "items": 1}
+
+fn wants_float(t) {
+    if t["type"] == "union" {
+        for one in t["args"] { if one["type"] == "float" { return true } }
+        return false
+    }
+    return t["type"] == "float"
+}
+
+// is it list[float], map[str, float], or a list or a map of those (or that or something else)?
+fn takes_floats(t) {
+    if t == null { return false }
+    if t["type"] == "union" {
+        for one in t["args"] { if takes_floats(one) { return true } }
+        return false
+    }
+    if t["type"] != "list" and t["type"] != "map" or len(t["args"]) == 0 { return false }
+    let item = t["args"][len(t["args"]) - 1]
+    return wants_float(item) or takes_floats(item)
+}
+
+fn taker(name, params) {
+    var takes = collections.get(takers, name, false)
+    for key in params { if takes_floats(params[key]) { takes = true } }
+    takers[name] = takes
+}
+
+fn hold(names) { for name in names { variables[name] = true } }
+
+fn look(x) {
+    if x is list { for item in x { look(item) } }
+    if not (x is map) { return null }
+    if not (collections.get(x, "node", null) is str) {
+        for key in x { look(x[key]) }
+        return null
+    }
+    let kind = x["node"]
+    let args = x["args"]
+    if kind == "literal" or kind == "name" { return null }
+    if kind == "fn" or kind == "fn_defaults" {
+        taker(args[0], args[1])
+        hold(args[1])
+    } else if kind == "lambda" { hold(args[0]) } else if kind == "record" {
+        taker(args[1], args[2])
+        // the fields of the parent may stand in another file
+        if args[4] != null { takers[args[1]] = true }
+        for method in args[6] { hold(method[1]) }
+    } else if kind == "declare" {
+        variables[args[0]] = true
+        if takes_floats(args[3]) { float_lists[args[0]] = true }
+    } else if kind == "for" {
+        variables[args[0]] = true
+        if len(args) > 3 { variables[args[3]] = true }
+    } else if kind == "try" {
+        if args[1] != null { variables[args[1]] = true }
+    } else if kind == "std_import" { library[args[1]] = true }
+    look(args)
+    return null
+}
+
+// may the function that is called here have a place for list[float]?
+fn takes(callee) {
+    if callee["node"] == "name" {
+        let name = callee["args"][0]
+        return collections.contains(variables, name) or collections.get(takers, name, false)
+    }
+    if callee["node"] != "member" { return true }
+    let base = callee["args"][0]
+    if base["node"] == "name" {
+        if collections.contains(library, base["args"][0]) and not collections.contains(variables, base["args"][0]) { return false }
+    }
+    return not collections.contains(METHOD_NAMES, callee["args"][1])
+}
+
+// what a list or a map literal has, without the keys
+fn written_items(node) { return if node["node"] == "list" { node["args"][0] } else { node["args"][0].map(fn(pair) => pair[1]) } }
+
+fn is_literal_of_items(node) { return node["node"] == "list" or node["node"] == "map" }
+
+// a list or a map literal in which a whole number may stand, also deeper inside
+fn is_written(node) {
+    if not is_literal_of_items(node) { return false }
+    for item in written_items(node) {
+        let kind = item["node"]
+        if kind == "literal" { if item["args"][0] is int { return true } } else if kind == "list" or kind == "map" { if is_written(item) { return true } } else if kind != "tuple" and kind != "set" and kind != "template" and kind != "lambda" { return true }
+    }
+    return false
+}
+
+let CLOSED = {"literal": true, "template": true, "lambda": true, "tuple": true, "set": true, "unary": true}
+
+fn closed(node) {
+    if not is_literal_of_items(node) { return collections.contains(CLOSED, node["node"]) }
+    for item in written_items(node) { if not closed(item) { return false } }
+    return true
+}
+
+// which of the lists and maps inside of a literal are written there too: false none is there, true all that are there, else [number of items, place, its shape, place, its shape, ...]
+// (the others are values that existed before, and those are never converted)
+fn written_shape(node) {
+    let items = written_items(node)
+    var shape = [len(items)]
+    for at, item in items { if is_literal_of_items(item) { shape = shape + [at, written_shape(item)] } }
+    if len(shape) == 1 { return false }
+    if closed(node) { return true }
+    return shape
+}
+
+// the lists and maps among the values on the stack that are written here: how deep they lie, [depth, shape] when there are lists or maps in them
+fn written(nodes, node) {
+    var deep = []
+    var at = len(nodes)
+    for one in nodes {
+        if is_written(one) {
+            let shape = written_shape(one)
+            deep = deep + [if shape == false { at } else { [at, shape] }]
+        }
+        at = at - 1
+    }
+    if len(deep) > 0 { emit("WRITTEN", deep, node) }
+}
+
+// the value on top of the stack for a place of this type
+fn placed(value, t, node) { if takes_floats(t) { written([value], node) } }
+
+fn limit_error(detail) {
+    throw {"detail": "invalid YumiScript bytecode: " + detail, "line": 0, "col": 0}
+}
+
+fn new_label() {
+    label_at.push(-1)
+    return {"label": label_at.len() - 1}
+}
+
+fn mark(label) {
+    label_at.set(label["label"], chunk_codes.get(cur).len())
+}
+
+fn emit(op, arg, node) {
+    chunk_codes.get(cur).push([op, arg, node["line"], node["col"]])
+}
+
+// start a chunk (its index is its place in the table); returns the state of the chunk being left
+fn enter(name, params, result, is_region) {
+    let saved = [cur, depth, loops, region, promised]
+    chunk_names.push(name)
+    chunk_params.push(params)
+    chunk_results.push(result)
+    chunk_codes.push(collections.list_builder())
+    chunk_regions.push(is_region)
+    cur = chunk_names.len() - 1
+    depth = 0
+    loops = []
+    region = is_region
+    return saved
+}
+
+fn leave(saved) {
+    cur = saved[0]
+    depth = saved[1]
+    loops = saved[2]
+    region = saved[3]
+    promised = saved[4]
+}
+
+// `case int` asks for the type, unless the program gave the name to something of its own (the machine looks)
+let KINDS = {"int": 1, "float": 1, "str": 1, "bool": 1, "list": 1, "map": 1, "set": 1, "tuple": 1}
+
+fn encode_type(t) {
+    if t == null { return null }
+    if t["type"] == "nominal" { return ["nominal", [t["args"][0]]] }
+    var args = []
+    for a in t["args"] { args = args + [encode_type(a)] }
+    return [t["type"], args]
+}
+
+fn keys_of(m) {
+    var out = []
+    for entry in collections.items(m) { out = out + [entry[0]] }
+    return out
+}
+
+fn scoped(body, node) {
+    emit("ENTER", null, node)
+    depth = depth + 1
+    statements(body)
+    depth = depth - 1
+    emit("LEAVE", null, node)
+}
+
+fn statements(nodes) {
+    for node in nodes {
+        statement(node)
+        let kind = node["node"]
+        if kind == "return" or kind == "break" or kind == "continue" { break }
+    }
+}
+
+// compile a function body into a new chunk; returns the chunk's index
+fn function(name, params, defaults, body, result, node) {
+    var signature = []
+    for entry in collections.items(params) { signature = signature + [[entry[0], encode_type(entry[1])]] }
+    let saved = enter(name, signature, encode_type(result), false)
+    promised = takes_floats(result)
+    var index = 0
+    for entry in signature {
+        let key = entry[0]
+        let finish = new_label()
+        let has_default = collections.contains(defaults, key)
+        emit("PARAM", [index, finish, has_default], node)
+        if has_default {
+            expr(defaults[key])
+            placed(defaults[key], params[key], node)
+            emit("DECLARE", [key, false, entry[1]], node)
+        }
+        mark(finish)
+        index = index + 1
+    }
+    statements(body)
+    emit("CONST", null, node)
+    emit("RETURN", null, node)
+    let made = cur
+    leave(saved)
+    return made
+}
+
+fn closure(name, params, defaults, body, result, node) {
+    let index = function(name, params, defaults, body, result, node)
+    emit("CLOSURE", index, node)
+}
+
+fn record(args, node) {
+    let record_kind = args[0]
+    let name = args[1]
+    let params = args[2]
+    let defaults = args[3]
+    let field_list = collections.list_builder()
+    for entry in collections.items(params) {
+        var chunk = null
+        if collections.contains(defaults, entry[0]) {
+            let saved = enter("<field default>", [], null, false)
+            expr(defaults[entry[0]])
+            placed(defaults[entry[0]], entry[1], node)
+            emit("RETURN", null, node)
+            chunk = cur
+            leave(saved)
+        }
+        field_list.push([entry[0], encode_type(entry[1]), chunk])
+    }
+    let fields = field_list.to_list()
+    let function_list = collections.list_builder()
+    for method in args[6] {
+        var chunk = null
+        if method[4] != null { chunk = function(method[0], method[1], method[2], method[4], method[3], node) }
+        var spec = []
+        for entry in collections.items(method[1]) { spec = spec + [[entry[0], encode_type(entry[1])]] }
+        function_list.push([method[0], spec, keys_of(method[2]), encode_type(method[3]), chunk])
+    }
+    let functions = function_list.to_list()
+    var held = []
+    for own in args[7] {
+        let saved = enter("<field default>", [], null, false)
+        expr(own[3])
+        placed(own[3], own[2], node)
+        emit("RETURN", null, node)
+        held = held + [[own[0], own[1], encode_type(own[2]), cur]]
+        leave(saved)
+    }
+    if len(held) > 0 { emit("RECORD", [record_kind, name, fields, args[4], args[5], functions, held], node) } else { emit("RECORD", [record_kind, name, fields, args[4], args[5], functions], node) }
+}
+
+fn protected(body, node) {
+    if body == null { return null }
+    let saved = enter("<protected>", [], null, true)
+    statements(body)
+    emit("HALT", null, node)
+    let made = cur
+    leave(saved)
+    return made
+}
+
+fn statement(node) {
+    let kind = node["node"]
+    let args = node["args"]
+    if kind == "declare" {
+        expr(args[1])
+        placed(args[1], args[3], node)
+        emit("DECLARE", [args[0], args[2], encode_type(args[3])], node)
+    } else if kind == "std_import" or kind == "pkg_import" or kind == "import" {
+        var op = "PACKAGE"
+        if kind == "std_import" { op = "STANDARD" }
+        if kind == "import" { op = "FILE" }
+        emit(op, args[0], node)
+        emit("DECLARE", [args[1], false, null], node)
+    } else if kind == "index_assign" {
+        emit("MUTABLE", args[0], node)
+        for key in args[1] { expr(key) }
+        expr(args[2])
+        emit("UPDATE", [args[0], len(args[1])], node)
+    } else if kind == "field_index_assign" {
+        // OBJECT.FIELD[KEYS] = VALUE: a copy of the field is changed and put back; everything is computed before the field is read
+        emit("ENTER", null, node)
+        expr(args[0])
+        emit("CHECK_INSTANCE", null, node)
+        emit("DECLARE", ["\x01o", false, null], node)
+        var names = []
+        for key in args[2] {
+            expr(key)
+            names = names + ["\x01k" + str(len(names))]
+            emit("DECLARE", [names[len(names) - 1], false, null], node)
+        }
+        expr(args[3])
+        names = names + ["\x01v"]
+        emit("DECLARE", ["\x01v", false, null], node)
+        emit("LOAD", "\x01o", node)
+        emit("MEMBER", args[1], node)
+        emit("DECLARE", ["\x01f", true, null], node)
+        emit("MUTABLE", "\x01f", node)
+        for name in names { emit("LOAD", name, node) }
+        emit("UPDATE", ["\x01f", len(args[2])], node)
+        emit("LOAD", "\x01o", node)
+        emit("LOAD", "\x01f", node)
+        emit("SET_MEMBER", args[1], node)
+        emit("LEAVE", null, node)
+    } else if kind == "assign" {
+        let name = args[0]
+        let value = args[1]
+        if value["node"] == "binary" and value["args"][0] == "+" {
+            let left = value["args"][1]
+            let right = value["args"][2]
+            if left["node"] == "name" and right["node"] == "name" and left["args"][0] == name {
+                emit("ADD_STORE", [name, right["args"][0], left["line"], left["col"], right["line"], right["col"], value["line"], value["col"]], node)
+                return null
+            }
+        }
+        expr(value)
+        if collections.contains(float_lists, name) { written([value], node) }
+        emit("STORE", name, node)
+    } else if kind == "expr" {
+        expr(args[0])
+        emit("DROP", null, node)
+    } else if kind == "if" {
+        let otherwise = new_label()
+        let finish = new_label()
+        expr(args[0])
+        emit("JFALSE", otherwise, node)
+        scoped(args[1], node)
+        emit("JUMP", finish, node)
+        mark(otherwise)
+        if len(args[2]) > 0 { scoped(args[2], node) }
+        mark(finish)
+    } else if kind == "while" or kind == "for" {
+        let start = new_label()
+        let finish = new_label()
+        let after = new_label()
+        if kind == "for" {
+            expr(args[1])
+            // for WHERE, WHAT in ...: true
+            if len(args) > 3 { emit("ITER", true, node) } else { emit("ITER", null, node) }
+        }
+        mark(start)
+        let outer = loops
+        loops = loops + [[start, finish, depth]]
+        if kind == "while" {
+            expr(args[0])
+            emit("JFALSE", finish, node)
+            scoped(args[1], node)
+        } else {
+            if len(args) > 3 { emit("NEXT_BIND", [after, args[0], args[3]], node) } else { emit("NEXT_BIND", [after, args[0]], node) }
+            depth = depth + 1
+            statements(args[2])
+            depth = depth - 1
+            emit("LEAVE", null, node)
+        }
+        loops = outer
+        emit("JUMP", start, node)
+        mark(finish)
+        if kind == "for" { emit("DROP", null, node) }
+        mark(after)
+    } else if kind == "record" {
+        record(args, node)
+    } else if kind == "enum" {
+        emit("ENUM", [args[0], args[1]], node)
+    } else if kind == "member_assign" {
+        expr(args[0])
+        emit("CHECK_INSTANCE", null, node)
+        expr(args[2])
+        written([args[2]], node)
+        emit("SET_MEMBER", args[1], node)
+    } else if kind == "match" {
+        let end = new_label()
+        expr(args[0])
+        for arm in args[1] {
+            let next_arm = new_label()
+            let fits = new_label()
+            var patterns = [arm[0]]
+            var condition = null
+            if arm[0]["node"] == "cases" {
+                patterns = arm[0]["args"][0]
+                condition = arm[0]["args"][1]
+            }
+            var left = len(patterns)
+            for pattern in patterns {
+                left = left - 1
+                var other = next_arm
+                if left > 0 { other = new_label() }
+                emit("DUP", null, node)
+                if pattern["node"] == "name" and collections.contains(KINDS, pattern["args"][0]) { emit("KIND", pattern["args"][0], pattern) } else {
+                    expr(pattern)
+                    if pattern["node"] == "literal" { emit("BINARY", "==", node) } else { emit("BINARY", "case", node) }
+                }
+                emit("JFALSE", other, node)
+                if left > 0 {
+                    emit("JUMP", fits, node)
+                    mark(other)
+                }
+            }
+            mark(fits)
+            if condition != null {
+                expr(condition)
+                emit("JFALSE", next_arm, node)
+            }
+            emit("DROP", null, node)
+            scoped(arm[1], node)
+            emit("JUMP", end, node)
+            mark(next_arm)
+        }
+        emit("DROP", null, node)
+        scoped(args[2], node)
+        mark(end)
+    } else if kind == "try" {
+        var targets = null
+        if len(loops) > 0 {
+            let innermost = loops[len(loops) - 1]
+            targets = [innermost[0], innermost[1], depth - innermost[2]]
+        }
+        let body = protected(args[0], node)
+        let handler = protected(args[2], node)
+        let final = protected(args[3], node)
+        emit("TRY", [body, args[1], handler, final, targets], node)
+    } else if kind == "throw" {
+        expr(args[0])
+        emit("THROW", null, node)
+    } else if kind == "break" or kind == "continue" {
+        if len(loops) == 0 {
+            emit("SIGNAL", kind, node)
+            return null
+        }
+        let innermost = loops[len(loops) - 1]
+        var target = innermost[0]
+        if kind == "break" { target = innermost[1] }
+        var leaving = depth - innermost[2]
+        while leaving > 0 {
+            emit("LEAVE", null, node)
+            leaving = leaving - 1
+        }
+        emit("JUMP", target, node)
+    } else if kind == "fn" or kind == "fn_defaults" {
+        var defaults = {}
+        if kind == "fn_defaults" { defaults = args[4] }
+        closure(args[0], args[1], defaults, args[2], args[3], node)
+        emit("DECLARE", [args[0], false, null], node)
+    } else if kind == "return" {
+        if args[0] == null { emit("CONST", null, node) } else {
+            expr(args[0])
+            if promised { written([args[0]], node) }
+        }
+        if region { emit("SIGNAL", "return", node) } else { emit("RETURN", null, node) }
+    } else {
+        throw {"detail": "bytecode backend: unsupported statement " + kind, "line": node["line"], "col": node["col"]}
+    }
+    return null
+}
+
+fn at_node(place, kind, args) { return {"node": kind, "args": args, "line": place["line"], "col": place["col"]} }
+
+fn expr(node) {
+    let kind = node["node"]
+    let args = node["args"]
+    if kind == "literal" {
+        emit("CONST", args[0], node)
+    } else if kind == "lambda" {
+        closure("<lambda>", args[0], args[3], args[1], args[2], node)
+    } else if kind == "template" {
+        for part in args[0] {
+            if values.is_str(part) {
+                emit("CONST", part, node)
+            } else {
+                expr(part)
+                emit("TEXT", null, node)
+            }
+        }
+        emit("JOIN", len(args[0]), node)
+    } else if kind == "name" {
+        emit("LOAD", args[0], node)
+    } else if kind == "list" or kind == "tuple" or kind == "set" {
+        for item in args[0] { expr(item) }
+        var op = "SET"
+        if kind == "list" { op = "LIST" }
+        if kind == "tuple" { op = "TUPLE" }
+        emit(op, len(args[0]), node)
+    } else if kind == "map" {
+        emit("MAP", null, node)
+        for pair in args[0] {
+            expr(pair[0])
+            expr(pair[1])
+            emit("PAIR", null, node)
+        }
+    } else if kind == "member" {
+        expr(args[0])
+        emit("MEMBER", args[1], node)
+    } else if kind == "index" {
+        expr(args[0])
+        expr(args[1])
+        emit("INDEX", null, node)
+    } else if kind == "call" {
+        expr(args[0])
+        emit("CHECK_CALL", null, node)
+        for a in args[1] { expr(a) }
+        if takes(args[0]) { written(args[1], node) }
+        emit("CALL", len(args[1]), node)
+    } else if kind == "named_call" {
+        expr(args[0])
+        emit("CHECK_CALL", null, node)
+        for a in args[1] { expr(a) }
+        emit("CHECK_NAMED", len(args[1]), node)
+        for entry in collections.items(args[2]) { expr(entry[1]) }
+        if takes(args[0]) {
+            var all = args[1]
+            for entry in collections.items(args[2]) { all = all + [entry[1]] }
+            written(all, node)
+        }
+        emit("NAMED", [len(args[1]), keys_of(args[2])], node)
+    } else if kind == "choose" {
+        let other = new_label()
+        let end = new_label()
+        expr(args[0])
+        emit("JFALSE", other, node)
+        expr(args[1])
+        emit("JUMP", end, node)
+        mark(other)
+        expr(args[2])
+        mark(end)
+    } else if kind == "once" {
+        // a value that is computed once and read several times (docs/yep/YEP-0016-between.md)
+        emit("ENTER", null, node)
+        expr(args[1])
+        emit("DECLARE", [args[0], false, null], node)
+        expr(args[2])
+        emit("LEAVE", null, node)
+    } else if kind == "change" {
+        // docs/yep/YEP-0014-methods-of-values.md: a list or a map gets its changed copy, any other value the ordinary call
+        let call = args[1]
+        let target = call["args"][0]["args"][0]
+        let name = at_node(node, "literal", [call["args"][0]["args"][1]])
+        let other = new_label()
+        let end = new_label()
+        emit("ENTER", null, node)
+        statements(args[0])
+        expr(at_node(node, "call", [at_node(node, "name", ["\x01changes"]), [target, name]]))
+        emit("JFALSE", other, node)
+        expr(at_node(node, "call", [at_node(node, "name", ["\x01change"]), [name, at_node(node, "list", [call["args"][1]]), target]]))
+        emit("DUP", null, node)
+        expr(at_node(node, "literal", [0]))
+        emit("INDEX", null, node)
+        emit("DECLARE", ["\x01r", false, null], node)
+        statements([args[2]])
+        expr(at_node(node, "literal", [1]))
+        emit("INDEX", null, node)
+        emit("JUMP", end, node)
+        mark(other)
+        expr(call)
+        mark(end)
+        emit("LEAVE", null, node)
+    } else if kind == "super" {
+        emit("SUPER", args[0], node)
+    } else if kind == "is" {
+        expr(args[0])
+        emit("IS", encode_type(args[1]), node)
+    } else if kind == "unary" {
+        expr(args[1])
+        emit("UNARY", args[0], node)
+    } else if kind == "binary" {
+        let op = args[0]
+        let left = args[1]
+        let right = args[2]
+        if op == "and" or op == "or" {
+            let finish = new_label()
+            expr(left)
+            emit("BOOL", null, node)
+            if op == "and" { emit("AND", finish, node) } else { emit("OR", finish, node) }
+            expr(right)
+            emit("BOOL", null, node)
+            mark(finish)
+            return null
+        }
+        if (op == "+" or op == "-" or op == "*") and left["node"] == "literal" and right["node"] == "literal" {
+            let x = left["args"][0]
+            let y = right["args"][0]
+            if values.is_int(x) and values.is_int(y) and x < FOLD_LIMIT and y < FOLD_LIMIT {
+                var folded = x * y
+                if op == "+" { folded = x + y }
+                if op == "-" { folded = x - y }
+                emit("CONST", folded, node)
+                return null
+            }
+        }
+        expr(left)
+        expr(right)
+        emit("BINARY", op, node)
+    } else {
+        throw {"detail": "bytecode backend: unsupported expression " + kind, "line": node["line"], "col": node["col"]}
+    }
+    return null
+}
+
+// ---- writing the payload exactly as Python's json.dumps(separators=(",", ":")) would ----
+
+let HEX_DIGITS = "0123456789abcdef"
+
+fn hex4(code) {
+    return HEX_DIGITS[int(code / 4096) % 16] + HEX_DIGITS[int(code / 256) % 16] + HEX_DIGITS[int(code / 16) % 16] + HEX_DIGITS[code % 16]
+}
+
+fn code_point(c) {
+    let bytes = encoding.utf8(c)
+    let b0 = bytes[0]
+    if b0 < 128 { return b0 }
+    if b0 < 224 { return (b0 - 192) * 64 + (bytes[1] - 128) }
+    if b0 < 240 { return (b0 - 224) * 4096 + (bytes[1] - 128) * 64 + (bytes[2] - 128) }
+    return (b0 - 240) * 262144 + (bytes[1] - 128) * 4096 + (bytes[2] - 128) * 64 + (bytes[3] - 128)
+}
+
+fn json_string(text) {
+    let chars = string.chars(text)
+    let out = collections.string_builder()
+    var i = 0
+    let n = len(chars)
+    while i < n {
+        let c = chars[i]
+        if c == "\"" {
+            out.push("\\\"")
+        } else if c == "\\" {
+            out.push("\\\\")
+        } else if c == "\n" {
+            out.push("\\n")
+        } else if c == "\r" {
+            out.push("\\r")
+        } else if c == "\t" {
+            out.push("\\t")
+        } else if c == "\x08" {
+            out.push("\\b")
+        } else if c == "\x0c" {
+            out.push("\\f")
+        } else if c < " " or c > "~" {
+            let code = ord(c)
+            if code >= 65536 {
+                let rest = code - 65536
+                out.push("\\u" + hex4(55296 + int(rest / 1024)) + "\\u" + hex4(56320 + rest % 1024))
+            } else {
+                out.push("\\u" + hex4(code))
+            }
+        } else {
+            out.push(c)
+        }
+        i = i + 1
+    }
+    return "\"" + out.to_string() + "\""
+}
+
+fn json_value(v) {
+    if v == null { return "null" }
+    if values.is_bool(v) {
+        if v { return "true" }
+        return "false"
+    }
+    if values.is_int(v) { return str(v) }
+    if values.is_float(v) {
+        if v - v != 0 { limit_error("invalid operand for CONST") }
+        return str(v)
+    }
+    if values.is_str(v) { return json_string(v) }
+    if values.is_list(v) {
+        let pieces = collections.list_builder()
+        for item in v { pieces.push(json_value(item)) }
+        return "[" + string.join(",", pieces.to_list()) + "]"
+    }
+    return str(label_at.get(v["label"]))
+}
+
+fn json_instruction(ins) {
+    return "[" + json_string(ins[0]) + "," + json_value(ins[1]) + "," + str(ins[2]) + "," + str(ins[3]) + "]"
+}
+
+fn json_chunk(i) {
+    var params = []
+    for p in chunk_params.get(i) { params = params + ["[" + json_string(p[0]) + "," + json_value(p[1]) + "]"] }
+    let code = collections.list_builder()
+    for ins in chunk_codes.get(i).to_list() { code.push(json_instruction(ins)) }
+    var text = "{\"name\":" + json_string(chunk_names.get(i)) + ",\"params\":[" + string.join(",", params) + "],\"result\":" + json_value(chunk_results.get(i)) + ",\"code\":[" + string.join(",", code.to_list()) + "]"
+    if chunk_regions.get(i) { text = text + ",\"region\":true" }
+    return text + "}"
+}
+
+fn compile(tree, file) {
+    label_at = collections.list_builder()
+    chunk_names = collections.list_builder()
+    chunk_params = collections.list_builder()
+    chunk_results = collections.list_builder()
+    chunk_codes = collections.list_builder()
+    chunk_regions = collections.list_builder()
+    cur = 0
+    depth = 0
+    loops = []
+    region = false
+    promised = false
+    takers = {}
+    variables = {}
+    float_lists = {}
+    library = {}
+    look(tree)
+    enter("<main>", [], null, false)
+    statements(tree)
+    var halt = {"line": 1, "col": 1}
+    if len(tree) > 0 { halt = tree[len(tree) - 1] }
+    emit("HALT", null, halt)
+    if chunk_names.len() > MAX_CHUNKS { limit_error("invalid chunk table") }
+    var total = 0
+    for code in chunk_codes.to_list() { total = total + len(code) }
+    if total > MAX_INSNS { limit_error("instruction limit exceeded") }
+    let chunks = collections.list_builder()
+    var i = 0
+    while i < chunk_names.len() {
+        chunks.push(json_chunk(i))
+        i = i + 1
+    }
+    let text = "[" + json_string(file) + ",[" + string.join(",", chunks.to_list()) + "]]"
+    if len(text) + 10 > MAX_BYTES { limit_error("file too large") }
+    return text
+}

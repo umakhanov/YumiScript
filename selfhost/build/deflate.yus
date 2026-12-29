@@ -1,0 +1,886 @@
+// deflate: DEFLATE (RFC 1951) compressor and decompressor in the v3 subset, no zlib, no Python, no bitwise operators (every shift and mask is a multiplication, a
+// division by a power of two or a remainder, as in zipwriter.yus).  Used by zipwriter.yus (ZIP method 8), gzip.yus (RFC 1952) and release.yus / wheelwriter.yus.
+//
+//   deflate(data)                 raw DEFLATE stream of a byte list (default effort), a list of bytes
+//   deflate_level(data, chain)    the same with an explicit hash-chain limit (1 .. 4096; 0 = store only: every block is a STORED block)
+//   inflate(data)                 the bytes of the raw DEFLATE stream that fills `data` exactly (trailing bytes are an error)
+//   inflate_at(data, start, limit)   returns [bytes, end] : decodes the stream that begins at index `start`, `end` is the index after its last byte; `limit` is the
+//                                 largest output allowed (-1: no limit), an error beyond it (protects against decompression bombs)
+//   deflate_sync(data, chain, window_bits)   a message of permessage-deflate (RFC 7692 7.2.1): raw DEFLATE blocks that are NOT final, then the header of an empty stored
+//                                 block (a sync flush) WITHOUT its trailing 00 00 FF FF, which the protocol strips from the wire; window_bits 8..15 limits the match
+//                                 distance to 2^window_bits (15 = the full 32 KiB window); an empty input gives the single byte 00
+//   inflate_message(data, limit)  the reverse (RFC 7692 7.2.2): appends 00 00 FF FF and decodes a stream that has NO final block (one with BFINAL set is accepted as
+//                                 well and ends the message); `limit` as in inflate_at; throws "inflate: ..." for any damage
+//
+//   deflate_part(data, last)      one piece of a stream that is made piece by piece (a file that is too large for one list): the pieces behind each other are one raw DEFLATE
+//                                 stream; `last` says that it is the final one.  A match does not reach back over the beginning of its piece.
+//   inflate_parts(feed, sink, limit)   the reverse: feed() gives the next bytes of the stream ([] at its end), sink(bytes) takes what comes out, in order; returns
+//                                 [bytes that came out, bytes of the stream]
+//
+// Compressor: LZ77 with 32 KiB window, hash chains over 3-byte hashes, one step of lazy matching, then for every block (at most 30000 symbols) the cheapest of
+// STORED, the FIXED Huffman code and a DYNAMIC Huffman code (length limited to 15 bits for literals / lengths and distances, 7 for the code-length code, built from a
+// sorted two-queue Huffman tree and the miniz length-limiting fix).  Deterministic: the same input and the same `chain` always give the same bytes (no clock, no
+// randomness, no dependence on memory addresses).  NOT byte-equal to zlib (a different matching strategy), only a valid stream that every inflater reads back.
+// Decompressor: canonical Huffman decoding bit by bit (the structure of zlib's puff.c); it rejects over-subscribed and incomplete codes (except one code of
+// length 1), bad block types, stored blocks whose LEN and NLEN disagree, lengths 286 / 287 and distances 30 / 31, a distance beyond the start of the output,
+// a code-length repeat with nothing before it, repeats that run past the table and every truncated stream.  Errors are thrown as "inflate: ...".
+import std.collections as collections
+
+let WINDOW = 32768
+let BLOCK_SYMBOLS = 30000
+let HASH_SIZE = 65536
+
+var P2 = []
+var LBASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+var LEXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+var DBASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+var DEXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+var CLORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+var LCODE = []
+var DCODE = []
+var FIXED_LIT = []
+var FIXED_DIST = []
+var ready = false
+
+fn init_tables() {
+    if ready { return }
+    var p = []
+    var v = 1
+    for k in range(34) {
+        p = p + [v]
+        v = v * 2
+    }
+    P2 = p
+    // length (3..258) -> length code index 0..28; 258 is code 28, not the last value of code 27
+    LCODE = [0] * 259
+    for c in range(28) {
+        for k in range(P2[LEXTRA[c]]) {
+            let l = LBASE[c] + k
+            if l <= 257 { LCODE[l] = c }
+        }
+    }
+    LCODE[258] = 28
+    // distance (1..32768) -> distance code 0..29
+    DCODE = [0] * 32769
+    for c in range(30) {
+        for k in range(P2[DEXTRA[c]]) {
+            DCODE[DBASE[c] + k] = c
+        }
+    }
+    var fl = []
+    for s in range(288) {
+        if s < 144 { fl = fl + [8] } else if s < 256 { fl = fl + [9] } else if s < 280 { fl = fl + [7] } else { fl = fl + [8] }
+    }
+    FIXED_LIT = fl
+    FIXED_DIST = [5] * 32
+    ready = true
+}
+
+// ---------------------------------------------------------------------------------------------------------------- inflate
+
+var ib = []
+var ip = 0
+var iend = 0
+var bb = 0
+var bc = 0
+
+// where the bytes come from and go to when they do not lie in one list (inflate_parts); fed: how many bytes were in the pieces before this one
+var feed = null
+var sink = null
+var fed = 0
+
+// the next piece of the stream; an error at its end
+fn more() {
+    if feed == null { throw "inflate: unexpected end of data" }
+    let next = feed()
+    if len(next) == 0 { throw "inflate: unexpected end of data" }
+    fed = fed + iend
+    ib = next
+    ip = 0
+    iend = len(next)
+}
+
+fn next_byte() {
+    if ip >= iend { more() }
+    let b = ib[ip]
+    ip = ip + 1
+    return b
+}
+
+fn getbits(n) {
+    while bc < n {
+        if ip >= iend { more() }
+        bb = bb + ib[ip] * P2[bc]
+        ip = ip + 1
+        bc = bc + 8
+    }
+    let v = bb % P2[n]
+    bb = int(bb / P2[n])
+    bc = bc - n
+    return v
+}
+
+// a canonical Huffman decoder: [count of codes per length 0..15, symbols ordered by (length, symbol)]; throws on an over-subscribed or incomplete code
+fn build_huff(lengths, n) {
+    var count = [0] * 16
+    for s in range(n) { count[lengths[s]] = count[lengths[s]] + 1 }
+    var left = 1
+    var l = 1
+    while l <= 15 {
+        left = left * 2 - count[l]
+        if left < 0 { throw "inflate: over-subscribed Huffman code" }
+        l = l + 1
+    }
+    if left > 0 {
+        // allowed only for a single code of length 1 (as zlib does) or no code at all
+        if not (n - count[0] == 1 and count[1] == 1) and n != count[0] { throw "inflate: incomplete Huffman code" }
+    }
+    var offs = [0] * 17
+    l = 1
+    while l <= 15 {
+        offs[l + 1] = offs[l] + count[l]
+        l = l + 1
+    }
+    var sym = [0] * (n + 1)
+    for s in range(n) {
+        if lengths[s] != 0 {
+            sym[offs[lengths[s]]] = s
+            offs[lengths[s]] = offs[lengths[s]] + 1
+        }
+    }
+    return [count, sym]
+}
+
+fn decode(h) {
+    let count = h[0]
+    let sym = h[1]
+    var code = 0
+    var first = 0
+    var index = 0
+    var l = 1
+    while l <= 15 {
+        if bc == 0 {
+            if ip >= iend { more() }
+            bb = ib[ip]
+            ip = ip + 1
+            bc = 8
+        }
+        code = code + bb % 2
+        bb = int(bb / 2)
+        bc = bc - 1
+        let c = count[l]
+        if code - c < first { return sym[index + (code - first)] }
+        index = index + c
+        first = (first + c) * 2
+        code = code * 2
+        l = l + 1
+    }
+    throw "inflate: invalid Huffman code"
+}
+
+fn inflate_at(data, start, limit) {
+    return inflate_core(data, start, limit, false)
+}
+
+fn inflate_parts(from, to, limit) {
+    feed = from
+    sink = to
+    fed = 0
+    try {
+        let r = inflate_core(from(), 0, limit, false)
+        feed = null
+        sink = null
+        return [r[0], fed + r[1]]
+    } catch problem {
+        feed = null
+        sink = null
+        ib = []
+        throw problem
+    }
+}
+
+// sync: the stream may end at a block boundary without a final block (the end of the input, byte aligned, ends it)
+fn inflate_core(data, start, limit, sync) {
+    init_tables()
+    ib = data
+    ip = start
+    iend = len(data)
+    bb = 0
+    bc = 0
+    if start < 0 or start > iend { throw "inflate: start is outside the data" }
+    // with a sink the room does not grow: when it is full, all but the last 32 KiB go out (a match reaches no further back)
+    var cap = if sink == null { 4096 } else { 1048576 + 2 * 65536 }
+    var out = [0] * cap
+    var n = 0
+    var gone = 0
+    var fixed_lit = null
+    var fixed_dist = null
+    var last = 0
+    var blocks = 0
+    while last == 0 {
+        if sync and blocks > 0 and ip >= iend and bc == 0 { break }
+        blocks = blocks + 1
+        last = getbits(1)
+        let kind = getbits(2)
+        if kind == 0 {
+            bb = 0
+            bc = 0
+            let size = next_byte() + next_byte() * 256
+            let inv = next_byte() + next_byte() * 256
+            if size + inv != 65535 { throw "inflate: stored block length does not match its complement" }
+            if feed == null and ip + size > iend { throw "inflate: unexpected end of data" }
+            if limit >= 0 and gone + n + size > limit { throw "inflate: output is larger than the limit" }
+            if sink != null and n + size > cap {
+                let keep = n - WINDOW
+                sink(out[0:keep])
+                for k in range(WINDOW) { out[k] = out[keep + k] }
+                gone = gone + keep
+                n = WINDOW
+            }
+            while n + size > cap {
+                out = out + ([0] * cap)
+                cap = cap * 2
+            }
+            var rest = size
+            while rest > 0 {
+                if ip >= iend { more() }
+                var part = iend - ip
+                if part > rest { part = rest }
+                for k in range(part) { out[n + k] = ib[ip + k] }
+                n = n + part
+                ip = ip + part
+                rest = rest - part
+            }
+        } else if kind == 3 {
+            throw "inflate: invalid block type"
+        } else {
+            var lit = null
+            var dist = null
+            if kind == 1 {
+                if fixed_lit == null {
+                    fixed_lit = build_huff(FIXED_LIT, 288)
+                    fixed_dist = build_huff(FIXED_DIST, 32)
+                }
+                lit = fixed_lit
+                dist = fixed_dist
+            } else {
+                let nlen = getbits(5) + 257
+                let ndist = getbits(5) + 1
+                let ncode = getbits(4) + 4
+                if nlen > 286 or ndist > 30 { throw "inflate: too many length or distance codes" }
+                var cl = [0] * 19
+                for k in range(ncode) { cl[CLORDER[k]] = getbits(3) }
+                let clh = build_huff(cl, 19)
+                var lens = [0] * (nlen + ndist)
+                var at = 0
+                while at < nlen + ndist {
+                    let s = decode(clh)
+                    if s < 16 {
+                        lens[at] = s
+                        at = at + 1
+                    } else {
+                        var rep = 0
+                        var val = 0
+                        if s == 16 {
+                            if at == 0 { throw "inflate: repeat with no previous length" }
+                            val = lens[at - 1]
+                            rep = 3 + getbits(2)
+                        } else if s == 17 {
+                            rep = 3 + getbits(3)
+                        } else {
+                            rep = 11 + getbits(7)
+                        }
+                        if at + rep > nlen + ndist { throw "inflate: too many code lengths" }
+                        for k in range(rep) { lens[at + k] = val }
+                        at = at + rep
+                    }
+                }
+                if lens[256] == 0 { throw "inflate: no end-of-block code" }
+                var ll = [0] * nlen
+                var dl = [0] * ndist
+                for k in range(nlen) { ll[k] = lens[k] }
+                for k in range(ndist) { dl[k] = lens[nlen + k] }
+                lit = build_huff(ll, nlen)
+                dist = build_huff(dl, ndist)
+            }
+            var run = true
+            while run {
+                let s = decode(lit)
+                if s < 256 {
+                    if limit >= 0 and gone + n + 1 > limit { throw "inflate: output is larger than the limit" }
+                    if n >= cap {
+                        if sink == null {
+                            out = out + ([0] * cap)
+                            cap = cap * 2
+                        } else {
+                            let keep = n - WINDOW
+                            sink(out[0:keep])
+                            for k in range(WINDOW) { out[k] = out[keep + k] }
+                            gone = gone + keep
+                            n = WINDOW
+                        }
+                    }
+                    out[n] = s
+                    n = n + 1
+                } else if s == 256 {
+                    run = false
+                } else {
+                    if s > 285 { throw "inflate: invalid length code" }
+                    let lc = s - 257
+                    let length = LBASE[lc] + getbits(LEXTRA[lc])
+                    let ds = decode(dist)
+                    if ds > 29 { throw "inflate: invalid distance code" }
+                    let d = DBASE[ds] + getbits(DEXTRA[ds])
+                    if d > n { throw "inflate: distance is too far back" }
+                    if limit >= 0 and gone + n + length > limit { throw "inflate: output is larger than the limit" }
+                    if sink != null and n + length > cap {
+                        let keep = n - WINDOW
+                        sink(out[0:keep])
+                        for k in range(WINDOW) { out[k] = out[keep + k] }
+                        gone = gone + keep
+                        n = WINDOW
+                    }
+                    while n + length > cap {
+                        out = out + ([0] * cap)
+                        cap = cap * 2
+                    }
+                    var k = 0
+                    let src = n - d
+                    while k < length {
+                        out[n + k] = out[src + k]
+                        k = k + 1
+                    }
+                    n = n + length
+                }
+            }
+        }
+    }
+    if sink != null {
+        if n > 0 { sink(out[0:n]) }
+        ib = []
+        return [gone + n, ip]
+    }
+    var result = out
+    if n != cap {
+        result = [0] * n
+        for k in range(n) { result[k] = out[k] }
+    }
+    ib = []
+    return [result, ip]
+}
+
+// permessage-deflate message (see the header): `data` is the payload as it came over the wire
+fn inflate_message(data, limit) {
+    var r = null
+    try {
+        r = inflate_core(data + [0, 0, 255, 255], 0, limit, true)
+    } catch problem {
+        ib = []
+        throw problem
+    }
+    // a block with BFINAL set ends the message: nothing but the appended 00 00 FF FF may follow it
+    if r[1] < len(data) { throw "inflate: data after the final block" }
+    return r[0]
+}
+
+fn inflate(data) {
+    let r = inflate_at(data, 0, -1)
+    if r[1] != len(data) { throw "inflate: " + str(len(data) - r[1]) + " bytes after the end of the stream" }
+    return r[0]
+}
+
+// ---------------------------------------------------------------------------------------------------------------- deflate: bit writer
+
+var wb = 0
+var wc = 0
+var wo = null
+
+fn put(value, nbits) {
+    wb = wb + value * P2[wc]
+    wc = wc + nbits
+    while wc >= 8 {
+        wo.push(wb % 256)
+        wb = int(wb / 256)
+        wc = wc - 8
+    }
+}
+
+fn align() {
+    if wc > 0 { put(0, 8 - wc) }
+}
+
+fn reverse_bits(code, nbits) {
+    var r = 0
+    var c = code
+    for k in range(nbits) {
+        r = r * 2 + c % 2
+        c = int(c / 2)
+    }
+    return r
+}
+
+// canonical codes (bit-reversed, ready for `put`) for the code lengths `lens`
+fn make_codes(lens, n) {
+    var count = [0] * 17
+    for s in range(n) { count[lens[s]] = count[lens[s]] + 1 }
+    count[0] = 0
+    var next = [0] * 17
+    var code = 0
+    var l = 1
+    while l <= 16 {
+        code = (code + count[l - 1]) * 2
+        next[l] = code
+        l = l + 1
+    }
+    var codes = [0] * n
+    for s in range(n) {
+        let ln = lens[s]
+        if ln != 0 {
+            codes[s] = reverse_bits(next[ln], ln)
+            next[ln] = next[ln] + 1
+        }
+    }
+    return codes
+}
+
+// code lengths (0 = unused) for the frequencies `freq` (size n), none longer than `maxbits`; at least two symbols get a code
+fn huff_lengths(freq, n, maxbits) {
+    var f = [0] * n
+    var used = 0
+    for s in range(n) {
+        f[s] = freq[s]
+        if f[s] > 0 { used = used + 1 }
+    }
+    var fill = 0
+    while used < 2 {
+        // a code with one symbol is incomplete: give a second symbol a (zero-cost) code so that the code is complete
+        if f[fill] == 0 {
+            f[fill] = 1
+            used = used + 1
+        }
+        fill = fill + 1
+    }
+    var keys = []
+    for s in range(n) {
+        if f[s] > 0 { keys = keys + [f[s] * 1024 + s] }
+    }
+    keys = collections.sorted(keys)
+    let m = len(keys)
+    var lens = [0] * n
+    // two-queue Huffman: leaves 0 .. m-1 in ascending weight, internal nodes m .. 2m-2 in creation order
+    var weight = [0] * (2 * m)
+    var parent = [0] * (2 * m)
+    for k in range(m) { weight[k] = int(keys[k] / 1024) }
+    var li = 0
+    var ii = m
+    var made = m
+    while made < 2 * m - 1 {
+        var a = 0
+        var b = 0
+        if li < m and (ii >= made or weight[li] <= weight[ii]) {
+            a = li
+            li = li + 1
+        } else {
+            a = ii
+            ii = ii + 1
+        }
+        if li < m and (ii >= made or weight[li] <= weight[ii]) {
+            b = li
+            li = li + 1
+        } else {
+            b = ii
+            ii = ii + 1
+        }
+        weight[made] = weight[a] + weight[b]
+        parent[a] = made
+        parent[b] = made
+        made = made + 1
+    }
+    var depth = [0] * (2 * m)
+    var num = [0] * (m + 2)
+    var k = 2 * m - 3
+    while k >= 0 {
+        depth[k] = depth[parent[k]] + 1
+        if k < m { num[depth[k]] = num[depth[k]] + 1 }
+        k = k - 1
+    }
+    // limit the lengths (the miniz fix): clamp, then repair the Kraft sum
+    var cnt = [0] * (maxbits + 1)
+    var d = 1
+    while d <= m {
+        if d <= maxbits { cnt[d] = cnt[d] + num[d] } else { cnt[maxbits] = cnt[maxbits] + num[d] }
+        d = d + 1
+    }
+    var total = 0
+    d = 1
+    while d <= maxbits {
+        total = total + cnt[d] * P2[maxbits - d]
+        d = d + 1
+    }
+    while total != P2[maxbits] {
+        cnt[maxbits] = cnt[maxbits] - 1
+        var j = maxbits - 1
+        while j >= 1 {
+            if cnt[j] > 0 {
+                cnt[j] = cnt[j] - 1
+                cnt[j + 1] = cnt[j + 1] + 2
+                break
+            }
+            j = j - 1
+        }
+        total = total - 1
+    }
+    // the rarest symbols get the longest codes
+    var at = 0
+    d = maxbits
+    while d >= 1 {
+        for q in range(cnt[d]) {
+            lens[keys[at] % 1024] = d
+            at = at + 1
+        }
+        d = d - 1
+    }
+    return lens
+}
+
+// ---------------------------------------------------------------------------------------------------------------- deflate: symbols and blocks
+
+var SL = []
+var SD = []
+var nsym = 0
+// the hash chains are module variables on purpose: a list that is passed to a function and then changed is copied on that change (copy-on-write), which
+// made a 32768-entry table cost a full copy per call
+var HEAD = []
+var PREV = []
+// the longest distance a match may reach back (32768, or 2^window_bits of deflate_sync)
+var maxdist = 32768
+
+// writes the block made of the symbols SL / SD[0 .. nsym), covering the input bytes data[bstart .. bend)
+fn flush_block(data, bstart, bend, final) {
+    var fin = 0
+    if final { fin = 1 }
+    var lf = [0] * 286
+    var df = [0] * 30
+    var extra = 0
+    for k in range(nsym) {
+        if SD[k] == 0 {
+            lf[SL[k]] = lf[SL[k]] + 1
+        } else {
+            let lc = LCODE[SL[k]]
+            let dc = DCODE[SD[k]]
+            lf[257 + lc] = lf[257 + lc] + 1
+            df[dc] = df[dc] + 1
+            extra = extra + LEXTRA[lc] + DEXTRA[dc]
+        }
+    }
+    lf[256] = 1
+    let ll = huff_lengths(lf, 286, 15)
+    let dl = huff_lengths(df, 30, 15)
+    var hlit = 286
+    while hlit > 257 and ll[hlit - 1] == 0 { hlit = hlit - 1 }
+    var hdist = 30
+    while hdist > 1 and dl[hdist - 1] == 0 { hdist = hdist - 1 }
+    // run-length coded code lengths
+    var seq = []
+    for k in range(hlit) { seq = seq + [ll[k]] }
+    for k in range(hdist) { seq = seq + [dl[k]] }
+    let m = len(seq)
+    let isym = collections.list_builder()
+    let iext = collections.list_builder()
+    var i = 0
+    while i < m {
+        let v = seq[i]
+        var run = 1
+        while i + run < m and seq[i + run] == v { run = run + 1 }
+        i = i + run
+        if v == 0 {
+            while run >= 11 {
+                var r = run
+                if r > 138 { r = 138 }
+                isym.push(18)
+                iext.push(r - 11)
+                run = run - r
+            }
+            if run >= 3 {
+                isym.push(17)
+                iext.push(run - 3)
+                run = 0
+            }
+            while run > 0 {
+                isym.push(0)
+                iext.push(0)
+                run = run - 1
+            }
+        } else {
+            isym.push(v)
+            iext.push(0)
+            run = run - 1
+            while run >= 3 {
+                var r = run
+                if r > 6 { r = 6 }
+                isym.push(16)
+                iext.push(r - 3)
+                run = run - r
+            }
+            while run > 0 {
+                isym.push(v)
+                iext.push(0)
+                run = run - 1
+            }
+        }
+    }
+    let items = isym.to_list()
+    let exts = iext.to_list()
+    var cf = [0] * 19
+    for s in items { cf[s] = cf[s] + 1 }
+    let cl = huff_lengths(cf, 19, 7)
+    var hclen = 19
+    while hclen > 4 and cl[CLORDER[hclen - 1]] == 0 { hclen = hclen - 1 }
+    var header = 14 + 3 * hclen + cf[16] * 2 + cf[17] * 3 + cf[18] * 7
+    for s in range(19) { header = header + cf[s] * cl[s] }
+    var dynamic = 3 + header + extra
+    var fixed = 3 + extra
+    for s in range(286) {
+        dynamic = dynamic + lf[s] * ll[s]
+        fixed = fixed + lf[s] * FIXED_LIT[s]
+    }
+    for s in range(30) {
+        dynamic = dynamic + df[s] * dl[s]
+        fixed = fixed + df[s] * FIXED_DIST[s]
+    }
+    let span = bend - bstart
+    var pieces = int((span + 65534) / 65535)
+    if pieces == 0 { pieces = 1 }
+    // a stored block costs its header (3 bits + padding up to 7), 4 bytes of length fields and the bytes
+    let stored = pieces * 40 + span * 8 + 7
+    if stored < dynamic and stored < fixed {
+        write_stored(data, bstart, bend, final)
+        nsym = 0
+        return
+    }
+    var lit_lens = FIXED_LIT
+    var dist_lens = FIXED_DIST
+    var use_dynamic = false
+    if dynamic < fixed { use_dynamic = true }
+    put(fin, 1)
+    if use_dynamic {
+        put(2, 2)
+        put(hlit - 257, 5)
+        put(hdist - 1, 5)
+        put(hclen - 4, 4)
+        for k in range(hclen) { put(cl[CLORDER[k]], 3) }
+        let ccodes = make_codes(cl, 19)
+        for k in range(len(items)) {
+            let s = items[k]
+            put(ccodes[s], cl[s])
+            if s == 16 { put(exts[k], 2) } else if s == 17 { put(exts[k], 3) } else if s == 18 { put(exts[k], 7) }
+        }
+        lit_lens = ll
+        dist_lens = dl
+    } else {
+        put(1, 2)
+    }
+    // the whole table: the fixed code assigns its 8-bit codes over symbols 0..143 and 280..287, so counting only 286 symbols would shift the 9-bit codes
+    let lcodes = make_codes(lit_lens, len(lit_lens))
+    let dcodes = make_codes(dist_lens, len(dist_lens))
+    for k in range(nsym) {
+        let v = SL[k]
+        let d = SD[k]
+        if d == 0 {
+            put(lcodes[v], lit_lens[v])
+        } else {
+            let lc = LCODE[v]
+            put(lcodes[257 + lc], lit_lens[257 + lc])
+            if LEXTRA[lc] > 0 { put(v - LBASE[lc], LEXTRA[lc]) }
+            let dc = DCODE[d]
+            put(dcodes[dc], dist_lens[dc])
+            if DEXTRA[dc] > 0 { put(d - DBASE[dc], DEXTRA[dc]) }
+        }
+    }
+    put(lcodes[256], lit_lens[256])
+    nsym = 0
+}
+
+// STORED blocks (at most 65535 bytes each) for data[lo .. hi); the last one carries the final bit when `final`
+fn write_stored(data, lo, hi, final) {
+    var at = lo
+    var first = true
+    while first or at < hi {
+        first = false
+        var size = hi - at
+        if size > 65535 { size = 65535 }
+        var fin = 0
+        if final and at + size >= hi { fin = 1 }
+        put(fin, 1)
+        put(0, 2)
+        align()
+        wo.push(size % 256)
+        wo.push(int(size / 256))
+        wo.push((65535 - size) % 256)
+        wo.push(int((65535 - size) / 256))
+        for k in range(size) { wo.push(data[at + k]) }
+        at = at + size
+    }
+}
+
+// the longest match for position i among the chain starting at cand, longer than `above`; returns [length, distance] ([0, 0] when none)
+fn longest(data, n, i, cand, above, chain) {
+    var best = above
+    var bestd = 0
+    var maxlen = n - i
+    if maxlen > 258 { maxlen = 258 }
+    var c = cand
+    var left = chain
+    let limit = i - maxdist
+    while c >= 0 and c > limit and left > 0 and best < maxlen {
+        if data[c + best] == data[i + best] {
+            var l = 0
+            while l < maxlen and data[c + l] == data[i + l] { l = l + 1 }
+            if l > best {
+                best = l
+                bestd = i - c
+            }
+        }
+        c = PREV[c % WINDOW]
+        left = left - 1
+    }
+    if bestd == 0 { return [0, 0] }
+    return [best, bestd]
+}
+
+fn deflate_level(data, chain) {
+    maxdist = 32768
+    return deflate_core(data, chain, false)
+}
+
+// one message of permessage-deflate: see the header of this file
+fn deflate_sync(data, chain, window_bits) {
+    init_tables()
+    maxdist = 32768
+    if window_bits >= 8 and window_bits < 15 { maxdist = P2[window_bits] }
+    let out = deflate_core(data, chain, true)
+    maxdist = 32768
+    return out
+}
+
+// sync: the blocks are not final and the output ends with the header of an empty stored block (BFINAL 0, BTYPE 00) padded to a byte: the 00 00 FF FF that
+// follows it in a sync flush is left out
+fn deflate_core(data, chain, sync) {
+    init_tables()
+    let n = len(data)
+    wb = 0
+    wc = 0
+    wo = collections.list_builder()
+    SL = [0] * (BLOCK_SYMBOLS + 1)
+    SD = [0] * (BLOCK_SYMBOLS + 1)
+    nsym = 0
+    if n == 0 and sync {
+        put(0, 3)
+        align()
+        let empty_out = wo.to_list()
+        wo = null
+        return empty_out
+    }
+    if chain == 0 {
+        write_stored(data, 0, n, not sync)
+        if sync { put(0, 3) }
+        align()
+        let stored_out = wo.to_list()
+        wo = null
+        return stored_out
+    }
+    HEAD = [-1] * HASH_SIZE
+    PREV = [-1] * WINDOW
+    var bstart = 0
+    var covered = 0
+    var i = 0
+    var have = false
+    var plen = 2
+    var pdist = 0
+    while i < n {
+        var clen = 0
+        var cdist = 0
+        if i + 3 <= n {
+            let h = (data[i] * 65536 + data[i + 1] * 256 + data[i + 2]) % 65521
+            let cand = HEAD[h]
+            PREV[i % WINDOW] = cand
+            HEAD[h] = i
+            var budget = chain
+            if plen >= 32 { budget = int(chain / 4) + 1 }
+            if plen < 258 {
+                var above = plen
+                if above < 2 { above = 2 }
+                let r = longest(data, n, i, cand, above, budget)
+                clen = r[0]
+                cdist = r[1]
+                if clen == 3 and cdist > 4096 { clen = 0 }
+            }
+        }
+        if have and plen >= 3 and clen <= plen {
+            // the match found one step earlier is the better one
+            SL[nsym] = plen
+            SD[nsym] = pdist
+            nsym = nsym + 1
+            covered = covered + plen
+            var k = i + 1
+            let stop = i - 1 + plen
+            while k < stop {
+                if k + 3 <= n {
+                    let h2 = (data[k] * 65536 + data[k + 1] * 256 + data[k + 2]) % 65521
+                    PREV[k % WINDOW] = HEAD[h2]
+                    HEAD[h2] = k
+                }
+                k = k + 1
+            }
+            i = stop
+            have = false
+            plen = 2
+            pdist = 0
+        } else {
+            if have {
+                SL[nsym] = data[i - 1]
+                SD[nsym] = 0
+                nsym = nsym + 1
+                covered = covered + 1
+            }
+            have = true
+            if clen >= 3 {
+                plen = clen
+                pdist = cdist
+            } else {
+                plen = 2
+                pdist = 0
+            }
+            i = i + 1
+        }
+        if nsym >= BLOCK_SYMBOLS - 1 {
+            flush_block(data, bstart, covered, false)
+            bstart = covered
+        }
+    }
+    if have {
+        SL[nsym] = data[n - 1]
+        SD[nsym] = 0
+        nsym = nsym + 1
+        covered = covered + 1
+    }
+    flush_block(data, bstart, covered, not sync)
+    if sync { put(0, 3) }
+    align()
+    let result = wo.to_list()
+    wo = null
+    HEAD = []
+    PREV = []
+    return result
+}
+
+fn deflate(data) {
+    return deflate_level(data, 48)
+}
+
+fn deflate_part(data, last) {
+    maxdist = 32768
+    if last { return deflate_core(data, 48, false) }
+    // blocks that are not final, then an empty stored block, so that the next piece begins with a whole byte
+    return deflate_core(data, 48, true) + [0, 0, 255, 255]
+}

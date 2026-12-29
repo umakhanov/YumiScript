@@ -1,0 +1,185 @@
+// ECDSA over P-256 with SHA-256 for signing application packages on the developer's own machine: a key pair, a self-signed certificate, a signature (RFC 6979: the
+// same key and data always give the same signature, so a package is reproducible).  Big integers of YumiScript, no C.  NOT constant time: never use it in a server.
+import std.crypto as crypto
+import std.encoding as encoding
+
+let P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff
+let N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+let G = [0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296, 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5, 1]
+
+// 32 bytes, the highest first.  `/` gives a float, so a large number is taken apart by comparing and subtracting
+fn big(n) {
+    var rest = n
+    var out = []
+    for i in range(32) {
+        var byte = 0
+        var bit = 128
+        while bit > 0 {
+            let weight = 2 ** (8 * (31 - i)) * bit
+            if rest >= weight {
+                rest = rest - weight
+                byte = byte + bit
+            }
+            bit = int(bit / 2)
+        }
+        out = out + [byte]
+    }
+    return out
+}
+
+fn number(bytes) {
+    var n = 0
+    for b in bytes { n = n * 256 + b }
+    return n
+}
+
+fn unhex(text) {
+    let digits = "0123456789abcdef"
+    var value = {}
+    var i = 0
+    for c in digits {
+        value[c] = i
+        i = i + 1
+    }
+    var out = []
+    i = 0
+    while i < len(text) {
+        out = out + [16 * value[text[i]] + value[text[i + 1]]]
+        i = i + 2
+    }
+    return out
+}
+
+fn sha256(bytes) { return unhex(crypto.sha256_bytes(bytes)) }
+
+fn _power(base, exponent, m) {
+    var result = 1
+    for byte in big(exponent) {
+        var bit = 128
+        while bit > 0 {
+            result = result * result % m
+            if byte % (2 * bit) >= bit { result = result * base % m }
+            bit = int(bit / 2)
+        }
+    }
+    return result
+}
+
+// points are [X, Y, Z] in Jacobian coordinates; Z = 0 is the point at infinity
+fn _double(p) {
+    if p[2] == 0 { return p }
+    let yy = p[1] * p[1] % P
+    let s = 4 * p[0] * yy % P
+    let zz = p[2] * p[2] % P
+    let m = 3 * (p[0] - zz) * (p[0] + zz) % P
+    let x = (m * m - 2 * s) % P
+    return [x, (m * (s - x) - 8 * yy * yy) % P, 2 * p[1] * p[2] % P]
+}
+
+fn _add(p, q) {
+    if p[2] == 0 { return q }
+    if q[2] == 0 { return p }
+    let z1 = p[2] * p[2] % P
+    let z2 = q[2] * q[2] % P
+    let u1 = p[0] * z2 % P
+    let u2 = q[0] * z1 % P
+    let s1 = p[1] * q[2] * z2 % P
+    let s2 = q[1] * p[2] * z1 % P
+    if u1 == u2 {
+        if s1 == s2 { return _double(p) }
+        return [1, 1, 0]
+    }
+    let h = (u2 - u1) % P
+    let r = (s2 - s1) % P
+    let hh = h * h % P
+    let hhh = h * hh % P
+    let v = u1 * hh % P
+    let x = (r * r - hhh - 2 * v) % P
+    return [x, (r * (v - x) - s1 * hhh) % P, h * p[2] * q[2] % P]
+}
+
+fn _times(k, p) {
+    var out = [1, 1, 0]
+    for byte in big(k) {
+        var bit = 128
+        while bit > 0 {
+            out = _double(out)
+            if byte % (2 * bit) >= bit { out = _add(out, p) }
+            bit = int(bit / 2)
+        }
+    }
+    let inverse = _power(out[2], P - 2, P)
+    let square = inverse * inverse % P
+    return [out[0] * square % P, out[1] * square * inverse % P]
+}
+
+// ---------------------------------------------------------------- DER
+fn der(tag, body) {
+    let n = len(body)
+    if n < 128 { return [tag, n] + body }
+    if n < 256 { return [tag, 0x81, n] + body }
+    return [tag, 0x82, int(n / 256), n % 256] + body
+}
+
+fn _rest(bytes) {
+    var out = []
+    var i = 1
+    while i < len(bytes) {
+        out = out + [bytes[i]]
+        i = i + 1
+    }
+    return out
+}
+
+fn _der_number(n) {
+    var bytes = big(n)
+    while len(bytes) > 1 and bytes[0] == 0 { bytes = _rest(bytes) }
+    if bytes[0] >= 128 { bytes = [0] + bytes }
+    return der(2, bytes)
+}
+
+let ECDSA_SHA256 = [0x30, 10, 6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2]
+let EC_P256 = [0x30, 19, 6, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1, 6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7]
+
+fn _hmac(key, data) { return unhex(crypto.hmac_sha256(key, data)) }
+
+fn sign(secret, data) {
+    let digest = sha256(data)
+    let e = number(digest)
+    let seed = big(secret) + big(e % N)
+    var v = [1, 1, 1, 1, 1, 1, 1, 1]
+    v = v + v
+    v = v + v
+    var k = []
+    for x in v { k = k + [0] }
+    k = _hmac(k, v + [0] + seed)
+    v = _hmac(k, v)
+    k = _hmac(k, v + [1] + seed)
+    v = _hmac(k, v)
+    while true {
+        v = _hmac(k, v)
+        let nonce = number(v)
+        if nonce > 0 and nonce < N {
+            let r = _times(nonce, G)[0] % N
+            let s = _power(nonce, N - 2, N) * (e + r * secret) % N
+            if r != 0 and s != 0 { return der(0x30, _der_number(r) + _der_number(s)) }
+        }
+        k = _hmac(k, v + [0])
+        v = _hmac(k, v)
+    }
+}
+
+// a new key: [secret number, public key (SubjectPublicKeyInfo), self-signed certificate]
+fn create(owner) {
+    let secret = number(crypto.random_bytes(40)) % (N - 1) + 1
+    return complete(secret, owner)
+}
+
+fn complete(secret, owner) {
+    let point = _times(secret, G)
+    let public = der(0x30, EC_P256 + der(3, [0, 4] + big(point[0]) + big(point[1])))
+    let name = der(0x30, der(0x31, der(0x30, [6, 3, 0x55, 4, 3] + der(0x0c, encoding.utf8(owner)))))
+    let valid = der(0x30, der(0x17, encoding.utf8("260101000000Z")) + der(0x18, encoding.utf8("20560101000000Z")))
+    let body = der(0x30, [2, 1, 1] + ECDSA_SHA256 + name + valid + name + public)
+    return [secret, public, der(0x30, body + ECDSA_SHA256 + der(3, [0] + sign(secret, body)))]
+}

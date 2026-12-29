@@ -1,0 +1,139 @@
+import "app.yus" as shell
+import "data.yus" as data
+import std.web as web
+import std.ui as ui
+import std.crypto as crypto
+
+# Веб-панель: вход по одноразовому коду из бота (команда /panel), пароли не хранятся.
+let app = shell.app
+let panel = web.group(app, "/admin")
+let attempts = web.group(app, "/admin/login")
+web.rate_limit(attempts, 10, 60)
+let login_guard = web.login_guard(10, 300, 900)  # неверные коды: 10 за 5 минут с одного адреса — блокировка на 15 минут
+
+fn role_of(req) { return web.session_get(req, "role", "") }
+fn field(req, name) {
+    try { let value = req["body"][name][0]; return value } catch e { return "" }
+}
+fn page(req, title, children) {
+    let bar = ui.region("nav", [ui.row([
+        ui.link("Сводка", "/admin"), ui.link("Заказы", "/admin/orders"), ui.link("Люди", "/admin/users"), ui.link("Настройки", "/admin/settings"), ui.link("Журнал", "/admin/audit")
+    ])])
+    return web.page(ui.html(title, [bar, ui.title(title)] + children))
+}
+fn form(req, action, fields, label) { return ui.form(action, [ui.hidden("csrf", web.session_get(req, "csrf", ""))] + fields + [ui.submit(label)]) }
+fn text_field(name, label, value = "") { return ui.field(label, value, name = name, rules = {"required": true}) }
+
+# Охранник: без входа только страница логина; все POST требуют CSRF-токен сессии.
+fn guard(req) {
+    if req["path"] == "/admin/login" { return null }
+    if role_of(req) == "" {
+        if req["method"] == "GET" { return web.redirect("/admin/login") }
+        return web.text("Нужен вход", 401)
+    }
+    if req["method"] == "POST" {
+        let sent = field(req, "csrf")
+        let expected = web.session_get(req, "csrf", "")
+        if expected == "" or not crypto.equal(sent, expected) { return web.text("CSRF-проверка не пройдена", 403) }
+    }
+    return null
+}
+web.before(panel, guard)
+web.before(attempts, guard)
+
+fn login(req) {
+    if req["method"] == "GET" {
+        return web.page(ui.html("Вход", [
+            ui.title("Вход для сотрудников"),
+            ui.text("Отправьте боту /panel и введите полученный код."),
+            ui.form("/admin/login", [text_field("user_id", "Ваш Telegram ID"), text_field("code", "Код из бота"), ui.submit("Войти")])
+        ]))
+    }
+    let client = req["client"]
+    if web.login_blocked(login_guard, client) > 0 { return web.headers(web.text("Слишком много попыток. Подождите.", 429), {"Retry-After": str(web.login_blocked(login_guard, client))}) }
+    var id = 0
+    try { id = int(field(req, "user_id")) } catch e { web.login_failed(login_guard, client); return web.text("Неверный вход", 403) }
+    let code = field(req, "code")
+    let user = data.user_by_id(id)
+    if user == null or user["role"] == "user" or not data.check_login_code(id, code) { web.login_failed(login_guard, client); return web.text("Неверный вход", 403) }
+    web.login_succeeded(login_guard, client)
+    web.session_set(req, "role", user["role"])
+    web.session_set(req, "actor", id)
+    web.session_set(req, "csrf", crypto.token_hex(16))
+    web.session_rotate(req)  # новый идентификатор сессии после входа: защита от подмены сессии
+    data.audit(id, "login", user["role"])
+    return web.redirect("/admin")
+}
+fn logout(req) { web.session_destroy(req); return web.redirect("/admin/login") }
+
+fn dashboard(req) {
+    let s = data.stats()
+    var money = ""
+    for currency in s["revenue"].items() { money = money + currency[0] + " " + currency[1] + "  " }
+    return page(req, "Сводка", [
+        ui.text(f"Людей: ${s["users"]}, согласились на уведомления: ${s["consent"]}"),
+        ui.text(f"Заказов: ${s["orders"]}, оплачено: ${s["paid"]}, отклонено: ${s["failed"]}"),
+        ui.text("Выручка: " + money),
+        form(req, "/admin/logout", [], "Выйти")
+    ])
+}
+fn orders(req) {
+    var rows = []
+    for order in data.all_orders() {
+        var action = ""
+        if role_of(req) == "admin" and order["status"] == "paid" { action = form(req, "/admin/refund", [ui.hidden("id", order["id"])], "Вернуть") }
+        rows.add([order["id"], order["user_id"], data.money(order["amount_minor"]) + " " + order["currency"], order["status"], action])
+    }
+    return page(req, "Заказы", [ui.table(["№", "Человек", "Сумма", "Статус", ""], rows)])
+}
+fn refund(req) {
+    if role_of(req) != "admin" { return web.text("Только администратор", 403) }
+    var id = 0
+    try { id = int(field(req, "id")) } catch e { return web.text("Неверный номер", 400) }
+    if not data.refund(web.session_get(req, "actor", 0), id) { return web.text("Вернуть можно только оплаченный заказ", 409) }
+    return web.redirect("/admin/orders")
+}
+fn people(req) {
+    var rows = []
+    for user in data.users() {
+        var action = ""
+        if role_of(req) == "admin" { action = form(req, "/admin/role", [ui.hidden("id", user["id"]), text_field("role", "user, manager или admin", user["role"])], "Назначить") }
+        rows.add([user["id"], user["name"], user["role"], action])
+    }
+    return page(req, "Люди", [ui.table(["ID", "Имя", "Роль", ""], rows)])
+}
+fn change_role(req) {
+    if role_of(req) != "admin" { return web.text("Только администратор", 403) }
+    var id = 0
+    try { id = int(field(req, "id")) } catch e { return web.text("Неверный номер", 400) }
+    let answer = data.set_role(web.session_get(req, "actor", 0), id, field(req, "role"))
+    if answer != "ok" { return web.text(answer, 409) }
+    web.session_end_all(app, "actor", id)  # у человека со сменённой ролью все открытые входы закрываются сразу
+    return web.redirect("/admin/users")
+}
+fn settings(req) {
+    var children = [ui.text("Приветствие бота: " + data.setting("welcome", ""))]
+    if role_of(req) == "admin" { children.add(form(req, "/admin/settings", [text_field("welcome", "Новый текст приветствия")], "Сохранить")) }
+    return page(req, "Настройки", children)
+}
+fn save_settings(req) {
+    if role_of(req) != "admin" { return web.text("Только администратор", 403) }
+    let text = field(req, "welcome")
+    if len(text) < 1 or len(text) > 300 { return web.text("От 1 до 300 символов", 400) }
+    data.set_setting(web.session_get(req, "actor", 0), "welcome", text)
+    return web.redirect("/admin/settings")
+}
+fn audit(req) {
+    return page(req, "Журнал", [ui.list(data.audit_log().map(fn(item) => item["at"] + "  " + item["actor"] + "  " + item["action"] + "  " + item["detail"]))])
+}
+web.get(attempts, "/", login)
+web.post(attempts, "/", login)
+web.post(panel, "/logout", logout)
+web.get(panel, "/", dashboard)
+web.get(panel, "/orders", orders)
+web.post(panel, "/refund", refund)
+web.get(panel, "/users", people)
+web.post(panel, "/role", change_role)
+web.get(panel, "/settings", settings)
+web.post(panel, "/settings", save_settings)
+web.get(panel, "/audit", audit)

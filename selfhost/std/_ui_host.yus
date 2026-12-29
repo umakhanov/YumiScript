@@ -1,0 +1,345 @@
+// The host side of std.ui in a native program: the program answers its own window over a loopback connection.  The window is the system's web view (_ui_window.yus, Linux
+// x86-64 with GTK 3 and WebKitGTK 4.1) or an installed Chromium browser without its bars (on Windows Edge, which is part of the system); on macOS without such a browser the
+// page opens in the user's own browser and the program ends when it is closed.  What differs between the systems is in _ui_desktop.yus.  The address carries a random word: another program or page that does not
+// know it gets 404.
+//
+// Environment: YUMI_UI_NO_WINDOW=1 prints the address instead of opening a window (tests), YUMI_UI_BROWSER names a browser, YUMI_UI_NAME the name under which
+// kept values are stored (default: the name of the executable), YUMI_UI_DATA their directory, YUMI_UI_ASSETS the directory of pictures (default: `assets` next to the executable).
+import std.net as net
+import std.process as process
+import std.system as system
+import std.files as files
+import std.string as string
+import std.encoding as encoding
+import std.crypto as crypto
+import std.path as path
+import std.json as json
+import std.tasks as tasks
+import std.http as http
+import std.time as time
+import std.collections as collections
+import "_py.yus" as py
+import "_ui_page.yus" as ui_page
+import "_ui_extras.yus" as extras
+import "_ui_window.yus" as window_program
+import "_ui_desktop.yus" as desktop
+
+let _LIMIT = 33554432           // bytes of one event (a chosen file arrives in one)
+let _TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml", ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".wav": "audio/wav", ".mp4": "video/mp4", ".webm": "video/webm", ".woff2": "font/woff2", ".woff": "font/woff", ".ttf": "font/ttf"}
+let _QUIET = {"stdin": "null", "stdout": "null", "stderr": "null"}
+let _GONE = 5.0                 // seconds without a page (a reload is much shorter)
+var _secret = ""
+var _offset = 0                 // minutes from UTC, told by the page at its start
+var _finished = []              // [done, result, problem] of work that has ended
+var _listeners = []             // connections of the page that wait for such work
+
+fn _get(name) { return system.getenv(name, "") }
+
+fn local() { return false }
+fn address() { return "" }
+fn telegram() { return "" }
+fn session(name) { return null }
+fn set_offset(minutes) { _offset = minutes }
+fn offset() { return _offset }
+fn screen() { return null }
+
+// ---------------------------------------------------------------- kept values, files, messages
+fn _name() {
+    let given = system.getenv("YUMI_UI_NAME", "")
+    if given != "" { return given }
+    let own = path.name(desktop.plain(system.executable()))
+    if string.ends_with(string.lower(own), ".exe") { return string.slice(own, 0, len(own) - 4) }
+    return own
+}
+
+fn _data_file() {
+    var base = system.getenv("YUMI_UI_DATA", "")
+    if base == "" { base = path.join(desktop.data(system.platform(), _get), _name()) }
+    return path.join(base, "kept.json")
+}
+
+fn saved() {
+    let file = _data_file()
+    if not files.exists(file) { return {} }
+    try { return json.parse(files.read_text(file)) } catch problem {
+        // never overwrite what the user may still want to rescue
+        files.rename(file, file + ".damaged")
+        return {}
+    }
+}
+
+fn keep(all) {
+    let file = _data_file()
+    files.mkdir_p(path.parent(file))
+    files.write_text(file + ".new", json.encode(all))
+    files.rename(file + ".new", file)
+    return true
+}
+
+fn save(name, bytes) {
+    let directory = path.join(desktop.home(system.platform(), _get), "Downloads")
+    files.mkdir_p(directory)
+    let suffix = path.suffix(name)
+    let stem = string.slice(name, 0, len(name) - len(suffix))
+    var target = path.join(directory, name)
+    var n = 2
+    while files.exists(target) {
+        target = path.join(directory, stem + " " + str(n) + suffix)
+        n = n + 1
+    }
+    files.write_bytes(target, bytes)
+    return target
+}
+
+// the first command whose program exists, or null
+fn _present(commands) {
+    for command in commands { if files.exists(command[0]) { return command } }
+    return null
+}
+
+fn notify(heading, text) {
+    let command = _present(desktop.messengers(system.platform(), _get, heading, text))
+    if command == null { return false }
+    try { return process.run(command, 5)["code"] == 0 } catch problem { return false }
+}
+
+// ---------------------------------------------------------------- work beside the interface: a green thread (std.tasks); its end is told to the page
+fn _end(done, result, problem) {
+    _finished = _finished + [[done, result, problem]]
+    for conn in _listeners { _reply(conn, "200 OK", "text/plain", "ready") }
+    _listeners = []
+}
+
+fn later(work, done, wake) {
+    tasks.spawn(fn() {
+        try {
+            let result = work()
+            _end(done, result, null)
+        } catch problem { _end(done, null, str(problem)) }
+    })
+}
+
+fn request(method, address, body, headers, done, wake) {
+    later(fn() {
+        try {
+            let answer = http.request(method, address, body, headers, 30)
+            return {"status": answer["status"], "headers": answer["headers"], "body": answer["body"], "error": ""}
+        } catch problem { return {"status": 0, "headers": {}, "body": "", "error": str(problem)} }
+    }, done, wake)
+    return true
+}
+
+fn work() {
+    let ended = _finished
+    _finished = []
+    for one in ended {
+        if one[2] != null { throw one[2] }
+        let done = one[0]
+        if done != null { done(one[1]) }
+    }
+}
+
+// ---------------------------------------------------------------- the page and its events
+fn _reply(conn, status, media, body, more = "") {
+    var bytes = body
+    if media != "" and string.split(media, "/")[0] not in ["image", "audio", "video", "font"] { bytes = encoding.utf8(body) }      // a file of assets is bytes already
+    let head = "HTTP/1.1 " + status + "\r\nContent-Type: " + media + "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: " + str(len(bytes)) + "\r\n" + more + "\r\n"
+    try {
+        net.send(conn, encoding.utf8(head) + bytes)
+        return true
+    } catch problem { return false }
+}
+
+fn _asset(conn, name, asked) {
+    var directory = system.getenv("YUMI_UI_ASSETS", "")
+    if directory == "" { directory = path.join(path.parent(system.executable()), "assets") }
+    let kind = string.lower(path.suffix(name))
+    let file = directory + "/" + name
+    if len(string.split(name, "..")) > 1 or not collections.contains(_TYPES, kind) or not files.exists(file) { return _reply(conn, "404 Not Found", "text/plain; charset=utf-8", "not found") }
+    let data = files.read_bytes(file)
+    let piece = py.byte_range(asked, len(data))
+    if piece == null { return _reply(conn, "200 OK", _TYPES[kind], data, "Accept-Ranges: bytes\r\n") }
+    if len(piece) == 0 { return _reply(conn, "416 Range Not Satisfiable", "text/plain; charset=utf-8", "", "Content-Range: bytes */" + str(len(data)) + "\r\n") }
+    return _reply(conn, "206 Partial Content", _TYPES[kind], data[piece[0]:piece[1] + 1], "Accept-Ranges: bytes\r\nContent-Range: bytes " + str(piece[0]) + "-" + str(piece[1]) + "/" + str(len(data)) + "\r\n")
+}
+
+// one request of a kept connection; false when the connection is over
+fn _serve(conn, start, handle) {
+    try {
+        let first = net.read_line(conn)
+        if first == null or first == "" { return false }
+        var size = 0
+        var asked = null
+        var line = string.trim(net.read_line(conn), "\r\n")
+        while line != "" {
+            let pair = string.split(line, ":", 1)
+            if string.lower(pair[0]) == "content-length" { size = int(string.trim(pair[1], " ")) }
+            if string.lower(pair[0]) == "range" { asked = pair[1] }
+            line = string.trim(net.read_line(conn), "\r\n")
+        }
+        if size > _LIMIT { return false }
+        var body = ""
+        if size > 0 { body = net.read_exact(conn, size) }
+        let words = string.split(first, " ")
+        let base = "/" + _secret + "/"
+        if words[0] == "POST" and words[1] == base + "event" {
+            var answer = ""
+            try { answer = handle(body) } catch problem {
+                return _reply(conn, "500 Error", "text/plain; charset=utf-8", "YumiScript error: " + str(problem))
+            }
+            return _reply(conn, "200 OK", "application/json", answer)
+        }
+        if words[0] == "POST" and words[1] == base + "open" {
+            _external(body)
+            return _reply(conn, "200 OK", "text/plain", "")
+        }
+        if words[0] == "GET" and words[1] == base { return _reply(conn, "200 OK", "text/html; charset=utf-8", ui_page.html("YumiScriptUI.native().catch(YumiScriptUI.failed);", extras.scripts(extras.NAMES, true))) }
+        if words[0] == "GET" and words[1] == base + "wait" {
+            if len(_finished) > 0 { return _reply(conn, "200 OK", "text/plain", "ready") }
+            _listeners = _listeners + [conn]
+            return true
+        }
+        if words[0] == "GET" and string.starts_with(words[1], base + "assets/") { return _asset(conn, string.slice(words[1], len(base) + 7, len(words[1])), asked) }
+        return _reply(conn, "404 Not Found", "text/plain; charset=utf-8", "not found")
+    } catch problem { return false }
+}
+
+fn _show(address) {
+    let command = _present(desktop.openers(system.platform(), _get, address))
+    if command == null { return false }
+    process.spawn(command, _QUIET)
+    return true
+}
+
+// a link of the program opens in the user's own browser, not in the window
+fn _external(address) {
+    for start in ["https://", "http://", "mailto:", "tel:"] {
+        if string.starts_with(address, start) {
+            _show(address)
+            return null
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the window
+fn _remove_tree(directory) {
+    for name in files.list_dir(directory) {
+        let item = directory + "/" + name
+        if files.lstat(item)["kind"] == "dir" { _remove_tree(item) } else { files.remove(item) }
+    }
+    files.remove_dir(directory)
+}
+
+// an installed browser without its bars, with a profile of its own that is removed afterwards; null when the page went to the user's own browser instead (macOS)
+fn _browser(url, directory) {
+    var program = system.getenv("YUMI_UI_BROWSER", "")
+    if program == "" { for name in desktop.browsers(system.platform(), _get) { if program == "" and files.exists(name) { program = name } } }
+    if program != "" {
+        try {
+            return process.spawn([program, "--app=" + url, "--user-data-dir=" + directory + "/profile", "--no-first-run", "--no-default-browser-check"], _QUIET)
+        } catch problem {
+            print("YumiScript error: no window: the browser " + program + " does not start: " + str(problem))
+            _leave(directory, 1)
+        }
+    }
+    if system.platform() == "Darwin" and _show(url) { return null }
+    print("YumiScript error: no window: " + desktop.missing(system.platform()))
+    _leave(directory, 1)
+}
+
+fn _why_no_window(state) {
+    if system.platform() == "Linux" and _get("DISPLAY") == "" and _get("WAYLAND_DISPLAY") == "" {
+        return "this computer shows no screen to the program (over ssh, on a server). YUMI_UI_NO_WINDOW=1 prints an address for a browser of this computer instead"
+    }
+    return "the browser ended at once (status " + str(state) + "). It does not start for the user root; another one is named by YUMI_UI_BROWSER"
+}
+
+fn _private_directory() {
+    for base in desktop.temporary(system.platform(), _get) {
+        if base != "" {
+            let directory = base + "/yumiscript-" + _secret
+            try {
+                files.mkdir_p(directory)
+                files.chmod(directory, 448)
+                return directory
+            } catch problem { }
+        }
+    }
+    throw native_failure("no directory for the window")
+}
+
+// the window program is written for this one start; null when it cannot run here
+fn _window(directory, url, title) {
+    if system.platform() != "Linux" or system.architecture() != "x86_64" { return null }
+    let program = directory + "/window"
+    try {
+        files.write_bytes(program, window_program.build())
+        files.chmod(program, 448)
+        return process.spawn([program, url, title], _QUIET)
+    } catch problem { return null }
+}
+
+fn _leave(directory, code) {
+    try { _remove_tree(directory) } catch problem { }
+    system.exit(code)
+}
+
+fn open(title, start, handle) {
+    _secret = crypto.token_hex(16)
+    let listener = net.listen("127.0.0.1", 0)
+    let url = "http://127.0.0.1:" + str(net.local_port(listener)) + "/" + _secret + "/"
+    let hidden = system.getenv("YUMI_UI_NO_WINDOW", "") == "1"
+    var directory = ""
+    var window = null
+    var fallback = false
+    if hidden { print(url) } else {
+        directory = _private_directory()
+        window = _window(directory, url, title)
+        if window == null {
+            fallback = true
+            window = _browser(url, directory)
+        }
+    }
+    var clients = []
+    var seen = hidden           // a page in the user's own browser has no process to wait for: the program ends when its connections have been gone for a while
+    var alone = 0
+    while true {
+        for ready in net.poll([listener] + clients, 200) {
+            if ready == listener {
+                clients = clients + [net.accept(listener)]
+                seen = true
+            } else if not _serve(ready, start, handle) {
+                net.close(ready)
+                clients = _without(clients, ready)
+                _listeners = _without(_listeners, ready)
+            }
+        }
+        if window == null and not hidden {
+            if len(clients) > 0 or not seen { alone = 0 } else if alone == 0 { alone = time.monotonic() } else if time.monotonic() - alone > _GONE { _leave(directory, 0) }
+        }
+        if window != null {
+            let state = process.poll(window)
+            if state != null {
+                // 127: the system's loader did not find the web view library; 126 and signals: the program could not run
+                if (state == 127 or state == 126) and not fallback {
+                    fallback = true
+                    window = _browser(url, directory)
+                } else {
+                    if state == 3 and not fallback { print("YumiScript error: no display for a window") }
+                    // a browser that ends before it has asked for the page has shown nothing, and it says so to nobody
+                    if fallback and not seen and state != 0 {
+                        print("YumiScript error: no window: " + _why_no_window(state))
+                        _leave(directory, 1)
+                    }
+                    _leave(directory, state)
+                }
+            }
+        }
+    }
+}
+
+fn _without(items, x) {
+    var out = []
+    for item in items { if item != x { out = out + [item] } }
+    return out
+}

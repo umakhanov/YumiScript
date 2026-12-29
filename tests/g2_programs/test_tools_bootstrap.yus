@@ -1,0 +1,175 @@
+// Direct YumiScript port of tests/test_native_bootstrap.py (G.3): the compiler written in YumiScript compiles itself without any VM.  The Python class gets stage 0 from the
+// optional Rust VM (`yumiscript build` of the Rust CLI hosts selfhost/yumic.yus); here stage 0 is the build of selfhost/yumic.yus by the seed, and the VM-hosted
+// compiler the Python test compares with is the same source run by the native VM: `yumiscript run selfhost/yumic.yus -- ARGS` (selfhost/vm/yumiscript_vm.yus), the
+// mapping of docs/G3_RUST_REFERENCE_ONLY.md (yumiscript-rt -> yumiscript-vm, the Rust `yumiscript` -> the native `yumiscript`).  The runtime bundle is checked by the YumiScript port of
+// scripts/gen_rt_bundle.py (selfhost/build/gen_rt_bundle.yus --check).  readelf(1) is the documented system program the Python test names.
+// test_the_self_built_compiler_agrees_with_the_vm_hosted_one is in test_tools_bootstrap_vm.yus (it runs the native backend on the VM: minutes).
+// One YumiScript test per Python method, with the same name.   Run: testrun --yus tests/g2_programs/test_tools_bootstrap.yus
+import std.crypto as crypto
+import "../../selfhost/build/zipwriter.yus" as large
+import "../../selfhost/build/mtest.yus" as mt
+import "../../selfhost/build/procs.yus" as procs
+import "probe_lib.yus" as pl
+import "tools_lib.yus" as tl
+import std.collections as collections
+import std.encoding as encoding
+import std.files as files
+import std.string as string
+import std.system as system
+
+let ENV = {"PATH": "/nonexistent", "LANG": "C.UTF-8"}
+let PROGRAM = "import \"lib.yus\" as lib\nprint(lib.cube(3), 2 ** 70, 7 / 2, \"naïve \" + \"日本\")\nvar m = {\"a\": [1, 2]}\nm[\"b\"] = [3]\nprint(m)\n"
+let LIB = "fn cube(x) {\n    return x * x * x\n}\n"
+
+var DIR = ""
+var STAGES = []
+
+fn dir() {
+    if DIR == "" { DIR = tl.fresh("nb-") }
+    return DIR
+}
+
+fn sh(cmd, cwd = "") {
+    var options = {"env": ENV, "timeout_ms": 600000, "raw": true}
+    if cwd != "" { options["cwd"] = cwd }
+    return procs.run(cmd, options)
+}
+
+// s0 (stage 0, built by the seed), s1 = s0 building itself, s2 = s1 building itself
+fn stages() {
+    if len(STAGES) == 0 {
+        let src = pl.root() + "/selfhost/yumic.yus"
+        var prev = pl.compiler()
+        if prev == null { mt.skip("no seed compiler (NOT MEASURED)") }
+        var out = []
+        for name in ["s0", "s1", "s2"] {
+            let target = dir() + "/" + name
+            let r = sh([prev, "build", src, "-o", target, "--profile=v3"])
+            mt.assert_equal(r["code"], 0, name + ": " + str(r["out"]))
+            out = out + [target]
+            prev = target
+        }
+        STAGES = out
+    }
+    return STAGES
+}
+
+fn s2() { return stages()[2] }
+
+// the VM-hosted compiler: selfhost/yumic.yus on the native VM through the native `yumiscript run`
+fn reference(args, cwd) {
+    tl.tools(["yumiscript", "yumiscript-vm", "yumic"])
+    let t = tl.tools_dir()
+    let env = {"PATH": "/nonexistent", "LANG": "C.UTF-8", "YUMI_VM": t + "/yumiscript-vm", "YUMI_YUMIC": t + "/yumic", "TMPDIR": pl.scratch_base()}
+    return procs.run([t + "/yumiscript", "run", pl.root() + "/selfhost/yumic.yus", "--max-steps", "100000000000", "--"] + args, {"env": env, "cwd": cwd, "timeout_ms": 600000, "raw": true})
+}
+
+fn contains_seq(data, word) {
+    let w = encoding.utf8(word)
+    let n = len(data) - len(w)
+    var i = 0
+    while i <= n {
+        if data[i] == w[0] {
+            var k = 1
+            while k < len(w) and data[i + k] == w[k] { k = k + 1 }
+            if k == len(w) { return true }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn test_runtime_bundle_is_current() {
+    let gen = pl.build_program(dir(), "selfhost/build/gen_rt_bundle.yus", "gen_rt_bundle")
+    let r = procs.run([gen, "--check", "--root=" + pl.root()], {"env": {"PATH": "/usr/bin:/bin"}, "cwd": pl.root()})
+    mt.assert_equal(r["code"], 0, r["out"] + r["err"])
+}
+
+fn test_the_compiler_reproduces_itself_byte_for_byte() {
+    let s = stages()
+    mt.assert_true(crypto.sha256_file(s[0]) == crypto.sha256_file(s[1]), "s0 == s1")
+    mt.assert_true(crypto.sha256_file(s[1]) == crypto.sha256_file(s[2]), "s1 == s2")
+}
+
+fn test_the_compiler_is_a_static_elf_without_foreign_runtime() {
+    let data = large.read_whole(s2())
+    mt.assert_equal([data[0], data[1], data[2], data[3]], [127, 69, 76, 70])
+    for word in ["rustc", "cargo", "python3", "libpython", "PYTHONPATH", "site-packages", "GLIBC", "libc.so", "PT_INTERP"] { mt.assert_false(contains_seq(data, word), word) }
+    if procs.exists_program("readelf") != null {
+        let out = procs.run(["readelf", "-lW", s2()], {"env": {"PATH": "/usr/bin:/bin"}})["out"]
+        mt.assert_equal(len(string.split(out, "INTERP")), 1, out)
+        mt.assert_equal(len(string.split(out, "RWE")), 1, out)
+        mt.assert_equal(len(string.split(out, " WE ")), 1, out)
+    }
+}
+
+fn test_a_program_compiled_without_vm_runs_like_the_reference() {
+    let d = dir() + "/prog"
+    files.mkdir_p(d)
+    files.write_text(d + "/main.yus", PROGRAM)
+    files.write_text(d + "/lib.yus", LIB)
+    let built = sh([s2(), "build", d + "/main.yus", "-o", d + "/native", "--profile=v3"], dir())
+    mt.assert_equal(built["code"], 0, str(built["out"]))
+    let have = sh([d + "/native"])
+    tl.tools(["yumiscript", "yumiscript-vm", "yumic"])
+    let t = tl.tools_dir()
+    let want = procs.run([t + "/yumiscript", "run", d + "/main.yus"], {"env": {"PATH": "/nonexistent", "LANG": "C.UTF-8", "YUMI_VM": t + "/yumiscript-vm", "YUMI_YUMIC": t + "/yumic"}, "raw": true, "timeout_ms": 60000})
+    mt.assert_equal([have["code"], have["out_bytes"]], [want["code"], want["out_bytes"]])
+    mt.assert_equal(string.split(have["out"], "\n")[0], "27 1180591620717411303424 3.5 naïve 日本")
+}
+
+fn test_the_bytecode_it_writes_equals_the_vm_hosted_compilers() {
+    for rel in ["selfhost/lexer.yus", "selfhost/compiler.yus"] {
+        let a = dir() + "/a.ybc"
+        let b = dir() + "/b.ybc"
+        files.remove(a)
+        files.remove(b)
+        let name = "--name=" + rel
+        mt.assert_equal(sh([s2(), "compile", pl.root() + "/" + rel, "-o", a, name], pl.root())["code"], 0)
+        let r = reference(["compile", pl.root() + "/" + rel, "-o", b, name], pl.root())
+        mt.assert_equal(r["code"], 0, str(r["err"]))
+        mt.assert_true(crypto.sha256_file(a) == crypto.sha256_file(b), rel)
+    }
+}
+
+fn test_it_builds_from_another_directory_with_the_embedded_runtime() {
+    let elsewhere = dir() + "/elsewhere"
+    files.mkdir_p(elsewhere)
+    files.write_text(elsewhere + "/p.yus", "print(len(\"héllo\"), 10 ** 25)\n")
+    let done = sh([s2(), "build", "p.yus", "-o", "p", "--profile=v3"], elsewhere)
+    mt.assert_equal(done["code"], 0, str(done["out"]))
+    mt.assert_equal(sh([elsewhere + "/p"])["out"], "5 10000000000000000000000000\n")
+}
+
+fn test_a_wrong_runtime_directory_is_still_an_error() {
+    files.write_text(dir() + "/ok.yus", "print(1)\n")
+    let done = sh([s2(), "build", dir() + "/ok.yus", "-o", dir() + "/ok", "--profile=v3", "--runtime-dir=" + dir() + "/nope"])
+    mt.assert_equal(done["code"], 3)
+}
+
+fn version() {
+    let text = files.read_text(pl.root() + "/yumiscript_core/version.py")
+    return string.split(string.split(text, "VERSION = \"", 1)[1], "\"")[0]
+}
+
+fn test_exit_codes_and_diagnostics() {
+    mt.assert_equal(string.trim(sh([s2(), "version"])["out"]), "yumic " + version() + " (written in YumiScript)")
+    mt.assert_equal(sh([s2()])["code"], 2)
+    mt.assert_equal(sh([s2(), "build", dir() + "/missing.yus", "-o", dir() + "/x"])["code"], 3)
+    let bad = dir() + "/bad.yus"
+    files.write_text(bad, "fn f( {\n")
+    let a = sh([s2(), "check", bad])
+    let b = reference(["check", bad], dir())
+    mt.assert_equal([a["code"], a["out"]], [b["code"], b["out"]])
+    mt.assert_equal(a["code"], 1)
+}
+
+mt.test("test_runtime_bundle_is_current", test_runtime_bundle_is_current)
+mt.test("test_the_compiler_reproduces_itself_byte_for_byte", test_the_compiler_reproduces_itself_byte_for_byte)
+mt.test("test_the_compiler_is_a_static_elf_without_foreign_runtime", test_the_compiler_is_a_static_elf_without_foreign_runtime)
+mt.test("test_a_program_compiled_without_vm_runs_like_the_reference", test_a_program_compiled_without_vm_runs_like_the_reference)
+mt.test("test_the_bytecode_it_writes_equals_the_vm_hosted_compilers", test_the_bytecode_it_writes_equals_the_vm_hosted_compilers)
+mt.test("test_it_builds_from_another_directory_with_the_embedded_runtime", test_it_builds_from_another_directory_with_the_embedded_runtime)
+mt.test("test_a_wrong_runtime_directory_is_still_an_error", test_a_wrong_runtime_directory_is_still_an_error)
+mt.test("test_exit_codes_and_diagnostics", test_exit_codes_and_diagnostics)
+system.exit(mt.run())

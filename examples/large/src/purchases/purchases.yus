@@ -1,0 +1,94 @@
+// Orders to suppliers: draft -> sent -> received (in parts, if the supplier sends parts).
+import "../data/db.yus" as db
+import "../core/problems.yus" as problems
+import "../core/days.yus" as days
+import "../people/audit.yus" as audit
+import "../products/products.yus" as products
+import "../stock/stock.yus" as stock
+import "suppliers.yus" as suppliers
+
+fn by_id(id: int) { return problems.need(db.get("purchases", {"id": id}), "purchase") }
+
+fn create(actor, supplier_id: int) -> int {
+    let supplier = suppliers.by_id(supplier_id)
+    let today = days.today()
+    let id = db.insert("purchases", {"supplier_id": supplier_id, "status": "draft", "day": today, "expected": days.later(today, supplier["lead_days"]), "who": audit.name_of(actor)})
+    audit.note(actor, "created", "purchase", id, supplier["name"])
+    return id
+}
+
+fn _draft(id: int) {
+    let purchase = by_id(id)
+    if purchase["status"] != "draft" { problems.refused("only a draft can be changed, this purchase is " + purchase["status"]) }
+    return purchase
+}
+
+// sets the line of a product; 0 pieces takes it out
+fn set_line(actor, id: int, product_id: int, count: int, cost: int) {
+    _draft(id)
+    products.by_id(product_id)
+    if count < 0 or cost < 0 { problems.refused("count and cost cannot be below zero") }
+    db.together(fn() {
+        db.delete("purchase_lines", {"purchase_id": id, "product_id": product_id})
+        if count > 0 { db.insert("purchase_lines", {"purchase_id": id, "product_id": product_id, "count": count, "cost": cost}) }
+    })
+}
+
+fn lines(id: int) -> list[any] {
+    return db.query("SELECT l.*, p.sku, p.name, l.count * l.cost AS sum FROM purchase_lines l JOIN products p ON p.id = l.product_id WHERE l.purchase_id = ? ORDER BY l.id", [id])
+}
+
+fn total(id: int) -> int { return sum(lines(id).map(fn(l) => l["sum"])) }
+
+fn send(actor, id: int) {
+    _draft(id)
+    if db.count("purchase_lines", {"purchase_id": id}) == 0 { problems.refused("the purchase is empty") }
+    db.update("purchases", {"status": "sent"}, {"id": id})
+    audit.note(actor, "sent", "purchase", id)
+}
+
+fn cancel(actor, id: int) {
+    let purchase = by_id(id)
+    if purchase["status"] not in ["draft", "sent"] { problems.refused("a " + purchase["status"] + " purchase cannot be cancelled") }
+    if db.value("SELECT COALESCE(SUM(received), 0) FROM purchase_lines WHERE purchase_id = ?", [id]) > 0 { problems.refused("a part of it has already arrived") }
+    db.update("purchases", {"status": "cancelled"}, {"id": id})
+    audit.note(actor, "cancelled", "purchase", id)
+}
+
+// `arrived`: {product_id: count}.  The goods go to the shelf with the cost of this purchase; the last piece closes it.
+fn receive(actor, id: int, arrived: map[int, int]) {
+    let purchase = by_id(id)
+    if purchase["status"] != "sent" { problems.refused("only a sent purchase can arrive") }
+    if sum(arrived.values()) == 0 { problems.refused("nothing has arrived") }
+    db.together(fn() {
+        for product_id, count in arrived {
+            if count == 0 { continue }
+            let line = problems.need(db.get("purchase_lines", {"purchase_id": id, "product_id": product_id}), "line in this purchase")
+            let waiting = line["count"] - line["received"]
+            if count < 0 or count > waiting { problems.refused(f"$waiting pieces are still expected, not $count") }
+            stock.move(actor, product_id, count, "purchase", f"purchase $id", line["cost"])
+            db.update("purchase_lines", {"received": line["received"] + count}, {"id": line["id"]})
+            db.update("products", {"cost": line["cost"]}, {"id": product_id})
+        }
+        let open = db.value("SELECT COALESCE(SUM(count - received), 0) FROM purchase_lines WHERE purchase_id = ?", [id])
+        if open == 0 { db.update("purchases", {"status": "received"}, {"id": id}) }
+        audit.note(actor, "received", "purchase", id, if open == 0 { "complete" } else { f"$open pieces are missing" })
+    })
+}
+
+fn all(status: str = "") -> list[any] {
+    let sql = "SELECT u.*, s.name AS supplier, (SELECT COALESCE(SUM(l.count * l.cost), 0) FROM purchase_lines l WHERE l.purchase_id = u.id) AS total FROM purchases u JOIN suppliers s ON s.id = u.supplier_id"
+    if status == "" { return db.query(sql + " ORDER BY u.id DESC LIMIT 200") }
+    return db.query(sql + " WHERE u.status = ? ORDER BY u.id DESC LIMIT 200", [status])
+}
+
+// one draft with everything that has to be ordered again
+fn from_low_stock(actor, supplier_id: int) -> int {
+    let rows = stock.to_order()
+    if len(rows) == 0 { problems.refused("nothing has to be ordered") }
+    return db.together(fn() {
+        let id = create(actor, supplier_id)
+        for row in rows { set_line(actor, id, row["id"], row["suggest"], row["cost"]) }
+        return id
+    })
+}

@@ -1,0 +1,639 @@
+// build: the YumiScript build driver. Everything runs in this one process (no external program is started), so it works with the
+// native runtime as it is: no Python, no Rust, no shell.
+//
+//   build bundle   [--check]                       regenerate selfhost/native/rtbundle.yus (same bytes as scripts/gen_rt_bundle.py); --check: exit 1 if stale
+//   build compiler [-o OUT] [--source=FILE]        build the native compiler (default selfhost/yumic.yus) through the driver module, in process
+//   build verify   [--against=FILE]                fixed-point and consistency checks of the compiler build (see below)
+//   build repro    [--runs=N]                      build the compiler N times (default 2) and compare every image with the first
+//   build sums     [-o OUT] [--own] FILE...        SHA256SUMS: "HASH  NAME" lines, the format of `sha256sum`; --check LIST verifies a list
+//   build tar      -o OUT.tar [--prefix=P] FILE... deterministic ustar archive (mtime 0, uid/gid 0, sorted names), no compression
+//   options everywhere: --root=DIR (repository root, default: the current directory), --list=FILE (read more file names, one per line)
+//
+// `compiler` refuses to build when rtbundle.yus is stale (the new compiler would embed a runtime that is not rt/*.yus); --no-check
+// skips that test. The runtime sources it compiles in come from ROOT/selfhost/native/rt (the bundle is checked against them), or
+// --runtime=embedded takes the bundle that is linked into this very tool.
+// `verify` runs: (1) bundle fresh, (2) the compiler built twice with the runtime from disk gives the same bytes, (3) the same bytes
+// with the tool's own embedded runtime (so this tool was built from the current runtime), (4) with --against=FILE: the image equals that
+// file. The fixed point s1 == s2 follows by (4): when this tool was built by compiler S0, the compiler code inside it is the code
+// of S1 = S0(yumic.yus), so its output IS S2 = S1(yumic.yus); `build verify --against=s1` proves S1 == S2 with no process started.
+//
+// Exit codes: 0 ok, 1 check failed / build error, 2 usage error, 3 a file could not be read or written.
+// Build: ./bootstrap/yumic-seed build selfhost/build/build.yus -o build --profile=v3
+import "rtbundle_lib.yus" as lib
+import "sha256.yus" as sha
+import "zipwriter.yus" as zipw
+import "../lexer.yus" as lexer
+import "../parser.yus" as parser
+import "../native/driver.yus" as driver
+import std.files as files
+import std.cli as cli
+import std.system as system
+import std.string as string
+import std.collections as collections
+import std.encoding as encoding
+import std.crypto as crypto
+import std.logging as logging
+import "../errtext.yus" as et
+
+let VERSION = "1.0.0"
+
+fn usage() {
+    print("usage: build bundle [--check] | compiler [-o OUT] [--source=FILE] [--runtime=disk|embedded] [--no-check] | verify [--against=FILE] | repro [--runs=N] | sums [-o OUT] [--own] FILE... | sums --check LIST | tar -o OUT [--prefix=P] [--tree=DIR] [--sniff-modes | --normalize-modes] FILE...   (all: [--root=DIR] [--list=FILE])")
+}
+
+fn fail(code, text) {
+    logging.write("error", text)
+    system.exit(code)
+}
+
+fn with_slash(dir) {
+    if dir == "" or string.ends_with(dir, "/") { return dir }
+    return dir + "/"
+}
+
+fn read_lines(path) {
+    var out = []
+    for line in string.split(lib.read_universal(path), "\n") {
+        if line != "" { out = out + [line] }
+    }
+    return out
+}
+
+// ---- bundle -------------------------------------------------------------------------------------------------------------------
+
+fn bundle_is_fresh(root) {
+    let wanted = lib.render(root)
+    let path = root + lib.OUT
+    if not files.exists(path) { return false }
+    return lib.read_universal(path) == wanted
+}
+
+fn cmd_bundle(root, check) {
+    if check {
+        var fresh = false
+        try {
+            fresh = bundle_is_fresh(root)
+        } catch problem {
+            fail(3, "build bundle: " + et.plain(problem))
+        }
+        if not fresh {
+            print(lib.OUT + " is stale: run build bundle")
+            system.exit(1)
+        }
+        print("rtbundle.yus is up to date")
+        return 0
+    }
+    try {
+        let wanted = lib.render(root)
+        files.write_text(root + lib.OUT, wanted)
+        print("wrote " + lib.OUT + " (" + str(len(encoding.utf8(wanted))) + " bytes, " + str(len(lib.runtime_files(root))) + " files)")
+    } catch problem {
+        fail(3, "build bundle: " + et.plain(problem))
+    }
+    return 0
+}
+
+// ---- compiler -----------------------------------------------------------------------------------------------------------------
+
+// source -> native image (a list of bytes), the way yumic.yus `build --profile=v3` does it; runtime_dir is a directory with a trailing
+// "/" or driver.EMBEDDED
+fn compile_image(source_path, runtime_dir) {
+    var source = ""
+    try {
+        source = files.read_text(source_path)
+    } catch problem {
+        fail(3, source_path + ": cannot read: " + et.plain(problem))
+    }
+    var tree = null
+    try {
+        tree = parser.parse(lexer.lex(source))
+    } catch problem {
+        fail(1, source_path + ":" + str(problem["line"]) + ":" + str(problem["col"]) + ": E001 " + problem["detail"])
+    }
+    try {
+        return driver.bytes_of(driver.build(source_path, source, tree, {"profile": "v3", "optimize": true, "heap_limit": null, "runtime_dir": runtime_dir, "reproducible": true}))
+    } catch problem {
+        fail(1, driver.refusal(source_path, problem))
+    }
+}
+
+fn runtime_dir_for(root, which) {
+    if which == "embedded" { return driver.EMBEDDED }
+    let dir = root + "selfhost/native/rt/"
+    if not files.exists(dir + "core.yus") { fail(3, "build: runtime sources not found in " + dir + " (use --root=DIR or --runtime=embedded)") }
+    return dir
+}
+
+fn require_fresh_bundle(root) {
+    var fresh = false
+    try {
+        fresh = bundle_is_fresh(root)
+    } catch problem {
+        fail(3, "build: " + et.plain(problem))
+    }
+    if not fresh {
+        fail(1, "build: " + lib.OUT + " is stale: run `build bundle` first (or pass --no-check)")
+    }
+}
+
+fn cmd_compiler(root, source, output, which, check) {
+    if check { require_fresh_bundle(root) }
+    let image = compile_image(source, runtime_dir_for(root, which))
+    try {
+        files.write_bytes(output, image)
+        files.make_executable(output)
+    } catch problem {
+        fail(3, output + ": cannot write: " + et.plain(problem))
+    }
+    print("built " + output + " (" + str(len(image)) + " bytes) from " + source)
+    return 0
+}
+
+fn same_bytes(a, b) {
+    return len(a) == len(b) and a == b
+}
+
+fn cmd_verify(root, source, against) {
+    var ok = true
+    require_fresh_bundle(root)
+    print("PASS bundle: rtbundle.yus matches rt/*.yus")
+    let disk = runtime_dir_for(root, "disk")
+    let first = compile_image(source, disk)
+    let second = compile_image(source, disk)
+    if same_bytes(first, second) {
+        print("PASS deterministic: two builds with the runtime from disk are identical (" + str(len(first)) + " bytes)")
+    } else {
+        print("FAIL deterministic: two builds with the runtime from disk differ")
+        ok = false
+    }
+    let embedded = compile_image(source, driver.EMBEDDED)
+    if same_bytes(first, embedded) {
+        print("PASS embedded: the runtime inside this tool gives the same image (the tool was built from the current runtime)")
+    } else {
+        print("FAIL embedded: the runtime inside this tool differs from rt/*.yus: rebuild this tool")
+        ok = false
+    }
+    if against != null {
+        var other = null
+        try {
+            other = zipw.read_whole(against)
+        } catch problem {
+            fail(3, against + ": cannot read: " + et.plain(problem))
+        }
+        if same_bytes(first, other) {
+            print("PASS fixed point: the image is byte-identical to " + against)
+        } else {
+            print("FAIL fixed point: the image differs from " + against + " (" + str(len(first)) + " bytes against " + str(len(other)) + ")")
+            ok = false
+        }
+    }
+    if not ok { return 1 }
+    print("verify: all checks passed")
+    return 0
+}
+
+fn cmd_repro(root, source, runs) {
+    let disk = runtime_dir_for(root, "disk")
+    let first = compile_image(source, disk)
+    var ok = true
+    var run = 2
+    while run <= runs {
+        let again = compile_image(source, disk)
+        if same_bytes(first, again) {
+            print("PASS run " + str(run) + " is identical to run 1")
+        } else {
+            print("FAIL run " + str(run) + " differs from run 1")
+            ok = false
+        }
+        run = run + 1
+    }
+    if not ok { return 1 }
+    print("reproducible: " + str(runs) + " builds, " + str(len(first)) + " bytes each")
+    return 0
+}
+
+// ---- sums ---------------------------------------------------------------------------------------------------------------------
+
+// the SHA-256 of a file as 64 hex digits. The native runtime hashes the bytes of a file of any size in 1 MiB pieces (std.crypto.sha256_file).
+// The Python reference host has no sha256_file: there text (valid UTF-8) goes through std.crypto.sha256 and anything else through sha256.yus
+// (slow). own forces the arithmetic sha256.yus, which the tests compare with the runtime.
+fn digest(path, own) {
+    if not own {
+        var native = null
+        try {
+            native = crypto.sha256_file(path)
+        } catch problem {
+            native = null  // no such function on this host (or the file is unreadable: read_bytes below reports that)
+        }
+        if native != null { return native }
+    }
+    var data = null
+    try { data = files.read_bytes(path) } catch problem {
+        // (the reference has no files.size: only a file that is too large goes the other way)
+        if not string.ends_with(et.plain(problem), "file exceeds 8 MiB") { throw problem }
+        data = zipw.read_whole(path)
+    }
+    if not own {
+        // only an exact round trip proves the bytes are text (a runtime may replace invalid bytes or reject the re-encoding: both mean "not text")
+        try {
+            let text = encoding.text(data)
+            if same_bytes(encoding.utf8(text), data) { return crypto.sha256(text) }
+        } catch problem {
+            // not text: fall through to the byte-level implementation
+        }
+    }
+    return sha.hex(data)
+}
+
+// the name field of a sha256sum line: a name with a backslash or a newline is escaped and the line starts with a backslash
+fn sum_line(hash, name) {
+    if string.replace(string.replace(name, "\\", ""), "\n", "") != name {
+        return "\\" + hash + "  " + string.replace(string.replace(name, "\\", "\\\\"), "\n", "\\n")
+    }
+    return hash + "  " + name
+}
+
+fn cmd_sums(names, output, own) {
+    let out = collections.string_builder()
+    var failed = 0
+    for name in names {
+        try {
+            out.push(sum_line(digest(name, own), name) + "\n")
+        } catch problem {
+            logging.write("error", "sums: " + name + ": " + et.plain(problem))
+            failed = failed + 1
+        }
+    }
+    let text = out.to_string()
+    if output != null {
+        try {
+            files.write_text(output, text)
+        } catch problem {
+            fail(3, output + ": cannot write: " + et.plain(problem))
+        }
+    } else if text != "" {
+        // print adds one newline: every line already ends with one
+        print(string.slice(text, 0, len(text) - 1))
+    }
+    if failed > 0 { return 1 }
+    return 0
+}
+
+fn unescape_name(raw) {
+    var out = ""
+    var i = 0
+    while i < len(raw) {
+        if raw[i] == "\\" and i + 1 < len(raw) and raw[i + 1] == "\\" {
+            out = out + "\\"
+            i = i + 2
+        } else if raw[i] == "\\" and i + 1 < len(raw) and raw[i + 1] == "n" {
+            out = out + "\n"
+            i = i + 2
+        } else {
+            out = out + raw[i]
+            i = i + 1
+        }
+    }
+    return out
+}
+
+// `sha256sum -c`: "name: OK" / "name: FAILED", exit 1 when any line fails or cannot be read
+fn cmd_sums_check(list_path, own) {
+    var bad = 0
+    var unreadable = 0
+    var improper = 0
+    var good = 0
+    var lines = []
+    try {
+        lines = read_lines(list_path)
+    } catch problem {
+        fail(3, list_path + ": cannot read: " + et.plain(problem))
+    }
+    for line in lines {
+        var body = line
+        var escaped = false
+        if string.starts_with(body, "\\") {
+            escaped = true
+            body = string.slice(body, 1, len(body))
+        }
+        if len(body) < 67 or body[64] != " " or (body[65] != " " and body[65] != "*") {
+            improper = improper + 1
+            continue
+        }
+        let want = string.lower(string.slice(body, 0, 64))
+        var name = string.slice(body, 66, len(body))
+        if escaped { name = unescape_name(name) }
+        var have = null
+        try {
+            have = digest(name, own)
+        } catch problem {
+            print(name + ": FAILED open or read")
+            unreadable = unreadable + 1
+            continue
+        }
+        if have == want {
+            print(name + ": OK")
+            good = good + 1
+        } else {
+            print(name + ": FAILED")
+            bad = bad + 1
+        }
+    }
+    if improper > 0 { logging.write("warning", "sums: " + str(improper) + " line is improperly formatted") }
+    if unreadable > 0 { logging.write("warning", "sums: " + str(unreadable) + " listed file could not be read") }
+    if bad > 0 { logging.write("warning", "sums: " + str(bad) + " computed checksum did NOT match") }
+    if bad > 0 or unreadable > 0 or (good == 0 and improper > 0) { return 1 }
+    return 0
+}
+
+// ---- tar ----------------------------------------------------------------------------------------------------------------------
+
+fn octal(n, digits) {
+    var s = ""
+    var v = n
+    while v > 0 {
+        s = str(v % 8) + s
+        v = int(v / 8)
+    }
+    while len(s) < digits { s = "0" + s }
+    return s
+}
+
+// bytes of `text` in a field of `size` bytes, NUL padded; text longer than the field is an error
+fn field(text, size) {
+    let raw = encoding.utf8(text)
+    if len(raw) > size { throw "tar: field too long: " + text }
+    var out = collections.list_builder()
+    out.extend(raw)
+    while out.len() < size { out.push(0) }
+    return out.to_list()
+}
+
+fn tar_header(name, size, mode) {
+    // names over 100 bytes go to the ustar prefix field, split at a "/"
+    var prefix = ""
+    var base = name
+    if len(encoding.utf8(name)) > 100 {
+        var cut = -1
+        var i = 0
+        let parts = encoding.utf8(name)
+        while i < len(parts) {
+            if parts[i] == 47 and i <= 155 and len(parts) - i - 1 <= 100 and len(parts) - i - 1 > 0 { cut = i }
+            i = i + 1
+        }
+        if cut < 0 { throw "tar: name too long for ustar: " + name }
+        // the cut is a byte index; names with non-ASCII characters are cut by characters, so convert
+        var chars = 0
+        var bytes_seen = 0
+        for c in name {
+            if bytes_seen == cut { break }
+            bytes_seen = bytes_seen + len(encoding.utf8(c))
+            chars = chars + 1
+        }
+        prefix = string.slice(name, 0, chars)
+        base = string.slice(name, chars + 1, len(name))
+    }
+    let h = collections.list_builder()
+    h.extend(field(base, 100))
+    h.extend(field(octal(mode, 7), 8))
+    h.extend(field(octal(0, 7), 8))
+    h.extend(field(octal(0, 7), 8))
+    h.extend(field(octal(size, 11), 12))
+    h.extend(field(octal(0, 11), 12))
+    h.extend([32, 32, 32, 32, 32, 32, 32, 32])
+    h.push(48)
+    h.extend(field("", 100))
+    h.extend(field("ustar", 6))
+    h.extend([48, 48])
+    h.extend(field("", 32))
+    h.extend(field("", 32))
+    h.extend(field("", 8))
+    h.extend(field("", 8))
+    h.extend(field(prefix, 155))
+    h.extend(field("", 12))
+    var header = h.to_list()
+    var sum = 0
+    for b in header { sum = sum + b }
+    let check = encoding.utf8(octal(sum, 6))
+    var k = 0
+    while k < 6 {
+        header[148 + k] = check[k]
+        k = k + 1
+    }
+    header[154] = 0
+    header[155] = 32
+    return header
+}
+
+// every regular file below `dir`, sorted by name; a symbolic link or a special file is an error (the archive could not hold it faithfully)
+fn tree_files(dir) {
+    var found = []
+    for entry in files.list_dir(dir) {
+        let path = dir + "/" + entry
+        let kind = files.lstat(path)["kind"]
+        if kind == "dir" {
+            found = found + tree_files(path)
+        } else if kind == "file" {
+            found = found + [path]
+        } else {
+            throw path + ": not a regular file or directory (" + kind + ")"
+        }
+    }
+    return found
+}
+
+fn is_executable(data) {
+    return (len(data) >= 4 and data[0] == 127 and data[1] == 69 and data[2] == 76 and data[3] == 70) or (len(data) >= 2 and data[0] == 35 and data[1] == 33)
+}
+
+// modes: "real" = the permission bits of the file (the umask of whoever created the tree shows in them), "sniff" = 0755 for an ELF image or a #! script and 0644 otherwise,
+// "normalize" = what git records: 0755 when the owner's execute bit is set and 0644 otherwise (so a tree checked out under another umask gives the same archive)
+fn cmd_tar(names, output, prefix, modes) {
+    // names are stored without a leading "./"; the archive lists each name once, sorted
+    var cleaned = []
+    for name in names {
+        var stored = name
+        while string.starts_with(stored, "./") { stored = string.slice(stored, 2, len(stored)) }
+        cleaned = cleaned + [[stored, name]]
+    }
+    let sorted_names = collections.sorted(cleaned)
+    var seen = {}
+    var total = 0
+    try {
+        total = zipw.make(output, fn(add) {
+            var size = 0
+            for pair in sorted_names {
+                let stored = pair[0]
+                let name = pair[1]
+                if collections.contains(seen, stored) { continue }
+                seen[stored] = true
+                var mode = 420
+                var length = 0
+                try {
+                    length = files.size(name)
+                    let start = files.read_chunk(name, 0, 4)
+                    if modes == "sniff" {
+                        if is_executable(start) { mode = 493 }
+                    } else if modes == "normalize" {
+                        if int(files.stat(name)["mode"] / 64) % 2 == 1 { mode = 493 }
+                    } else {
+                        mode = files.stat(name)["mode"]
+                    }
+                } catch problem {
+                    files.remove(output + ".part")
+                    fail(3, "tar: " + name + ": " + et.plain(problem))
+                }
+                try {
+                    add(tar_header(prefix + stored, length, mode))
+                } catch problem {
+                    files.remove(output + ".part")
+                    fail(1, et.plain(problem))
+                }
+                if zipw.pieces(name, fn(piece, last) => add(piece)) != length { throw name + ": it changed while it was read" }
+                let pad = (512 - length % 512) % 512
+                add([0] * pad)
+                size = size + 512 + length + pad
+            }
+            // end of archive: two zero blocks, then the usual padding to a multiple of 10240 bytes (the blocking factor of GNU tar and Python)
+            let end = 1024 + (10240 - (size + 1024) % 10240) % 10240
+            add([0] * end)
+            return size + end
+        })
+    } catch problem {
+        fail(3, output + ": cannot write: " + et.plain(problem))
+    }
+    print("wrote " + output + " (" + str(total) + " bytes, " + str(len(seen)) + " files)")
+    return 0
+}
+
+// ---- command line -------------------------------------------------------------------------------------------------------------
+
+fn main(argv) {
+    if len(argv) == 0 {
+        usage()
+        system.exit(2)
+    }
+    let command = argv[0]
+    var operands = []
+    var root = ""
+    var output = null
+    var source = null
+    var against = null
+    var which = "disk"
+    var check = false
+    var no_check = false
+    var own = false
+    var prefix = ""
+    var runs = 2
+    var lists = []
+    var trees = []
+    var modes = "real"
+    var i = 1
+    while i < len(argv) {
+        let a = argv[i]
+        if a == "-o" {
+            if i + 1 >= len(argv) {
+                usage()
+                system.exit(2)
+            }
+            output = argv[i + 1]
+            i = i + 1
+        } else if string.starts_with(a, "--root=") {
+            root = with_slash(string.slice(a, 7, len(a)))
+        } else if string.starts_with(a, "--source=") {
+            source = string.slice(a, 9, len(a))
+        } else if string.starts_with(a, "--against=") {
+            against = string.slice(a, 10, len(a))
+        } else if string.starts_with(a, "--runtime=") {
+            which = string.slice(a, 10, len(a))
+            if which != "disk" and which != "embedded" {
+                usage()
+                system.exit(2)
+            }
+        } else if string.starts_with(a, "--prefix=") {
+            prefix = string.slice(a, 9, len(a))
+        } else if string.starts_with(a, "--runs=") {
+            runs = int(string.slice(a, 7, len(a)))
+            if runs < 2 {
+                usage()
+                system.exit(2)
+            }
+        } else if string.starts_with(a, "--list=") {
+            lists = lists + [string.slice(a, 7, len(a))]
+        } else if string.starts_with(a, "--tree=") {
+            trees = trees + [string.slice(a, 7, len(a))]
+        } else if a == "--sniff-modes" {
+            modes = "sniff"
+        } else if a == "--normalize-modes" {
+            modes = "normalize"
+        } else if a == "--check" {
+            check = true
+        } else if a == "--no-check" {
+            no_check = true
+        } else if a == "--own" {
+            own = true
+        } else if string.starts_with(a, "-") and len(a) > 1 {
+            print("build: unknown option " + a)
+            usage()
+            system.exit(2)
+        } else {
+            operands = operands + [a]
+        }
+        i = i + 1
+    }
+    for list_path in lists {
+        try {
+            operands = operands + read_lines(list_path)
+        } catch problem {
+            fail(3, list_path + ": cannot read: " + et.plain(problem))
+        }
+    }
+    for tree in trees {
+        try {
+            operands = operands + tree_files(tree)
+        } catch problem {
+            fail(3, tree + ": " + et.plain(problem))
+        }
+    }
+    if source == null { source = root + "selfhost/yumic.yus" }
+    var code = 0
+    if command == "version" {
+        print("build " + VERSION + " (written in YumiScript)")
+    } else if command == "bundle" {
+        code = cmd_bundle(root, check)
+    } else if command == "compiler" {
+        if output == null { output = "yumic" }
+        code = cmd_compiler(root, source, output, which, not no_check)
+    } else if command == "verify" {
+        code = cmd_verify(root, source, against)
+    } else if command == "repro" {
+        code = cmd_repro(root, source, runs)
+    } else if command == "sums" {
+        if check {
+            if len(operands) != 1 {
+                usage()
+                system.exit(2)
+            }
+            code = cmd_sums_check(operands[0], own)
+        } else {
+            if len(operands) == 0 {
+                usage()
+                system.exit(2)
+            }
+            code = cmd_sums(operands, output, own)
+        }
+    } else if command == "tar" {
+        if output == null or len(operands) == 0 {
+            usage()
+            system.exit(2)
+        }
+        code = cmd_tar(operands, output, prefix, modes)
+    } else {
+        print("build: unknown command " + command)
+        usage()
+        system.exit(2)
+    }
+    if code != 0 { system.exit(code) }
+}
+
+main(cli.args())

@@ -1,0 +1,403 @@
+// Darwin arm64 system-call layer (stage I round 4).  STRUCTURE LEVEL ONLY: this code has never been executed on macOS (no Mac is available to this project;
+// platform/verify_macho_on_mac.sh runs the demo that uses it, `sysdemo`, on a Mac).  Checked here: the tables equal their reference sources by name
+// (platform/gen_darwin_tables.py), and every emitted sequence assembles to the same bytes as LLVM's assembler gives for the matching assembly text
+// (tests/platform/test_darwin_layer.py).
+//
+// What it is: the counterpart of the system-call translation in ../aarch64/codegen_a64.yus for Darwin.  The YumiScript runtime (rt/*.yus) is written with Linux
+// x86-64 system call numbers, arguments in x0..x5 and results (or -errno) in x0.  macOS arm64 differs in:
+//   * number space: BSD numbers, in x16, trap `svc #0x80` (Linux AArch64: number in x8, `svc #0`);
+//   * error convention: the carry flag is set and x0 holds the POSITIVE errno (Linux: x0 = -errno);
+//   * errno values above 34 differ (EAGAIN 35 vs 11, ECONNREFUSED 61 vs 111, ...): ERRNO_TABLE;
+//   * flag values: open(2) flags, MAP_ANON, F_DUPFD_CLOEXEC;
+//   * calls that do not exist: pipe2, nanosleep, clock_gettime, getrandom, accept4, getdents64, getcwd, ...: emulated by shims (fork, pipe2, nanosleep,
+//     clock_gettime, getrandom) or refused at compile time with "native: unsupported: darwin target: ..." (stat/lstat/getdents64 need `struct stat` and
+//     `struct dirent` translation, sockets need sockaddr translation (sin_len), signals need sigaction translation, getcwd, prctl, signalfd4).
+// The class of each call is in darwin_tables.yus.  Convention of the generated code: arguments x0..x5, result x0, x9..x15 and x16 clobbered; a shim is a
+// subroutine entered with `bl` and left with `ret`; `emit_call(n)` is for code inside a function that already saved its link register.
+//
+// Use:   a.reset(); layer.begin(); ... layer.emit_call(1) ...; layer.emit_shims(); a.link_labels(); then macho.layout(a.here(), len(layer.constants()) + ...)
+//        (the constants segment must contain layer.constants() at the offset layer.constants_at, which is 0 unless the caller moves it with set_constants_at).
+import "../aarch64/a64.yus" as a
+import "darwin_tables.yus" as t
+import std.collections as collections
+
+let X16 = 16
+let SVC_DARWIN = 128                 // svc #0x80
+let EINVAL = 22
+let ENOSYS = 38
+let O_CLOEXEC_LINUX = 524288
+let O_NONBLOCK_DARWIN = 4
+let FD_CLOEXEC = 1
+let NR_FCNTL = 92
+let NR_SELECT = 93
+let NR_GETTIMEOFDAY = 116
+let NR_GETENTROPY = 500
+let NR_PIPE = 42
+let NR_FORK = 2
+
+var l_errno = 0
+var l_open = 0
+var l_mmap = 0
+var l_fcntl = 0
+var l_fork = 0
+var l_pipe2 = 0
+var l_nanosleep = 0
+var l_clock = 0
+var l_getrandom = 0
+var l_flags_to = 0                   // x1 (Linux open flags) -> x9 (Darwin)
+var l_flags_back = 0                 // x0 (Darwin flags) -> x0 (Linux)
+var table_at = 0
+
+fn begin() {
+    l_errno = a.new_label()
+    l_open = a.new_label()
+    l_mmap = a.new_label()
+    l_fcntl = a.new_label()
+    l_fork = a.new_label()
+    l_pipe2 = a.new_label()
+    l_nanosleep = a.new_label()
+    l_clock = a.new_label()
+    l_getrandom = a.new_label()
+    l_flags_to = a.new_label()
+    l_flags_back = a.new_label()
+}
+
+// the constants this layer needs in the read-only segment: the errno table (one byte per Darwin errno)
+fn constants() { return t.ERRNO_TABLE }
+fn set_constants_at(offset) { table_at = offset }
+
+fn raw(darwin_nr) {
+    a.mov_imm(X16, darwin_nr)
+    a.svc(SVC_DARWIN)
+}
+
+// after a raw call: on error (carry set) x0 = -(Linux errno), otherwise x0 untouched.  `bl l_errno` needs the link register to be free.
+fn check_inline() {
+    let ok = a.new_label()
+    a.b_cond(a.CC_LO, ok)               // carry clear = success
+    a.bl(l_errno)
+    a.bind(ok)
+}
+
+// the same for a shim (the link register of the caller is still in x30): tail-jump into the translator, which returns to the caller
+fn check_tail() {
+    let ok = a.new_label()
+    a.b_cond(a.CC_LO, ok)
+    a.b(l_errno)
+    a.bind(ok)
+}
+
+// code for the Linux x86-64 system call n with its arguments in x0..x5; the result is in x0
+fn emit_call(n) {
+    if not collections.contains(t.NUMBERS, n) {
+        throw "native: unsupported: darwin target: system call number " + str(n) + " (x86-64 numbering) has no translation"
+    }
+    let row = t.NUMBERS[n]
+    let cls = row[1]
+    if cls == "direct" {
+        raw(row[0])
+        check_inline()
+    } else if cls == "unsupported" {
+        throw "native: unsupported: darwin target: system call " + row[2] + " (" + str(n) + ") has no Darwin translation yet (structure translation not written)"
+    } else if n == 2 {
+        a.bl(l_open)
+    } else if n == 9 {
+        a.bl(l_mmap)
+    } else if n == 72 {
+        a.bl(l_fcntl)
+    } else if n == 57 {
+        a.bl(l_fork)
+    } else if n == 293 {
+        a.bl(l_pipe2)
+    } else if n == 35 {
+        a.bl(l_nanosleep)
+    } else if n == 228 {
+        a.bl(l_clock)
+    } else if n == 318 {
+        a.bl(l_getrandom)
+    } else {
+        throw "native: internal error: darwin layer: no shim for system call " + str(n)
+    }
+}
+
+// x0 = Darwin errno (positive) -> x0 = -(Linux errno).  Numbers outside the table, and entries 0 (equal or without a counterpart), keep their value.
+fn emit_errno() {
+    let identity = a.new_label()
+    a.bind(l_errno)
+    a.cmp_imm(0, len(t.ERRNO_TABLE))
+    a.b_cond(a.CC_HS, identity)
+    a.lea_data(1, 0, table_at)
+    a.add(1, 1, 0)
+    a.ldrb(2, 1, 0)
+    a.cbz(2, identity)
+    a.neg(0, 2)
+    a.ret()
+    a.bind(identity)
+    a.neg(0, 0)
+    a.ret()
+}
+
+// x1 = Linux open flags -> x9 = Darwin open flags (access mode bits 0..1 are equal; unknown Linux bits are dropped); uses x10
+fn emit_flags_to() {
+    a.bind(l_flags_to)
+    a.and_imm(9, 1, 3)
+    for pair in t.OPEN_FLAGS {
+        let skip = a.new_label()
+        a.and_imm(10, 1, pair[0])
+        a.cbz(10, skip)
+        a.orr_imm(9, 9, pair[1])
+        a.bind(skip)
+    }
+    a.ret()
+}
+
+// x0 = Darwin flags -> x0 = Linux flags (the reverse mapping, for fcntl(F_GETFL)); uses x9, x10
+fn emit_flags_back() {
+    a.bind(l_flags_back)
+    a.and_imm(9, 0, 3)
+    for pair in t.OPEN_FLAGS {
+        let skip = a.new_label()
+        a.and_imm(10, 0, pair[1])
+        a.cbz(10, skip)
+        a.orr_imm(9, 9, pair[0])
+        a.bind(skip)
+    }
+    a.mov(0, 9)
+    a.ret()
+}
+
+// open(path, flags, mode)
+fn emit_open() {
+    a.bind(l_open)
+    a.stp_pre(a.FP, a.LR, a.SP, -16)
+    a.bl(l_flags_to)
+    a.mov(1, 9)
+    raw(t.NUMBERS[2][0])
+    a.ldp_post(a.FP, a.LR, a.SP, 16)
+    check_tail()
+    a.ret()
+}
+
+// mmap(addr, len, prot, flags, fd, offset): MAP_SHARED / MAP_PRIVATE / MAP_FIXED are equal, MAP_ANONYMOUS moves
+fn emit_mmap() {
+    let plain = a.new_label()
+    a.bind(l_mmap)
+    a.mov_imm(11, 19)                    // 0x13: SHARED | PRIVATE | FIXED (not a logical immediate)
+    a.and_(9, 3, 11)
+    a.and_imm(10, 3, t.MAP_ANON[0])
+    a.cbz(10, plain)
+    a.orr_imm(9, 9, t.MAP_ANON[1])
+    a.bind(plain)
+    a.mov(3, 9)
+    raw(t.NUMBERS[9][0])
+    check_tail()
+    a.ret()
+}
+
+// fcntl(fd, cmd, arg): F_DUPFD 0, F_GETFD 1, F_SETFD 2 are equal; F_GETFL 3 and F_SETFL 4 translate the O_* bits; F_DUPFD_CLOEXEC has another number;
+// any other command is refused with -EINVAL
+fn emit_fcntl() {
+    let go = a.new_label()
+    let getfl = a.new_label()
+    let setfl = a.new_label()
+    let dupcl = a.new_label()
+    let done = a.new_label()
+    let failed = a.new_label()
+    a.bind(l_fcntl)
+    a.stp_pre(a.FP, a.LR, a.SP, -16)
+    for plain in [0, 1, 2] {
+        a.cmp_imm(1, plain)
+        a.b_cond(a.CC_EQ, go)
+    }
+    a.cmp_imm(1, 3)
+    a.b_cond(a.CC_EQ, getfl)
+    a.cmp_imm(1, 4)
+    a.b_cond(a.CC_EQ, setfl)
+    a.cmp_imm(1, t.F_DUPFD_CLOEXEC[0])
+    a.b_cond(a.CC_EQ, dupcl)
+    a.mov_imm(0, 0 - EINVAL)
+    a.b(done)
+    a.bind(dupcl)
+    a.mov_imm(1, t.F_DUPFD_CLOEXEC[1])
+    a.b(go)
+    a.bind(setfl)
+    a.stp_pre(0, 1, a.SP, -16)
+    a.mov(1, 2)
+    a.bl(l_flags_to)
+    a.ldp_post(0, 1, a.SP, 16)
+    a.mov(2, 9)
+    a.bind(go)
+    raw(NR_FCNTL)
+    check_inline()
+    a.b(done)
+    a.bind(getfl)
+    raw(NR_FCNTL)
+    a.b_cond(a.CC_HS, failed)
+    a.bl(l_flags_back)
+    a.b(done)
+    a.bind(failed)
+    a.bl(l_errno)
+    a.bind(done)
+    a.ldp_post(a.FP, a.LR, a.SP, 16)
+    a.ret()
+}
+
+// fork(): the child sees x1 = 1 (and x0 = the parent's pid, which Linux does not do: the child gets 0)
+fn emit_fork() {
+    let parent = a.new_label()
+    a.bind(l_fork)
+    raw(NR_FORK)
+    check_tail()
+    a.cbz(1, parent)
+    a.mov(0, a.XZR)
+    a.bind(parent)
+    a.ret()
+}
+
+// one fcntl(fd, cmd, arg) on the descriptor stored at [[sp] + 4 * side], errors ignored (pipe2's flags are applied after the fact)
+fn pipe_fcntl(side, cmd, arg) {
+    a.ldr(2, a.SP, 0)
+    a.ldr_w(0, 2, 4 * side)
+    a.mov_imm(1, cmd)
+    a.mov_imm(2, arg)
+    raw(NR_FCNTL)
+}
+
+// pipe2(fds, flags): pipe() answers the two descriptors in x0 / x1; O_CLOEXEC and O_NONBLOCK are applied with fcntl
+fn emit_pipe2() {
+    let ok = a.new_label()
+    a.bind(l_pipe2)
+    a.stp_pre(a.FP, a.LR, a.SP, -16)
+    a.stp_pre(0, 1, a.SP, -16)
+    raw(NR_PIPE)
+    a.b_cond(a.CC_LO, ok)
+    a.add_imm(a.SP, a.SP, 16)
+    a.ldp_post(a.FP, a.LR, a.SP, 16)
+    a.b(l_errno)
+    a.bind(ok)
+    a.ldr(2, a.SP, 0)
+    a.str_w(0, 2, 0)
+    a.str_w(1, 2, 4)
+    var side = 0
+    while side < 2 {
+        let skip_cloexec = a.new_label()
+        let skip_nonblock = a.new_label()
+        a.ldr(3, a.SP, 8)
+        a.and_imm(4, 3, O_CLOEXEC_LINUX)
+        a.cbz(4, skip_cloexec)
+        pipe_fcntl(side, 2, FD_CLOEXEC)
+        a.bind(skip_cloexec)
+        a.ldr(3, a.SP, 8)
+        a.and_imm(4, 3, 2048)
+        a.cbz(4, skip_nonblock)
+        pipe_fcntl(side, 4, O_NONBLOCK_DARWIN)
+        a.bind(skip_nonblock)
+        side = side + 1
+    }
+    a.mov_imm(0, 0)
+    a.add_imm(a.SP, a.SP, 16)
+    a.ldp_post(a.FP, a.LR, a.SP, 16)
+    a.ret()
+}
+
+// nanosleep(req, rem) = select(0, 0, 0, 0, &{seconds, microseconds}); the remaining time is not reported
+fn emit_nanosleep() {
+    a.bind(l_nanosleep)
+    a.ldr(1, 0, 0)
+    a.ldr(2, 0, 8)
+    a.mov_imm(3, 1000)
+    a.udiv(2, 2, 3)
+    a.stp_pre(1, 2, a.SP, -16)
+    a.mov_imm(0, 0)
+    a.mov_imm(1, 0)
+    a.mov_imm(2, 0)
+    a.mov_imm(3, 0)
+    a.add_imm(4, a.SP, 0)
+    raw(NR_SELECT)
+    a.add_imm(a.SP, a.SP, 16)
+    check_tail()
+    a.mov_imm(0, 0)
+    a.ret()
+}
+
+// clock_gettime(clock, ts) = gettimeofday(ts, 0) and microseconds -> nanoseconds in place: EVERY clock answers the wall clock (CLOCK_MONOTONIC is not
+// monotonic here: Darwin's monotonic clock is not reachable through a BSD system call)
+fn emit_clock() {
+    let ok = a.new_label()
+    a.bind(l_clock)
+    a.stp_pre(a.FP, a.LR, a.SP, -16)
+    a.stp_pre(1, 0, a.SP, -16)
+    a.mov(0, 1)
+    a.mov_imm(1, 0)
+    a.mov_imm(2, 0)
+    raw(NR_GETTIMEOFDAY)
+    a.b_cond(a.CC_LO, ok)
+    a.add_imm(a.SP, a.SP, 16)
+    a.ldp_post(a.FP, a.LR, a.SP, 16)
+    a.b(l_errno)
+    a.bind(ok)
+    a.ldr(1, a.SP, 0)
+    a.ldr_w(2, 1, 8)
+    a.mov_imm(3, 1000)
+    a.mul(2, 2, 3)
+    a.strx(2, 1, 8)
+    a.mov_imm(0, 0)
+    a.add_imm(a.SP, a.SP, 16)
+    a.ldp_post(a.FP, a.LR, a.SP, 16)
+    a.ret()
+}
+
+// getrandom(buf, n, flags) = getentropy in chunks of at most 256 bytes; the answer is n
+fn emit_getrandom() {
+    let loop = a.new_label()
+    let done = a.new_label()
+    let failed = a.new_label()
+    a.bind(l_getrandom)
+    a.stp_pre(a.FP, a.LR, a.SP, -16)
+    a.sub_imm(a.SP, a.SP, 48)
+    a.strx(0, a.SP, 0)
+    a.strx(1, a.SP, 8)
+    a.strx(1, a.SP, 16)
+    a.bind(loop)
+    a.ldr(1, a.SP, 8)
+    a.cbz(1, done)
+    a.mov_imm(2, 256)
+    a.cmp(1, 2)
+    a.csel(1, 1, 2, a.CC_LO)
+    a.strx(1, a.SP, 24)
+    a.ldr(0, a.SP, 0)
+    raw(NR_GETENTROPY)
+    a.b_cond(a.CC_HS, failed)
+    a.ldr(1, a.SP, 24)
+    a.ldr(2, a.SP, 0)
+    a.add(2, 2, 1)
+    a.strx(2, a.SP, 0)
+    a.ldr(3, a.SP, 8)
+    a.sub(3, 3, 1)
+    a.strx(3, a.SP, 8)
+    a.b(loop)
+    a.bind(done)
+    a.ldr(0, a.SP, 16)
+    a.add_imm(a.SP, a.SP, 48)
+    a.ldp_post(a.FP, a.LR, a.SP, 16)
+    a.ret()
+    a.bind(failed)
+    a.add_imm(a.SP, a.SP, 48)
+    a.ldp_post(a.FP, a.LR, a.SP, 16)
+    a.b(l_errno)
+}
+
+// every routine of the layer (call once, after the code that uses emit_call)
+fn emit_shims() {
+    emit_errno()
+    emit_flags_to()
+    emit_flags_back()
+    emit_open()
+    emit_mmap()
+    emit_fcntl()
+    emit_fork()
+    emit_pipe2()
+    emit_nanosleep()
+    emit_clock()
+    emit_getrandom()
+}

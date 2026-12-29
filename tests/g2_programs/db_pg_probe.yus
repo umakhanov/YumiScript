@@ -1,0 +1,239 @@
+// db_pg_probe: a helper PROGRAM written in YumiScript for tests/g2_programs/test_database_dynamic.yus.  It runs real SQL through std.database against a REAL PostgreSQL server that
+// the test starts (nothing is compared with a reference implementation; the expected lines are written in the test).  One line per step: "label value" or "label ERR text".
+// usage: db_pg_probe MODE URL [EXTRA]      MODE: api | types | rows | open | auth | backup | admin | tls | plain | nohelper
+import std.cli as cli
+import std.collections as collections
+import std.database as database
+import std.string as string
+import std.time as time
+
+fn show(label, f) {
+    try { print(label, f()) } catch e { print(label, "ERR", e) }
+}
+
+fn api(url) {
+    let db = database.open(url)
+    print("kind", database.kind(db))
+    database.execute(db, "CREATE TABLE t (id SERIAL PRIMARY KEY, name TEXT NOT NULL, n INTEGER, f DOUBLE PRECISION, note TEXT UNIQUE, b BOOLEAN, c BYTEA)")
+    show("empty select", fn() => database.query(db, "SELECT * FROM t"))
+    show("empty get", fn() => database.get(db, "t", {"id": 1}))
+    show("empty count", fn() => database.count(db, "t"))
+    show("insert a", fn() => database.insert(db, "t", {"name": "a", "n": 1, "f": 1.5}))
+    show("insert b", fn() => database.insert(db, "t", {"name": "b", "n": 2, "note": "x", "b": true}))
+    show("insert c", fn() => database.insert(db, "t", {"name": "c", "n": null}))
+    show("insert returning name", fn() => database.insert(db, "t", {"name": "r", "n": 5}, "name"))
+    show("insert blob", fn() => database.insert(db, "t", {"name": "blob", "c": database.blob([0, 1, 255])}))
+    show("find in", fn() => database.find(db, "t", {"id": database.any_of([1, 3, 99])}, "id", null, 0, ["id", "name"]))
+    show("find not in limit", fn() => database.find(db, "t", {"id": database.none_of([1, 3])}, "id", 2, 1, ["id"]))
+    show("find bool", fn() => database.find(db, "t", {"b": true}, "id", null, 0, ["id", "b"]))
+    show("find blob", fn() => database.find(db, "t", {"c": database.blob([0, 1, 255])}, "id", null, 0, ["id", "c"]))
+    show("find ilike", fn() => database.find(db, "t", {"name": database.ilike("A")}, "id", null, 0, ["name"]))
+    show("count", fn() => database.count(db, "t", {"n": database.more(1)}))
+    show("update", fn() => database.update(db, "t", {"n": 10}, {"name": "a"}))
+    show("update none", fn() => database.update(db, "t", {"n": 10}, {"name": "zz"}))
+    show("delete", fn() => database.delete(db, "t", {"name": "c"}))
+    show("query params", fn() => database.query(db, "SELECT id FROM t WHERE n > ? AND name <> ? ORDER BY id", [1, "b"]))
+    show("query named", fn() => database.query(db, "SELECT id FROM t WHERE n > :n AND name <> :name ORDER BY id", {"n": 1, "name": "b"}))
+    show("query named missing", fn() => database.query(db, "SELECT :a AS a, :b AS b", {"a": 1}))
+    show("query array any", fn() => database.query(db, "SELECT id FROM t WHERE id = ANY(?) ORDER BY id", [[1, 2, 99]]))
+    show("query array roundtrip", fn() => database.query(db, "SELECT ? AS a", [[1, 2, 3]]))
+    show("query array text", fn() => database.query(db, "SELECT ? AS a", [["a b", "c\"d", "e,f", "{g}"]]))
+    show("query str utf8", fn() => database.query(db, "SELECT ? AS a, length(?) AS n", ["é€😀", "é€😀"]))
+    show("insert dup", fn() => database.insert(db, "t", {"name": "e", "note": "x"}))
+    show("insert notnull", fn() => database.insert(db, "t", {"n": 5}))
+    show("no table", fn() => database.query(db, "SELECT * FROM nope"))
+    show("syntax", fn() => database.query(db, "SELEC 1"))
+    show("div zero", fn() => database.query(db, "SELECT 1/0"))
+    show("bad cast", fn() => database.query(db, "SELECT ?::int", ["x"]))
+    show("count mismatch", fn() => database.query(db, "SELECT ?, ?", [1]))
+    show("transaction", fn() => database.transaction(db, [["INSERT INTO t (name) VALUES (?)", ["t1"]], ["UPDATE t SET n = ? WHERE name = ?", [1, "t1"]]]))
+    show("transaction rollback", fn() => database.transaction(db, [["INSERT INTO t (name) VALUES (?)", ["t2"]], ["INSERT INTO nope VALUES (1)", []]]))
+    show("t2 absent", fn() => database.count(db, "t", {"name": "t2"}))
+    fn bad(tx) {
+        database.insert(tx, "t", {"name": "at2"})
+        database.execute(tx, "INSERT INTO nope VALUES (1)")
+    }
+    show("atomic aborted", fn() => database.atomic(db, fn(tx) => bad(tx)))
+    show("at2 absent", fn() => database.count(db, "t", {"name": "at2"}))
+    fn after_error(tx) {
+        try { database.execute(tx, "INSERT INTO nope VALUES (1)") } catch e { print("inner", e) }
+        return database.query(tx, "SELECT 1 AS a")
+    }
+    show("atomic after error", fn() => database.atomic(db, fn(tx) => after_error(tx)))
+    database.close(db)
+    show("closed", fn() => database.query(db, "SELECT 1"))
+}
+
+fn types(url) {
+    let db = database.open(url)
+    show("literals", fn() => database.query(db, "SELECT 1 AS i, 9007199254740993::bigint AS big, 2.5::float8 AS f, 'é中' AS s, NULL AS z, true AS t, false AS u"))
+    show("numeric", fn() => database.query(db, "SELECT 12.50::numeric AS a"))
+    show("array", fn() => database.query(db, "SELECT ARRAY[1,2,3] AS a, ARRAY['x','y'] AS b"))
+    show("bytea", fn() => database.query(db, "SELECT '\\x0001ff'::bytea AS a"))
+    show("long text", fn() => database.query(db, "SELECT length(repeat('é', 1000000)) AS n"))
+    show("empty text", fn() => database.query(db, "SELECT '' AS a"))
+    show("nul text", fn() => database.query(db, "SELECT ? AS a", ["a\u0000b"]))
+    show("big int param", fn() => database.query(db, "SELECT ? AS a, ? AS b", [2147483648, 9007199254740993]))
+    show("overflow param", fn() => database.query(db, "SELECT ? AS a", [2 ** 70]))
+    database.close(db)
+}
+
+fn rows(url) {
+    let db = database.open(url)
+    show("rows many", fn() => len(database.query(db, "SELECT g FROM generate_series(1, 1000) AS g")))
+    show("rows too many", fn() => len(database.query(db, "SELECT g FROM generate_series(1, 100001) AS g")))
+    show("rows limited", fn() => len(database.query(db, "SELECT g FROM generate_series(1, 5000) AS g LIMIT 10")))
+    database.close(db)
+}
+
+// the cost of a big result grows linearly with the number of rows (it was quadratic: every row copied the list built so far; 100000 rows took a minute).  The test does not
+// compare seconds of this machine: it compares the time of 40000 rows with that of 4000 rows (linear: about 10 times, quadratic: about 100 times; the test allows 40), each the
+// better of two runs, and checks that the rows themselves are right (all 100000, the last one, their sum).
+fn scale(url) {
+    let db = database.open(url)
+    fn cost(n) {
+        var best = null
+        var i = 0
+        while i < 2 {
+            let t0 = time.monotonic()
+            let r = database.query(db, "SELECT g, 'row ' || g AS s FROM generate_series(1, " + str(n) + ") AS g")
+            let spent = time.monotonic() - t0
+            if len(r) != n { print("scale wrong count", len(r)) }
+            if best == null or spent < best { best = spent }
+            i = i + 1
+        }
+        return best
+    }
+    let small = cost(4000)
+    let large = cost(40000)
+    var ratio = 0.0
+    if small > 0.0005 { ratio = large / small }
+    print("scale linear", ratio < 40.0)
+    let all = database.query(db, "SELECT g, 'row ' || g AS s FROM generate_series(1, 100000) AS g")
+    var sum = 0
+    var ordered = true
+    var k = 0
+    for row in all {
+        k = k + 1
+        sum = sum + row["g"]
+        if row["g"] != k or row["s"] != "row " + str(k) { ordered = false }
+    }
+    print("scale rows", len(all), sum, ordered)
+    print("scale last", all[len(all) - 1])
+    database.close(db)
+}
+
+fn open_cases(url) {
+    show("refused", fn() => database.open("postgresql://u@127.0.0.1:1/d"))
+    let at = string.split(url, "@")
+    show("no database", fn() => database.open(at[0] + "@" + string.replace(at[1], "/postgres", "/nodb")))
+    show("postgres scheme", fn() => database.query(database.open(string.replace(url, "postgresql://", "postgres://")), "SELECT 1 AS n"))
+    show("bad port", fn() => database.open("postgresql://u@127.0.0.1:x/d"))
+    show("bad sslmode", fn() => database.open(url + "?sslmode=sometimes"))
+    show("bad timeout", fn() => database.open(url + "?connect_timeout=x"))
+    show("unknown parameter", fn() => database.open(url + "?application_name=a"))
+    show("no host", fn() => database.open("postgresql:///d"))
+}
+
+fn auth(url) {
+    // EXTRA is the port; the roles were made by the mode "admin" (the server's pg_hba.conf names the method of each: scram-sha-256, md5, password)
+    let port = cli.args()[2]
+    let base = "@127.0.0.1:" + port + "/postgres"
+    fn who(login) {
+        let h = database.open("postgresql://" + login + base)
+        let r = database.query(h, "SELECT current_user AS u")
+        database.close(h)
+        return r
+    }
+    show("scram", fn() => who("scram_user:p%40ss%20w%2Frd%25"))
+    show("scram wrong", fn() => who("scram_user:wrong"))
+    show("scram none", fn() => who("scram_user"))
+    show("md5", fn() => who("md5_user:md5%20pass"))
+    show("md5 wrong", fn() => who("md5_user:wrong"))
+    show("clear", fn() => who("clear_user:clear%20pass"))
+    show("clear wrong", fn() => who("clear_user:wrong"))
+    show("trust", fn() => who("postgres"))
+}
+
+fn admin(url) {
+    let db = database.open(url)
+    database.execute(db, "SET password_encryption = 'scram-sha-256'")
+    database.execute(db, "CREATE ROLE scram_user LOGIN PASSWORD 'p@ss w/rd%'")
+    database.execute(db, "SET password_encryption = 'md5'")
+    database.execute(db, "CREATE ROLE md5_user LOGIN PASSWORD 'md5 pass'")
+    database.execute(db, "CREATE ROLE clear_user LOGIN PASSWORD 'clear pass'")
+    print("roles", database.count(db, "pg_roles", {"rolname": database.like("%_user")}))
+    database.close(db)
+}
+
+fn backup(url) {
+    let dir = cli.args()[2]
+    let db = database.open(url)
+    database.execute(db, "DROP TABLE IF EXISTS b")
+    database.execute(db, "CREATE TABLE b (a INTEGER, b TEXT)")
+    database.execute(db, "INSERT INTO b VALUES (1, 'x'), (2, 'é')")
+    show("backup", fn() => database.backup(db, dir + "/b.dump"))
+    show("backup exists", fn() => database.backup(db, dir + "/b.dump"))
+    show("backup missing parent", fn() => database.backup(db, dir + "/no/such/b.dump"))
+    database.execute(db, "DROP TABLE b")
+    show("restore no replace", fn() => database.restore(db, dir + "/b.dump"))
+    show("restore", fn() => database.restore(db, dir + "/b.dump", true))
+    let db2 = database.open(url)
+    show("rows after restore", fn() => database.query(db2, "SELECT a, b FROM b ORDER BY a"))
+    database.close(db)
+    database.close(db2)
+}
+
+fn ssl_state(url) {
+    let h = database.open(url)
+    let r = database.query(h, "SELECT ssl, version, cipher IS NOT NULL AS has_cipher FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
+    database.close(h)
+    return r
+}
+
+// URL is the base "postgresql://postgres@127.0.0.1:PORT/postgres" of a server with ssl = on; EXTRA are the trusted certificate, another certificate and a file that does not exist
+fn tls(url) {
+    let a = cli.args()
+    show("verify-full ca", fn() => ssl_state(url + "?sslmode=verify-full&sslrootcert=" + a[2]))
+    show("verify-ca ca", fn() => ssl_state(url + "?sslmode=verify-ca&sslrootcert=" + a[2]))
+    show("require ca", fn() => ssl_state(url + "?sslmode=require&sslrootcert=" + a[2]))
+    show("prefer ca", fn() => ssl_state(url + "?sslrootcert=" + a[2]))
+    show("disable", fn() => ssl_state(url + "?sslmode=disable"))
+    show("wrong ca", fn() => ssl_state(url + "?sslmode=verify-full&sslrootcert=" + a[3]))
+    show("no ca file", fn() => ssl_state(url + "?sslmode=verify-full&sslrootcert=" + a[4]))
+    show("untrusted default roots", fn() => ssl_state(url + "?sslmode=require"))
+    show("prefer untrusted", fn() => ssl_state(url))
+}
+
+// a server WITHOUT tls: prefer and require-less modes fall back to the plain connection (EXTRA: the same url), a server WITH tls but no helper: nothing is downgraded
+fn plain(url) {
+    show("prefer", fn() => ssl_state(url))
+    show("prefer explicit", fn() => ssl_state(url + "?sslmode=prefer"))
+    show("disable", fn() => ssl_state(url + "?sslmode=disable"))
+}
+
+fn nohelper(url) {
+    let a = cli.args()
+    show("plain server, prefer", fn() => ssl_state(url))
+    show("plain server, disable", fn() => ssl_state(url + "?sslmode=disable"))
+    show("tls server, prefer", fn() => ssl_state(a[2]))
+    show("tls server, require", fn() => ssl_state(a[2] + "?sslmode=require"))
+    show("tls server, verify-full", fn() => ssl_state(a[2] + "?sslmode=verify-full"))
+    show("tls server, disable", fn() => ssl_state(a[2] + "?sslmode=disable"))
+}
+
+let a = cli.args()
+let mode = a[0]
+let url = a[1]
+if mode == "api" { api(url) }
+else if mode == "types" { types(url) }
+else if mode == "rows" { rows(url) }
+else if mode == "scale" { scale(url) }
+else if mode == "open" { open_cases(url) }
+else if mode == "auth" { auth(url) }
+else if mode == "admin" { admin(url) }
+else if mode == "backup" { backup(url) }
+else if mode == "tls" { tls(url) }
+else if mode == "plain" { plain(url) }
+else if mode == "nohelper" { nohelper(url) }
+else { print("unknown mode", mode) }

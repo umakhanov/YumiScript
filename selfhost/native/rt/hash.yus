@@ -1,0 +1,286 @@
+// Profile v3 runtime, part 12: SHA-256 over bytes, HMAC-SHA-256 and random tokens (std.crypto extras).
+//
+//   crypto.sha256_bytes(list_of_bytes) -> 64 hex digits (hashlib.sha256(bytes(list)).hexdigest())
+//   crypto.sha256_file(path)           -> 64 hex digits of the file's bytes, read in 1 MiB pieces (no size limit)
+//   crypto.hmac_sha256(key, message)   -> 64 hex digits of HMAC-SHA-256; key and message are texts (UTF-8 bytes) or lists of bytes (hmac.digest)
+//   crypto.token_hex(n = 32)           -> 2n random hex digits from getrandom(2) (secrets.token_hex), n an int in 1..4096
+//
+// The compression function is rt_kdf_compress (kdf.yus), written for speed (round constants decoded once into the table hk_k); the state lives in a runtime block (the "context"):
+//   words 0..7 state, bytes 64..127 the pending partial block, word 16 the pending length, word 17 the total length, bytes 144.. the
+//   64-word schedule.  Contexts, digests and buffers are runtime blocks released by their users.
+
+let HK_CTX = 704
+var hk_k = 0
+var hk_short = 0                // the same constants with 32 bits each, when the processor has instructions for SHA-256; else 0
+
+fn rt_hash_init_k() {
+    if hk_k == 0 {
+        let t = rt_blk_alloc_raw(512, 0)
+        var i = 0
+        while i < 64 {
+            st(t, i * 8, rt_sha_const(rt_sha_k(), i))
+            i = i + 1
+        }
+        if sys(-15) == 1 {
+            let short = rt_blk_alloc_raw(256, 0)
+            i = 0
+            while i < 32 {
+                st(short, i * 8, bor(ld(t, i * 16), shl(ld(t, i * 16 + 8), 32)))
+                i = i + 1
+            }
+            hk_short = short
+        }
+        hk_k = t
+    }
+    return 0
+}
+
+fn rt_hash_new() {
+    rt_hash_init_k()
+    let c = rt_blk_alloc_raw(HK_CTX, 1)
+    var i = 0
+    while i < 8 {
+        st(c, i * 8, rt_sha_const(rt_sha_h(), i))
+        i = i + 1
+    }
+    st(c, 128, 0)
+    st(c, 136, 0)
+    return c
+}
+
+// compress the 64 bytes at p + off into the state of context c (the compression itself is rt_kdf_compress, rt/kdf.yus)
+fn rt_hash_block(c, p, off) {
+    let w = c + 144
+    var t = 0
+    while t < 16 {
+        st(w, t * 8, rt_sha_be32(p, off + t * 4))
+        t = t + 1
+    }
+    return rt_kdf_compress(c, w)
+}
+
+// feed n bytes at p
+fn rt_hash_update(c, p, n) {
+    st(c, 136, ld(c, 136) + n)
+    var pos = 0
+    var pend = ld(c, 128)
+    if pend > 0 {
+        var take = 64 - pend
+        if take > n { take = n }
+        memcpy(c + 64 + pend, p, take)
+        pend = pend + take
+        pos = take
+        if pend == 64 {
+            rt_hash_block(c, c + 64, 0)
+            pend = 0
+        }
+        st(c, 128, pend)
+    }
+    while n - pos >= 64 {
+        rt_hash_block(c, p, pos)
+        pos = pos + 64
+    }
+    if pos < n {
+        memcpy(c + 64, p + pos, n - pos)
+        st(c, 128, n - pos)
+    }
+    return 0
+}
+
+// pad and finish: the 32 digest bytes are written to out
+fn rt_hash_final(c, out) {
+    let total = ld(c, 136)
+    let pend = ld(c, 128)
+    let pad = rt_blk_alloc_raw(128, 1)
+    var n = 0
+    stb(pad, 0, 128)
+    n = 1
+    // zeros up to 56 mod 64, then the 8-byte big-endian bit length
+    var fill = 56 - band(pend + 1, 63)
+    if fill < 0 { fill = fill + 64 }
+    n = n + fill
+    let bits = total * 8
+    var i = 0
+    while i < 8 {
+        stb(pad, n + i, band(shr(bits, (7 - i) * 8), 255))
+        i = i + 1
+    }
+    n = n + 8
+    // `total` must not change while padding, so feed the padding without counting it
+    let keep = total
+    rt_hash_update(c, pad, n)
+    st(c, 136, keep)
+    rt_blk_free(pad, 128)
+    i = 0
+    while i < 8 {
+        let word = ld(c, i * 8)
+        stb(out, i * 4, shr(word, 24))
+        stb(out, i * 4 + 1, band(shr(word, 16), 255))
+        stb(out, i * 4 + 2, band(shr(word, 8), 255))
+        stb(out, i * 4 + 3, band(word, 255))
+        i = i + 1
+    }
+    return 0
+}
+
+// the 64 lowercase hex digits of the 32 bytes at d
+fn rt_hash_hex(d, n) {
+    let r = rt_str_new(n * 2)
+    var i = 0
+    while i < n {
+        let v = ldb(d, i)
+        stb(r + 8, i * 2, rt_hex_digit(shr(v, 4)))
+        stb(r + 8, i * 2 + 1, rt_hex_digit(band(v, 15)))
+        i = i + 1
+    }
+    return rt_seal(r)
+}
+
+fn rt_hash_text_arg(name, v) {
+    if rt_tag(v) != T_STR {
+        return rt_fail(rt_concat(rt_concat(rt_concat(name, ": '"), rt_type_name(v)), "' object has no attribute 'encode'"))
+    }
+    return 0
+}
+
+fn rt_sha256_bytes(values) {
+    let name = "std.crypto.sha256_bytes"
+    if rt_tag(values) != T_LIST or rt_type_name(values) != "list" { return rt_fail(rt_concat(name, ": expected list of bytes (integers in 0..255)")) }
+    let n = ld(values, 8)
+    let d = ld(values, 24)
+    var i = 0
+    while i < n {
+        let v = ld(d, i * 8)
+        if band(v, 1) == 0 or v < 1 or v > 511 { return rt_fail(rt_concat(name, ": expected list of bytes (integers in 0..255)")) }
+        i = i + 1
+    }
+    let buf = rt_blk_alloc_raw(n + 8, 0)
+    i = 0
+    while i < n {
+        stb(buf, i, sar(ld(d, i * 8), 1))
+        i = i + 1
+    }
+    let c = rt_hash_new()
+    rt_hash_update(c, buf, n)
+    let out = rt_blk_alloc_raw(32, 0)
+    rt_hash_final(c, out)
+    let hex = rt_hash_hex(out, 32)
+    rt_blk_free(out, 32)
+    rt_blk_free(c, HK_CTX)
+    rt_blk_free(buf, n + 8)
+    return hex
+}
+
+fn rt_sha256_file(p) {
+    let name = "std.crypto.sha256_file"
+    let norm = rt_fs_norm(p, name)
+    let cp = rt_cpath(norm)
+    let fd = rt_sys_open(cp, O_READ, 0)
+    rt_cpath_free(cp, norm)
+    if fd < 0 { return rt_os_fail(name, 0 - fd, norm) }
+    let c = rt_hash_new()
+    let buf = rt_blk_alloc_raw(1048576, 0)
+    var eof = 0
+    while eof == 0 {
+        var r = sys(0, fd, buf, 1048576)
+        while r == -4 { r = sys(0, fd, buf, 1048576) }
+        if r < 0 {
+            rt_sys_close(fd)
+            rt_blk_free(buf, 1048576)
+            rt_blk_free(c, HK_CTX)
+            return rt_os_fail(name, 0 - r, norm)
+        }
+        if r == 0 { eof = 1 } else { rt_hash_update(c, buf, r) }
+    }
+    rt_sys_close(fd)
+    let out = rt_blk_alloc_raw(32, 0)
+    rt_hash_final(c, out)
+    let hex = rt_hash_hex(out, 32)
+    rt_blk_free(out, 32)
+    rt_blk_free(buf, 1048576)
+    rt_blk_free(c, HK_CTX)
+    return hex
+}
+
+fn rt_hmac_sha256(key, message) {
+    let name = "std.crypto.hmac_sha256"
+    // key and message are texts (their UTF-8 bytes) or lists of bytes (integers in 0..255)
+    var kp = 0
+    var kn = 0
+    var mp = 0
+    var mn = 0
+    var ktmp = 0
+    var mtmp = 0
+    if rt_tag(key) == T_LIST { rt_dg_list(name, key) } else { rt_dg_text(name, key) }
+    kp = dg_p
+    kn = dg_n
+    ktmp = dg_tmp
+    dg_tmp = 0
+    if rt_tag(message) == T_LIST { rt_dg_list(name, message) } else { rt_dg_text(name, message) }
+    mp = dg_p
+    mn = dg_n
+    mtmp = dg_tmp
+    dg_tmp = 0
+    dg_p = 0
+    let block = rt_blk_alloc_raw(64, 1)
+    if kn > 64 {
+        let c = rt_hash_new()
+        rt_hash_update(c, kp, kn)
+        rt_hash_final(c, block)
+        rt_blk_free(c, HK_CTX)
+    } else {
+        memcpy(block, kp, kn)
+    }
+    let ipad = rt_blk_alloc_raw(64, 0)
+    let opad = rt_blk_alloc_raw(64, 0)
+    var i = 0
+    while i < 64 {
+        stb(ipad, i, bxor(ldb(block, i), 54))
+        stb(opad, i, bxor(ldb(block, i), 92))
+        i = i + 1
+    }
+    let inner = rt_blk_alloc_raw(32, 0)
+    let c1 = rt_hash_new()
+    rt_hash_update(c1, ipad, 64)
+    rt_hash_update(c1, mp, mn)
+    rt_hash_final(c1, inner)
+    rt_blk_free(c1, HK_CTX)
+    let c2 = rt_hash_new()
+    rt_hash_update(c2, opad, 64)
+    rt_hash_update(c2, inner, 32)
+    let out = rt_blk_alloc_raw(32, 0)
+    rt_hash_final(c2, out)
+    rt_blk_free(c2, HK_CTX)
+    let hex = rt_hash_hex(out, 32)
+    rt_blk_free(out, 32)
+    rt_blk_free(inner, 32)
+    rt_blk_free(opad, 64)
+    rt_blk_free(ipad, 64)
+    rt_blk_free(block, 64)
+    if ktmp != 0 { rt_blk_free(ktmp, kn + 8) }
+    if mtmp != 0 { rt_blk_free(mtmp, mn + 8) }
+    return hex
+}
+
+fn rt_token_hex(size) {
+    let name = "std.crypto.token_hex"
+    var n = 32
+    if size != 0 {
+        if band(size, 1) == 0 or size < 3 or size > 8193 { return rt_fail(rt_concat(name, ": token length must be in 1..4096")) }
+        n = sar(size, 1)
+    }
+    let buf = rt_blk_alloc_raw(n + 8, 0)
+    var got = 0
+    while got < n {
+        var r = sys(318, buf + got, n - got, 0)
+        if r == -4 { r = 0 }
+        if r < 0 {
+            rt_blk_free(buf, n + 8)
+            return rt_fail(rt_concat(name, ": no random source available"))
+        }
+        got = got + r
+    }
+    let hex = rt_hash_hex(buf, n)
+    rt_blk_free(buf, n + 8)
+    return hex
+}

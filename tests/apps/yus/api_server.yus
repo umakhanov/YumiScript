@@ -1,0 +1,187 @@
+// The server of tests/apps/test_std_api.py: REST, pages, GraphQL with subscriptions, events, WebSocket, files, and an OAuth2 token endpoint, all in std.web.  Prints its address.
+import std.web as web
+import std.json as json
+import std.string as string
+import std.collections as collections
+import std.encoding as encoding
+import std.crypto as crypto
+import std.system as system
+import std.files as files
+
+fn has(m, k) { return collections.contains(m, k) }
+fn head(req, name) {
+    if has(req["headers"], name) { return req["headers"][name] }
+    return null
+}
+var hits = {}
+fn hit(name) {
+    var n = 1
+    if has(hits, name) { n = hits[name] + 1 }
+    hits[name] = n
+    return n
+}
+let app = web.app()
+web.limits(app, 1048576, 67108864)
+
+// ---- REST
+fn echo(req) { return web.json({"method": req["method"], "query": req["query"], "body": req["body"], "auth": head(req, "authorization"), "key": head(req, "x-api-key"), "accept": head(req, "accept"), "type": head(req, "content-type")}) }
+for verb in ["GET", "POST", "PUT", "PATCH", "DELETE"] { web.route(app, verb, "/v1/echo", echo) }
+fn flaky(req) {
+    if hit("flaky") % 3 != 0 { return web.json({"error": "boom"}, 503) }
+    return web.json({"ok": true})
+}
+web.route(app, "GET", "/v1/flaky", flaky)
+web.route(app, "POST", "/v1/flaky", flaky)
+web.route(app, "GET", "/v1/missing", fn(req) => web.json({"error": "no item for " + str(head(req, "authorization"))}, 404))
+
+// ---- pages
+let ITEMS = [1, 2, 3, 4, 5]
+fn slice(from, n) {
+    var out = []
+    for i in range(from, from + n) { if i < len(ITEMS) { out = out + [ITEMS[i]] } }
+    return out
+}
+web.route(app, "GET", "/v1/pages", fn(req) => web.json({"items": slice((int(req["query"]["page"][0]) - 1) * 2, 2)}))
+fn cursor(req) {
+    var at = 0
+    if has(req["query"], "after") { at = int(req["query"]["after"][0]) }
+    var next = null
+    if at + 2 < len(ITEMS) { next = str(at + 2) }
+    return web.json({"data": slice(at, 2), "next": next})
+}
+web.route(app, "GET", "/v1/cursor", cursor)
+fn linked(req) {
+    var at = 0
+    if has(req["query"], "at") { at = int(req["query"]["at"][0]) }
+    let r = web.json(slice(at, 2))
+    if at + 2 >= len(ITEMS) { return web.headers(r, {"Link": "</v1/linked>; rel=\"first\""}) }
+    return web.headers(r, {"Link": "</v1/linked>; rel=\"first\", </v1/linked?at=" + str(at + 2) + ">; rel=\"next\""})
+}
+web.route(app, "GET", "/v1/linked", linked)
+web.route(app, "GET", "/v1/linked_away", fn(req) => web.headers(web.json([1]), {"Link": "<http://192.0.2.1/v1/x>; rel=\"next\""}))
+
+// ---- GraphQL: three fixed operations
+fn graphql(req) {
+    let b = req["body"]
+    if string.starts_with(b["query"], "broken") { return web.json({"errors": [{"message": "Syntax Error: Unexpected Name \"broken\"."}]}, 400) }
+    if string.starts_with(b["query"], "query User") { return web.json({"data": {"user": {"id": b["variables"]["id"], "name": "Ann"}}}) }
+    if string.starts_with(b["query"], "query Partial") { return web.json({"data": {"user": {"name": "Ann", "mail": null}}, "errors": [{"message": "not allowed", "path": ["user", "mail"], "locations": [{"line": 1, "column": 1}]}]}) }
+    if string.starts_with(b["query"], "query Busy") {
+        if hit("busy") % 2 == 1 { return web.json({"error": "later"}, 503) }
+        return web.json({"data": {"n": 1}})
+    }
+    if string.starts_with(b["query"], "mutation") {
+        if hit("mutation") % 2 == 1 { return web.json({"error": "later"}, 503) }
+        return web.json({"data": {"n": 2}})
+    }
+    return web.json({"data": {"operation": b["operationName"], "accept": head(req, "accept")}})
+}
+web.route(app, "POST", "/v1/graphql", graphql)
+fn live(conn) {
+    let hello = json.parse(web.ws_receive(conn, 5))
+    if hello["type"] != "connection_init" { return web.ws_close(conn, 3000, "Unauthorized") }
+    if has(hello, "payload") and hello["payload"]["token"] != "good" { return web.ws_close(conn, 4403, "Forbidden") }
+    web.ws_send(conn, {"type": "connection_ack"})
+    let m = json.parse(web.ws_receive(conn, 5))
+    let q = m["payload"]["query"]
+    if string.starts_with(q, "broken") { return web.ws_send(conn, {"id": m["id"], "type": "error", "payload": [{"message": "Cannot query field"}]}) }
+    web.ws_send(conn, {"type": "ping"})
+    if json.parse(web.ws_receive(conn, 5))["type"] != "pong" { return web.ws_close(conn, 3001, "no pong") }
+    for i in range(0, m["payload"]["variables"]["n"]) { web.ws_send(conn, {"id": m["id"], "type": "next", "payload": {"data": {"tick": i}}}) }
+    web.ws_send(conn, {"id": m["id"], "type": "complete"})
+    web.ws_receive(conn, 2)
+}
+web.websocket(app, "/v1/graphql", live, {"subprotocols": ["graphql-transport-ws"]})
+
+// ---- events and WebSocket
+fn ticks(out, from) {
+    web.write(out, ": hello\n\n")
+    for i in range(from, from + 3) { web.event(out, {"tick": i}, "tick", str(i)) }
+    web.write(out, "data: two\ndata:  lines\r\n\r\nretry: 1500\n\ndata\n\nevent: only a name\n\ndata: unfinished")
+}
+fn events(req) {
+    var from = 0
+    if head(req, "last-event-id") != null { from = int(head(req, "last-event-id")) + 1 }
+    return web.sse(fn(out) => ticks(out, from))
+}
+web.route(app, "GET", "/v1/events", events)
+fn repeat(conn) {
+    while true {
+        let m = web.ws_receive(conn, 5)
+        if m == null { return null }
+        if m == "bye" { return web.ws_close(conn, 1000, "done") }
+        web.ws_send(conn, "echo " + m + " " + str(conn["headers"]["authorization"]))
+    }
+}
+web.websocket(app, "/v1/ws", repeat)
+
+// ---- files
+fn uploaded(req) {
+    var out = []
+    for pair in collections.items(req["files"]) {
+        var list = pair[1]
+        if not has_length(list) { list = [list] }
+        for f in list { out = out + [[pair[0], f["filename"], f["content_type"], len(f["data"]), crypto.sha256_bytes(f["data"])]] }
+    }
+    return web.json({"fields": req["body"], "files": out})
+}
+fn has_length(v) {
+    try {
+        let x: list[any] = v
+        return true
+    } catch e { return false }
+}
+web.route(app, "POST", "/v1/upload", uploaded)
+fn raw(req) {
+    var n = 0
+    var sum = 0
+    while true {
+        let part = web.body_read(req)
+        if len(part) == 0 { return web.json({"size": n, "sum": sum, "type": head(req, "content-type"), "length": head(req, "content-length")}) }
+        n = n + len(part)
+        for b in part { sum = (sum + b) % 65521 }
+    }
+}
+web.stream_route(app, "PUT", "/v1/raw", raw)
+fn send_big(out, pieces) {
+    let made = collections.list_builder()
+    for i in range(0, 65536) { made.push(i % 251) }
+    let block = made.to_list()
+    for i in range(0, pieces) { web.write(out, block) }
+}
+web.route(app, "GET", "/v1/big", fn(req) => web.stream(fn(out) => send_big(out, int(req["query"]["pieces"][0])), "application/octet-stream"))
+fn broken(out) {
+    web.write(out, "half")
+    throw "the server breaks off"
+}
+web.route(app, "GET", "/v1/broken", fn(req) => web.stream(broken, "application/octet-stream"))
+web.route(app, "GET", "/v1/moved", fn(req) => web.redirect("/v1/big?pieces=1"))
+web.route(app, "GET", "/v1/turn", fn(req) => web.redirect("/v1/turn"))
+
+// ---- OAuth2: a token lives until the next "expire"; /private takes only the newest one
+var token = ""
+var issued = 0
+fn issue(req) {
+    let good = "Basic " + encoding.base64(encoding.utf8("my%20id:s3cret%2Bvalue"))
+    if head(req, "authorization") != good { return web.json({"error": "invalid_client", "error_description": "unknown client " + str(head(req, "authorization"))}, 401) }
+    let f = req["body"]
+    issued = issued + 1
+    token = "tok-" + str(issued) + "-abcdef"
+    if f["grant_type"][0] == "refresh_token" { return web.json({"access_token": token, "token_type": "Bearer", "expires_in": 3600, "refresh_token": "refresh-" + str(issued) + "-zzz", "used": f["refresh_token"][0]}) }
+    return web.json({"access_token": token, "token_type": "bearer", "expires_in": 3600, "scope": f["scope"][0]})
+}
+web.route(app, "POST", "/token", issue)
+fn private(req) {
+    if head(req, "authorization") != "Bearer " + token or token == "" { return web.json({"error": "token expired: " + str(head(req, "authorization"))}, 401) }
+    return web.json({"token_number": issued})
+}
+web.route(app, "GET", "/v1/private", private)
+fn expire(req) {
+    token = ""
+    return web.json({"done": true})
+}
+web.route(app, "POST", "/v1/expire", expire)
+
+let cert = system.getenv("API_CERT")
+if cert != null { web.https(app, cert, system.getenv("API_KEY_FILE"), {"host": "127.0.0.1"}) }
+web.run(app, 0)

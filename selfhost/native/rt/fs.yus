@@ -1,0 +1,539 @@
+// Profile v3 runtime, part 11: file system extras of std.files for the build tools and the CLI (raw Linux x86-64 system calls).
+//
+//   files.list_dir(path)               -> sorted list of the names in a directory ("." and ".." left out); files.list is the same call under the
+//                                          reference's name (only the prefix of its error texts differs: "std.files.list: ...")
+//   files.stat(path) / files.lstat(path) -> {"kind": "file" | "dir" | "symlink" | "other", "size": int, "mode": int (permission bits,
+//                                          st_mode & 0o7777), "mtime_ns": int}; stat follows symbolic links, lstat does not
+//   files.chmod(path, mode)            -> null; mode is an int in 0..4095 (the permission bits, 0o7777)
+//   files.remove(path)                 -> true when a file (or symbolic link) was removed, false when it did not exist
+//   files.remove_dir(path)             -> true when an empty directory was removed, false when it did not exist
+//   files.mkdir(path)                  -> null; the same as mkdir_p (the reference's Path.mkdir(parents=True, exist_ok=True))
+//   files.mkdir_p(path)                -> true when the directory was created now, false when it already was a directory (parents are made)
+//   files.read_chunk(path, offset, n)  -> list of at most n bytes (n in 0..8 MiB) starting at byte offset: files of any size in pieces
+//   files.size(path)                   -> size in bytes of a file (follows symbolic links)
+//   files.realpath(path)               -> absolute path with every symbolic link and ".." resolved as far as the path exists, the rest
+//                                          normalised textually (Python's Path(p).resolve() without `strict`; "." is the working directory)
+//
+// Behaviour decisions (there is no Python std.files counterpart yet, the oracle is os / pathlib):
+//  * paths are shown and normalised like the rest of std.files (str(Path(p))); failures read "std.files.NAME: [Errno N] text: 'path'"
+//    with the glibc texts of rt_errno_text, a path with a NUL is "std.files.NAME: embedded null byte";
+//  * list_dir sorts by the UTF-8 bytes (the order of code points); a name that is not valid UTF-8 has each bad sequence replaced by U+FFFD;
+//  * remove / remove_dir treat "no such file" and "not a directory" on the way (ENOENT, ENOTDIR) as "did not exist";
+//  * every temporary buffer is a runtime block that is released before the function returns; a failure thrown from inside a helper
+//    may leave one block unreleased (the memory manager owns the rest).
+
+let FS_DIR_FLAGS = 589824
+let FS_CHUNK_MAX = 8388608
+
+fn rt_fs_norm(p, name) {
+    let path = rt_path_arg(p, name)
+    if rt_has_nul(path) == 1 { return rt_fail(rt_concat(name, ": embedded null byte")) }
+    return rt_path_norm(path)
+}
+
+// ---------------------------------------------------------------------------------------------- list_dir
+
+// files.list(path) is the reference's name for the same call: the same list, the errors read "std.files.list: ..."
+fn rt_files_list_dir(p) { return rt_fs_list(p, "std.files.list_dir") }
+
+fn rt_files_list(p) { return rt_fs_list(p, "std.files.list") }
+
+fn rt_fs_list(p, name) {
+    let norm = rt_fs_norm(p, name)
+    let cp = rt_cpath(norm)
+    let fd = rt_sys_open(cp, FS_DIR_FLAGS, 0)
+    rt_cpath_free(cp, norm)
+    if fd < 0 { return rt_os_fail(name, 0 - fd, norm) }
+    var cap = 65536
+    var data = rt_blk_alloc_raw(cap, 0)
+    var used = 0
+    var done = 0
+    while done == 0 {
+        if cap - used < 32768 {
+            let bigger = rt_blk_alloc_raw(cap * 2, 0)
+            memcpy(bigger, data, used)
+            rt_blk_free(data, cap)
+            data = bigger
+            cap = cap * 2
+        }
+        var r = sys(217, fd, data + used, 32768)
+        while r == -4 { r = sys(217, fd, data + used, 32768) }
+        if r < 0 {
+            rt_sys_close(fd)
+            rt_blk_free(data, cap)
+            return rt_os_fail(name, 0 - r, norm)
+        }
+        if r == 0 { done = 1 } else { used = used + r }
+    }
+    rt_sys_close(fd)
+    // pass 1: count the entries that are not "." or ".."
+    var count = 0
+    var off = 0
+    while off < used {
+        let reclen = ldb(data, off + 16) + shl(ldb(data, off + 17), 8)
+        let n = rt_fs_name_len(data + off + 19, reclen - 19)
+        if rt_fs_dots(data + off + 19, n) == 0 { count = count + 1 }
+        off = off + reclen
+    }
+    let l = rt_list_new(count)
+    let slots = ld(l, 24)
+    var i = 0
+    off = 0
+    while off < used {
+        let reclen = ldb(data, off + 16) + shl(ldb(data, off + 17), 8)
+        let n = rt_fs_name_len(data + off + 19, reclen - 19)
+        if rt_fs_dots(data + off + 19, n) == 0 {
+            st(slots, i * 8, rt_text_lossy(data + off + 19, n))
+            i = i + 1
+        }
+        off = off + reclen
+    }
+    rt_blk_free(data, cap)
+    return rt_sorted(l)
+}
+
+// length of the NUL-terminated name at q (at most max bytes)
+fn rt_fs_name_len(q, max) {
+    var n = 0
+    while n < max and ldb(q, n) != 0 { n = n + 1 }
+    return n
+}
+
+// 1 for the names "." and ".."
+fn rt_fs_dots(q, n) {
+    if n == 1 and ldb(q, 0) == 46 { return 1 }
+    if n == 2 and ldb(q, 0) == 46 and ldb(q, 1) == 46 { return 1 }
+    return 0
+}
+
+// ---------------------------------------------------------------------------------------------- stat
+
+fn rt_fs_stat(name, p, call) {
+    let norm = rt_fs_norm(p, name)
+    let cp = rt_cpath(norm)
+    let buf = rt_blk_alloc(144, 0)
+    var r = sys(call, cp, buf)
+    while r == -4 { r = sys(call, cp, buf) }
+    rt_cpath_free(cp, norm)
+    if r < 0 {
+        rt_blk_free(buf, 144)
+        return rt_os_fail(name, 0 - r, norm)
+    }
+    let mode = band(ld(buf, 24), 4294967295)
+    let fmt = band(mode, 61440)
+    var kind = "other"
+    if fmt == 32768 { kind = "file" }
+    if fmt == 16384 { kind = "dir" }
+    if fmt == 40960 { kind = "symlink" }
+    let size = ld(buf, 48)
+    let mtime = ld(buf, 88) * 1000000000 + ld(buf, 96)
+    rt_blk_free(buf, 144)
+    let m = rt_map_new()
+    rt_map_put(m, "kind", kind)
+    rt_map_put(m, "size", rt_tagint(size))
+    rt_map_put(m, "mode", rt_tagint(band(mode, 4095)))
+    rt_map_put(m, "mtime_ns", rt_tagint(mtime))
+    return m
+}
+
+fn rt_files_stat(p) { return rt_fs_stat("std.files.stat", p, 4) }
+
+fn rt_files_lstat(p) { return rt_fs_stat("std.files.lstat", p, 6) }
+
+fn rt_files_size(p) {
+    let name = "std.files.size"
+    let norm = rt_fs_norm(p, name)
+    let cp = rt_cpath(norm)
+    let buf = rt_blk_alloc(144, 0)
+    var r = sys(4, cp, buf)
+    while r == -4 { r = sys(4, cp, buf) }
+    rt_cpath_free(cp, norm)
+    if r < 0 {
+        rt_blk_free(buf, 144)
+        return rt_os_fail(name, 0 - r, norm)
+    }
+    let size = ld(buf, 48)
+    rt_blk_free(buf, 144)
+    return rt_tagint(size)
+}
+
+// ---------------------------------------------------------------------------------------------- chmod, remove, mkdir
+
+fn rt_files_chmod(p, mode) {
+    let name = "std.files.chmod"
+    if band(mode, 1) == 0 or mode < 1 or mode > 8191 { return rt_fail(rt_concat(name, ": mode must be an integer in 0..4095")) }
+    let norm = rt_fs_norm(p, name)
+    let cp = rt_cpath(norm)
+    var r = sys(90, cp, sar(mode, 1))
+    while r == -4 { r = sys(90, cp, sar(mode, 1)) }
+    rt_cpath_free(cp, norm)
+    if r < 0 { return rt_os_fail(name, 0 - r, norm) }
+    return NULL
+}
+
+fn rt_files_remove(p) {
+    let name = "std.files.remove"
+    let norm = rt_fs_norm(p, name)
+    let cp = rt_cpath(norm)
+    let r = rt_sys_unlink(cp)
+    rt_cpath_free(cp, norm)
+    if r == 0 { return TRUE }
+    if r == -2 or r == -20 { return FALSE }
+    return rt_os_fail(name, 0 - r, norm)
+}
+
+// std.files.rename(source, destination): rename(2), an existing destination file is replaced atomically (os.replace of the reference);
+// a directory can replace an empty directory.  Errors read like Python's: "std.files.rename: [Errno 2] No such file or directory: 'a' -> 'b'".
+fn rt_files_rename(src, dst) {
+    let name = "std.files.rename"
+    rt_path_arg(src, name)
+    rt_path_arg(dst, name)
+    if rt_has_nul(src) == 1 { return rt_fail(rt_concat(name, ": replace: embedded null character in src")) }
+    if rt_has_nul(dst) == 1 { return rt_fail(rt_concat(name, ": replace: embedded null character in dst")) }
+    let a = rt_fs_norm(src, name)
+    let b = rt_fs_norm(dst, name)
+    let ca = rt_cpath(a)
+    let cb = rt_cpath(b)
+    let r = rt_sys_rename(ca, cb)
+    rt_cpath_free(ca, a)
+    rt_cpath_free(cb, b)
+    if r < 0 {
+        var m = rt_concat(name, ": ")
+        m = rt_concat(m, rt_os_text(0 - r))
+        m = rt_concat(m, ": ")
+        m = rt_concat(m, rt_pyrepr(a))
+        m = rt_concat(m, " -> ")
+        return rt_fail(rt_concat(m, rt_pyrepr(b)))
+    }
+    return NULL
+}
+
+fn rt_files_remove_dir(p) {
+    let name = "std.files.remove_dir"
+    let norm = rt_fs_norm(p, name)
+    let cp = rt_cpath(norm)
+    var r = sys(84, cp)
+    while r == -4 { r = sys(84, cp) }
+    rt_cpath_free(cp, norm)
+    if r == 0 { return TRUE }
+    if r == -2 or r == -20 { return FALSE }
+    return rt_os_fail(name, 0 - r, norm)
+}
+
+// make the directory `norm` and its missing parents; 1 when `norm` itself was created, 0 when it already was a directory
+fn rt_fs_mkdirs(name, norm, depth) {
+    let cp = rt_cpath(norm)
+    var r = sys(83, cp, 511)
+    while r == -4 { r = sys(83, cp, 511) }
+    if r == 0 {
+        rt_cpath_free(cp, norm)
+        return 1
+    }
+    if r == -2 and depth < 4096 {
+        let parent = rt_path_parent(norm)
+        if rt_str_eq(parent, norm) == 0 {
+            rt_cpath_free(cp, norm)
+            rt_fs_mkdirs(name, parent, depth + 1)
+            let cp2 = rt_cpath(norm)
+            var r2 = sys(83, cp2, 511)
+            while r2 == -4 { r2 = sys(83, cp2, 511) }
+            rt_cpath_free(cp2, norm)
+            if r2 == 0 { return 1 }
+            if r2 == -17 { return rt_fs_exists_dir(name, norm) }
+            return rt_os_fail(name, 0 - r2, norm)
+        }
+    }
+    if r == -17 {
+        rt_cpath_free(cp, norm)
+        return rt_fs_exists_dir(name, norm)
+    }
+    rt_cpath_free(cp, norm)
+    return rt_os_fail(name, 0 - r, norm)
+}
+
+// 0 when `norm` (known to exist) is a directory, else the "File exists" error of os.makedirs(exist_ok=True)
+fn rt_fs_exists_dir(name, norm) {
+    let cp = rt_cpath(norm)
+    let mode = rt_stat_mode(cp)
+    rt_cpath_free(cp, norm)
+    if mode >= 0 and band(mode, 61440) == 16384 { return 0 }
+    return rt_os_fail(name, 17, norm)
+}
+
+// std.files.mkdir (the reference: Path(p).mkdir(parents=True, exist_ok=True)): the same work as mkdir_p, the result is null
+fn rt_files_mkdir(p) {
+    let name = "std.files.mkdir"
+    let norm = rt_fs_norm(p, name)
+    rt_fs_mkdirs(name, norm, 0)
+    return NULL
+}
+
+fn rt_files_mkdir_p(p) {
+    let name = "std.files.mkdir_p"
+    let norm = rt_fs_norm(p, name)
+    if rt_fs_mkdirs(name, norm, 0) == 1 { return TRUE }
+    return FALSE
+}
+
+// ---------------------------------------------------------------------------------------------- read_chunk
+
+fn rt_files_read_chunk(p, offset, count) {
+    let name = "std.files.read_chunk"
+    if band(offset, 1) == 0 or offset < 1 { return rt_fail(rt_concat(name, ": offset must be a non-negative integer")) }
+    if band(count, 1) == 0 or count < 1 or count > FS_CHUNK_MAX * 2 + 1 {
+        return rt_fail(rt_concat(name, ": length must be an integer in 0..8388608"))
+    }
+    let norm = rt_fs_norm(p, name)
+    let cp = rt_cpath(norm)
+    let fd = rt_sys_open(cp, O_READ, 0)
+    rt_cpath_free(cp, norm)
+    if fd < 0 { return rt_os_fail(name, 0 - fd, norm) }
+    let want = sar(count, 1)
+    let start = sar(offset, 1)
+    let buf = rt_blk_alloc_raw(want + 8, 0)
+    var got = 0
+    var eof = 0
+    while got < want and eof == 0 {
+        var r = sys(17, fd, buf + got, want - got, start + got)
+        while r == -4 { r = sys(17, fd, buf + got, want - got, start + got) }
+        if r < 0 {
+            rt_sys_close(fd)
+            rt_blk_free(buf, want + 8)
+            return rt_os_fail(name, 0 - r, norm)
+        }
+        if r == 0 { eof = 1 } else { got = got + r }
+    }
+    rt_sys_close(fd)
+    let l = rt_list_new(got)
+    let d = ld(l, 24)
+    var i = 0
+    while i < got {
+        st(d, i * 8, shl(ldb(buf, i), 1) + 1)
+        i = i + 1
+    }
+    rt_blk_free(buf, want + 8)
+    return l
+}
+
+// the whole lines of the file from byte `at` on, a piece of about `size` bytes: [the lines, the byte where the next piece begins]; [null, at] at the end of the file, null for bytes that are
+// no text.  The last line may have no end.  A longer line makes the piece longer.
+fn rt_fs_lines(p, offset, count) {
+    let name = "std.files.lines"
+    let norm = rt_fs_norm(p, name)
+    let cp = rt_cpath(norm)
+    let fd = rt_sys_open(cp, O_READ, 0)
+    rt_cpath_free(cp, norm)
+    if fd < 0 { return rt_os_fail(name, 0 - fd, norm) }
+    let start = sar(offset, 1)
+    var size = sar(count, 1)
+    var buf = rt_blk_alloc_raw(size + 8, 0)
+    var got = 0
+    var cut = 0
+    var going = 1
+    while going == 1 {
+        let r = sys(17, fd, buf + got, size - got, start + got)
+        if r < 0 and r != -4 {
+            rt_sys_close(fd)
+            rt_blk_free(buf, size + 8)
+            return rt_os_fail(name, 0 - r, norm)
+        }
+        if r == 0 {
+            // the end: what is left is the last line
+            cut = got
+            going = 0
+        }
+        if r > 0 { got = got + r }
+        if going == 1 and got == size {
+            cut = got
+            while cut > 0 and ldb(buf, cut - 1) != 10 { cut = cut - 1 }
+            if cut > 0 { going = 0 } else {
+                if rt_mem_can(size * 2 + 8) == 0 {
+                    rt_sys_close(fd)
+                    rt_blk_free(buf, size + 8)
+                    return rt_fail("out of memory")
+                }
+                let bigger = rt_blk_alloc_raw(size * 2 + 8, 0)
+                memcpy(bigger, buf, got)
+                rt_blk_free(buf, size + 8)
+                buf = bigger
+                size = size * 2
+            }
+        }
+    }
+    rt_sys_close(fd)
+    let answer = rt_list_new(2)
+    st(answer + 32, 8, shl(start + cut, 1) + 1)
+    if got == 0 {
+        rt_blk_free(buf, size + 8)
+        return answer
+    }
+    if rt_u8_scan(buf, cut) >= 0 {
+        rt_blk_free(buf, size + 8)
+        return 0
+    }
+    let out = rt_lb_new()
+    st(answer + 32, 0, out)
+    let mark = "\n"
+    var from = 0
+    while from < cut {
+        var end = rt_seek(buf, cut, from, mark + 8, 1)
+        if end < 0 { end = cut }
+        var width = end - from
+        if width > 0 and end < cut and ldb(buf, end - 1) == 13 { width = width - 1 }
+        rt_lb_push(out, rt_str_part(buf + from, width))
+        from = end + 1
+    }
+    st(answer + 32, 0, rt_lb_take(out))
+    rt_blk_free(buf, size + 8)
+    return answer
+}
+
+// ---------------------------------------------------------------------------------------------- realpath
+
+// the target of the symbolic link `norm` as a string, 0 when it is not a link (or on any error): errno in fs_err
+var fs_err = 0
+
+fn rt_fs_readlink(s) {
+    let cp = rt_cpath(s)
+    let buf = rt_blk_alloc_raw(4096, 0)
+    var r = sys(89, cp, buf, 4096)
+    while r == -4 { r = sys(89, cp, buf, 4096) }
+    rt_cpath_free(cp, s)
+    fs_err = 0
+    if r < 0 {
+        fs_err = 0 - r
+        rt_blk_free(buf, 4096)
+        return 0
+    }
+    let t = rt_text_lossy(buf, r)
+    rt_blk_free(buf, 4096)
+    return t
+}
+
+// a path as people of this system write it -> the form of this runtime (the Windows layer has its own: "C:\\x" -> "/C:/x")
+fn rt_fs_given(p) { return p }
+
+// how many names after "//" are a server and what it shares (Windows: 2)
+fn rt_fs_share(p) { return 0 }
+
+fn rt_files_realpath(p) {
+    let name = "std.files.realpath"
+    let norm = rt_path_norm(rt_fs_given(rt_fs_norm(p, name)))
+    var rest = norm
+    var res = "/"
+    if ldb(norm + 8, 0) != 47 {
+        let cwd = rt_getcwd()
+        if cwd == 0 { return rt_fail(rt_concat(name, ": cannot determine the working directory")) }
+        res = cwd
+    }
+    var hops = 0
+    var dead = 0
+    var share = rt_fs_share(norm)
+    if share > 0 { res = "//" }
+    while shr(ld(rest, 0), 16) > 0 {
+        // the next component
+        let n = shr(ld(rest, 0), 16)
+        var i = 0
+        while i < n and ldb(rest + 8, i) != 47 { i = i + 1 }
+        let comp = rt_str_from(rest + 8, i)
+        if i < n { rest = rt_str_from(rest + 8 + i + 1, n - i - 1) } else { rest = "" }
+        let cn = shr(ld(comp, 0), 16)
+        if cn == 0 or (cn == 1 and ldb(comp + 8, 0) == 46) {
+            // nothing
+        } else if cn == 2 and ldb(comp + 8, 0) == 46 and ldb(comp + 8, 1) == 46 {
+            res = rt_path_parent(res)
+        } else {
+            let cand = rt_path_join(res, comp)
+            if dead == 1 or share > 0 {
+                if share > 0 { share = share - 1 }
+                res = cand
+            } else {
+                let cp = rt_cpath(cand)
+                let buf = rt_blk_alloc(144, 0)
+                var r = sys(6, cp, buf)
+                while r == -4 { r = sys(6, cp, buf) }
+                rt_cpath_free(cp, cand)
+                var mode = 0
+                if r == 0 { mode = band(ld(buf, 24), 4294967295) }
+                rt_blk_free(buf, 144)
+                if r == -2 or r == -20 {
+                    dead = 1
+                    res = cand
+                } else if r < 0 {
+                    return rt_os_fail(name, 0 - r, norm)
+                } else if band(mode, 61440) == 40960 {
+                    hops = hops + 1
+                    if hops > 40 { return rt_os_fail(name, 40, norm) }
+                    let target = rt_fs_readlink(cand)
+                    if target == 0 { return rt_os_fail(name, fs_err, norm) }
+                    if shr(ld(target, 0), 16) > 0 and ldb(target + 8, 0) == 47 {
+                        res = "/"
+                        share = rt_fs_share(target)
+                        if share > 0 { res = "//" }
+                    }
+                    rest = rt_concat(rt_concat(target, "/"), rest)
+                } else {
+                    res = cand
+                }
+            }
+        }
+    }
+    return rt_path_norm(res)
+}
+
+// std.system.executable(): the absolute path of the running program's executable file (readlink of /proc/self/exe; Linux only).
+// The reference returns the path of the Python interpreter that runs the program (sys.executable): it cannot re-run a .yus program by itself.
+fn rt_sys_executable() {
+    var r = rt_files_realpath("/proc/self/exe")
+    // the file has no name any more (`yumiscript run`; another version was put in its place): Linux writes " (deleted)" behind it, and starts it by the name that it has in /proc
+    let n = shr(ld(r, 0), 16)
+    if n > 10 { if ldb(r + 8, n - 1) == 41 and ldb(r + 8, n - 9) == 40 and ldb(r + 8, n - 10) == 32 { return rt_concat(rt_concat("/proc/", rt_display(rt_tagint(sys(39)))), "/exe") } }
+    // a root without /proc (a chroot: the isolated root of the independence run): the path the program was started with, when it names one
+    if shr(ld(r, 0), 16) >= 6 and ldb(r + 8, 0) == 47 and ldb(r + 8, 1) == 112 and ldb(r + 8, 2) == 114 and ldb(r + 8, 3) == 111 and ldb(r + 8, 4) == 99 and ldb(r + 8, 5) == 47 {
+        let argv0 = rt_argv_name()
+        if shr(ld(argv0, 0), 16) > 0 and ldb(argv0 + 8, 0) == 47 { return rt_files_realpath(argv0) }
+    }
+    return r
+}
+
+// ---- FOR `yumiscript run` (selfhost/cli/yumiscript.yus scratch; std._run, a private module).
+// memory(): the number of a new file without a name in any folder, that nobody else can open, or -1 where the system has no such files (Linux only).
+// It can be started where the kernel asks for that word (16, MFD_EXEC, since 6.3; before that it is a mistake).
+fn rt_run_memory() {
+    let name = alloc(8)
+    st(name, 0, 1768781177)      // "yumi"
+    var fd = sys(319, name, 17)
+    if fd == -22 { fd = sys(319, name, 1) }
+    if fd < 0 { return rt_tagint(-1) }
+    return rt_tagint(fd)
+}
+
+// close(number): a file of memory() is not needed any more
+fn rt_run_close(number) {
+    sys(3, sar(number, 1))
+    return NULL
+}
+
+// hold(path): the number of the open file, which stays when its name is taken away; -1 when it cannot be opened
+fn rt_run_hold(p) {
+    let norm = rt_fs_norm(p, "std._run.hold")
+    let cp = rt_cpath(norm)
+    var fd = sys(2, cp, 524288, 0)
+    while fd == -4 { fd = sys(2, cp, 524288, 0) }
+    rt_cpath_free(cp, norm)
+    if fd < 0 { return rt_tagint(-1) }
+    return rt_tagint(fd)
+}
+
+// folder(path): makes this folder, for its owner alone; false when it exists already
+fn rt_run_folder(p) {
+    let name = "std._run.folder"
+    let norm = rt_fs_norm(p, name)
+    let cp = rt_cpath(norm)
+    var r = sys(83, cp, 448)
+    while r == -4 { r = sys(83, cp, 448) }
+    rt_cpath_free(cp, norm)
+    if r == 0 { return TRUE }
+    if r == -17 { return FALSE }
+    return rt_os_fail(name, 0 - r, norm)
+}

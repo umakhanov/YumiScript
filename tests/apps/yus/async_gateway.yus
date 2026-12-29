@@ -1,0 +1,139 @@
+// Test program for the async outbound layer: an HTTP server on the loop that answers some requests by calling something else WITHOUT blocking.
+// argv: PORT [TLS_HELPER CA]   env YUMI_HELPER_DIR for yhp-sqlite
+//   GET /ok                        immediate "ok"
+//   GET /proxy?u=URL&t=MS          fetch URL (timeout MS, default 5000) and answer with {"status", "body"} or 502 {"error"}
+//   GET /tls?u=URL                 the same through the yhp-tls helper (https:// URLs; needs TLS_HELPER CA)
+//   GET /sq/open?path=FILE         open the database (once)
+//   GET /sq/script?sql=...         run statements            GET /sq/exec?sql=..&p=a&p=b   GET /sq/query?sql=..&p=..
+//   GET /sq/slow                   a statement that takes about a second
+//   GET /sq/close                  close the helper
+//   GET /jobs                      number of jobs and waiting requests
+import std.cli as cli
+import std.collections as collections
+import std.json as json
+import std.string as string
+import "../../../ecosystem/http/http.yus" as http
+import "../../../ecosystem/sqlite/sqlite_async.yus" as adb
+
+let argv = cli.args()
+let srv = http.server_new("127.0.0.1", int(argv[0]), http.default_limits())
+print("PORT " + str(srv["port"]))
+var fopts = {}
+if len(argv) >= 3 {
+    fopts["tls_helper"] = argv[1]
+    fopts["ca"] = argv[2]
+}
+var waiting = {}
+var next_key = 0
+var db = null
+
+fn park(ex) {
+    next_key = next_key + 1
+    let k = "k" + str(next_key)
+    waiting[k] = ex
+    return k
+}
+
+fn unpark(k) {
+    if not collections.contains(waiting, k) { return null }
+    let ex = waiting[k]
+    var rest = {}
+    for pair in collections.items(waiting) {
+        if pair[0] != k { rest[pair[0]] = pair[1] }
+    }
+    waiting = rest
+    return ex
+}
+
+fn params_of(req) {
+    var ps = []
+    let raw = req["raw_query"]
+    for part in string.split(raw, "&") {
+        if string.starts_with(part, "p=") { ps = ps + [http.percent_decode(string.slice(part, 2, len(part)), true)] }
+    }
+    return ps
+}
+
+fn start_fetch(req, ex, o) {
+    var opts = o
+    opts["timeout_ms"] = 5000
+    if collections.contains(req["query"], "t") { opts["timeout_ms"] = int(req["query"]["t"]) }
+    opts["tag"] = park(ex)
+    http.fetch(srv, "GET", req["query"]["u"], {}, "", opts)
+    return null
+}
+
+fn sq(ex, p) {
+    let req = ex["req"]
+    let k = park(ex)
+    var sent = false
+    if p == "/sq/script" { sent = adb.script(srv, db, req["query"]["sql"], k) != false }
+    else if p == "/sq/exec" { sent = adb.exec(srv, db, req["query"]["sql"], params_of(req), k) != false }
+    else if p == "/sq/query" { sent = adb.query(srv, db, req["query"]["sql"], params_of(req), k) != false }
+    else if p == "/sq/slow" { sent = adb.query(srv, db, "with recursive c(x) as (select 1 union all select x + 1 from c where x < 4000000) select count(*) from c", [], k) != false }
+    if not sent {
+        let e = unpark(k)
+        http.reply(e, http.json_response(500, {"ok": false, "error": "the database is closed", "code": 0}))
+    }
+    return null
+}
+
+fn route(ex) {
+    let req = ex["req"]
+    let p = req["path"]
+    if p == "/ok" { http.reply(ex, http.text(200, "ok")) }
+    else if p == "/proxy" { start_fetch(req, ex, {}) }
+    else if p == "/tls" { start_fetch(req, ex, fopts) }
+    else if p == "/jobs" { http.reply(ex, http.json_response(200, {"jobs": http.job_count(srv), "waiting": len(waiting), "connections": http.conn_count(srv)})) }
+    else if p == "/sq/open" {
+        db = adb.open(srv, req["query"]["path"], {"timeout_ms": 8000})
+        http.reply(ex, http.text(200, "opening"))
+    }
+    else if string.starts_with(p, "/sq/") and p != "/sq/open" and p != "/sq/close" { sq(ex, p) }
+    else if p == "/sq/close" {
+        adb.close(srv, db)
+        http.reply(ex, http.text(200, "closing"))
+    }
+    else { http.reply(ex, http.text(404, "not found\n")) }
+    return null
+}
+
+while true {
+    let ev = http.next_event(srv, 500)
+    let t = ev["type"]
+    if t == "request" {
+        try {
+            route(ev)
+        } catch e {
+            http.reply(ev, http.json_response(500, {"error": str(e)}))
+        }
+    } else if t == "fetch" {
+        let ex = unpark(ev["tag"])
+        if ex != null {
+            if ev["ok"] {
+                var resp = null
+                try {
+                    resp = http.json_response(200, {"status": ev["result"]["status"], "body": ev["result"]["body"], "len": len(ev["result"]["body_bytes"])})
+                } catch e {
+                    resp = http.json_response(200, {"status": ev["result"]["status"], "body": "(not text)", "len": len(ev["result"]["body_bytes"])})
+                }
+                http.reply(ex, resp)
+            } else {
+                http.reply(ex, http.json_response(502, {"error": ev["error"]}))
+            }
+        }
+    } else if t == "pipe_reply" {
+        let ex = unpark(ev["tag"])
+        if ex != null {
+            let r = adb.decode(ev)
+            if r["ok"] {
+                var body = {"ok": true}
+                if collections.contains(r, "rows") { body["rows"] = r["rows"] }
+                if collections.contains(r, "changes") { body["changes"] = r["changes"] }
+                http.reply(ex, http.json_response(200, body))
+            } else {
+                http.reply(ex, http.json_response(500, {"ok": false, "error": r["error"], "code": r["code"]}))
+            }
+        }
+    }
+}

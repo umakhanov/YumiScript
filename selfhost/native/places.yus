@@ -1,0 +1,804 @@
+// WHERE THE VALUES OF A FUNCTION LIVE: registers for virtual registers, locals and floats.  Shared by the code generators for x86-64 (codegen.yus) and AArch64
+// (targets/aarch64/codegen_a64.yus): the order of the blocks, scaled addresses, the live ranges, the linear scan.  A code generator says once what its machine has (configure) and
+// reads the answer of allocate from `locs`, `callee_used` and `slot_reg`.
+import "ir.yus" as ir
+import std.collections as collections
+import std.encoding as encoding
+
+var caller_pool = []                  // registers that a call destroys, for the values of expressions
+var slot_pool = []                    // those of them that locals may take
+var callee_pool = []                  // registers that a call keeps
+var float_pool = []                   // registers for doubles, 100 + number; a call destroys them
+var inline_calls = {}                 // runtime functions that are expanded without a call
+var fast_arith = {}                   // ... with an expanded case for small ints, the call stands behind the function
+var fast_calls = {}                   // ... with an expanded usual case, name -> number of arguments
+var slow_paths = true                 // is the call of the last two behind the function's code?
+
+// what allocate found: ["r", register], ["x", register of doubles] or ["s", place in the frame] for each virtual register, and the callee-saved registers in use
+var locs = []
+var callee_used = []
+// The places in the frame of the locals that live in memory: homes[local] is its number, -1 when it lives in a register or nobody touches it; home_count: how many places.  Locals that are
+// never in use at the same time share one.  A frame is what a recursion costs, so none is reserved for a local in a register.
+var homes = []
+var home_count = 0
+var home_spans = {}                   // local -> [first position, last position] (place_slots)
+
+fn configure(target) {
+    caller_pool = target["caller"]
+    slot_pool = target["slots"]
+    callee_pool = target["callee"]
+    float_pool = target["floats"]
+    inline_calls = target["inline"]
+    fast_arith = target["arith"]
+    fast_calls = target["calls"]
+    slow_paths = target["slow_paths"]
+}
+
+fn operand_vregs(ins) {
+    // virtual registers read by an instruction (the same set the IR verifier uses)
+    var operands = []
+    let op = ins[0]
+    operands = ir.operands_of(ins)
+    var found = []
+    for o in operands {
+        if o != null and o[0] == "v" { found = found + [o[1]] }
+    }
+    return found
+}
+
+fn is_call_like(op) {
+    return op == "call" or op == "icall" or op == "sys" or op == "alloc" or op == "memcpy" or op == "pint" or op == "pbool" or op == "pstr" or op == "psep" or op == "pnl" or op == "sadd" or op == "slen" or op == "seq" or op == "itos" or op == "pstrv" or op == "lnew" or op == "lset" or op == "lcat" or op == "lsetx" or op == "lfree"
+}
+
+let FAST_COMPARE = {"rt_eq": "==", "rt_ne": "!=", "rt_lt": "<", "rt_le": "<=", "rt_gt": ">", "rt_ge": ">="}
+
+// a call whose usual case is expanded in line: the call itself stands behind the function's code and saves the registers that are in use there (slow_call)
+// what a call of rt_check asks for, when one look at the value answers: [null is allowed, type code (ir3.yus TYPE_CODES, 100 + number of a class)], else null
+fn contract_kind(args) {
+    if len(args) != 7 or args[3][0] != "i" or args[4][0] != "i" or args[5][0] != "i" { return null }
+    var code = args[3][1]
+    var or_null = false
+    if code >= 10000000000000 {
+        // `T?` or `T | null`: two codes in base 1000
+        let packed = code - 10000000000000
+        let first = packed % 1000
+        let second = int((packed - first) / 1000)
+        if second >= 1000 { return null }
+        if first == 6 { code = second } else if second == 6 { code = first } else { return null }
+        or_null = true
+    }
+    if code == 1 or code == 2 or code == 3 or code == 7 or code >= 100 { return [or_null, code] }
+    if (code == 4 or code == 5) and args[4][1] == 0 and args[5][1] == 0 { return [or_null, code] }
+    return null
+}
+
+// `x == "text"`, `x != "text"` in a condition: [the other operand, the bytes of the text], else null
+fn text_test(call, strings) {
+    if call[2] != "rt_eq" and call[2] != "rt_ne" { return null }
+    var other = call[3][0]
+    var text = call[3][1]
+    if text[0] != "s" {
+        other = call[3][1]
+        text = call[3][0]
+    }
+    if text[0] != "s" or other[0] != "v" { return null }
+    return [other, encoding.utf8(strings[text[1]])]
+}
+
+// up to eight bytes as the upper end of a word, as a signed number: what a load of eight bytes gives after a shift by 64 - 8 * n
+fn text_word(bytes) {
+    var word = 0
+    for i, b in bytes { word = word + b * 2 ** (64 - 8 * len(bytes) + 8 * i) }
+    if word >= 2 ** 63 { word = word - 2 ** 64 }
+    return word
+}
+
+// the kinds of contract_kind that the header of an object answers -> [bits, their value]: a text and no decimal, a list and no tuple, a map and no set, a float, an object
+let HEADERS = {2: [8447, 1], 4: [1279, 2], 5: [2303, 3], 7: [255, 7], 100: [255, 13]}
+
+fn has_slow_path(ins) {
+    if ins[0] != "call" { return false }
+    if collections.contains(fast_arith, ins[2]) { return len(ins[3]) == 2 and ins[1] != null }
+    if ins[2] == "rt_check" and collections.contains(fast_calls, "rt_check") { return contract_kind(ins[3]) != null }
+    if collections.contains(fast_calls, ins[2]) { return len(ins[3]) == fast_calls[ins[2]] }
+    return false
+}
+
+// a call that is made rarely (ir3.yus chill): it stands behind the function's code and saves the registers that are in use there
+fn is_cold(ins) { return slow_paths and ins[0] == "call" and ins[4] == "cold" }
+
+fn call_like_ins(ins) {
+    if ins[0] == "call" and (collections.contains(inline_calls, ins[2]) or is_cold(ins)) { return false }
+    return is_call_like(ins[0]) and not (slow_paths and has_slow_path(ins))
+}
+
+// ---- LOCALS IN REGISTERS (profile v3).  The locals of the IR are memory slots; the busiest ones of a function without `try` (an exception returns to the registers of the try
+// statement) live in registers.  The blocks stand in reverse postorder, so only the edges back to the head of a loop lead to a lower number, and a slot is in use from its first to
+// its last position, extended over every loop that it is alive in.
+
+var slot_reg = {}                     // slot -> register
+var reg_busy = {}                     // register -> [[first position, last position] ...] of the slots that it holds
+var caller_live = []                  // [first, last, register] of everything in caller-saved registers, by first position
+var caller_next = 0
+var caller_now = []
+
+fn order_blocks(f) {
+    let blocks = f["blocks"]
+    let count = len(blocks)
+    let state = collections.list_builder()
+    for b in blocks { state.push(0) }
+    let post = collections.list_builder()
+    let work = collections.list_builder()
+    work.push([0, 0])
+    state.set(0, 1)
+    while work.len() > 0 {
+        let item = work.pop()
+        let t = blocks[item[0]]["term"]
+        var next = []
+        if t[0] == "jmp" { next = [t[1]] }
+        // the successor that is visited last stands right behind: the one that was made first (a loop body before what follows the loop)
+        if t[0] == "br" { if t[4] < t[5] { next = [t[5], t[4]] } else { next = [t[4], t[5]] } }
+        if t[0] == "try" { next = [t[2], t[1]] }
+        if item[1] < len(next) {
+            work.push([item[0], item[1] + 1])
+            let to = next[item[1]]
+            if state.get(to) == 0 {
+                state.set(to, 1)
+                work.push([to, 0])
+            }
+        } else { post.push(item[0]) }
+    }
+    let number = collections.list_builder()
+    for b in blocks { number.push(-1) }
+    let order = post.to_list().reverse()
+    for i, id in order { number.set(id, i) }
+    let out = collections.list_builder()
+    for id in order {
+        var b = blocks[id]
+        var t = b["term"]
+        if t[0] == "jmp" { t = ["jmp", number.get(t[1])] }
+        if t[0] == "br" { t = ["br", t[1], t[2], t[3], number.get(t[4]), number.get(t[5])] }
+        if t[0] == "try" {
+            t[1] = number.get(t[1])
+            t[2] = number.get(t[2])
+        }
+        out.push({"id": number.get(id), "ins": b["ins"], "term": t})
+    }
+    var g = f
+    g["blocks"] = out.to_list()
+    return g
+}
+
+// ---- FLOATS IN XMM REGISTERS.  A virtual register or a slot that holds the bits of a double which only double operations make and use lives in an xmm register (a place ["x", n];
+// among the registers of slots and in caller_live it is 100 + n).  All of them are lost in a call.  Everything else that reads such a place gets a copy in an ordinary register.
+let FLOAT_OPS = {"fadd": true, "fsub": true, "fmul": true, "fdiv": true}
+let FLOAT_MAKERS = {"rt_float_bits": true, "rt_float_side": true, "rt_float_div": true, "rt_split_div": true, "rt_sqrt_word": true, "rt_index_float": true}
+var float_v = {}                      // virtual register -> true
+var float_slot = {}                   // slot -> true
+
+fn find_float_places(f) {
+    float_v = {}
+    float_slot = {}
+    var makes = {}
+    var uses = {}
+    var words = {}                    // loaded words: a double when it is used as one
+    var stores = {}                   // slot -> 1 only doubles (or constants), 2 something else too
+    var some = {}                     // slot -> a double is stored or its value is used as one
+    var loaded = {}                   // virtual register -> the slot that it comes from
+    let copies = collections.list_builder()      // [slot, slot whose value it is given]
+    for b in f["blocks"] {
+        for x in b["ins"] {
+            let op = x[0]
+            if op == "bin" {
+                let kind = x[4]
+                if collections.contains(FLOAT_OPS, kind) or kind == "i2f" or kind == "fsqrt" { makes[x[1]] = true }
+                if collections.contains(FLOAT_OPS, kind) or kind == "feq" or kind == "flt" or kind == "fsqrt" {
+                    for o in [x[2], x[3]] { if o != null and o[0] == "v" { uses[o[1]] = true } }
+                }
+            } else if op == "call" {
+                if collections.contains(FLOAT_MAKERS, x[2]) and x[1] != null { makes[x[1]] = true }
+                var at = -1
+                if x[2] == "rt_index_set_float" { at = 2 }
+                if x[2] == "rt_push_float" { at = 1 }
+                if at >= 0 and x[3][at][0] == "v" { uses[x[3][at][1]] = true }
+                if x[2] == "rt_float_div" or x[2] == "rt_sqrt_word" { for o in x[3] { if o[0] == "v" { uses[o[1]] = true } } }
+            } else if op == "ldw" or op == "ldx" { words[x[1]] = true } else if op == "load" and x[2][0] == "l" { loaded[x[1]] = x[2][1] }
+        }
+    }
+    if len(makes) == 0 and len(uses) == 0 { return null }
+    for v in words { if collections.contains(uses, v) { makes[v] = true } }
+    for b in f["blocks"] {
+        for x in b["ins"] {
+            if x[0] == "store" and x[2][0] == "l" {
+                let slot = x[2][1]
+                if x[3][0] == "v" {
+                    if collections.contains(makes, x[3][1]) or collections.contains(words, x[3][1]) { some[slot] = true } else if collections.contains(loaded, x[3][1]) { copies.push([slot, loaded[x[3][1]]]) } else { stores[slot] = 2 }
+                    if collections.contains(makes, x[3][1]) { stores[slot] = collections.get(stores, slot, 1) }
+                } else if x[3][0] != "i" { stores[slot] = 2 }
+            }
+            if x[0] == "load" and x[2][0] == "l" and collections.contains(uses, x[1]) { some[x[2][1]] = true }
+        }
+    }
+    // a slot that is given the value of another one: a double when the other one is
+    var given_on = {}                 // slot -> those that are given its value
+    let work = collections.list_builder()
+    for c in copies.to_list() {
+        if not collections.contains(given_on, c[1]) {
+            given_on[c[1]] = collections.list_builder()
+            if not (collections.contains(some, c[1]) and collections.get(stores, c[1], 1) == 1) { work.push(c[1]) }
+        }
+        given_on[c[1]].push(c[0])
+    }
+    while work.len() > 0 {
+        for slot in given_on[work.pop()].to_list() {
+            if collections.get(stores, slot, 1) == 1 {
+                stores[slot] = 2
+                if collections.contains(given_on, slot) { work.push(slot) }
+            }
+        }
+    }
+    for c in copies.to_list() { stores[c[0]] = collections.get(stores, c[0], 1) }
+    for slot in some { if collections.contains(stores, slot) and stores[slot] == 1 and slot >= f["nparams"] { float_slot[slot] = true } }
+    for v in makes { float_v[v] = true }
+    for b in f["blocks"] {
+        for x in b["ins"] {
+            if x[0] == "store" and x[2][0] == "l" and x[3][0] == "v" { if collections.contains(float_slot, x[2][1]) and collections.contains(words, x[3][1]) { float_v[x[3][1]] = true } }
+            if x[0] == "load" and x[2][0] == "l" and collections.contains(uses, x[1]) { float_v[x[1]] = true }
+        }
+    }
+}
+
+fn place_of(reg) {
+    if reg >= 100 { return ["x", reg - 100] }
+    return ["r", reg]
+}
+
+fn overlaps(spans, first, last) {
+    for x in spans { if x[0] <= last and first <= x[1] { return true } }
+    return false
+}
+
+// the registers of the busiest slots; `block_at`: first position of every block (and the end), `calls`: number of calls up to every position
+fn place_slots(f, block_at, calls, starts, ends) {
+    slot_reg = {}
+    reg_busy = {}
+    home_spans = {}
+    let blocks = f["blocks"]
+    let n = f["nlocals"]
+    for b in blocks {
+        if b["term"][0] == "try" { return null }
+        for x in b["ins"] { if x[0] == "tryend" or x[0] == "unwind" { return null } }
+    }
+    var loops = []
+    let deeper = collections.list_builder()
+    for b in blocks { deeper.push(0) }
+    deeper.push(0)
+    for i, b in blocks {
+        let t = b["term"]
+        var next = []
+        if t[0] == "jmp" { next = [t[1]] }
+        if t[0] == "br" { next = [t[4], t[5]] }
+        for to in next {
+            if to <= i {
+                loops = loops + [[block_at.get(to), block_at.get(i + 1) - 1]]
+                deeper.set(to, deeper.get(to) + 1)
+                deeper.set(i + 1, deeper.get(i + 1) - 1)
+            }
+        }
+    }
+    if len(loops) * n > 3000000 { return null }
+    let first = collections.list_builder()
+    let last = collections.list_builder()
+    let weight = collections.list_builder()
+    let reads_first = collections.list_builder()
+    var i = 0
+    while i < n {
+        first.push(-1)
+        last.push(-1)
+        weight.push(0)
+        reads_first.push(false)
+        i = i + 1
+    }
+    i = 0
+    while i < f["nparams"] {
+        first.set(i, 0)
+        last.set(i, 0)
+        weight.set(i, 1)
+        i = i + 1
+    }
+    var depth = 0
+    var pos = 0
+    for k, b in blocks {
+        depth = depth + deeper.get(k)
+        var w = 1
+        if depth == 1 { w = 10 } else if depth == 2 { w = 100 } else if depth == 3 { w = 1000 } else if depth > 3 { w = 10000 }
+        for x in b["ins"] {
+            if (x[0] == "load" or x[0] == "store") and x[2][0] == "l" {
+                let slot = x[2][1]
+                if first.get(slot) < 0 {
+                    first.set(slot, pos)
+                    reads_first.set(slot, x[0] == "load")
+                }
+                if last.get(slot) < pos { last.set(slot, pos) }
+                // the value that is read may stay in the slot's register, the one that is stored may be computed there
+                if x[0] == "load" and ends.get(x[1]) > last.get(slot) { last.set(slot, ends.get(x[1])) }
+                if x[0] == "store" and x[3][0] == "v" and first.get(slot) == pos { first.set(slot, starts.get(x[3][1])) }
+                weight.set(slot, weight.get(slot) + (if x[4] == "cold" { 1 } else { w }))
+            }
+            pos = pos + 1
+        }
+        pos = pos + 1
+    }
+    let keys = collections.list_builder()
+    let crossings = collections.list_builder()
+    i = 0
+    while i < n {
+        crossings.push(0)
+        if weight.get(i) >= 2 {
+            var start = first.get(i)
+            var end = last.get(i)
+            // a call at the first position is made before the slot gets its value and one at the last position after it is read, unless the slot is alive around them
+            var from = start
+            var to = end - 1
+            if i < f["nparams"] { from = -1 }
+            var again = true
+            while again {
+                again = false
+                for l in loops {
+                    if start < l[0] and end >= l[0] and end < l[1] {
+                        end = l[1]
+                        to = end
+                        again = true
+                    }
+                    if reads_first.get(i) and start > l[0] and start <= l[1] {
+                        start = l[0]
+                        from = start - 1
+                        if end < l[1] {
+                            end = l[1]
+                            to = end
+                        }
+                        again = true
+                    }
+                }
+            }
+            first.set(i, start)
+            last.set(i, end)
+            var crossed = 0
+            if to >= 0 { crossed = calls.get(to) }
+            if from >= 0 { crossed = crossed - calls.get(from) }
+            crossings.set(i, crossed)
+            // the order: the heaviest first (one number per slot: a list of lists is not sorted by every machine that runs this compiler)
+            var heavy = weight.get(i)
+            if heavy > 999999999 { heavy = 999999999 }
+            keys.push((1000000000 - heavy) * 1000000 + i)
+        }
+        i = i + 1
+    }
+    for key in collections.sorted(keys.to_list()) {
+        let slot = key % 1000000
+        let start = first.get(slot)
+        let end = last.get(slot)
+        var pool = callee_pool
+        let is_float = collections.contains(float_slot, slot)
+        // two caller-saved registers are left to the values of single expressions
+        if is_float and crossings.get(slot) <= 0 { pool = float_pool + callee_pool } else if crossings.get(slot) <= 0 { pool = slot_pool + callee_pool }
+        home_spans[slot] = [start, end]
+        for r in pool {
+            if collections.contains(slot_reg, slot) { break }
+            // a callee-saved register costs a store and a load
+            if collections.contains(callee_pool, r) and not collections.contains(reg_busy, r) and weight.get(slot) < 3 { continue }
+            var spans = []
+            if collections.contains(reg_busy, r) { spans = reg_busy[r] }
+            if not overlaps(spans, start, end) {
+                reg_busy[r] = spans + [[start, end]]
+                slot_reg[slot] = r
+            }
+        }
+    }
+}
+
+// the caller-saved registers that hold something behind the instruction being generated (its result is not there yet)
+fn live_registers(cur_pos) {
+    while caller_next < len(caller_live) and caller_live[caller_next][0] < cur_pos {
+        caller_now = caller_now + [caller_live[caller_next]]
+        caller_next = caller_next + 1
+    }
+    var kept = []
+    var regs = []
+    for x in caller_now {
+        if x[1] > cur_pos {
+            kept = kept + [x]
+            if not collections.contains(regs, x[2]) { regs = regs + [x[2]] }
+        }
+    }
+    caller_now = kept
+    return regs
+}
+
+// Linear-scan register allocation: fills `locs` (["r", reg] or ["s", slot]) and `callee_used`.  `vuse`: how often each virtual register is read (null: not profile v3)
+// THE FIRST PLACE IN THE FRAME WHOSE VALUE IS READ NO MORE.  A list of ten thousand values has as many places, and each new value looked through all of them.  free_from is a tree: the leaves,
+// from free_size on, are the last positions of the values in the places; above every pair stands the smaller of both.
+let NO_PLACE = 1000000000000
+var free_from = []
+var free_size = 0
+
+fn first_free(start) {
+    if free_size == 0 { return -1 }
+    if free_from[1] >= start { return -1 }
+    var at = 1
+    while at < free_size { at = if free_from[2 * at] < start { 2 * at } else { 2 * at + 1 } }
+    return at - free_size
+}
+
+fn free_after(place, end) {
+    if place >= free_size {
+        // twice as wide: the leaves move, what stands above them is worked out again
+        let size = max(8, 2 * free_size)
+        let wider = collections.list_builder()
+        for i in range(2 * size) { wider.push(NO_PLACE) }
+        for i in range(free_size) { wider.set(size + i, free_from[free_size + i]) }
+        for i in range(size - 1, 0, -1) { wider.set(i, min(wider.get(2 * i), wider.get(2 * i + 1))) }
+        free_from = wider.to_list()
+        free_size = size
+    }
+    var at = free_size + place
+    free_from[at] = end
+    while at > 1 {
+        at = at div 2
+        free_from[at] = min(free_from[2 * at], free_from[2 * at + 1])
+    }
+}
+
+fn allocate(f, vuse) {
+    let nv = f["nvregs"]
+    let starts = collections.list_builder()
+    let ends = collections.list_builder()
+    var i = 0
+    while i < nv {
+        starts.push(-1)
+        ends.push(-1)
+        i = i + 1
+    }
+    let call_at = collections.list_builder()
+    let block_at = collections.list_builder()
+    var pos = 0
+    for b in f["blocks"] {
+        block_at.push(pos)
+        var branch = -1
+        if vuse != null { if fusable(b, vuse) { branch = pos + len(b["ins"]) - 1 } }
+        for ins in b["ins"] {
+            for v in operand_vregs(ins) { ends.set(v, pos) }
+            if ins[1] != null {
+                starts.set(ins[1], pos)
+                if ends.get(ins[1]) < pos { ends.set(ins[1], pos) }
+            }
+            if call_like_ins(ins) and pos != branch { call_at.push(pos) }
+            pos = pos + 1
+        }
+        let t = b["term"]
+        var ops = []
+        if t[0] == "br" { ops = [t[2], t[3]] }
+        if t[0] == "ret" and t[1] != null { ops = [t[1]] }
+        for o in ops {
+            if o[0] == "v" { ends.set(o[1], pos) }
+        }
+        pos = pos + 1
+    }
+    block_at.push(pos)
+    // calls_upto[p] = number of call-like instructions at positions <= p
+    let calls_upto = collections.list_builder()
+    var p = 0
+    var seen_calls = 0
+    var next_call = 0
+    while p < pos {
+        if next_call < call_at.len() and call_at.get(next_call) == p {
+            seen_calls = seen_calls + 1
+            next_call = next_call + 1
+        }
+        calls_upto.push(seen_calls)
+        p = p + 1
+    }
+    let keys = collections.list_builder()
+    i = 0
+    while i < nv {
+        if starts.get(i) >= 0 { keys.push(starts.get(i) * 1000000 + i) }
+        i = i + 1
+    }
+    let order = collections.sorted(keys.to_list())
+    let result = collections.list_builder()
+    i = 0
+    while i < nv {
+        result.push(null)
+        i = i + 1
+    }
+    slot_reg = {}
+    reg_busy = {}
+    if vuse != null {
+        find_float_places(f)
+        place_slots(f, block_at, calls_upto, starts, ends)
+        if len(slot_reg) > 0 { share_slot_registers(f, starts, ends, result) }
+    }
+    place_homes(f, vuse != null)
+    let live = collections.list_builder()
+    let free_caller = collections.list_builder()
+    let free_callee = collections.list_builder()
+    let free_xmm = collections.list_builder()
+    if vuse != null { if len(float_v) > 0 { for r in float_pool { free_xmm.push(r) } } }
+    for r in caller_pool { free_caller.push(r) }
+    for r in callee_pool { free_callee.push(r) }
+    var active = []         // [end, vreg, reg]
+    var spills = 0
+    free_from = []          // (first_free) last position of the value in every spill place
+    free_size = 0
+    var used = {}
+    for key in order {
+        let v = key % 1000000
+        if result.get(v) != null { continue }                 // it shares the register of a slot
+        let start = starts.get(v)
+        let end = ends.get(v)
+        var still = []
+        for a in active {
+            if a[0] < start {
+                if a[2] >= 100 { free_xmm.push(a[2]) } else if collections.contains(callee_pool, a[2]) { free_callee.push(a[2]) } else { free_caller.push(a[2]) }
+            } else {
+                still = still + [a]
+            }
+        }
+        active = still
+        var crosses = false
+        if end > start and calls_upto.get(end - 1) - calls_upto.get(start) > 0 { crosses = true }
+        var reg = -1
+        if not crosses and free_xmm.len() > 0 { if collections.contains(float_v, v) { reg = take_free(free_xmm, start, end) } }
+        if not crosses and reg < 0 { reg = take_free(free_caller, start, end) }
+        if reg < 0 { reg = take_free(free_callee, start, end) }
+        if reg < 0 {
+            var place = first_free(start)
+            if place < 0 {
+                place = spills
+                spills = spills + 1
+            }
+            free_after(place, end)
+            result.set(v, ["s", place])
+        } else {
+            result.set(v, place_of(reg))
+            active = active + [[end, v, reg]]
+            if collections.contains(callee_pool, reg) { used[reg] = true } else { live.push([start, end, reg]) }
+        }
+    }
+    for reg in reg_busy {
+        if collections.contains(callee_pool, reg) { used[reg] = true } else {
+            // (a parameter is there before the first instruction, which may be a call itself: `"<" + "b" + text`)
+            for x in reg_busy[reg] { live.push([if x[0] == 0 { -1 } else { x[0] }, x[1], reg]) }
+        }
+    }
+    caller_live = []
+    if vuse != null {
+        let by_start = collections.list_builder()
+        i = 0
+        while i < live.len() {
+            by_start.push(live.get(i)[0] * 1000000 + i)
+            i = i + 1
+        }
+        let ordered = collections.list_builder()
+        for key in collections.sorted(by_start.to_list()) { ordered.push(live.get(key % 1000000)) }
+        caller_live = ordered.to_list()
+    }
+    caller_next = 0
+    caller_now = []
+    locs = result.to_list()
+    callee_used = []
+    for r in callee_pool {
+        if collections.contains(used, r) { callee_used = callee_used + [r] }
+    }
+    return spills
+}
+
+// the places of the locals in the frame.  A function with `try` keeps one for each: a record of ten neighbours belongs to every `try`, and an exception jumps into the function
+fn place_homes(f, quick) {
+    let n = f["nlocals"]
+    var plain = not quick
+    var touched = {}
+    for b in f["blocks"] {
+        if b["term"][0] == "try" { plain = true }
+        for x in b["ins"] {
+            if x[0] == "tryend" or x[0] == "unwind" { plain = true }
+            if (x[0] == "load" or x[0] == "store") and x[2][0] == "l" { touched[x[2][1]] = true }
+        }
+    }
+    let out = collections.list_builder()
+    var i = 0
+    home_count = 0
+    if plain {
+        while i < n {
+            out.push(i)
+            i = i + 1
+        }
+        homes = out.to_list()
+        home_count = n
+        return null
+    }
+    var spans = []                    // of every place: [first, last] of the locals in it
+    while i < n {
+        var home = -1
+        if collections.contains(touched, i) and not collections.contains(slot_reg, i) {
+            if collections.contains(home_spans, i) and home_count < 200 {
+                let span = home_spans[i]
+                for k, busy in spans { if home < 0 and busy != null { if not overlaps(busy, span[0], span[1]) { home = k } } }
+                if home < 0 {
+                    home = home_count
+                    home_count = home_count + 1
+                    spans = spans + [[span]]
+                } else { spans[home] = spans[home] + [span] }
+            } else {
+                home = home_count
+                home_count = home_count + 1
+                spans = spans + [null]
+            }
+        }
+        out.push(home)
+        i = i + 1
+    }
+    homes = out.to_list()
+}
+
+// a free register that no slot holds between the two positions, or -1
+fn take_free(free, start, end) {
+    var k = free.len() - 1
+    while k >= 0 {
+        let r = free.get(k)
+        var busy = false
+        if collections.contains(reg_busy, r) { busy = overlaps(reg_busy[r], start, end) }
+        if not busy {
+            let last = free.pop()
+            if last != r { free.set(k, last) }
+            return r
+        }
+        k = k - 1
+    }
+    return -1
+}
+
+// A value that is read from a slot in a register stays there as long as the slot keeps it, and a value that is computed only to be stored is computed in the slot's register.
+fn share_slot_registers(f, starts, ends, result) {
+    var pos = 0
+    for b in f["blocks"] {
+        let code = b["ins"]
+        let count = len(code)
+        // next_store.get(k): the position of the next store to the slot that instruction k reads
+        let next_store = collections.list_builder()
+        var stores = {}
+        var k = count - 1
+        while k >= 0 {
+            let x = code[k]
+            var at = -1
+            if (x[0] == "load" or x[0] == "store") and x[2][0] == "l" {
+                if x[0] == "store" { stores[x[2][1]] = pos + k } else if collections.contains(stores, x[2][1]) { at = stores[x[2][1]] }
+            }
+            next_store.push(at)
+            k = k - 1
+        }
+        var read_until = {}
+        k = 0
+        while k < count {
+            let x = code[k]
+            if (x[0] == "load" or x[0] == "store") and x[2][0] == "l" {
+                let slot = x[2][1]
+                if collections.contains(slot_reg, slot) {
+                    var until = pos + k
+                    if x[0] == "load" {
+                        let v = x[1]
+                        let change = next_store.get(count - 1 - k)
+                        if change < 0 or ends.get(v) <= change {
+                            result.set(v, place_of(slot_reg[slot]))
+                            until = ends.get(v)
+                        }
+                        if not collections.contains(read_until, slot) { read_until[slot] = until } else if read_until[slot] < until { read_until[slot] = until }
+                    } else if x[3][0] == "v" {
+                        let v = x[3][1]
+                        if result.get(v) == null and ends.get(v) == until and starts.get(v) >= pos {
+                            var free = true
+                            if collections.contains(read_until, slot) { free = read_until[slot] <= starts.get(v) }
+                            if free { result.set(v, place_of(slot_reg[slot])) }
+                        }
+                        read_until[slot] = until
+                    } else { read_until[slot] = until }
+                }
+            }
+            k = k + 1
+        }
+        pos = pos + count + 1
+    }
+}
+
+// `ldw base, i << 3` and `stw base, i << 3, value`: the shift is part of the address (new instructions of this code generator: ldx, stx)
+fn scale_addresses(f, vuse) {
+    let blocks = collections.list_builder()
+    for b in f["blocks"] {
+        var shifted = {}
+        for ins in b["ins"] {
+            if ins[0] == "bin" and (ins[4] == "shl" and ins[3][0] == "i" and ins[3][1] == 3 or ins[4] == "wmul" and ins[3][0] == "i" and ins[3][1] == 8) {
+                if vuse.get(ins[1]) == 1 and ins[2][0] == "v" { shifted[ins[1]] = ins[2] }
+            }
+        }
+        if len(shifted) == 0 { blocks.push(b) } else {
+            var used = {}
+            let code = collections.list_builder()
+            for ins in b["ins"] {
+                var x = ins
+                if (ins[0] == "ldw" or ins[0] == "stw") and ins[3][0] == "v" {
+                    if collections.contains(shifted, ins[3][1]) {
+                        used[ins[3][1]] = true
+                        if ins[0] == "ldw" { x[0] = "ldx" } else { x[0] = "stx" }
+                        x[3] = shifted[ins[3][1]]
+                    }
+                }
+                code.push(x)
+            }
+            let kept = collections.list_builder()
+            for ins in code.to_list() {
+                var gone = false
+                if ins[0] == "bin" and ins[1] != null { gone = collections.contains(used, ins[1]) }
+                if not gone { kept.push(ins) }
+            }
+            var nb = b
+            nb["ins"] = kept.to_list()
+            blocks.push(nb)
+        }
+    }
+    var g = f
+    g["blocks"] = blocks.to_list()
+    return g
+}
+
+// the block's last instruction is a comparison call whose bool is only used by the terminator's branch
+fn fusable(b, vuse) {
+    let n = len(b["ins"])
+    if n == 0 { return false }
+    let last = b["ins"][n - 1]
+    let t = b["term"]
+    if last[0] != "call" or not collections.contains(FAST_COMPARE, last[2]) or len(last[3]) != 2 or last[1] == null { return false }
+    if t[0] != "br" or t[1] != "!=" or t[2][0] != "v" or t[2][1] != last[1] or t[3][0] != "i" or t[3][1] != 2 { return false }
+    return vuse.get(last[1]) == 1
+}
+
+// the block's last instruction is a bit test or a comparison of floats that only the branch reads
+fn testable(b, vuse) {
+    let n = len(b["ins"])
+    if n == 0 { return false }
+    let last = b["ins"][n - 1]
+    let t = b["term"]
+    if last[0] != "bin" or t[0] != "br" or t[1] != "==" and t[1] != "!=" { return false }
+    if t[2][0] != "v" or t[2][1] != last[1] or t[3][0] != "i" or t[3][1] != 0 or vuse.get(last[1]) != 1 { return false }
+    if last[4] == "and" { return last[2][0] == "v" and last[3][0] == "i" and last[3][1] > 0 and last[3][1] < 2147483648 }
+    return last[4] == "flt" or last[4] == "feq" and last[2] == last[3] and last[2][0] == "v"
+}
+
+fn calls_something(f) {
+    for b in f["blocks"] {
+        if b["term"][0] == "try" { return true }
+        for x in b["ins"] { if x[0] == "icall" or is_call_like(x[0]) and not (x[0] == "call" and collections.contains(inline_calls, x[2])) { return true } }
+    }
+    return false
+}
+
+fn count_reads(f) {
+    let vuse = collections.list_builder()
+    var k = 0
+    while k < f["nvregs"] {
+        vuse.push(0)
+        k = k + 1
+    }
+    for b in f["blocks"] {
+        for ins in b["ins"] {
+            for v in operand_vregs(ins) { vuse.set(v, vuse.get(v) + 1) }
+        }
+        let t = b["term"]
+        if t[0] == "br" {
+            for o in [t[2], t[3]] {
+                if o[0] == "v" { vuse.set(o[1], vuse.get(o[1]) + 1) }
+            }
+        }
+        if t[0] == "ret" and t[1] != null and t[1][0] == "v" { vuse.set(t[1][1], vuse.get(t[1][1]) + 1) }
+    }
+    return vuse
+}

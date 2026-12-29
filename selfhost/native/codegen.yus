@@ -1,0 +1,2678 @@
+// IR -> x86-64 machine code -> ELF, written in YumiScript.
+//
+// Calling convention (System V AMD64 register usage, our own runtime, no libc):
+//   arguments   rdi, rsi, rdx, rcx, r8, r9 (at most 6; the callee stores them into its frame slots)
+//   result      rax
+//   callee-saved rbx, r12-r15 and rbp, rsp (saved in the prologue when the function uses them)
+//   caller-saved everything else; runtime routines (print, write) clobber all caller-saved registers
+// Frame (rbp based):  [rbp-8*(i+1)] saved callee-saved register i | then the locals | then the spill slots.
+// Register allocation: linear scan over virtual-register live intervals. A value that is live across a call goes to
+// a callee-saved register (rbx, r12-r15) or is spilled; other values use rsi, rdi, r8, r9 first. rax, rcx, rdx, r10, r11
+// are scratch and never allocated. A value that does not fit is spilled to a frame slot.
+// Every call checks the stack against a limit stored in bss, so runaway recursion stops with an error, not a crash.
+// Profile v2 adds a bump allocator over mmap and the string/list runtime routines (emit_runtime_v2); they are emitted
+// only when the program uses the corresponding IR operations.
+import "x86.yus" as asm
+import "elf.yus" as elf
+import "ir.yus" as ir
+import "own.yus" as own
+import "store.yus" as store
+import "places.yus" as places
+import "check_places.yus" as checker
+import "targets/pe/pe_link.yus" as win
+import std.collections as collections
+import "../std/_num.yus" as num
+import std.encoding as encoding
+
+let ARG_REGS = [7, 6, 2, 1, 8, 9]            // rdi rsi rdx rcx r8 r9
+let SYS_REGS = [0, 7, 6, 2, 10, 8, 9]        // rax (number) rdi rsi rdx r10 r8 r9 (Linux system call convention)
+let CALLER_POOL = [6, 7, 8, 9, 10, 11]       // rsi rdi r8 r9 r10 r11
+let CALLEE_POOL = [3, 12, 13, 14, 15]        // rbx r12 r13 r14 r15
+let STACK_MARGIN = 4194304                   // the recursion check fires 4 MiB below the initial stack pointer
+let I32_MIN = -2147483648
+let I32_MAX = 2147483647
+
+// bss: stack limit, bump-allocator state (profile v2), a scratch buffer for number formatting, then 8 bytes per global
+let STACK_LIMIT_AT = 0
+let HEAP_PTR_AT = 8                          // next free byte of the current heap chunk
+let HEAP_END_AT = 16                         // end of the current heap chunk
+let HEAP_TOTAL_AT = 24                       // bytes of heap chunks mapped so far
+let SCRATCH_AT = 32                          // 32 bytes: decimal digits of str(int)
+let GLOBALS_AT = 64
+let CHUNK = 4194304                          // the heap grows by mmap chunks of at least 4 MiB
+let DEFAULT_HEAP_LIMIT = 2147483648          // total heap bytes a program may map: 2 GiB, then "out of memory"
+
+var ro = collections.byte_buffer()
+var string_at = []                    // read-only offset of each string literal
+var string_len = []
+var string_texts = []                 // the string literals themselves
+var const_true = 0
+var const_false = 0
+var const_space = 0
+var const_newline = 0
+var msg_overflow = [0, 0]
+var msg_modzero = [0, 0]
+var msg_recursion = [0, 0]
+var msg_oom = [0, 0]
+var msg_list_index = [0, 0]
+var msg_list_assign = [0, 0]
+var heap_limit = DEFAULT_HEAP_LIMIT
+var global_count = 0                  // number of global slots of the program being generated (pseudo system call sys(-1, 2))
+var v3 = false                        // profile v3: dynamic tagged values, runtime written in YumiScript
+var uses = {}                         // IR operations present in the program: the runtime routines are emitted on demand
+
+var l_write = 0
+var l_print_int = 0
+var l_print_bool = 0
+var l_fatal = 0
+var l_overflow = 0
+var l_modzero = 0
+var l_recursion = 0
+var check_elided = false               // --check-elided: what the compiler leaves out because it holds is looked at all the same
+fn set_check_elided(on) { check_elided = on }
+
+// the address of the items of a list in a form of its own stands APART in a build with --check-elided (rt/core.yus): the 12 bits above every address go away
+fn joined(reg) {
+    if not check_elided { return null }
+    asm.shift_ri(4, reg, 12)
+    asm.shift_ri(5, reg, 12)
+}
+var l_no_room = 0
+var l_alloc = 0
+var l_lalloc = 0
+var l_lfree = 0
+var l_lsetx = 0
+var lheads_at = 0                     // bss offset of the v2 list free lists (one head per power-of-two size class)
+var l_concat = 0
+var l_itos = 0
+var l_slen = 0
+var l_seq = 0
+var l_print_str = 0
+var l_lset = 0
+var l_lcat = 0
+var l_oom = 0
+var l_list_index = 0
+var l_list_assign = 0
+var fn_labels = {}
+var symbol_text = ""
+
+// the text of the symbol table of the program generated last (see generate)
+fn symbols() { return symbol_text }
+
+
+// per-function state
+var locs = []
+var callee_used = []
+var cur_nlocals = 0
+var block_labels = []
+var epilogue = 0
+var l_code_base = 0
+var l_dispatch = 0
+var routines = {}                     // routine_labels() of the program that is made
+var l_pos_init = 0
+// profile v3 (0.6.2): the signal handler of the runtime's tick timer and its restorer (rt/attn.yus).  The handler only stores 1 into the
+// runtime global rt_attn, which every loop round of compiled YumiScript code reads (ir3 emit_mem_poll); attn_at is that global's bss offset
+var l_sig_tick = 0
+var l_sig_restore = 0
+var attn_at = 0 - 1
+var with_positions = false
+var windows = false                   // target x86_64-windows: system calls go to targets/pe/winrt.yus, the image is a PE file
+
+fn add_const(text) {
+    let at = ro.len()
+    ro.extend(encoding.utf8(text))
+    return at
+}
+
+fn cc_code(op) {
+    if op == "==" { return asm.CC_E }
+    if op == "!=" { return asm.CC_NE }
+    if op == "<" { return asm.CC_L }
+    if op == "<=" { return asm.CC_LE }
+    if op == ">" { return asm.CC_G }
+    return asm.CC_GE
+}
+
+fn invert(op) {
+    if op == "==" { return "!=" }
+    if op == "!=" { return "==" }
+    if op == "<" { return ">=" }
+    if op == "<=" { return ">" }
+    if op == ">" { return "<=" }
+    return "<"
+}
+
+fn fits32(n) { return n >= I32_MIN and n <= I32_MAX }
+
+fn utf8_len(text) { return len(encoding.utf8(text)) }
+
+// ---------------------------------------------------------------------------------------------- runtime
+
+fn emit_runtime(main_label) {
+    // _start: remember the stack limit, run the program, exit(0)
+    asm.mov_rr(asm.RAX, asm.RSP)
+    if v3 { asm.mov_store_data(1, GLOBALS_AT + 8, asm.RAX) }   // profile v3: entry_sp = initial rsp (argc, argv, envp); the second global
+    asm.mov_rr(asm.R10, asm.RAX)
+    // the depth the program may use: getrlimit(RLIMIT_STACK) soft limit * 3/4 (the rest is for the error path, arguments and environment), at most
+    // STACK_MARGIN; when the limit cannot be read (or is unlimited) STACK_MARGIN
+    let scratch = lheads_at + 8 * 64
+    let margin_set = asm.new_label()
+    asm.mov_ri(asm.RDI, 3)
+    asm.lea_data(asm.RSI, 1, scratch)
+    asm.mov_ri(asm.RAX, 97)
+    asm.syscall()
+    asm.mov_ri(asm.RCX, STACK_MARGIN)
+    asm.test_rr(asm.RAX, asm.RAX)
+    asm.jcc(asm.CC_NE, margin_set)
+    asm.mov_load_data(asm.RDX, 1, scratch)
+    asm.mov_rr(asm.RAX, asm.RDX)
+    asm.shift_ri(5, asm.RAX, 2)
+    asm.alu_rr(asm.SUB, asm.RDX, asm.RAX)
+    asm.alu_ri(asm.CMP, asm.RDX, STACK_MARGIN)
+    asm.jcc(asm.CC_A, margin_set)
+    asm.mov_rr(asm.RCX, asm.RDX)
+    asm.bind(margin_set)
+    asm.mov_rr(asm.RAX, asm.R10)
+    asm.alu_rr(asm.SUB, asm.RAX, asm.RCX)
+    asm.mov_store_data(1, STACK_LIMIT_AT, asm.RAX)
+    if with_positions { asm.call(l_pos_init) }
+    asm.call(main_label)
+    asm.mov_ri(asm.RDI, 0)
+    asm.mov_ri(asm.RAX, 60)
+    asm.syscall()
+    if v3 and attn_at >= 0 {
+        // the tick handler (SA_RESTORER, no SA_SIGINFO): rt_attn = the number of the signal, return.  The kernel saved every register in the signal frame and
+        // restores them at rt_sigreturn, so clobbering rax is allowed; nothing else is touched (no allocation, no stack use but the return)
+        asm.bind(l_sig_tick)
+        asm.mov_store_data(1, attn_at, asm.RDI)
+        asm.ret()
+        // the restorer: rt_sigreturn (15) with rsp at the signal frame, exactly as the kernel left it after the handler's `ret`
+        asm.bind(l_sig_restore)
+        asm.mov_ri(asm.RAX, 15)
+        asm.syscall()
+    }
+
+    // write(rdi = fd, rsi = pointer, rdx = length): loops over short writes, exits with status 1 on an error
+    asm.bind(l_write)
+    let write_loop = asm.new_label()
+    let write_done = asm.new_label()
+    let write_fail = asm.new_label()
+    asm.bind(write_loop)
+    asm.test_rr(asm.RDX, asm.RDX)
+    asm.jcc(asm.CC_E, write_done)
+    asm.mov_ri(asm.RAX, 1)
+    asm.syscall()
+    asm.test_rr(asm.RAX, asm.RAX)
+    asm.jcc(asm.CC_LE, write_fail)
+    asm.alu_rr(asm.ADD, asm.RSI, asm.RAX)
+    asm.alu_rr(asm.SUB, asm.RDX, asm.RAX)
+    asm.jmp(write_loop)
+    asm.bind(write_done)
+    asm.ret()
+    asm.bind(write_fail)
+    asm.mov_ri(asm.RDI, 1)
+    asm.mov_ri(asm.RAX, 60)
+    asm.syscall()
+
+    // print a signed 64-bit integer (rdi) in decimal to standard output
+    asm.bind(l_print_int)
+    let digits = asm.new_label()
+    let unsigned = asm.new_label()
+    let no_sign = asm.new_label()
+    asm.alu_ri(asm.SUB, asm.RSP, 32)
+    asm.mov_rr(asm.RAX, asm.RDI)
+    asm.mov_ri(asm.R8, 0)
+    asm.test_rr(asm.RAX, asm.RAX)
+    asm.jcc(asm.CC_NS, unsigned)
+    asm.neg(asm.RAX)
+    asm.mov_ri(asm.R8, 1)
+    asm.bind(unsigned)
+    asm.mov_rr(asm.RSI, asm.RSP)
+    asm.alu_ri(asm.ADD, asm.RSI, 32)
+    asm.mov_ri(asm.RCX, 10)
+    asm.bind(digits)
+    asm.alu_rr(asm.XOR, asm.RDX, asm.RDX)
+    asm.div(asm.RCX)
+    asm.alu_ri(asm.ADD, asm.RDX, 48)
+    asm.alu_ri(asm.SUB, asm.RSI, 1)
+    asm.store_dl_at_rsi()
+    asm.test_rr(asm.RAX, asm.RAX)
+    asm.jcc(asm.CC_NE, digits)
+    asm.test_rr(asm.R8, asm.R8)
+    asm.jcc(asm.CC_E, no_sign)
+    asm.alu_ri(asm.SUB, asm.RSI, 1)
+    asm.store_byte_at_rsi(45)
+    asm.bind(no_sign)
+    asm.mov_rr(asm.RDX, asm.RSP)
+    asm.alu_ri(asm.ADD, asm.RDX, 32)
+    asm.alu_rr(asm.SUB, asm.RDX, asm.RSI)
+    asm.mov_ri(asm.RDI, 1)
+    asm.call(l_write)
+    asm.alu_ri(asm.ADD, asm.RSP, 32)
+    asm.ret()
+
+    // print "true" or "false" (rdi is 1 or 0)
+    asm.bind(l_print_bool)
+    let is_false = asm.new_label()
+    let out = asm.new_label()
+    asm.test_rr(asm.RDI, asm.RDI)
+    asm.jcc(asm.CC_E, is_false)
+    asm.lea_data(asm.RSI, 0, const_true)
+    asm.mov_ri(asm.RDX, 4)
+    asm.jmp(out)
+    asm.bind(is_false)
+    asm.lea_data(asm.RSI, 0, const_false)
+    asm.mov_ri(asm.RDX, 5)
+    asm.bind(out)
+    asm.mov_ri(asm.RDI, 1)
+    asm.jmp(l_write)
+
+    // fatal(rsi = message, rdx = length): message to standard error, exit status 1
+    asm.bind(l_fatal)
+    asm.mov_ri(asm.RDI, 2)
+    asm.call(l_write)
+    asm.mov_ri(asm.RDI, 1)
+    asm.mov_ri(asm.RAX, 60)
+    asm.syscall()
+
+    emit_trap(l_overflow, msg_overflow)
+    emit_trap(l_modzero, msg_modzero)
+    if with_positions and collections.contains(fn_labels, "f_rt_deep") {
+        // what is left of the stack belongs to the runtime now: it tells the error and the calls that led here (rt/core.yus WHO CALLED)
+        asm.bind(l_recursion)
+        asm.alu_ri(asm.AND, asm.RSP, -16)
+        asm.mov_ri(asm.RAX, 0)
+        asm.mov_store_data(1, STACK_LIMIT_AT, asm.RAX)
+        asm.call(fn_labels["f_rt_deep"])
+        if check_elided {
+            asm.bind(l_no_room)
+            asm.alu_ri(asm.AND, asm.RSP, -16)
+            asm.mov_ri(asm.RDI, 10)
+            asm.call(fn_labels["f_rt_elided"])
+        }
+    } else { emit_trap(l_recursion, msg_recursion) }
+    emit_runtime_v2()
+}
+
+fn used(op) { return collections.contains(uses, op) }
+
+fn needs_heap() { return used("sadd") or used("itos") or used("lnew") or used("lset") or used("lsetx") or used("lcat") or used("alloc") }
+
+// ---- profile v2 runtime: heap, strings, lists. Conventions: arguments in rdi, rsi, rdx, result in rax; a routine may
+// clobber rax rcx rdx rsi rdi r8-r11 and nothing else (rbx, r12-r15, rbp are never touched).
+fn emit_runtime_v2() {
+    if needs_heap() {
+        emit_alloc()
+        emit_trap(l_oom, msg_oom)
+    }
+    if used("sadd") { emit_concat() }
+    if used("itos") { emit_itos() }
+    if used("slen") { emit_slen() }
+    if used("seq") { emit_seq() }
+    if used("pstrv") {
+        // print a string value: write(1, s + 8, [s])
+        asm.bind(l_print_str)
+        asm.lea_rm(asm.RSI, asm.RDI, 8)
+        asm.mov_rm(asm.RDX, asm.RDI, 0)
+        asm.mov_ri(asm.RDI, 1)
+        asm.jmp(l_write)
+    }
+    if used("lnew") or used("lset") or used("lcat") { emit_lalloc() }
+    if used("lfree") { emit_lfree() }
+    if used("lset") { emit_lset() }
+    if used("lsetx") { emit_lsetx() }
+    if used("lcat") { emit_lcat() }
+    if used("lget") { emit_trap(l_list_index, msg_list_index) }
+    if used("lset") or used("lsetx") { emit_trap(l_list_assign, msg_list_assign) }
+}
+
+// List allocator of profile v2. In: rdi = bytes. Out: rax = a block of the power-of-two class (at least 16 bytes) that holds `bytes`: a block released
+// by lfree when there is one, else fresh memory from the bump allocator. The contents are NOT zeroed (every list routine fills the whole block).
+fn emit_lalloc() {
+    let loop = asm.new_label()
+    let sized = asm.new_label()
+    let fresh = asm.new_label()
+    asm.bind(l_lalloc)
+    asm.mov_ri(asm.RCX, 4)
+    asm.mov_ri(asm.RAX, 16)
+    asm.bind(loop)
+    asm.alu_rr(asm.CMP, asm.RAX, asm.RDI)
+    asm.jcc(asm.CC_AE, sized)
+    asm.alu_rr(asm.ADD, asm.RAX, asm.RAX)
+    asm.alu_ri(asm.ADD, asm.RCX, 1)
+    asm.jmp(loop)
+    asm.bind(sized)
+    asm.lea_data(asm.R8, 1, lheads_at)
+    asm.mov_rm_index8(asm.RDX, asm.R8, asm.RCX, 0)
+    asm.test_rr(asm.RDX, asm.RDX)
+    asm.jcc(asm.CC_E, fresh)
+    asm.mov_rm(asm.RSI, asm.RDX, 0)
+    asm.mov_mr_index8(asm.R8, asm.RCX, 0, asm.RSI)
+    asm.mov_rr(asm.RAX, asm.RDX)
+    asm.ret()
+    asm.bind(fresh)
+    asm.mov_rr(asm.RDI, asm.RAX)
+    asm.jmp(l_alloc)
+}
+
+// Give a list (allocated by l_lalloc) back to the free list of its class. In: rdi = list. Only the ownership analysis (own.yus) emits lfree,
+// for lists that nothing else can reach.
+fn emit_lfree() {
+    let loop = asm.new_label()
+    let sized = asm.new_label()
+    asm.bind(l_lfree)
+    asm.mov_rm(asm.RAX, asm.RDI, 0)
+    asm.shl_ri(asm.RAX, 3)
+    asm.alu_ri(asm.ADD, asm.RAX, 8)
+    asm.mov_ri(asm.RCX, 4)
+    asm.mov_ri(asm.RDX, 16)
+    asm.bind(loop)
+    asm.alu_rr(asm.CMP, asm.RDX, asm.RAX)
+    asm.jcc(asm.CC_AE, sized)
+    asm.alu_rr(asm.ADD, asm.RDX, asm.RDX)
+    asm.alu_ri(asm.ADD, asm.RCX, 1)
+    asm.jmp(loop)
+    asm.bind(sized)
+    asm.lea_data(asm.R8, 1, lheads_at)
+    asm.mov_rm_index8(asm.RSI, asm.R8, asm.RCX, 0)
+    asm.mov_mr(asm.RDI, 0, asm.RSI)
+    asm.mov_mr_index8(asm.R8, asm.RCX, 0, asm.RDI)
+    asm.ret()
+}
+
+// Bump allocator. In: rdi = bytes. Out: rax = pointer (8-byte aligned, memory is zero). The heap is a list of mmap
+// chunks (PROT_READ|PROT_WRITE only, MAP_PRIVATE|MAP_ANONYMOUS); nothing is ever freed. A request above the limit,
+// a chunk that cannot fit under the limit, or a failing mmap ends the program with "YumiScript error: out of memory" (status 1).
+fn emit_alloc() {
+    let slow = asm.new_label()
+    let have = asm.new_label()
+    let fits = asm.new_label()
+    asm.bind(l_alloc)
+    asm.alu_ri(asm.ADD, asm.RDI, 7)
+    asm.alu_ri(asm.AND, asm.RDI, -8)
+    asm.mov_ri(asm.RAX, heap_limit)
+    asm.alu_rr(asm.CMP, asm.RDI, asm.RAX)
+    asm.jcc(asm.CC_A, l_oom)
+    asm.mov_load_data(asm.RAX, 1, HEAP_PTR_AT)
+    asm.mov_rr(asm.RCX, asm.RAX)
+    asm.alu_rr(asm.ADD, asm.RCX, asm.RDI)
+    asm.mov_load_data(asm.RDX, 1, HEAP_END_AT)
+    asm.alu_rr(asm.CMP, asm.RCX, asm.RDX)
+    asm.jcc(asm.CC_A, slow)
+    asm.mov_store_data(1, HEAP_PTR_AT, asm.RCX)
+    asm.ret()
+    asm.bind(slow)
+    asm.mov_rr(asm.RSI, asm.RDI)
+    asm.alu_ri(asm.CMP, asm.RSI, CHUNK)
+    asm.jcc(asm.CC_AE, have)
+    asm.mov_ri(asm.RSI, CHUNK)
+    asm.bind(have)
+    asm.alu_ri(asm.ADD, asm.RSI, 4095)
+    asm.alu_ri(asm.AND, asm.RSI, -4096)
+    // the chunk may not take the total past the limit: shrink it to what is left (page aligned), or give up
+    asm.mov_load_data(asm.RAX, 1, HEAP_TOTAL_AT)
+    asm.mov_ri(asm.RCX, heap_limit)
+    asm.alu_rr(asm.SUB, asm.RCX, asm.RAX)
+    asm.alu_rr(asm.CMP, asm.RSI, asm.RCX)
+    asm.jcc(asm.CC_BE, fits)
+    asm.mov_rr(asm.RSI, asm.RCX)
+    asm.alu_ri(asm.AND, asm.RSI, -4096)
+    asm.alu_rr(asm.CMP, asm.RSI, asm.RDI)
+    asm.jcc(asm.CC_B, l_oom)
+    asm.bind(fits)
+    asm.alu_rr(asm.ADD, asm.RAX, asm.RSI)
+    asm.mov_store_data(1, HEAP_TOTAL_AT, asm.RAX)
+    asm.push(asm.RDI)
+    asm.mov_ri(asm.RDI, 0)
+    asm.mov_ri(asm.RDX, 3)
+    asm.mov_ri(asm.R10, 34)
+    asm.mov_ri(asm.R8, -1)
+    asm.mov_ri(asm.R9, 0)
+    asm.mov_ri(asm.RAX, 9)
+    asm.syscall()
+    asm.pop(asm.RDI)
+    asm.alu_ri(asm.CMP, asm.RAX, -4096)
+    asm.jcc(asm.CC_A, l_oom)
+    asm.mov_rr(asm.RCX, asm.RAX)
+    asm.alu_rr(asm.ADD, asm.RCX, asm.RDI)
+    asm.mov_store_data(1, HEAP_PTR_AT, asm.RCX)
+    asm.mov_rr(asm.RDX, asm.RAX)
+    asm.alu_rr(asm.ADD, asm.RDX, asm.RSI)
+    asm.mov_store_data(1, HEAP_END_AT, asm.RDX)
+    asm.ret()
+}
+
+// a + b for strings. In: rdi = a, rsi = b. Out: rax = a new string object [length][bytes].
+fn emit_concat() {
+    asm.bind(l_concat)
+    asm.push(asm.RDI)
+    asm.push(asm.RSI)
+    asm.mov_rm(asm.RAX, asm.RDI, 0)
+    asm.mov_rm(asm.RCX, asm.RSI, 0)
+    asm.alu_rr(asm.ADD, asm.RAX, asm.RCX)
+    asm.push(asm.RAX)
+    asm.mov_rr(asm.RDI, asm.RAX)
+    asm.alu_ri(asm.ADD, asm.RDI, 8)
+    asm.call(l_alloc)
+    asm.pop(asm.RDX)
+    asm.pop(asm.R10)
+    asm.pop(asm.R8)
+    asm.mov_mr(asm.RAX, 0, asm.RDX)
+    asm.mov_rr(asm.R9, asm.RAX)
+    asm.lea_rm(asm.RDI, asm.RAX, 8)
+    asm.mov_rm(asm.RCX, asm.R8, 0)
+    asm.lea_rm(asm.RSI, asm.R8, 8)
+    asm.rep_movsb()
+    asm.mov_rm(asm.RCX, asm.R10, 0)
+    asm.lea_rm(asm.RSI, asm.R10, 8)
+    asm.rep_movsb()
+    asm.mov_rr(asm.RAX, asm.R9)
+    asm.ret()
+}
+
+// str(int). In: rdi = integer. Out: rax = new string. Digits are produced backwards into the bss scratch buffer.
+fn emit_itos() {
+    let digits = asm.new_label()
+    let positive = asm.new_label()
+    let no_sign = asm.new_label()
+    asm.bind(l_itos)
+    asm.mov_rr(asm.RAX, asm.RDI)
+    asm.mov_ri(asm.R8, 0)
+    asm.test_rr(asm.RAX, asm.RAX)
+    asm.jcc(asm.CC_NS, positive)
+    asm.neg(asm.RAX)
+    asm.mov_ri(asm.R8, 1)
+    asm.bind(positive)
+    asm.lea_data(asm.RSI, 1, SCRATCH_AT + 32)
+    asm.mov_ri(asm.RCX, 10)
+    asm.bind(digits)
+    asm.alu_rr(asm.XOR, asm.RDX, asm.RDX)
+    asm.div(asm.RCX)
+    asm.alu_ri(asm.ADD, asm.RDX, 48)
+    asm.alu_ri(asm.SUB, asm.RSI, 1)
+    asm.store_dl_at_rsi()
+    asm.test_rr(asm.RAX, asm.RAX)
+    asm.jcc(asm.CC_NE, digits)
+    asm.test_rr(asm.R8, asm.R8)
+    asm.jcc(asm.CC_E, no_sign)
+    asm.alu_ri(asm.SUB, asm.RSI, 1)
+    asm.store_byte_at_rsi(45)
+    asm.bind(no_sign)
+    asm.lea_data(asm.RDX, 1, SCRATCH_AT + 32)
+    asm.alu_rr(asm.SUB, asm.RDX, asm.RSI)
+    asm.push(asm.RSI)
+    asm.push(asm.RDX)
+    asm.mov_rr(asm.RDI, asm.RDX)
+    asm.alu_ri(asm.ADD, asm.RDI, 8)
+    asm.call(l_alloc)
+    asm.pop(asm.RDX)
+    asm.pop(asm.RSI)
+    asm.mov_mr(asm.RAX, 0, asm.RDX)
+    asm.lea_rm(asm.RDI, asm.RAX, 8)
+    asm.mov_rr(asm.RCX, asm.RDX)
+    asm.rep_movsb()
+    asm.ret()
+}
+
+// len(str): the number of code points (bytes that are not UTF-8 continuation bytes 10xxxxxx), like the reference.
+fn emit_slen() {
+    let again = asm.new_label()
+    let skip = asm.new_label()
+    let done = asm.new_label()
+    asm.bind(l_slen)
+    asm.mov_rm(asm.RCX, asm.RDI, 0)
+    asm.lea_rm(asm.RSI, asm.RDI, 8)
+    asm.mov_ri(asm.RAX, 0)
+    asm.bind(again)
+    asm.test_rr(asm.RCX, asm.RCX)
+    asm.jcc(asm.CC_E, done)
+    asm.movzx_rm8(asm.RDX, asm.RSI, 0)
+    asm.alu_ri(asm.AND, asm.RDX, 192)
+    asm.alu_ri(asm.CMP, asm.RDX, 128)
+    asm.jcc(asm.CC_E, skip)
+    asm.alu_ri(asm.ADD, asm.RAX, 1)
+    asm.bind(skip)
+    asm.alu_ri(asm.ADD, asm.RSI, 1)
+    asm.alu_ri(asm.SUB, asm.RCX, 1)
+    asm.jmp(again)
+    asm.bind(done)
+    asm.ret()
+}
+
+// a == b for strings (same length and same bytes). In: rdi, rsi. Out: rax = 1 or 0.
+fn emit_seq() {
+    let again = asm.new_label()
+    let equal = asm.new_label()
+    let differ = asm.new_label()
+    asm.bind(l_seq)
+    asm.mov_rm(asm.RCX, asm.RDI, 0)
+    asm.mov_rm(asm.RDX, asm.RSI, 0)
+    asm.alu_rr(asm.CMP, asm.RCX, asm.RDX)
+    asm.jcc(asm.CC_NE, differ)
+    asm.alu_ri(asm.ADD, asm.RDI, 8)
+    asm.alu_ri(asm.ADD, asm.RSI, 8)
+    asm.bind(again)
+    asm.test_rr(asm.RCX, asm.RCX)
+    asm.jcc(asm.CC_E, equal)
+    asm.movzx_rm8(asm.RAX, asm.RDI, 0)
+    asm.movzx_rm8(asm.RDX, asm.RSI, 0)
+    asm.alu_rr(asm.CMP, asm.RAX, asm.RDX)
+    asm.jcc(asm.CC_NE, differ)
+    asm.alu_ri(asm.ADD, asm.RDI, 1)
+    asm.alu_ri(asm.ADD, asm.RSI, 1)
+    asm.alu_ri(asm.SUB, asm.RCX, 1)
+    asm.jmp(again)
+    asm.bind(equal)
+    asm.mov_ri(asm.RAX, 1)
+    asm.ret()
+    asm.bind(differ)
+    asm.mov_ri(asm.RAX, 0)
+    asm.ret()
+}
+
+// a + b for lists. In: rdi = a, rsi = b. Out: rax = a new list [length][a's words][b's words].
+fn emit_lcat() {
+    asm.bind(l_lcat)
+    asm.push(asm.RDI)
+    asm.push(asm.RSI)
+    asm.mov_rm(asm.RAX, asm.RDI, 0)
+    asm.mov_rm(asm.RCX, asm.RSI, 0)
+    asm.alu_rr(asm.ADD, asm.RAX, asm.RCX)
+    asm.push(asm.RAX)
+    asm.mov_rr(asm.RDI, asm.RAX)
+    asm.shl_ri(asm.RDI, 3)
+    asm.alu_ri(asm.ADD, asm.RDI, 8)
+    asm.call(l_lalloc)
+    asm.pop(asm.RDX)
+    asm.pop(asm.R10)
+    asm.pop(asm.R8)
+    asm.mov_mr(asm.RAX, 0, asm.RDX)
+    asm.mov_rr(asm.R9, asm.RAX)
+    asm.lea_rm(asm.RDI, asm.RAX, 8)
+    asm.mov_rm(asm.RCX, asm.R8, 0)
+    asm.lea_rm(asm.RSI, asm.R8, 8)
+    asm.rep_movsq()
+    asm.mov_rm(asm.RCX, asm.R10, 0)
+    asm.lea_rm(asm.RSI, asm.R10, 8)
+    asm.rep_movsq()
+    asm.mov_rr(asm.RAX, asm.R9)
+    asm.ret()
+}
+
+// xs[i] = v: a modified copy. In: rdi = list, rsi = index (negative counts from the end), rdx = value. Out: rax = new list.
+fn emit_lset() {
+    let ok = asm.new_label()
+    asm.bind(l_lset)
+    asm.mov_rm(asm.RCX, asm.RDI, 0)
+    asm.test_rr(asm.RSI, asm.RSI)
+    asm.jcc(asm.CC_NS, ok)
+    asm.alu_rr(asm.ADD, asm.RSI, asm.RCX)
+    asm.bind(ok)
+    asm.alu_rr(asm.CMP, asm.RSI, asm.RCX)
+    asm.jcc(asm.CC_AE, l_list_assign)
+    asm.push(asm.RDI)
+    asm.push(asm.RSI)
+    asm.push(asm.RDX)
+    asm.push(asm.RCX)
+    asm.mov_rr(asm.RDI, asm.RCX)
+    asm.shl_ri(asm.RDI, 3)
+    asm.alu_ri(asm.ADD, asm.RDI, 8)
+    asm.call(l_lalloc)
+    asm.pop(asm.RCX)
+    asm.pop(asm.RDX)
+    asm.pop(asm.R10)
+    asm.pop(asm.RSI)
+    asm.mov_rr(asm.R8, asm.RAX)
+    asm.mov_rr(asm.RDI, asm.RAX)
+    asm.alu_ri(asm.ADD, asm.RCX, 1)
+    asm.rep_movsq()
+    asm.mov_mr_index8(asm.R8, asm.R10, 8, asm.RDX)
+    asm.mov_rr(asm.RAX, asm.R8)
+    asm.ret()
+}
+
+// xs[i] = v IN PLACE (the ownership analysis proved that nobody else holds the list). In: rdi = list, rsi = index, rdx = value. Out: rax = the list.
+fn emit_lsetx() {
+    let ok = asm.new_label()
+    asm.bind(l_lsetx)
+    asm.mov_rm(asm.RCX, asm.RDI, 0)
+    asm.test_rr(asm.RSI, asm.RSI)
+    asm.jcc(asm.CC_NS, ok)
+    asm.alu_rr(asm.ADD, asm.RSI, asm.RCX)
+    asm.bind(ok)
+    asm.alu_rr(asm.CMP, asm.RSI, asm.RCX)
+    asm.jcc(asm.CC_AE, l_list_assign)
+    asm.mov_mr_index8(asm.RDI, asm.RSI, 8, asm.RDX)
+    asm.mov_rr(asm.RAX, asm.RDI)
+    asm.ret()
+}
+
+fn emit_trap(label, message) {
+    asm.bind(label)
+    asm.lea_data(asm.RSI, 0, message[0])
+    asm.mov_ri(asm.RDX, message[1])
+    asm.jmp(l_fatal)
+}
+
+// ---------------------------------------------------------------------------------------------- allocation
+
+// Calls that gen_instruction expands in line (no call, only rax / rcx / rdx are touched): they do not make registers live across them callee-saved.
+let INLINE_CALLS = {"rt_mulh": true, "rt_share": true, "rt_form": true, "rt_is_obj": true, "rt_floats_at": true}
+// runtime functions with an in-line fast path for two small ints and a call for everything else
+let FAST_ARITH = {"rt_add": true, "rt_add_own": true, "rt_sub": true, "rt_mul": true, "rt_mod": true}
+// runtime functions whose usual case (a list or a list_builder, a place inside it, room for one more ...) is expanded in line, name -> number of arguments; the call is the fallback
+var small_place = false                      // the place that check_place looks at is a small int for sure (opt.yus small_ints)
+let FAST_CALLS = {"rt_tag": 1, "rt_index_bool": 2, "rt_index_set_bool": 3, "rt_index_float": 2, "rt_index_set_float": 3, "rt_push_float": 2, "rt_index": 2, "rt_index_set": 3, "rt_unshare": 1, "rt_m_get": 2, "rt_m_push": 2, "rt_list_add": 2, "rt_push_own": 2, "rt_truthy": 1, "rt_field_get": 4, "rt_field_at": 4, "rt_object_of": 6, "rt_field_spot": 4, "rt_field_set": 6, "rt_method_find": 5, "rt_clos_entry_n": 2, "rt_float_bits": 1, "rt_float_side": 3, "rt_float_div": 2, "rt_split_div": 4, "rt_sqrt_word": 1, "rt_check": 7, "rt_clos_check": 1, "rt_changes": 2}
+
+fn xmm_pool() {
+    // xmm0 and xmm1 are scratch; Windows wants xmm6 and up back unchanged
+    if windows { return [102, 103, 104, 105] }
+    return [102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115]
+}
+
+fn configure_places() {
+    // two caller-saved registers are left to the values of single expressions
+    places.configure({"caller": CALLER_POOL, "slots": [8, 9, 10, 11], "callee": CALLEE_POOL, "floats": xmm_pool(), "inline": INLINE_CALLS, "arith": FAST_ARITH, "calls": FAST_CALLS, "slow_paths": v3})
+}
+
+var slot_reg = {}                     // local -> register (places.yus)
+var cur_pos = 0                       // position of the instruction being generated
+var slow_paths = collections.list_builder()
+
+// the label of the call that stands in for the expanded case; it leaves its result in rax and goes on at `done` (after: null, [yes, no] of a comparison, or the xmm register that takes the bits of a double)
+fn slow_call(ins, done, after) {
+    let at = asm.new_label()
+    let saved = places.live_registers(cur_pos)
+    checker.called_behind(cur_pos, saved)
+    slow_paths.push([at, ins, saved, asm.current_note(), done, after])
+    return at
+}
+
+fn gen_slow_paths() {
+    for x in slow_paths.to_list() {
+        asm.bind(x[0])
+        let regs = x[2]
+        if len(regs) % 2 == 1 { asm.alu_ri(asm.SUB, asm.RSP, 8) }
+        for r in regs { if r >= 100 { asm.push_xmm(r - 100) } else { asm.push(r) } }
+        asm.set_note(x[3])
+        gen_call(x[1])
+        asm.set_note(0)
+        for r in regs.reverse() { if r >= 100 { asm.pop_xmm(r - 100) } else { asm.pop(r) } }
+        if len(regs) % 2 == 1 { asm.lea_rm(asm.RSP, asm.RSP, 8) }
+        if x[5] == null { asm.jmp(x[4]) } else if x[5] is int {
+            asm.movq_xr(x[5], asm.RAX)
+            asm.jmp(x[4])
+        } else {
+            asm.alu_ri(asm.CMP, asm.RAX, 2)
+            asm.jcc(asm.CC_NE, x[5][0])
+            asm.jmp(x[5][1])
+        }
+    }
+    slow_paths = collections.list_builder()
+}
+
+// ---------------------------------------------------------------------------------------------- code generation
+
+fn local_disp(index) { return 0 - 8 * (len(callee_used) + 1 + places.homes[index]) }
+
+fn spill_disp(k) { return 0 - 8 * (len(callee_used) + cur_nlocals + 1 + k) }
+
+fn load_operand(reg, o) {
+    if o[0] == "i" {
+        asm.mov_ri(reg, o[1])
+        return null
+    }
+    if o[0] == "s" {
+        asm.lea_data(reg, 0, string_at[o[1]])
+        return null
+    }
+    // ["g", k]: global k read straight into the scratch register (the loop-round check of ir3 emit_mem_poll uses no virtual register)
+    if o[0] == "g" {
+        asm.mov_load_data(reg, 1, GLOBALS_AT + 8 * o[1])
+        return null
+    }
+    let loc = locs[o[1]]
+    if loc[0] == "r" { asm.mov_rr(reg, loc[1]) } else if loc[0] == "x" { asm.movq_rx(reg, loc[1]) } else { asm.mov_load(reg, spill_disp(loc[1])) }
+}
+
+// Call a runtime routine with up to three operands in rdi, rsi, rdx (pushed first so no source register is clobbered).
+fn gen_rt(label, operands) {
+    load_arguments(operands, len(operands), ARG_REGS)
+    asm.call(label)
+}
+
+// Put the value in `reg` into the virtual register `dst`.
+fn store_result(dst, reg) {
+    let loc = locs[dst]
+    if loc[0] == "r" { asm.mov_rr(loc[1], reg) } else if loc[0] == "x" { asm.movq_xr(loc[1], reg) } else { asm.mov_store(spill_disp(loc[1]), reg) }
+}
+
+// the xmm register of an operand, or `scratch` (xmm0 or xmm1) with the operand loaded into it
+fn in_xmm(o, scratch) {
+    if o[0] == "v" {
+        let loc = locs[o[1]]
+        if loc[0] == "x" { return loc[1] }
+        if loc[0] == "r" { asm.movq_xr(scratch, loc[1]) } else { asm.movsd_load(scratch, asm.RBP, spill_disp(loc[1])) }
+        return scratch
+    }
+    load_xmm_const(scratch, o)
+    return scratch
+}
+
+fn load_xmm_const(x, o) {
+    if o[0] == "i" and o[1] == 0 { asm.xorps(x, x) } else {
+        load_operand(asm.RAX, o)
+        asm.movq_xr(x, asm.RAX)
+    }
+}
+
+// the xmm register where a double is computed: the place of dst, or xmm0
+fn xmm_target(dst) {
+    let loc = locs[dst]
+    if loc[0] == "x" { return loc[1] }
+    return 0
+}
+
+fn store_xmm(dst, x) {
+    let loc = locs[dst]
+    if loc[0] == "x" { if loc[1] != x { asm.movaps(loc[1], x) } } else if loc[0] == "r" { asm.movq_rx(loc[1], x) } else { asm.movsd_store(asm.RBP, spill_disp(loc[1]), x) }
+}
+
+fn push_operand(o) {
+    if o[0] == "v" {
+        let loc = locs[o[1]]
+        if loc[0] == "r" {
+            asm.push(loc[1])
+            return null
+        }
+    }
+    load_operand(asm.RAX, o)
+    asm.push(asm.RAX)
+}
+
+fn gen_compare(a, b) {
+    let ra = in_register(a, asm.RAX)
+    if b[0] == "i" and fits32(b[1]) {
+        if b[1] == 0 { asm.test_rr(ra, ra) } else { asm.alu_ri(asm.CMP, ra, b[1]) }
+    } else { asm.alu_rr(asm.CMP, ra, in_register(b, asm.RCX)) }
+}
+
+// where the result of an operation is computed: the register of `dst`, or rax when it has none or when the second operand still needs it
+fn target_of(dst, b) {
+    let loc = locs[dst]
+    if loc[0] != "r" { return asm.RAX }
+    if b[0] == "v" {
+        let other = locs[b[1]]
+        if other[0] == "r" and other[1] == loc[1] { return asm.RAX }
+    }
+    return loc[1]
+}
+
+fn gen_print_const(offset, length) {
+    asm.lea_data(asm.RSI, 0, offset)
+    asm.mov_ri(asm.RDX, length)
+    asm.mov_ri(asm.RDI, 1)
+    asm.call(l_write)
+}
+
+// operands -> registers (`to`: their target registers, rax not among them), whatever overlaps: the values that sit in registers first, in an order that overwrites none that is
+// still needed (a ring of moves goes through rax), then the constants and what is in memory
+fn load_arguments(args, count, to) {
+    var moves = []
+    var i = 0
+    while i < count {
+        let a = args[i]
+        if a[0] == "v" { if locs[a[1]][0] == "r" { if locs[a[1]][1] != to[i] { moves = moves + [[to[i], locs[a[1]][1]]] } } }
+        i = i + 1
+    }
+    while len(moves) > 0 {
+        var left = []
+        var done = false
+        for k, m in moves {
+            var needed = false
+            if not done { for other in moves { if other[1] == m[0] { needed = true } } }
+            if done or needed { left = left + [m] } else {
+                asm.mov_rr(m[0], m[1])
+                done = true
+            }
+        }
+        if not done {
+            // every target is still the source of another move: free one of them
+            let from = left[0][0]
+            asm.mov_rr(asm.RAX, from)
+            var turned = []
+            for m in left { if m[1] == from { turned = turned + [[m[0], asm.RAX]] } else { turned = turned + [m] } }
+            left = turned
+        }
+        moves = left
+    }
+    i = 0
+    while i < count {
+        let a = args[i]
+        var kept = false
+        if a[0] == "v" { kept = locs[a[1]][0] == "r" }
+        if not kept { load_operand(to[i], a) }
+        i = i + 1
+    }
+}
+
+// A direct or indirect call: arguments 0-5 in registers, the rest on the stack (pushed right to left; padded so rsp is 16-byte aligned at the call); the result is in rax.
+fn gen_call(ins) {
+    let op = ins[0]
+    // arguments 0-5 in registers, the rest on the stack (pushed right to left; padded so rsp is 16-byte aligned at the call)
+    let args = ins[3]
+    var in_regs = len(args)
+    var cleanup = 0
+    if in_regs > 6 {
+        in_regs = 6
+        let on_stack = len(args) - 6
+        if on_stack % 2 == 1 {
+            asm.alu_ri(asm.SUB, asm.RSP, 8)
+            cleanup = 8
+        }
+        var k = len(args) - 1
+        while k >= 6 {
+            push_operand(args[k])
+            cleanup = cleanup + 8
+            k = k - 1
+        }
+    }
+    // the target of an indirect call goes into r11, which is no argument register
+    if op == "icall" { load_arguments(args[:in_regs] + [ins[2]], in_regs + 1, ARG_REGS[:in_regs] + [asm.R11]) } else { load_arguments(args, in_regs, ARG_REGS) }
+    if op == "icall" { asm.call_r(asm.R11) } else { asm.call(fn_labels["f_" + ins[2]]) }
+    if cleanup > 0 { asm.alu_ri(asm.ADD, asm.RSP, cleanup) }
+}
+
+// rt_share / rt_tag / rt_is_obj expanded in line (the result lands in dst like the call's)
+fn gen_inline_call(ins) {
+    let name = ins[2]
+    let done = asm.new_label()
+    load_operand(asm.RAX, ins[3][0])
+    if name == "rt_mulh" {
+        // the upper half of an unsigned product
+        asm.mul(in_register(ins[3][1], asm.RCX))
+        asm.mov_rr(asm.RAX, asm.RDX)
+    } else if name == "rt_share" {
+        // an int, null, bool or small constant is its own result; a list (2) or map (3) gets the shared flag (copy on write)
+        asm.test_ri(asm.RAX, 1)
+        asm.jcc(asm.CC_NE, done)
+        asm.alu_ri(asm.CMP, asm.RAX, 4096)
+        asm.jcc(asm.CC_B, done)
+        asm.movzx_rm8(asm.RDX, asm.RAX, 0)
+        asm.alu_ri(asm.AND, asm.RDX, -17)                 // 18, a list of unboxed floats, is a list
+        asm.alu_ri(asm.SUB, asm.RDX, 2)
+        asm.alu_ri(asm.CMP, asm.RDX, 1)
+        asm.jcc(asm.CC_A, done)
+        asm.mov_rm(asm.RCX, asm.RAX, 0)
+        asm.alu_ri(asm.OR, asm.RCX, 256)
+        asm.mov_mr(asm.RAX, 0, asm.RCX)
+        asm.bind(done)
+    } else if name == "rt_floats_at" {
+        let none = asm.new_label()
+        check_object(ins[3][0], 255, 18, none)
+        small_place = false
+        check_place(ins[3][1], none)
+        asm.mov_rm(asm.RAX, asm.RAX, 24)
+        joined(asm.RAX)
+        asm.lea_index8(asm.RAX, asm.RAX, asm.RCX)
+        asm.jmp(done)
+        asm.bind(none)
+        asm.mov_ri(asm.RAX, 0)
+        asm.bind(done)
+    } else {
+        // rt_form: the tag byte of an object, 0 for a non-object; rt_is_obj: 1 / 0
+        let zero = asm.new_label()
+        asm.test_ri(asm.RAX, 1)
+        asm.jcc(asm.CC_NE, zero)
+        asm.alu_ri(asm.CMP, asm.RAX, 4096)
+        asm.jcc(asm.CC_B, zero)
+        if name == "rt_form" { asm.movzx_rm8(asm.RAX, asm.RAX, 0) } else { asm.mov_ri(asm.RAX, 1) }
+        asm.jmp(done)
+        asm.bind(zero)
+        asm.mov_ri(asm.RAX, 0)
+        asm.bind(done)
+    }
+    if ins[1] != null { store_result(ins[1], asm.RAX) }
+}
+
+// the register of an operand, or `scratch` with the operand loaded into it
+fn in_register(o, scratch) {
+    if o[0] == "v" { if locs[o[1]][0] == "r" { return locs[o[1]][1] } }
+    load_operand(scratch, o)
+    return scratch
+}
+
+// rt_add / rt_sub / rt_mul / rt_mod: two tagged small ints are computed in line (anything else, an overflow, a zero or negative divisor: the call)
+fn gen_fast_arith(ins) {
+    let name = ins[2]
+    let a = ins[3][0]
+    let b = ins[3][1]
+    let done = asm.new_label()
+    let slow = slow_call(ins, done, null)
+    let sum = name == "rt_add" or name == "rt_add_own" or name == "rt_sub"
+    let known = if ins[4] == 1 or ins[4] == 2 or ins[4] == 3 { ins[4] } else { 0 }           // operands that are small ints for sure (opt.yus small_ints)
+    let small = b[0] == "i" and b[1] % 2 != 0 and fits32(b[1] - 1)
+    let ra = in_register(a, asm.RAX)
+    if small {
+        if known % 2 == 0 {
+            asm.test_low(ra)
+            asm.jcc(asm.CC_E, slow)
+        }
+        asm.mov_rr(asm.RAX, ra)
+        if sum {
+            // a + (b - 1) = 2(x + y) + 1,  a - (b - 1) = 2(x - y) + 1
+            if name == "rt_sub" { asm.alu_ri(asm.SUB, asm.RAX, b[1] - 1) } else { asm.alu_ri(asm.ADD, asm.RAX, b[1] - 1) }
+            asm.jcc(asm.CC_O, slow)
+            asm.bind(done)
+            store_result(ins[1], asm.RAX)
+            return null
+        }
+        if name == "rt_mod" and b[1] > 2 {
+            gen_mod_by(int((b[1] - 1) / 2), slow)
+            asm.bind(done)
+            store_result(ins[1], asm.RAX)
+            return null
+        }
+        load_operand(asm.RCX, b)
+    } else {
+        let rb = in_register(b, asm.RCX)
+        if known < 3 {
+            if known > 0 { asm.test_low(if known == 1 { rb } else { ra }) } else {
+                asm.mov_rr(asm.RDX, ra)
+                asm.alu_rr(asm.AND, asm.RDX, rb)
+                asm.test_low(asm.RDX)
+            }
+            asm.jcc(asm.CC_E, slow)
+        }
+        if sum {
+            asm.mov_rr(asm.RAX, ra)
+            asm.lea_rm(asm.RCX, rb, -1)
+            if name == "rt_sub" { asm.alu_rr(asm.SUB, asm.RAX, asm.RCX) } else { asm.alu_rr(asm.ADD, asm.RAX, asm.RCX) }
+            asm.jcc(asm.CC_O, slow)
+            asm.bind(done)
+            store_result(ins[1], asm.RAX)
+            return null
+        }
+        asm.mov_rr(asm.RAX, ra)
+        asm.mov_rr(asm.RCX, rb)
+    }
+    if name == "rt_mul" {
+        // (a - 1) * (b >> 1) = 2xy, plus the tag
+        asm.alu_ri(asm.SUB, asm.RAX, 1)
+        asm.shift_ri(7, asm.RCX, 1)
+        asm.imul_rr(asm.RAX, asm.RCX)
+        asm.jcc(asm.CC_O, slow)
+        asm.alu_ri(asm.OR, asm.RAX, 1)
+    } else {
+        // x % y for x >= 0 and y > 0 (the divisor's sign and zero are the call's business)
+        asm.test_rr(asm.RAX, asm.RAX)
+        asm.jcc(asm.CC_S, slow)
+        asm.alu_ri(asm.CMP, asm.RCX, 1)
+        asm.jcc(asm.CC_LE, slow)
+        asm.shift_ri(7, asm.RAX, 1)
+        asm.shift_ri(7, asm.RCX, 1)
+        asm.alu_rr(asm.XOR, asm.RDX, asm.RDX)
+        asm.div(asm.RCX)
+        asm.lea_twice(asm.RAX, asm.RDX)
+    }
+    asm.bind(done)
+    store_result(ins[1], asm.RAX)
+}
+
+// rax (a tagged int) % d for a divisor that is written in the program: the quotient is a multiplication by ceil(2 ** (62 + s) / d) with 2 ** (s - 1) < d <= 2 ** s, exact for every
+// 0 <= x < 2 ** 62 (Granlund and Montgomery)
+fn gen_mod_by(d, slow) {
+    asm.test_rr(asm.RAX, asm.RAX)
+    asm.jcc(asm.CC_S, slow)
+    asm.shift_ri(7, asm.RAX, 1)
+    var s = 0
+    while 2 ** s < d { s = s + 1 }
+    if 2 ** s == d and d <= 1073741824 {
+        asm.alu_ri(asm.AND, asm.RAX, d - 1)
+        asm.lea_twice(asm.RAX, asm.RAX)
+        return null
+    }
+    let top = 2 ** (62 + s)
+    let magic = num.exact_quot(top + d - 1 - (top + d - 1) % d, d)
+    asm.mov_rr(asm.RCX, asm.RAX)
+    asm.mov_ri(asm.RDX, magic)
+    asm.mul(asm.RDX)                                      // rdx:rax = x * magic
+    if s > 2 { asm.shift_ri(5, asm.RDX, s - 2) } else if s < 2 {
+        asm.shift_ri(5, asm.RAX, 62)
+        asm.lea_quad(asm.RDX, asm.RAX, asm.RDX)
+        asm.shift_ri(5, asm.RDX, s)
+    }
+    asm.imul_rri(asm.RDX, asm.RDX, d)
+    asm.alu_rr(asm.SUB, asm.RCX, asm.RDX)
+    asm.lea_twice(asm.RAX, asm.RCX)
+}
+
+// rax = an object of the wanted kind, or the slow path.  `bits`, `want`: (header & bits) == want
+fn check_object(o, bits, want, slow) {
+    load_operand(asm.RAX, o)
+    asm.test_low(asm.RAX)
+    asm.jcc(asm.CC_NE, slow)
+    asm.alu_ri(asm.CMP, asm.RAX, 4096)
+    asm.jcc(asm.CC_B, slow)
+    if bits == 255 { asm.movzx_rm8(asm.RDX, asm.RAX, 0) } else {
+        asm.mov_rm(asm.RDX, asm.RAX, 0)
+        asm.alu_ri(asm.AND, asm.RDX, bits)
+    }
+    asm.alu_ri(asm.CMP, asm.RDX, want)
+    asm.jcc(asm.CC_NE, slow)
+}
+
+// rcx = the place that the tagged int k names, below the length at [rax + 8] (a negative place and one outside: the slow path)
+fn check_place(k, slow) {
+    if k[0] == "i" and k[1] % 2 == 1 and k[1] > 0 and fits32(k[1]) { asm.mov_ri(asm.RCX, int(k[1] / 2)) } else {
+        load_operand(asm.RCX, k)
+        if not small_place {
+            asm.test_low(asm.RCX)
+            asm.jcc(asm.CC_E, slow)
+        }
+        asm.shift_ri(7, asm.RCX, 1)
+    }
+    asm.alu_rm(asm.CMP, asm.RCX, asm.RAX, 8)
+    asm.jcc(asm.CC_AE, slow)
+}
+
+// like in_xmm, but rax and rcx stay as they are
+fn value_in_xmm(o) {
+    if o[0] == "v" { return in_xmm(o, 0) }
+    load_operand(asm.RDX, o)
+    asm.movq_xr(0, asm.RDX)
+    return 0
+}
+
+// k when o is the small int 2 ** k that is written in the program (a division by it is a multiplication by a number that is exact), else 0
+fn half_steps(o) {
+    if o[0] != "i" { return 0 }
+    for k in range(1, 40) { if o[1] == 2 ** (k + 1) + 1 { return k } }
+    return 0
+}
+
+// reg = the plain number of the small int o that a double holds exactly, or the slow path (rdx is used)
+fn exact_int(reg, o, slow) {
+    if o[0] == "i" and o[1] % 2 == 1 and o[1] > 0 and o[1] < 9007199254740992 {
+        asm.mov_ri(reg, int(o[1] / 2))
+        return null
+    }
+    load_operand(reg, o)
+    asm.test_low(reg)
+    asm.jcc(asm.CC_E, slow)
+    asm.shift_ri(7, reg, 1)
+    asm.mov_rr(asm.RDX, reg)
+    asm.shift_ri(7, asm.RDX, 53)
+    asm.alu_ri(asm.ADD, asm.RDX, 1)
+    asm.alu_ri(asm.CMP, asm.RDX, 1)
+    asm.jcc(asm.CC_A, slow)
+}
+
+fn gen_fast_call(ins) {
+    let name = ins[2]
+    let args = ins[3]
+    let done = asm.new_label()
+    // a double goes from the call straight into its register, nothing stands in the way of the usual case
+    var into = null
+    if collections.contains(places.FLOAT_MAKERS, name) and ins[1] != null { if name != "rt_index_float" or locs[ins[1]][0] == "x" { into = if name == "rt_float_div" { 0 } else { xmm_target(ins[1]) } } }
+    let slow = slow_call(ins, done, into)
+    small_place = ins[4] == 2 or ins[4] == 3
+    if name == "rt_index" or name == "rt_m_get" {
+        if name == "rt_index" { check_object(args[0], 255, 2, slow) } else { check_object(args[0], 255, 4, slow) }
+        check_place(args[1], slow)
+        asm.mov_rm(asm.RAX, asm.RAX, 24)
+        asm.mov_rm_index8(asm.RAX, asm.RAX, asm.RCX, 0)
+        // a list_builder gives its item away: an object is marked shared by the call
+        if name == "rt_m_get" {
+            asm.test_low(asm.RAX)
+            asm.jcc(asm.CC_E, slow)
+        }
+    } else if name == "rt_index_bool" {
+        // a list with a bit for each item, for sure (ir3.yus "LISTS OF TRUE AND FALSE")
+        load_operand(asm.RAX, args[0])
+        check_place(args[1], slow)
+        asm.mov_rm(asm.RAX, asm.RAX, 24)
+        joined(asm.RAX)
+        asm.mov_rr(asm.RDX, asm.RCX)
+        asm.shift_ri(5, asm.RDX, 6)
+        asm.mov_rm_index8(asm.RAX, asm.RAX, asm.RDX, 0)
+        asm.bit_of(163, asm.RAX, asm.RCX)
+        // FALSE is 2, TRUE is 4
+        asm.carry_mask(asm.RAX)
+        asm.alu_ri(asm.AND, asm.RAX, 2)
+        asm.alu_ri(asm.ADD, asm.RAX, 2)
+    } else if name == "rt_index_set_bool" {
+        load_operand(asm.RAX, args[0])
+        check_place(args[1], slow)
+        asm.mov_rm(asm.RAX, asm.RAX, 24)
+        joined(asm.RAX)
+        asm.mov_rr(asm.RDX, asm.RCX)
+        asm.shift_ri(5, asm.RDX, 6)
+        asm.lea_index8(asm.RAX, asm.RAX, asm.RDX)
+        asm.mov_rm(asm.RDX, asm.RAX, 0)
+        if args[2][0] == "i" and args[2][1] == 4 { asm.bit_of(171, asm.RDX, asm.RCX) } else { asm.bit_of(179, asm.RDX, asm.RCX) }
+        asm.mov_mr(asm.RAX, 0, asm.RDX)
+        if args[2][0] != "i" {
+            load_operand(asm.RDX, args[2])
+            asm.alu_ri(asm.CMP, asm.RDX, 4)
+            asm.jcc(asm.CC_NE, done)
+            asm.mov_rm(asm.RDX, asm.RAX, 0)
+            asm.bit_of(171, asm.RDX, asm.RCX)
+            asm.mov_mr(asm.RAX, 0, asm.RDX)
+        }
+        asm.mov_ri(asm.RAX, 0)
+    } else if name == "rt_index_set" {
+        check_object(args[0], 1279, 2, slow)              // a list and no tuple
+        check_place(args[1], slow)
+        load_operand(asm.RDX, args[2])
+        asm.mov_rm(asm.RAX, asm.RAX, 24)
+        asm.mov_mr_index8(asm.RAX, asm.RCX, 0, asm.RDX)
+        asm.mov_ri(asm.RAX, 0)
+    } else if name == "rt_float_bits" or name == "rt_float_side" {
+        // the raw bits of a small int or of a float
+        let boxed = asm.new_label()
+        load_operand(asm.RAX, args[0])
+        asm.test_low(asm.RAX)
+        asm.jcc(asm.CC_E, boxed)
+        let to = xmm_target(ins[1])
+        asm.shift_ri(7, asm.RAX, 1)
+        asm.xorps(to, to)
+        asm.cvtsi2sd(to, asm.RAX)
+        asm.jmp(done)
+        asm.bind(boxed)
+        check_object(args[0], 255, 7, slow)
+        asm.movsd_load(to, asm.RAX, 8)
+        asm.bind(done)
+        store_xmm(ins[1], to)
+        return null
+    } else if name == "rt_tag" {
+        // the tag byte of an object, 0 for anything else; a list of unboxed floats: the call opens it
+        let none = asm.new_label()
+        load_operand(asm.RCX, args[0])
+        asm.alu_rr(asm.XOR, asm.RAX, asm.RAX)
+        asm.test_low(asm.RCX)
+        asm.jcc(asm.CC_NE, none)
+        asm.alu_ri(asm.CMP, asm.RCX, 4096)
+        asm.jcc(asm.CC_B, none)
+        asm.movzx_rm8(asm.RAX, asm.RCX, 0)
+        asm.alu_ri(asm.CMP, asm.RAX, 18)
+        asm.jcc(asm.CC_E, slow)
+        asm.bind(none)
+    } else if name == "rt_field_get" or name == "rt_field_at" or name == "rt_field_spot" or name == "rt_field_set" or name == "rt_method_find" or name == "rt_object_of" {
+        // an object of the class that this place saw last (core.yus): [class descriptor][where the member is][the contract of the field]
+        var cell = 3
+        if name == "rt_field_set" { cell = 5 }
+        let at = GLOBALS_AT + 8 * args[cell][1]
+        check_object(args[0], 255, 13, slow)
+        asm.mov_load_data(asm.RCX, 1, at)
+        asm.alu_rm(asm.CMP, asm.RCX, asm.RAX, 8)
+        asm.jcc(asm.CC_NE, slow)
+        if name == "rt_object_of" {
+            // the object is in rax already
+            cell = 0
+        } else if name == "rt_method_find" {
+            asm.mov_store_data(1, GLOBALS_AT + 8 * args[4][1], asm.RAX)
+            asm.mov_load_data(asm.RAX, 1, at + 8)
+        } else {
+            if name == "rt_field_set" {
+                asm.mov_load_data(asm.RCX, 1, at + 16)
+                asm.test_rr(asm.RCX, asm.RCX)
+                asm.jcc(asm.CC_NE, slow)
+            }
+            asm.mov_load_data(asm.RCX, 1, at + 8)
+            asm.lea_sum(asm.RCX, asm.RAX, asm.RCX)
+            if name == "rt_field_at" or name == "rt_field_spot" { asm.mov_rr(asm.RAX, asm.RCX) } else if name == "rt_field_get" { asm.mov_rm(asm.RAX, asm.RCX, 0) } else {
+                asm.mov_mr(asm.RCX, 0, in_register(args[2], asm.RDX))
+                asm.mov_ri(asm.RAX, 0)
+            }
+        }
+    } else if name == "rt_clos_entry_n" {
+        // the entry of a function value for this number of arguments
+        check_object(args[0], 255, 9, slow)
+        asm.mov_ri(asm.RCX, args[1][1])
+        asm.alu_rm(asm.CMP, asm.RCX, asm.RAX, 8)
+        asm.jcc(asm.CC_A, slow)
+        asm.alu_rm(asm.SUB, asm.RCX, asm.RAX, 16)
+        asm.jcc(asm.CC_B, slow)
+        asm.mov_rm_index8(asm.RAX, asm.RAX, asm.RCX, 32)
+    } else if name == "rt_index_float" {
+        check_object(args[0], 255, 18, slow)
+        check_place(args[1], slow)
+        asm.mov_rm(asm.RAX, asm.RAX, 24)
+        joined(asm.RAX)
+        if locs[ins[1]][0] == "x" {
+            asm.movsd_load_index8(locs[ins[1]][1], asm.RAX, asm.RCX)
+            asm.bind(done)
+            return null
+        }
+        asm.mov_rm_index8(asm.RAX, asm.RAX, asm.RCX, 0)
+    } else if name == "rt_index_set_float" {
+        check_object(args[0], 255, 18, slow)
+        check_place(args[1], slow)
+        let x = value_in_xmm(args[2])
+        asm.ucomisd(x, x)
+        asm.jcc(asm.CC_P, slow)
+        asm.mov_rm(asm.RAX, asm.RAX, 24)
+        joined(asm.RAX)
+        asm.movsd_store_index8(asm.RAX, asm.RCX, x)
+        asm.mov_ri(asm.RAX, 0)
+    } else if name == "rt_push_float" {
+        check_object(args[0], 511, 18, slow)
+        asm.mov_rm(asm.RCX, asm.RAX, 8)
+        asm.alu_rm(asm.CMP, asm.RCX, asm.RAX, 16)
+        asm.jcc(asm.CC_AE, slow)
+        let x = value_in_xmm(args[1])
+        asm.ucomisd(x, x)
+        asm.jcc(asm.CC_P, slow)
+        asm.mov_rm(asm.RDX, asm.RAX, 24)
+        joined(asm.RDX)
+        asm.movsd_store_index8(asm.RDX, asm.RCX, x)
+        asm.alu_ri(asm.ADD, asm.RCX, 1)
+        asm.mov_mr(asm.RAX, 8, asm.RCX)
+    } else if name == "rt_split_div" {
+        // two small ints that are doubles, no zero below
+        let half = half_steps(args[2])
+        if half == 0 {
+            exact_int(asm.RCX, args[2], slow)
+            asm.test_rr(asm.RCX, asm.RCX)
+            asm.jcc(asm.CC_E, slow)
+        }
+        exact_int(asm.RAX, args[0], slow)
+        let to = xmm_target(ins[1])
+        asm.xorps(to, to)
+        asm.cvtsi2sd(to, asm.RAX)
+        if half > 0 {
+            asm.mov_ri(asm.RCX, (1023 - half) * 4503599627370496)
+            asm.movq_xr(1, asm.RCX)
+            asm.mulsd(to, 1)
+        } else {
+            asm.xorps(1, 1)
+            asm.cvtsi2sd(1, asm.RCX)
+            asm.divsd(to, 1)
+        }
+        asm.bind(done)
+        store_xmm(ins[1], to)
+        return null
+    } else if name == "rt_sqrt_word" {
+        // the call says what is wrong with a number below zero
+        let from = in_xmm(args[0], 0)
+        asm.movq_rx(asm.RAX, from)
+        asm.test_rr(asm.RAX, asm.RAX)
+        asm.jcc(asm.CC_S, slow)
+        let to = xmm_target(ins[1])
+        asm.sqrtsd(to, from)
+        asm.bind(done)
+        store_xmm(ins[1], to)
+        return null
+    } else if name == "rt_float_div" {
+        // anything but a zero divides
+        load_operand(asm.RAX, args[1])
+        asm.alu_rr(asm.ADD, asm.RAX, asm.RAX)
+        asm.jcc(asm.CC_E, slow)
+        let right = in_xmm(args[1], 1)
+        let left = in_xmm(args[0], 0)
+        if left != 0 { asm.movaps(0, left) }
+        asm.divsd(0, right)
+        asm.bind(done)
+        store_xmm(ins[1], 0)
+        return null
+    } else if name == "rt_m_push" or name == "rt_list_add" or name == "rt_push_own" {
+        if name == "rt_m_push" { check_object(args[0], 255, 4, slow) } else if name == "rt_list_add" { check_object(args[0], 255, 2, slow) } else { check_object(args[0], 1535, 2, slow) }
+        asm.mov_rm(asm.RCX, asm.RAX, 8)
+        asm.alu_rm(asm.CMP, asm.RCX, asm.RAX, 16)
+        asm.jcc(asm.CC_AE, slow)
+        let kept = in_register(args[1], asm.RDX)
+        if kept == asm.RDX {
+            asm.push(asm.RAX)
+            asm.mov_rm(asm.RAX, asm.RAX, 24)
+            asm.mov_mr_index8(asm.RAX, asm.RCX, 0, asm.RDX)
+            asm.pop(asm.RAX)
+        } else {
+            asm.mov_rm(asm.RDX, asm.RAX, 24)
+            asm.mov_mr_index8(asm.RDX, asm.RCX, 0, kept)
+        }
+        asm.alu_ri(asm.ADD, asm.RCX, 1)
+        asm.mov_mr(asm.RAX, 8, asm.RCX)
+        if name != "rt_push_own" { asm.mov_ri(asm.RAX, 0) }
+    } else if name == "rt_clos_check" or name == "rt_changes" {
+        // a function is called; an object of a class is no list or map that a method of the same name would change
+        if name == "rt_clos_check" { check_object(args[0], 255, 9, slow) } else { check_object(args[0], 255, 13, slow) }
+        asm.mov_ri(asm.RAX, 0)
+    } else if name == "rt_check" {
+        // the contract of a parameter, a result, a variable or a field
+        let kind = places.contract_kind(args)
+        load_operand(asm.RAX, args[0])
+        if kind[0] {
+            asm.test_rr(asm.RAX, asm.RAX)
+            asm.jcc(asm.CC_E, done)
+        }
+        if kind[1] == 1 {
+            asm.test_low(asm.RAX)
+            asm.jcc(asm.CC_E, slow)
+        } else if kind[1] == 3 {
+            asm.lea_rm(asm.RCX, asm.RAX, -2)
+            asm.test_ri(asm.RCX, -3)
+            asm.jcc(asm.CC_NE, slow)
+        } else {
+            var header = kind[1]
+            if header > 100 { header = 100 }
+            check_object(args[0], places.HEADERS[header][0], places.HEADERS[header][1], slow)
+            if kind[1] >= 100 {
+                // an object of this very class: the first number of the lineage in its descriptor; one of a class below it: the call
+                asm.mov_rm(asm.RDX, asm.RAX, 8)
+                for k in range(3) { asm.mov_rm(asm.RDX, asm.RDX, 24) }
+                asm.mov_rm(asm.RDX, asm.RDX, 0)
+                asm.alu_ri(asm.CMP, asm.RDX, 2 * (kind[1] - 100) + 1)
+                asm.jcc(asm.CC_NE, slow)
+            }
+        }
+    } else if name == "rt_unshare" {
+        // anything that is not marked shared is its own copy
+        load_operand(asm.RAX, args[0])
+        asm.test_low(asm.RAX)
+        asm.jcc(asm.CC_NE, done)
+        asm.alu_ri(asm.CMP, asm.RAX, 4096)
+        asm.jcc(asm.CC_B, done)
+        asm.mov_rm(asm.RDX, asm.RAX, 0)
+        asm.test_ri(asm.RDX, 256)
+        asm.jcc(asm.CC_NE, slow)
+    } else {
+        // rt_truthy: the raw 1 / 0 of true and false (4 and 2)
+        load_operand(asm.RAX, args[0])
+        asm.alu_ri(asm.SUB, asm.RAX, 2)
+        asm.test_ri(asm.RAX, -3)
+        asm.jcc(asm.CC_NE, slow)
+        asm.shift_ri(5, asm.RAX, 1)
+    }
+    asm.bind(done)
+    if ins[1] != null { store_result(ins[1], asm.RAX) }
+}
+
+// `if a < b` over dynamic values: call rt_lt, then branch on its bool.  Two small ints are compared and branched on in line; the call is the fallback.
+fn gen_fast_branch(call, t, next) {
+    let op = places.FAST_COMPARE[call[2]]
+    let yes = block_labels[t[4]]
+    let no = block_labels[t[5]]
+    let a = call[3][0]
+    let b = call[3][1]
+    let text = places.text_test(call, string_texts)
+    if text != null {
+        // a text that is written in the program: its length and, up to eight bytes, the bytes themselves are compared here
+        var same = yes
+        var differs = no
+        if op == "!=" {
+            same = no
+            differs = yes
+        }
+        let slow = slow_call(call, null, [yes, no])
+        let bytes = text[1]
+        load_operand(asm.RAX, text[0])
+        asm.test_low(asm.RAX)
+        asm.jcc(asm.CC_NE, differs)
+        asm.alu_ri(asm.CMP, asm.RAX, 4096)
+        asm.jcc(asm.CC_B, differs)
+        asm.mov_rm(asm.RDX, asm.RAX, 0)
+        asm.mov_rr(asm.RCX, asm.RDX)
+        asm.alu_ri(asm.AND, asm.RCX, 8447)
+        asm.alu_ri(asm.CMP, asm.RCX, 1)
+        asm.jcc(asm.CC_NE, slow)
+        asm.shift_ri(5, asm.RDX, 16)
+        asm.alu_ri(asm.CMP, asm.RDX, len(bytes))
+        asm.jcc(asm.CC_NE, differs)
+        if len(bytes) > 8 {
+            asm.jmp(slow)
+            return null
+        }
+        if len(bytes) == 0 {
+            asm.jmp(same)
+            return null
+        }
+        asm.mov_rm(asm.RAX, asm.RAX, 8)
+        if len(bytes) < 8 { asm.shift_ri(4, asm.RAX, 64 - 8 * len(bytes)) }
+        asm.mov_ri(asm.RCX, places.text_word(bytes))
+        asm.alu_rr(asm.CMP, asm.RAX, asm.RCX)
+        if t[4] == next { asm.jcc(cc_code(invert(op)), no) } else {
+            asm.jcc(cc_code(op), yes)
+            if t[5] != next { asm.jmp(no) }
+        }
+        return null
+    }
+    let ra = in_register(a, asm.RAX)
+    // `x == null` / `x != null` (an operand that is the constant 0): nothing but null equals null, one compare decides
+    let null_side = (op == "==" or op == "!=") and (b[0] == "i" and b[1] == 0 or a[0] == "i" and a[1] == 0)
+    if not null_side {
+        let slow = slow_call(call, null, [yes, no])
+        if b[0] == "i" and b[1] % 2 != 0 and fits32(b[1]) { asm.test_low(ra) } else {
+            let rb = in_register(b, asm.RCX)
+            asm.mov_rr(asm.RDX, ra)
+            asm.alu_rr(asm.AND, asm.RDX, rb)
+            asm.test_low(asm.RDX)
+        }
+        asm.jcc(asm.CC_E, slow)
+    }
+    if b[0] == "i" and fits32(b[1]) { asm.alu_ri(asm.CMP, ra, b[1]) } else { asm.alu_rr(asm.CMP, ra, in_register(b, asm.RCX)) }
+    if t[4] == next { asm.jcc(cc_code(invert(op)), no) } else {
+        asm.jcc(cc_code(op), yes)
+        if t[5] != next { asm.jmp(no) }
+    }
+}
+
+fn gen_instruction(ins) {
+    let op = ins[0]
+    let dst = ins[1]
+    if op == "mov" {
+        load_operand(asm.RAX, ins[2])
+        store_result(dst, asm.RAX)
+    } else if op == "add" or op == "sub" or op == "mul" {
+        load_operand(asm.RAX, ins[2])
+        let b = ins[3]
+        if op != "mul" and b[0] == "i" and fits32(b[1]) {
+            if op == "add" { asm.alu_ri(asm.ADD, asm.RAX, b[1]) } else { asm.alu_ri(asm.SUB, asm.RAX, b[1]) }
+        } else {
+            load_operand(asm.RCX, b)
+            if op == "add" { asm.alu_rr(asm.ADD, asm.RAX, asm.RCX) }
+            if op == "sub" { asm.alu_rr(asm.SUB, asm.RAX, asm.RCX) }
+            if op == "mul" { asm.imul_rr(asm.RAX, asm.RCX) }
+        }
+        asm.jcc(asm.CC_O, l_overflow)
+        store_result(dst, asm.RAX)
+    } else if op == "mod" {
+        // Python semantics: the result has the sign of the divisor; division by zero is an error
+        let done = asm.new_label()
+        let minus_one = asm.new_label()
+        load_operand(asm.RAX, ins[2])
+        load_operand(asm.RCX, ins[3])
+        asm.test_rr(asm.RCX, asm.RCX)
+        asm.jcc(asm.CC_E, l_modzero)
+        asm.alu_ri(asm.CMP, asm.RCX, -1)
+        asm.jcc(asm.CC_E, minus_one)
+        asm.cqo()
+        asm.idiv(asm.RCX)
+        asm.test_rr(asm.RDX, asm.RDX)
+        asm.jcc(asm.CC_E, done)
+        asm.mov_rr(asm.RAX, asm.RDX)
+        asm.alu_rr(asm.XOR, asm.RAX, asm.RCX)
+        asm.jcc(asm.CC_NS, done)
+        asm.alu_rr(asm.ADD, asm.RDX, asm.RCX)
+        asm.jmp(done)
+        asm.bind(minus_one)
+        asm.mov_ri(asm.RDX, 0)
+        asm.bind(done)
+        store_result(dst, asm.RDX)
+    } else if op == "neg" {
+        load_operand(asm.RAX, ins[2])
+        asm.neg(asm.RAX)
+        asm.jcc(asm.CC_O, l_overflow)
+        store_result(dst, asm.RAX)
+    } else if op == "not" {
+        load_operand(asm.RAX, ins[2])
+        asm.alu_ri(asm.XOR, asm.RAX, 1)
+        store_result(dst, asm.RAX)
+    } else if op == "cmp" {
+        gen_compare(ins[2], ins[3])
+        asm.setcc_al(cc_code(ins[4]))
+        store_result(dst, asm.RAX)
+    } else if op == "load" {
+        let slot = ins[2]
+        if slot[0] == "l" and collections.contains(slot_reg, slot[1]) {
+            let reg = slot_reg[slot[1]]
+            if reg >= 100 { store_xmm(dst, reg - 100) } else { store_result(dst, reg) }
+            return null
+        }
+        if locs[dst][0] == "x" and slot[0] == "l" {
+            asm.movsd_load(locs[dst][1], asm.RBP, local_disp(slot[1]))
+            return null
+        }
+        let to = target_of(dst, ["i", 0])
+        if slot[0] == "l" { asm.mov_load(to, local_disp(slot[1])) } else { asm.mov_load_data(to, 1, GLOBALS_AT + 8 * slot[1]) }
+        store_result(dst, to)
+    } else if op == "store" {
+        let slot = ins[2]
+        let a = ins[3]
+        if slot[0] == "l" and collections.contains(slot_reg, slot[1]) {
+            let reg = slot_reg[slot[1]]
+            if reg >= 100 {
+                if a[0] == "v" {
+                    let x = in_xmm(a, reg - 100)
+                    if x != reg - 100 { asm.movaps(reg - 100, x) }
+                } else { load_xmm_const(reg - 100, a) }
+            } else { load_operand(reg, a) }
+            return null
+        }
+        var reg = asm.RAX
+        if a[0] == "v" and locs[a[1]][0] == "r" { reg = locs[a[1]][1] } else { load_operand(asm.RAX, a) }
+        if slot[0] == "l" { asm.mov_store(local_disp(slot[1]), reg) } else { asm.mov_store_data(1, GLOBALS_AT + 8 * slot[1], reg) }
+    } else if op == "call" and collections.contains(INLINE_CALLS, ins[2]) {
+        gen_inline_call(ins)
+    } else if op == "call" and collections.contains(FAST_ARITH, ins[2]) and len(ins[3]) == 2 and dst != null {
+        gen_fast_arith(ins)
+    } else if op == "call" and v3 and places.has_slow_path(ins) {
+        gen_fast_call(ins)
+    } else if places.is_cold(ins) {
+        let done = asm.new_label()
+        asm.jmp(slow_call(ins, done, null))
+        asm.bind(done)
+        if dst != null { store_result(dst, asm.RAX) }
+    } else if op == "call" or op == "icall" {
+        gen_call(ins)
+        if dst != null { store_result(dst, asm.RAX) }
+    } else if op == "faddr" {
+        // the code address of a function (closure entry points)
+        asm.lea_label(asm.RAX, fn_labels["f_" + ins[2]])
+        store_result(dst, asm.RAX)
+    } else if op == "pint" {
+        load_operand(asm.RDI, ins[2])
+        asm.call(l_print_int)
+    } else if op == "pbool" {
+        load_operand(asm.RDI, ins[2])
+        asm.call(l_print_bool)
+    } else if op == "pstr" {
+        gen_print_const(string_at[ins[2][1]] + 8, string_len[ins[2][1]])
+    } else if op == "pstrv" {
+        gen_rt(l_print_str, [ins[2]])
+    } else if op == "sadd" {
+        gen_rt(l_concat, [ins[2], ins[3]])
+        store_result(dst, asm.RAX)
+    } else if op == "seq" {
+        gen_rt(l_seq, [ins[2], ins[3]])
+        store_result(dst, asm.RAX)
+    } else if op == "slen" {
+        gen_rt(l_slen, [ins[2]])
+        store_result(dst, asm.RAX)
+    } else if op == "itos" {
+        gen_rt(l_itos, [ins[2]])
+        store_result(dst, asm.RAX)
+    } else if op == "lnew" {
+        let count = ins[2][1]
+        asm.mov_ri(asm.RDI, 8 * (count + 1))
+        asm.call(l_lalloc)
+        asm.mov_ri(asm.RCX, count)
+        asm.mov_mr(asm.RAX, 0, asm.RCX)
+        store_result(dst, asm.RAX)
+    } else if op == "lput" {
+        load_operand(asm.RAX, ins[2])
+        load_operand(asm.RCX, ins[4])
+        asm.mov_mr(asm.RAX, 8 + 8 * ins[3][1], asm.RCX)
+    } else if op == "llen" {
+        load_operand(asm.RAX, ins[2])
+        asm.mov_rm(asm.RAX, asm.RAX, 0)
+        store_result(dst, asm.RAX)
+    } else if op == "lraw" {
+        load_operand(asm.RAX, ins[2])
+        load_operand(asm.RCX, ins[3])
+        asm.mov_rm_index8(asm.RAX, asm.RAX, asm.RCX, 8)
+        store_result(dst, asm.RAX)
+    } else if op == "lget" {
+        // bounds check with Python semantics: a negative index counts from the end; anything outside [0, len) traps
+        let positive = asm.new_label()
+        load_operand(asm.RAX, ins[2])
+        load_operand(asm.RCX, ins[3])
+        asm.mov_rm(asm.RDX, asm.RAX, 0)
+        asm.test_rr(asm.RCX, asm.RCX)
+        asm.jcc(asm.CC_NS, positive)
+        asm.alu_rr(asm.ADD, asm.RCX, asm.RDX)
+        asm.bind(positive)
+        asm.alu_rr(asm.CMP, asm.RCX, asm.RDX)
+        asm.jcc(asm.CC_AE, l_list_index)
+        asm.mov_rm_index8(asm.RAX, asm.RAX, asm.RCX, 8)
+        store_result(dst, asm.RAX)
+    } else if op == "lset" {
+        gen_rt(l_lset, [ins[2], ins[3], ins[4]])
+        store_result(dst, asm.RAX)
+    } else if op == "lcat" {
+        gen_rt(l_lcat, [ins[2], ins[3]])
+        store_result(dst, asm.RAX)
+    } else if op == "lsetx" {
+        gen_rt(l_lsetx, [ins[2], ins[3], ins[4]])
+        store_result(dst, asm.RAX)
+    } else if op == "lfree" {
+        gen_rt(l_lfree, [ins[2]])
+    } else if op == "bin" {
+        gen_bin(ins[4], dst, ins[2], ins[3])
+    } else if op == "ldw" or op == "ldb" {
+        let base = in_register(ins[2], asm.RAX)
+        let to = target_of(dst, ["i", 0])
+        if op == "ldw" and locs[dst][0] == "x" and ins[3][0] == "i" and fits32(ins[3][1]) { asm.movsd_load(locs[dst][1], base, ins[3][1]) } else if ins[3][0] == "i" and fits32(ins[3][1]) {
+            if op == "ldw" { asm.mov_rm(to, base, ins[3][1]) } else { asm.movzx_rm8(to, base, ins[3][1]) }
+        } else {
+            let at = in_register(ins[3], asm.RCX)
+            asm.lea_sum(asm.RAX, base, at)
+            if op == "ldw" { asm.mov_rm(to, asm.RAX, 0) } else { asm.movzx_rm8(to, asm.RAX, 0) }
+        }
+        if locs[dst][0] == "x" and op == "ldw" and ins[3][0] == "i" and fits32(ins[3][1]) { return null }
+        store_result(dst, to)
+    } else if op == "ldx" {
+        let base = in_register(ins[2], asm.RAX)
+        if locs[dst][0] == "x" {
+            asm.movsd_load_index8(locs[dst][1], base, in_register(ins[3], asm.RCX))
+            return null
+        }
+        let to = target_of(dst, ["i", 0])
+        asm.mov_rm_index8(to, base, in_register(ins[3], asm.RCX), 0)
+        store_result(dst, to)
+    } else if op == "stx" {
+        let base = in_register(ins[2], asm.RAX)
+        let at = in_register(ins[3], asm.RCX)
+        if ins[4][0] == "v" {
+            if locs[ins[4][1]][0] == "x" {
+                asm.movsd_store_index8(base, at, locs[ins[4][1]][1])
+                return null
+            }
+        }
+        asm.mov_mr_index8(base, at, 0, in_register(ins[4], asm.RDX))
+    } else if op == "stw" or op == "stb" {
+        var base = in_register(ins[2], asm.RAX)
+        var disp = 0
+        if ins[3][0] == "i" and fits32(ins[3][1]) { disp = ins[3][1] } else {
+            let at = in_register(ins[3], asm.RCX)
+            asm.lea_sum(asm.RAX, base, at)
+            base = asm.RAX
+        }
+        var double = false
+        if ins[4][0] == "v" { double = locs[ins[4][1]][0] == "x" }
+        if op == "stw" { if double { asm.movsd_store(base, disp, locs[ins[4][1]][1]) } else { asm.mov_mr(base, disp, in_register(ins[4], asm.RDX)) } } else {
+            load_operand(asm.RDX, ins[4])
+            asm.mov_m8r(base, disp, asm.RDX)
+        }
+    } else if op == "sys" and ins[3][0][0] == "i" and ins[3][0][1] < 0 {
+        gen_pseudo_sys(ins)
+    } else if op == "sys" {
+        let args = ins[3]
+        for a in args { push_operand(a) }
+        var i = len(args) - 1
+        while i >= 0 {
+            asm.pop(SYS_REGS[i])
+            i = i - 1
+        }
+        asm.syscall()
+        if dst != null { store_result(dst, asm.RAX) }
+    } else if op == "alloc" {
+        load_operand(asm.RDI, ins[2])
+        asm.call(l_alloc)
+        store_result(dst, asm.RAX)
+    } else if op == "memcpy" {
+        // memcpy(dst, src, nbytes): rep movsb
+        push_operand(ins[2])
+        push_operand(ins[3])
+        push_operand(ins[4])
+        asm.pop(asm.RCX)
+        asm.pop(asm.RSI)
+        asm.pop(asm.RDI)
+        asm.rep_movsb()
+    } else if op == "unwind" {
+        // jump to the innermost exception handler record (see gen_try): restore rsp, rbp, rbx, r12-r15 and pop the handler
+        load_operand(asm.RDX, ins[2])
+        asm.mov_rm(asm.RAX, asm.RDX, -64)
+        asm.mov_rm(asm.RCX, asm.RDX, 0)
+        asm.mov_store_data(1, GLOBALS_AT, asm.RCX)
+        asm.mov_rm(asm.RBX, asm.RDX, -24)
+        asm.mov_rm(asm.R12, asm.RDX, -32)
+        asm.mov_rm(asm.R13, asm.RDX, -40)
+        asm.mov_rm(asm.R14, asm.RDX, -48)
+        asm.mov_rm(asm.R15, asm.RDX, -56)
+        asm.mov_rm(asm.RSP, asm.RDX, -8)
+        asm.mov_rm(asm.RBP, asm.RDX, -16)
+        asm.jmp_r(asm.RAX)
+    } else if op == "tryend" {
+        // leave a try body normally: the handler chain head becomes the record's `previous` word
+        asm.mov_load(asm.RAX, local_disp(ins[2][1]))
+        asm.mov_store_data(1, GLOBALS_AT, asm.RAX)
+    } else if op == "psep" {
+        gen_print_const(const_space, 1)
+    } else if op == "pnl" {
+        gen_print_const(const_newline, 1)
+    } else {
+        throw "native: internal error: unknown IR operation " + op
+    }
+}
+
+// Pseudo system calls of the v3 memory manager (rt/mem.yus): `sys(-N, ...)` with a negative constant number is not a kernel call.
+//   sys(-1, 0) heap limit   sys(-1, 1) address of the first global slot   sys(-1, 2) number of global slots   sys(-1, 3) initial rsp
+//   sys(-2) current rsp   sys(-3, buf) store rbx r12 r13 r14 r15 at buf, buf+8 ...   sys(-4, p, n) store n zero quadwords at p
+//   sys(-10, p, n) advise large pages for n bytes at p
+//   sys(-5, save_at, new_sp, arg) switch stacks (green threads)   sys(-6, limit) set / sys(-7) get the recursion limit address
+// One block of SHA-256.  rdi: the state, eight words of 64 bits (the values in the low halves); rcx: the 16 words of the block, the same way; rdx: the 64 constants, 32 bits each.
+// The scheme of Intel's description of the instructions: xmm1 holds a b e f, xmm2 c d g h, xmm3..xmm6 the last 16 words of the schedule, xmm0 what sha256rnds2 adds.
+fn gen_sha_block() {
+    if windows {
+        // Windows wants xmm6 and xmm7 back
+        asm.push_xmm_whole(6)
+        asm.push_xmm_whole(7)
+    }
+    asm.movups_load(1, asm.RDI, 32)
+    asm.movups_load(3, asm.RDI, 0)
+    asm.shufps(1, 3, 34)                          // f e b a (lowest first)
+    asm.movups_load(2, asm.RDI, 48)
+    asm.movups_load(3, asm.RDI, 16)
+    asm.shufps(2, 3, 34)                          // h g d c
+    asm.push_xmm_whole(1)
+    asm.push_xmm_whole(2)
+    for i in [0, 1, 2, 3] {
+        asm.movups_load(3 + i, asm.RCX, i * 32)
+        asm.movups_load(7, asm.RCX, i * 32 + 16)
+        asm.shufps(3 + i, 7, 136)
+    }
+    var round = 0
+    while round < 16 {
+        let now = 3 + round % 4
+        if round >= 4 {
+            let before = 3 + (round + 3) % 4
+            asm.sse38(204, now, 3 + (round + 1) % 4)           // sha256msg1
+            asm.movaps(7, before)
+            asm.palignr(7, 3 + (round + 2) % 4, 4)
+            asm.sse66(254, now, 7)                             // paddd
+            asm.sse38(205, now, before)                        // sha256msg2
+        }
+        asm.movups_load(0, asm.RDX, round * 16)
+        asm.sse66(254, 0, now)
+        asm.sse38(203, 2, 1)                                   // sha256rnds2
+        asm.pshufd(0, 0, 14)
+        asm.sse38(203, 1, 2)
+        round = round + 1
+    }
+    asm.pop_xmm_whole(0)
+    asm.sse66(254, 2, 0)
+    asm.pop_xmm_whole(0)
+    asm.sse66(254, 1, 0)
+    asm.xorps(0, 0)
+    asm.pshufd(1, 1, 27)                          // a b e f
+    asm.pshufd(2, 2, 27)                          // c d g h
+    asm.movaps(3, 1)
+    asm.sse66(98, 3, 0)                           // punpckldq: a 0 b 0
+    asm.sse66(106, 1, 0)                          // punpckhdq: e 0 f 0
+    asm.movaps(4, 2)
+    asm.sse66(98, 4, 0)
+    asm.sse66(106, 2, 0)
+    asm.movups_store(asm.RDI, 0, 3)
+    asm.movups_store(asm.RDI, 16, 4)
+    asm.movups_store(asm.RDI, 32, 1)
+    asm.movups_store(asm.RDI, 48, 2)
+    if windows {
+        asm.pop_xmm_whole(7)
+        asm.pop_xmm_whole(6)
+    }
+}
+
+var dynamic_at = -1                   // where the addresses that the loader fills in lie, from the start of the zeroed data (-1: a static program)
+
+fn gen_pseudo_sys(ins) {
+    let args = ins[3]
+    let dst = ins[1]
+    let number = args[0][1]
+    if number == -1 {
+        let which = args[1][1]
+        if which == 0 {
+            asm.mov_ri_later(asm.RAX, heap_limit, 3)
+        } else if which == 1 {
+            asm.lea_data(asm.RAX, 1, GLOBALS_AT)
+        } else if which == 2 {
+            asm.mov_ri_later(asm.RAX, global_count, 2)
+        } else {
+            asm.mov_load_data(asm.RAX, 1, GLOBALS_AT + 8)       // entry_sp, stored by _start
+        }
+    } else if number == -2 {
+        asm.mov_rr(asm.RAX, asm.RSP)
+    } else if number == -3 {
+        load_operand(asm.RAX, args[1])
+        asm.mov_mr(asm.RAX, 0, asm.RBX)
+        asm.mov_mr(asm.RAX, 8, asm.R12)
+        asm.mov_mr(asm.RAX, 16, asm.R13)
+        asm.mov_mr(asm.RAX, 24, asm.R14)
+        asm.mov_mr(asm.RAX, 32, asm.R15)
+        asm.mov_ri(asm.RAX, 0)
+    } else if number == -4 {
+        push_operand(args[1])
+        push_operand(args[2])
+        asm.pop(asm.RCX)
+        asm.pop(asm.RDI)
+        asm.mov_ri(asm.RAX, 0)
+        asm.rep_stosq()
+    } else if number == -5 {
+        // sys(-5, save_at, new_sp, arg): switch stacks (green threads, rt/coro.yus).  Pushes the address of the instruction after the switch and the six
+        // callee-saved registers (rbp rbx r12 r13 r14 r15) on the current stack, stores rsp at save_at, loads rsp = new_sp, pops the six registers and
+        // `ret`s into the word under them: either the resume address left by an earlier switch, or the entry of a new coroutine (rdi = arg is its first
+        // argument, the closure).  Everything else is clobbered like in a call; the result is 0.
+        push_operand(args[1])
+        push_operand(args[2])
+        push_operand(args[3])
+        asm.pop(asm.RDI)
+        asm.pop(asm.RDX)
+        asm.pop(asm.RCX)
+        let resume = asm.new_label()
+        asm.lea_label(asm.RAX, resume)
+        asm.push(asm.RAX)
+        asm.push(asm.RBP)
+        asm.push(asm.RBX)
+        asm.push(asm.R12)
+        asm.push(asm.R13)
+        asm.push(asm.R14)
+        asm.push(asm.R15)
+        asm.mov_mr(asm.RCX, 0, asm.RSP)
+        asm.mov_rr(asm.RSP, asm.RDX)
+        asm.pop(asm.R15)
+        asm.pop(asm.R14)
+        asm.pop(asm.R13)
+        asm.pop(asm.R12)
+        asm.pop(asm.RBX)
+        asm.pop(asm.RBP)
+        asm.ret()
+        asm.bind(resume)
+        asm.mov_ri(asm.RAX, 0)
+    } else if number == -6 {
+        // sys(-6, limit): the recursion check of every function compares rsp with this address (green threads give each stack its own); the result is 0
+        push_operand(args[1])
+        asm.pop(asm.RAX)
+        asm.mov_store_data(1, STACK_LIMIT_AT, asm.RAX)
+        asm.mov_ri(asm.RAX, 0)
+    } else if number == -7 {
+        // sys(-7): the current recursion limit address
+        asm.mov_load_data(asm.RAX, 1, STACK_LIMIT_AT)
+    } else if number == -12 {
+        // sys(-12, n, a, b, c): the Linux system call n, or -38 (not implemented) on another system; the caller has another way
+        if windows { asm.mov_ri(asm.RAX, -38) } else {
+            load_arguments([args[2], args[3], args[4]], 3, [asm.RDI, asm.RSI, asm.RDX])
+            asm.mov_ri(asm.RAX, args[1][1])
+            asm.syscall()
+        }
+    } else if number == -13 {
+        // sys(-13): can a program make a copy of itself with fork here?
+        if windows { asm.mov_ri(asm.RAX, 0) } else { asm.mov_ri(asm.RAX, 1) }
+    } else if number == -14 {
+        // sys(-14, state, block, constants): one block of SHA-256 with the instructions of the processor (sys(-15) says whether it has them)
+        load_arguments([args[1], args[2], args[3]], 3, [asm.RDI, asm.RCX, asm.RDX])
+        gen_sha_block()
+        asm.mov_ri(asm.RAX, 0)
+    } else if number == -15 {
+        // sys(-15): 1 when the processor has the SHA instructions and SSE4.1 (cpuid)
+        asm.push(asm.RBX)
+        asm.mov_ri(asm.RAX, 7)
+        asm.mov_ri(asm.RCX, 0)
+        asm.cpuid()
+        asm.mov_rr(asm.RDI, asm.RBX)
+        asm.shift_ri(5, asm.RDI, 29)
+        asm.mov_ri(asm.RAX, 1)
+        asm.cpuid()
+        asm.pop(asm.RBX)
+        asm.mov_rr(asm.RAX, asm.RCX)
+        asm.shift_ri(5, asm.RAX, 19)
+        asm.alu_rr(asm.AND, asm.RAX, asm.RDI)
+        asm.alu_ri(asm.AND, asm.RAX, 1)
+    } else if number == -16 {
+        // sys(-16, function, 8 words, 8 doubles, 16 words of the stack, 2 words for the results): a C function of the System V ABI, or of Windows (rt/clib.yus)
+        load_arguments([args[1], args[2], args[3], args[4], args[5]], 5, [asm.R11, asm.R10, asm.RSI, asm.RCX, asm.RDX])
+        asm.push(asm.RBX)
+        asm.push(asm.RDX)
+        asm.mov_rr(asm.RBX, asm.RSP)
+        asm.alu_ri(asm.AND, asm.RSP, -16)
+        // Windows: 32 bytes for the function's own use below its arguments, and as many in registers as there are places
+        var shadow = 0
+        var registers = ARG_REGS
+        if windows {
+            shadow = 32
+            registers = [asm.RCX, asm.RDX, asm.R8, asm.R9]
+        }
+        asm.alu_ri(asm.SUB, asm.RSP, 128 + shadow)
+        for k in range(16) {
+            asm.mov_rm(asm.RAX, asm.RCX, k * 8)
+            asm.mov_mr(asm.RSP, shadow + k * 8, asm.RAX)
+        }
+        for k in range(if windows { 4 } else { 8 }) { asm.movsd_load(k, asm.RSI, k * 8) }
+        for k, register in registers { if k < 6 { asm.mov_rm(register, asm.R10, k * 8) } }
+        asm.mov_ri(asm.RAX, 8)
+        asm.call_r(asm.R11)
+        asm.mov_rr(asm.RSP, asm.RBX)
+        asm.pop(asm.RCX)
+        asm.pop(asm.RBX)
+        asm.mov_mr(asm.RCX, 0, asm.RAX)
+        asm.movsd_store(asm.RCX, 8, 0)
+        asm.mov_ri(asm.RAX, 0)
+    } else if number == -17 {
+        // sys(-17, k): the address of dlopen, dlsym, dlerror, filled in by the loader
+        if windows {
+            // LoadLibraryExA, GetProcAddress; no text of an error
+            if args[1][1] == 2 { asm.mov_ri(asm.RAX, 0) } else { win.import_address(["LoadLibraryExA", "GetProcAddress"][args[1][1]]) }
+        } else { asm.mov_load_data(asm.RAX, 1, dynamic_at + 8 * args[1][1]) }
+    } else if number == -18 {
+        // sys(-18): by which rules this program calls C libraries (rt/clib.yus)
+        asm.mov_ri(asm.RAX, if windows { 4 } else { 6 })
+    } else if number == -19 {
+        // sys(-19): the handler of a crash inside a C function
+        if windows { asm.mov_ri(asm.RAX, 0) } else { asm.lea_label(asm.RAX, fn_labels["f_rt_c_crashed"]) }
+    } else if number == -20 or number == -21 {
+        // the bits of a double -> the bits of a float of 32 bits, and back
+        load_operand(asm.RAX, args[1])
+        asm.movq_xr(0, asm.RAX)
+        if number == -20 { asm.sse_op(242, 0, 90, 0, 0) } else { asm.sse_op(243, 0, 90, 0, 0) }
+        asm.movq_rx(asm.RAX, 0)
+        if number == -20 { asm.mov_rr32(asm.RAX, asm.RAX) }
+    } else if number == -11 {
+        // sys(-11): may the runtime keep lists of floats unboxed (their tag 18 is known to this code generator)?
+        asm.mov_ri(asm.RAX, 1)
+    } else if number == -10 {
+        // sys(-10, address, bytes): this memory will be used from one end to the other: large pages, please (Linux madvise(MADV_HUGEPAGE); a hint, nothing elsewhere)
+        if windows { asm.mov_ri(asm.RAX, 0) } else {
+            load_arguments([args[1], args[2]], 2, [asm.RDI, asm.RSI])
+            asm.mov_ri(asm.RDX, 14)
+            asm.mov_ri(asm.RAX, 28)
+            asm.syscall()
+        }
+    } else if number == -8 or number == -9 {
+        // sys(-8) / sys(-9): the address of the tick handler / of its restorer (0 when the program has no rt_attn global)
+        if attn_at < 0 {
+            asm.mov_ri(asm.RAX, 0)
+        } else if number == -8 {
+            asm.lea_label(asm.RAX, l_sig_tick)
+        } else {
+            asm.lea_label(asm.RAX, l_sig_restore)
+        }
+    } else if number <= -100 and windows {
+        // an imported function (targets/pe/pe_link.yus): sys(-100 - k, arguments...) or, above 1000, sys(-1100 - k, address of the arguments, their number)
+        if number <= -1100 {
+            load_operand(asm.R11, args[1])
+            win.call_array(-1100 - number, args[2][1])
+        } else {
+            var i = 1
+            while i < len(args) {
+                push_operand(args[i])
+                i = i + 1
+            }
+            win.call_pushed(-100 - number, len(args) - 1)
+        }
+    } else {
+        throw "native: internal error: unknown pseudo system call " + str(number)
+    }
+    if dst != null { store_result(dst, asm.RAX) }
+}
+
+// A try record is 9 consecutive local slots (10 in profile v3: word 9 = the quiet flag of the terminator's t[4]) starting at `slot` (word k lives at local slot + k, so word k is at
+// P - 8k where P is the address of word 0): 0 previous handler, 1 rsp, 2 rbp, 3 rbx, 4 r12, 5 r13, 6 r14, 7 r15, 8 catch address.
+// The head of the handler chain is the first global (the runtime's `handler_top`, bss offset GLOBALS_AT).
+fn gen_try(t, next) {
+    let slot = t[3]
+    asm.lea_label(asm.RAX, block_labels[t[2]])
+    asm.mov_store(local_disp(slot + 8), asm.RAX)
+    asm.mov_load_data(asm.RAX, 1, GLOBALS_AT)
+    asm.mov_store(local_disp(slot), asm.RAX)
+    asm.mov_store(local_disp(slot + 1), asm.RSP)
+    asm.mov_store(local_disp(slot + 2), asm.RBP)
+    asm.mov_store(local_disp(slot + 3), asm.RBX)
+    asm.mov_store(local_disp(slot + 4), asm.R12)
+    asm.mov_store(local_disp(slot + 5), asm.R13)
+    asm.mov_store(local_disp(slot + 6), asm.R14)
+    asm.mov_store(local_disp(slot + 7), asm.R15)
+    // word 9 (profile v3): 1 when the handler never reads the error: rt_fail builds no position text for it
+    if len(t) > 4 {
+        asm.mov_ri(asm.RAX, t[4])
+        asm.mov_store(local_disp(slot + 9), asm.RAX)
+    }
+    asm.lea_rm(asm.RAX, asm.RBP, local_disp(slot))
+    asm.mov_store_data(1, GLOBALS_AT, asm.RAX)
+    if t[1] != next { asm.jmp(block_labels[t[1]]) }
+}
+
+// dst = a OP b for the raw (wrapping) operations of the v3 runtime
+// signed (truncating) division by a constant: the high half of a multiplication, a shift and the sign (Hacker's Delight, 10-1)
+fn gen_divide_by(kind, dst, a, d) {
+    let half = 2 ** 63
+    let nc = half - 1 - half % d
+    var p = 64
+    while 2 ** p <= nc * (d - 2 ** p % d) { p = p + 1 }
+    var magic = num.exact_quot(2 ** p + d - 2 ** p % d, d)
+    let wraps = magic >= half
+    if wraps { magic = magic - 2 ** 64 }
+    load_operand(asm.RCX, a)
+    asm.mov_ri(asm.RAX, magic)
+    asm.imul_high(asm.RCX)                                // rdx = the high half of magic * a
+    if wraps { asm.alu_rr(asm.ADD, asm.RDX, asm.RCX) }
+    if p > 64 { asm.shift_ri(7, asm.RDX, p - 64) }
+    asm.mov_rr(asm.RAX, asm.RCX)
+    asm.shift_ri(5, asm.RAX, 63)
+    asm.alu_rr(asm.ADD, asm.RAX, asm.RDX)
+    if kind == "wrem" {
+        asm.imul_rri(asm.RAX, asm.RAX, d)
+        asm.alu_rr(asm.SUB, asm.RCX, asm.RAX)
+        store_result(dst, asm.RCX)
+    } else { store_result(dst, asm.RAX) }
+}
+
+fn gen_bin(kind, dst, a, b) {
+    if kind == "wadd" or kind == "wsub" or kind == "and" or kind == "or" or kind == "xor" {
+        var op = asm.ADD
+        if kind == "wsub" { op = asm.SUB }
+        if kind == "and" { op = asm.AND }
+        if kind == "or" { op = asm.OR }
+        if kind == "xor" { op = asm.XOR }
+        let to = target_of(dst, b)
+        if b[0] == "i" and fits32(b[1]) and fits32(-b[1]) {
+            if kind == "wadd" or kind == "wsub" {
+                var by = b[1]
+                if kind == "wsub" { by = -by }
+                let from = in_register(a, to)
+                if from != to { asm.lea_rm(to, from, by) } else { asm.alu_ri(asm.ADD, to, by) }
+            } else {
+                load_operand(to, a)
+                asm.alu_ri(op, to, b[1])
+            }
+        } else if kind == "and" and b[0] == "i" and b[1] == 4294967295 {
+            asm.mov_rr32(to, in_register(a, asm.RAX))
+        } else {
+            load_operand(to, a)
+            asm.alu_rr(op, to, in_register(b, asm.RCX))
+        }
+        store_result(dst, to)
+        return null
+    }
+    if kind == "ror32" {
+        let to = target_of(dst, b)
+        load_operand(to, a)
+        asm.ror32(to, b[1])
+        store_result(dst, to)
+        return null
+    }
+    if kind == "wmul" {
+        let to = target_of(dst, b)
+        if b[0] == "i" and (b[1] == 8 or b[1] == 16) {
+            load_operand(to, a)
+            var by = 3
+            if b[1] == 16 { by = 4 }
+            asm.shift_ri(4, to, by)
+        } else {
+            load_operand(to, a)
+            asm.imul_rr(to, in_register(b, asm.RCX))
+        }
+        store_result(dst, to)
+        return null
+    }
+    if (kind == "shl" or kind == "shr" or kind == "sar") and b[0] == "i" {
+        var code = 4
+        if kind == "shr" { code = 5 }
+        if kind == "sar" { code = 7 }
+        let to = target_of(dst, b)
+        load_operand(to, a)
+        if b[1] % 64 != 0 { asm.shift_ri(code, to, b[1] % 64) }
+        store_result(dst, to)
+        return null
+    }
+    if kind == "fadd" or kind == "fsub" or kind == "fmul" or kind == "fdiv" or kind == "feq" or kind == "flt" {
+        // Float64 (profile v3): the operands are raw IEEE-754 bit patterns; xmm0 and xmm1 are scratch
+        if kind == "feq" or kind == "flt" {
+            let left = in_xmm(a, 0)
+            let right = in_xmm(b, 1)
+            if left != 0 { asm.movaps(0, left) }
+            if kind == "feq" { asm.cmpsd(0, right, 0) } else { asm.cmpsd(0, right, 1) }
+            let to = target_of(dst, ["i", 0])
+            asm.movq_rx(to, 0)
+            asm.alu_ri(asm.AND, to, 1)
+            store_result(dst, to)
+            return null
+        }
+        var left = in_xmm(a, 0)
+        var right = in_xmm(b, 1)
+        var to = xmm_target(dst)
+        if to == right and to != left {
+            if kind == "fadd" or kind == "fmul" {
+                right = left
+                left = to
+            } else { to = 0 }
+        }
+        if to != left { asm.movaps(to, left) }
+        if kind == "fadd" { asm.addsd(to, right) }
+        if kind == "fsub" { asm.subsd(to, right) }
+        if kind == "fmul" { asm.mulsd(to, right) }
+        if kind == "fdiv" { asm.divsd(to, right) }
+        store_xmm(dst, to)
+        return null
+    }
+    if (kind == "wdiv" or kind == "wrem") and b[0] == "i" and b[1] >= 2 and b[1] <= 2147483647 {
+        gen_divide_by(kind, dst, a, b[1])
+        return null
+    }
+    load_operand(asm.RAX, a)
+    if kind == "shl" or kind == "shr" or kind == "sar" {
+        var code = 4
+        if kind == "shr" { code = 5 }
+        if kind == "sar" { code = 7 }
+        load_operand(asm.RCX, b)
+        asm.shift_cl(code, asm.RAX)
+        store_result(dst, asm.RAX)
+    } else if kind == "wdiv" or kind == "wrem" {
+        load_operand(asm.RCX, b)
+        asm.cqo()
+        asm.idiv(asm.RCX)
+        if kind == "wdiv" { store_result(dst, asm.RAX) } else { store_result(dst, asm.RDX) }
+    } else if kind == "i2f" {
+        let to = xmm_target(dst)
+        asm.xorps(to, to)                                 // the conversion keeps the upper half: without this it waits for the register's last use
+        asm.cvtsi2sd(to, asm.RAX)
+        store_xmm(dst, to)
+    } else if kind == "f2i" {
+        asm.movq_xr(0, asm.RAX)
+        asm.cvttsd2si(asm.RAX, 0)
+        store_result(dst, asm.RAX)
+    } else if kind == "fsqrt" {
+        asm.movq_xr(0, asm.RAX)
+        asm.sqrtsd(0, 0)
+        asm.movq_rx(asm.RAX, 0)
+        store_result(dst, asm.RAX)
+    } else if kind == "fp" {
+        asm.mov_rr(asm.RAX, asm.RBP)
+        store_result(dst, asm.RAX)
+    } else {
+        throw "native: internal error: unknown raw operation " + kind
+    }
+}
+
+// a branch on `a and N`, on `a < b` or on `a == a` of floats (places.testable): the flags of one comparison
+fn gen_test_branch(ins, t, next) {
+    var yes = t[4]
+    var no = t[5]
+    if t[1] == "==" {
+        yes = t[5]
+        no = t[4]
+    }
+    // the condition codes of "true" and of "false"
+    var codes = [asm.CC_NE, asm.CC_E]
+    if ins[4] == "and" {
+        let r = in_register(ins[2], asm.RAX)
+        if ins[3][1] == 1 { asm.test_low(r) } else { asm.test_ri(r, ins[3][1]) }
+    } else {
+        let left = in_xmm(ins[2], 0)
+        if ins[4] == "flt" {
+            asm.ucomisd(in_xmm(ins[3], 1), left)
+            codes = [asm.CC_A, asm.CC_BE]
+        } else {
+            asm.ucomisd(left, left)
+            codes = [asm.CC_NP, asm.CC_P]
+        }
+    }
+    if yes == next { asm.jcc(codes[1], block_labels[no]) } else {
+        asm.jcc(codes[0], block_labels[yes])
+        if no != next { asm.jmp(block_labels[no]) }
+    }
+}
+
+fn gen_terminator(t, index, last) {
+    let next = index + 1
+    if t[0] == "try" {
+        gen_try(t, next)
+    } else if t[0] == "jmp" {
+        if t[1] != next { asm.jmp(block_labels[t[1]]) }
+    } else if t[0] == "br" {
+        gen_compare(t[2], t[3])
+        let yes = t[4]
+        let no = t[5]
+        if yes == next {
+            asm.jcc(cc_code(invert(t[1])), block_labels[no])
+        } else {
+            asm.jcc(cc_code(t[1]), block_labels[yes])
+            if no != next { asm.jmp(block_labels[no]) }
+        }
+    } else {
+        if t[1] != null { load_operand(asm.RAX, t[1]) }
+        if not last { asm.jmp(epilogue) }
+    }
+}
+
+// RUNTIME-ERROR POSITIONS (ir3.yus): the packed (module + 1) << 40 | line << 20 | column of a user instruction (its column carries the module), else 0
+let POS_TAG = 1048576
+fn pos_note(x) {
+    if not v3 { return 0 }
+    let col = x[6]
+    let line = x[5]
+    if col == null or line == null or col < POS_TAG or line < 0 or line >= POS_TAG { return 0 }
+    let m = int(col / POS_TAG)
+    return m * 1099511627776 + line * POS_TAG + col % POS_TAG
+}
+
+// the place of an instruction: [module + 1, line, column], or null
+fn place_of(x) {
+    if x[6] == null or x[5] == null { return null }
+    let col = x[6] % 4294967296
+    if col < POS_TAG { return null }
+    return [int(col / POS_TAG), x[5], col % POS_TAG]
+}
+
+// the position table: rows [return-address offset, note] (sorted: the code only grows), the module paths, and a function that stores their addresses in the
+// runtime globals pos_rows / pos_count / pos_mods / pos_base (called by _start before main)
+fn add_function_names(functions, bodies) {
+    var named = {}
+    let table = collections.list_builder()
+    var open = false
+    for f in functions {
+        let known = collections.contains(f, "shown")
+        if known or open {
+            table.push(asm.label_offset(fn_labels[f["name"]]))
+            if known {
+                let text = add_const(f["shown"])
+                named[f["shown"]] = text
+                table.push(text)
+                table.push(utf8_len(f["shown"]))
+            } else {
+                table.push(null)
+                table.push(0)
+            }
+        }
+        open = known
+    }
+    let count = table.len() div 3
+    // the bodies that went to the places of their calls (inline.yus): [position of the call, name, byte length] of body 1, 2, ...
+    for one in bodies {
+        table.push(pos_note(["call", null, null, null, null, one[0], one[1]]))
+        // (one text for one name: rt_path_add tells by it that a function calls itself)
+        if not collections.contains(named, one[2]) { named[one[2]] = add_const(one[2]) }
+        table.push(named[one[2]])
+        table.push(utf8_len(one[2]))
+    }
+    // (the empty name of the main program has no bytes: it must not begin where the table does, a distance of 0 says that there is no name)
+    ro.push(0)
+    while ro.len() % 8 != 0 { ro.push(0) }
+    let at = ro.len()
+    for i, w in table.to_list() {
+        if w == null { ro.put_u64_le(0) } else if i % 3 == 1 { ro.put_i64_le(w - at) } else { ro.put_u64_le(w) }
+    }
+    return [at, count]
+}
+
+fn emit_position_table(program) {
+    let g = program["pos_globals"]
+    let rows = asm.position_rows() + program["dots"]
+    while ro.len() % 8 != 0 { ro.push(0) }
+    let rows_at = ro.len()
+    for w in rows { ro.put_u64_le(w) }
+    // module paths: [offset of the bytes from the table, byte length] per module (0, 0 for a module without a path)
+    let mods = program["pos_mods"]
+    var texts = []
+    for m in mods {
+        if m == null { texts = texts + [[-1, 0]] } else { texts = texts + [[add_const(m), utf8_len(m)]] }
+    }
+    while ro.len() % 8 != 0 { ro.push(0) }
+    let mods_at = ro.len()
+    for t in texts {
+        if t[0] < 0 { ro.put_u64_le(0) } else { ro.put_i64_le(t[0] - mods_at) }
+        ro.put_u64_le(t[1])
+    }
+    // who was called: [first instruction, name from the table on (0: not a function of the program), byte length] of every function of the program and of what follows one
+    let fns_at = add_function_names(program["functions"], program["inlined"])
+    asm.bind(l_pos_init)
+    asm.lea_data(asm.RAX, 0, rows_at)
+    asm.mov_store_data(1, GLOBALS_AT + 8 * g["pos_rows"], asm.RAX)
+    asm.mov_ri(asm.RAX, int(len(rows) / 2))
+    asm.mov_store_data(1, GLOBALS_AT + 8 * g["pos_count"], asm.RAX)
+    asm.lea_data(asm.RAX, 0, mods_at)
+    asm.mov_store_data(1, GLOBALS_AT + 8 * g["pos_mods"], asm.RAX)
+    asm.lea_data(asm.RAX, 0, fns_at[0])
+    asm.mov_store_data(1, GLOBALS_AT + 8 * g["pos_fns"], asm.RAX)
+    asm.mov_ri(asm.RAX, fns_at[1])
+    asm.mov_store_data(1, GLOBALS_AT + 8 * g["pos_fn_count"], asm.RAX)
+    asm.lea_label(asm.RAX, l_code_base)
+    asm.mov_store_data(1, GLOBALS_AT + 8 * g["pos_base"], asm.RAX)
+    asm.ret()
+}
+
+// uses per virtual register, indexed by the register number.  A builder, not a map: a map passed to a function and then written in the
+// same loop is copied on every round (copy on write), which made the code generation quadratic in the size of a function (SEC-01)
+// the arguments go to their locals: first those that live in memory, then the registers in an order that overwrites none that is still needed
+fn gen_parameters(count) {
+    var moves = []
+    var i = 0
+    while i < count {
+        let in_reg = collections.contains(slot_reg, i)
+        if i < 6 {
+            if in_reg { moves = moves + [[slot_reg[i], ARG_REGS[i]]] } else if places.homes[i] >= 0 { asm.mov_store(local_disp(i), ARG_REGS[i]) }
+        }
+        i = i + 1
+    }
+    var again = true
+    while again {
+        again = false
+        var left = []
+        for k, m in moves {
+            var needed = false
+            for j, other in moves { if j != k and other[1] == m[0] { needed = true } }
+            if needed { left = left + [m] } else {
+                asm.mov_rr(m[0], m[1])
+                again = true
+                // one at a time: the others are looked at again
+                for j, other in moves { if j > k { left = left + [other] } }
+                break
+            }
+        }
+        if again { moves = left } else if len(moves) > 0 {
+            // a ring: one of its values waits in rax
+            let from = moves[0][1]
+            asm.mov_rr(asm.RAX, from)
+            var turned = []
+            for m in moves { if m[1] == from { turned = turned + [[m[0], asm.RAX]] } else { turned = turned + [m] } }
+            moves = turned
+            again = true
+        }
+        if len(moves) == 0 { again = false }
+    }
+    i = 6
+    while i < count {
+        // stack-passed argument: [rbp + 16 + 8 * (i - 6)] (return address and saved rbp are below it)
+        if collections.contains(slot_reg, i) { asm.mov_load(slot_reg[i], 16 + 8 * (i - 6)) } else if places.homes[i] >= 0 {
+            asm.mov_load(asm.RAX, 16 + 8 * (i - 6))
+            asm.mov_store(local_disp(i), asm.RAX)
+        }
+        i = i + 1
+    }
+}
+
+var at_work = null                    // the function that is being generated (driver.yus refusal)
+
+fn gen_function(given) {
+    at_work = given
+    var f = given
+    var vuse = null
+    if v3 {
+        f = places.order_blocks(given)
+        f = places.scale_addresses(f, places.count_reads(f))
+        vuse = places.count_reads(f)
+    }
+    let spills = places.allocate(f, vuse)
+    checker.begin()
+    locs = places.locs
+    callee_used = places.callee_used
+    slot_reg = places.slot_reg
+    cur_nlocals = places.home_count
+    let saved = len(callee_used)
+    var frame = 8 * (saved + cur_nlocals + spills)
+    if frame % 16 != 0 { frame = frame + 8 }       // keep rsp 16-byte aligned (entry: 8 mod 16, after push rbp: 0)
+    let labels = collections.list_builder()
+    for b in f["blocks"] { labels.push(asm.new_label()) }
+    block_labels = labels.to_list()
+    epilogue = asm.new_label()
+    asm.bind(fn_labels[f["name"]])
+    asm.push(asm.RBP)
+    asm.mov_rr(asm.RBP, asm.RSP)
+    if frame > 0 { asm.alu_ri(asm.SUB, asm.RSP, frame) }
+    var i = 0
+    while i < saved {
+        asm.mov_store(0 - 8 * (i + 1), callee_used[i])
+        i = i + 1
+    }
+    // (a small function that calls nothing cannot recurse: what lies below the limit is enough for it)
+    let guarded = frame > 128 or places.calls_something(f)
+    if guarded {
+        asm.cmp_rsp_data(1, STACK_LIMIT_AT)
+        asm.jcc(asm.CC_B, l_recursion)
+    } else if check_elided and collections.contains(fn_labels, "f_rt_elided") {
+        // (the function may be a little below the limit, never more)
+        asm.mov_load_data(asm.R10, 1, STACK_LIMIT_AT)
+        asm.mov_rr(asm.RAX, asm.RSP)
+        asm.alu_ri(asm.ADD, asm.RAX, 4096)
+        asm.alu_rr(asm.CMP, asm.RAX, asm.R10)
+        asm.jcc(asm.CC_B, l_no_room)
+    }
+    let calls_before = asm.calls
+    gen_parameters(f["nparams"])
+    let count = len(f["blocks"])
+    cur_pos = 0
+    i = 0
+    while i < count {
+        let b = f["blocks"][i]
+        asm.bind(block_labels[i])
+        var plain = len(b["ins"])
+        let fused = v3 and places.fusable(b, vuse)
+        let tested = not fused and places.testable(b, vuse)
+        if fused or tested { plain = plain - 1 }
+        var k = 0
+        for ins in b["ins"] {
+            if k < plain {
+                asm.set_note(pos_note(ins))
+                let before = asm.calls
+                gen_instruction(ins)
+                if asm.calls != before { checker.called(cur_pos) }
+                cur_pos = cur_pos + 1
+            }
+            k = k + 1
+        }
+        if fused {
+            asm.set_note(pos_note(b["ins"][plain]))
+            let before = asm.calls
+            gen_fast_branch(b["ins"][plain], b["term"], i + 1)
+            if asm.calls != before { checker.called(cur_pos) }
+            asm.set_note(0)
+            cur_pos = cur_pos + 1
+        } else if tested {
+            asm.set_note(0)
+            let before = asm.calls
+            gen_test_branch(b["ins"][plain], b["term"], i + 1)
+            if asm.calls != before { checker.called(cur_pos) }
+            cur_pos = cur_pos + 1
+        } else {
+            asm.set_note(0)
+            gen_terminator(b["term"], i, i == count - 1)
+        }
+        cur_pos = cur_pos + 1
+        i = i + 1
+    }
+    asm.bind(epilogue)
+    i = 0
+    while i < saved {
+        asm.mov_load(callee_used[i], 0 - 8 * (i + 1))
+        i = i + 1
+    }
+    asm.leave()
+    asm.ret()
+    gen_slow_paths()
+    if not guarded and (asm.calls != calls_before or slow_paths.len() > 0) { throw "native: internal error: " + f["name"] + " calls a function and does not look at the stack" }
+    checker.check(f, {"locs": locs, "slot_reg": slot_reg, "homes": places.homes, "callee_used": callee_used, "kept": CALLEE_POOL, "values": spills, "home_count": places.home_count})
+}
+
+// the PE executable: the code generated so far, the dispatcher and the entry point of the target, its words after the zeroed data
+fn windows_image(bss_len) {
+    let l_entry = asm.new_label()
+    win.emit_dispatcher(l_dispatch, fn_labels["f_win_syscall"], bss_len, STACK_LIMIT_AT)
+    win.emit_entry(l_entry, fn_labels["f_win_init"], l_code_base, bss_len, attn_at)
+    asm.link_labels()
+    let p = win.layout(asm.size(), ro.len(), bss_len + 8 * win.BSS_WORDS)
+    asm.link_data(p["text_rva"], p["const_rva"], p["data_rva"])
+    return win.build(p, asm.bytes(), ro.to_list(), asm.label_offset(l_entry))
+}
+
+// ---- CODE THAT IS MADE ONCE (docs/FAST_BUILD_RU.md).  A function of the runtime is the same in every program but for its references.  So it can be kept: its code with zeros where the
+// references go, and the references by name: a function or a routine of this file (jumps), the text of a string, the number of a global, a place behind the globals, the number of
+// globals, the limit of the heap (words).  `stored_functions` writes it down, `place_stored` puts it into a program: the bytes must be those that gen_function would have made.
+var storing = false
+var stored_list = []
+fn set_storing(on) { storing = on }
+fn stored() { return stored_list }
+
+// the routines of this file that a function of the runtime may name
+fn routine_labels() {
+    return {"@recursion": l_recursion, "@no_room": l_no_room, "@sig_tick": l_sig_tick, "@sig_restore": l_sig_restore, "@code_base": l_code_base, "@pos_init": l_pos_init, "@alloc": l_alloc, "@oom": l_oom,
+            "@dispatch": l_dispatch, "@write": l_write, "@fatal": l_fatal, "@overflow": l_overflow, "@modzero": l_modzero}
+}
+
+fn stored_functions(spans, texts) {
+    var names = {}
+    for name in fn_labels { names[fn_labels[name]] = name }
+    for name in routines { names[routines[name]] = name }
+    var at_string = {}
+    for i, at in string_at { at_string[at] = i }
+    let whole = asm.bytes()
+    let out = collections.list_builder()
+    for span in spans {
+        let start = span[1][0]
+        let end = span[2][0]
+        let found = asm.references(span[1], span[2])
+        let bytes = collections.byte_buffer()
+        for i in range(start, end) { bytes.push(whole[i]) }
+        let jumps = collections.list_builder()
+        let words = collections.list_builder()
+        for one in found[0] {
+            let at = one[0] - start
+            let to = asm.label_offset(one[1])
+            if to >= start and to < end and to >= 0 and not collections.contains(names, one[1]) { bytes.set_i32_le(at, to - (one[0] + 4)) } else {
+                if not collections.contains(names, one[1]) { throw "native: internal error: " + span[0] + " names a place that has no name" }
+                bytes.set_i32_le(at, 0)
+                jumps.push([at, 0, names[one[1]]])
+            }
+        }
+        for one in found[1] {
+            let at = one[0] - start
+            bytes.set_i32_le(at, 0)
+            if one[1] >= 2 { words.push([at, if one[1] == 2 { store.COUNT } else { store.HEAP }, 0]) } else if one[1] == 0 and one[2] < 0 { words.push([at, store.FIXED, one[2]]) } else if one[1] == 0 {
+                if not collections.contains(at_string, one[2]) { throw "native: internal error: " + span[0] + " reads a constant that is no string" }
+                words.push([at, store.TEXT, texts[at_string[one[2]]]])
+            } else if dynamic_at >= 0 and one[2] >= dynamic_at and one[2] < dynamic_at + 64 { words.push([at, store.LOADER, one[2] - dynamic_at]) } else if one[2] >= lheads_at { words.push([at, store.BEHIND, one[2] - lheads_at]) } else { words.push([at, store.GLOBAL, one[2]]) }
+        }
+        out.push({"name": span[0], "code": encoding.base64(bytes.to_list()), "jumps": jumps.to_list(), "words": words.to_list()})
+    }
+    return out.to_list()
+}
+
+var text_places = {}                  // text of a string -> its offset, for the functions that are put in (place_stored)
+
+var ready = null                      // the unpacked store, and the labels of what its functions jump to, by their numbers
+var label_of = {}
+
+fn place_stored(f) {
+    let one = f["stored"]
+    asm.bind(fn_labels[f["name"]])
+    let start = asm.size()
+    asm.append_base64(one["code"])
+    let jumps = one["jumps"]
+    var k = 0
+    while k < len(jumps) {
+        let n = jumps[k + 2]
+        if not collections.contains(label_of, n) {
+            let to = store.target_of(ready, n)
+            label_of[n] = if collections.contains(fn_labels, to) { fn_labels[to] } else { routines[to] }
+        }
+        asm.refer_to_label(start + jumps[k], label_of[n])
+        k = k + 3
+    }
+    let words = one["words"]
+    k = 0
+    while k < len(words) {
+        let at = start + words[k]
+        let kind = words[k + 1]
+        let word = [0, 0, if store.is_named(kind) { ready["texts"][words[k + 2]] } else { words[k + 2] }]
+        k = k + 3
+        if kind == 0 { asm.refer_to_data(at, 0, text_places[word[2]]) } else if kind == 1 { asm.refer_to_data(at, 1, word[2]) } else if kind == 2 { asm.refer_to_data(at, 1, lheads_at + word[2]) } else if kind == 3 { asm.refer_to_data(at, 1, dynamic_at + word[2]) } else if kind == 4 { asm.refer_to_data(at, 2, global_count) } else if kind == 5 { asm.refer_to_data(at, 3, heap_limit) } else { asm.refer_to_data(at, 0, word[2]) }
+    }
+}
+
+// The whole executable (a list of bytes) for an IR program.
+fn generate(given) {
+    var program = given
+    asm.reset()
+    ro = collections.byte_buffer()
+    string_at = []
+    string_len = []
+    string_texts = program["strings"]
+    heap_limit = DEFAULT_HEAP_LIMIT
+    if collections.contains(program, "heap_limit") and program["heap_limit"] != null { heap_limit = program["heap_limit"] }
+    global_count = program["nglobals"]
+    uses = {}
+    v3 = collections.contains(program, "v3") and program["v3"]
+    // profile v1/v2: ownership analysis of lists (in-place `xs[i] = v`, released temporaries; see own.yus)
+    if not v3 { program = own.transform(program) }
+    lheads_at = GLOBALS_AT + 8 * program["nglobals"]
+    for f in program["functions"] {
+        for b in f["blocks"] {
+            for x in b["ins"] { uses[x[0]] = true }
+        }
+        if collections.contains(f, "stored") { for op in f["stored"]["ops"] { uses[op] = true } }
+    }
+    // string objects: an 8-byte aligned [byte length][bytes]; `pstr` prints the bytes after the header
+    // the offsets are collected in builders: `xs = xs + [x]` per literal copied the whole list each time, which made a program with tens
+    // of thousands of string literals take minutes to build (SEC-01)
+    let at_rows = collections.list_builder()
+    let len_rows = collections.list_builder()
+    for text in program["strings"] {
+        while ro.len() % 8 != 0 { ro.push(0) }
+        at_rows.push(ro.len())
+        len_rows.push(utf8_len(text))
+        if v3 {
+            // v3 string object: header word = tag 1 | ascii flag (bit 9) | byte length << 16, then the bytes
+            var header = 1 + 65536 * utf8_len(text)
+            if utf8_len(text) == len(text) { header = header + 512 }
+            ro.put_u64_le(header)
+        } else {
+            ro.put_u64_le(utf8_len(text))
+        }
+        add_const(text)
+    }
+    string_at = at_rows.to_list()
+    string_len = len_rows.to_list()
+    text_places = {}
+    label_of = {}
+    if collections.contains(program, "store") { ready = program["store"] }
+    if collections.contains(program, "stored") { for i, text in program["strings"] { text_places[text] = string_at[i] } }
+    const_true = add_const("true")
+    const_false = add_const("false")
+    const_space = add_const(" ")
+    const_newline = add_const("\n")
+    msg_overflow = [add_const("YumiScript error: integer overflow\n"), utf8_len("YumiScript error: integer overflow\n")]
+    msg_modzero = [add_const("YumiScript error: integer modulo by zero\n"), utf8_len("YumiScript error: integer modulo by zero\n")]
+    msg_recursion = [add_const("YumiScript error: maximum nesting or recursion depth exceeded\n"), utf8_len("YumiScript error: maximum nesting or recursion depth exceeded\n")]
+    l_write = asm.new_label()
+    l_print_int = asm.new_label()
+    l_print_bool = asm.new_label()
+    l_fatal = asm.new_label()
+    l_overflow = asm.new_label()
+    l_modzero = asm.new_label()
+    l_recursion = asm.new_label()
+    l_no_room = asm.new_label()
+    l_alloc = asm.new_label()
+    l_lalloc = asm.new_label()
+    l_lfree = asm.new_label()
+    l_lsetx = asm.new_label()
+    l_concat = asm.new_label()
+    l_itos = asm.new_label()
+    l_slen = asm.new_label()
+    l_seq = asm.new_label()
+    l_print_str = asm.new_label()
+    l_lset = asm.new_label()
+    l_lcat = asm.new_label()
+    l_oom = asm.new_label()
+    l_list_index = asm.new_label()
+    l_list_assign = asm.new_label()
+    msg_oom = [add_const("YumiScript error: out of memory\n"), utf8_len("YumiScript error: out of memory\n")]
+    msg_list_index = [add_const("YumiScript error: list index out of range\n"), utf8_len("YumiScript error: list index out of range\n")]
+    msg_list_assign = [add_const("YumiScript error: list assignment index out of range\n"), utf8_len("YumiScript error: list assignment index out of range\n")]
+    fn_labels = {}
+    for f in program["functions"] { fn_labels[f["name"]] = asm.new_label() }
+    l_code_base = asm.new_label()
+    l_pos_init = asm.new_label()
+    l_sig_tick = asm.new_label()
+    l_sig_restore = asm.new_label()
+    attn_at = 0 - 1
+    if v3 and collections.contains(program, "attn") and program["attn"] != null { attn_at = GLOBALS_AT + 8 * program["attn"] }
+    with_positions = v3 and collections.contains(program, "pos_globals") and program["pos_globals"] != null and len(program["pos_globals"]) == 6
+    windows = collections.contains(program, "windows") and program["windows"]
+    configure_places()
+    l_dispatch = asm.new_label()
+    routines = routine_labels()
+    asm.set_os_call(-1)
+    if windows {
+        asm.set_os_call(l_dispatch)
+        win.begin()
+    }
+    asm.bind(l_code_base)
+    dynamic_at = -1
+    if v3 and not windows and collections.contains(fn_labels, "f_rt_c_open") { dynamic_at = elf.dynamic_offset(lheads_at + 8 * 64 + 16) }
+    emit_runtime(fn_labels["main"])
+    let spans = collections.list_builder()
+    for f in program["functions"] {
+        let from = asm.here()
+        if collections.contains(f, "stored") { place_stored(f) } else { gen_function(f) }
+        if storing { spans.push([f["name"], from, asm.here()]) }
+    }
+    if storing { stored_list = stored_functions(spans.to_list(), program["strings"]) }
+    if with_positions { emit_position_table(program) }
+    let bss_len = lheads_at + 8 * 64 + 16
+    if windows { return windows_image(bss_len) }
+    asm.link_labels()
+    let place = elf.layout(asm.size(), ro.len(), bss_len, dynamic_at)
+    // symbol table for profilers (yumic build --symbols=FILE): one "address name" line per function, address = virtual address of its first instruction
+    let table = collections.string_builder()
+    for f in program["functions"] { table.push(str(place["code_vaddr"] + asm.label_offset(fn_labels[f["name"]])) + " " + f["name"] + "\n") }
+    symbol_text = table.to_string()
+    asm.link_data(place["code_vaddr"], place["ro_vaddr"], place["bss_vaddr"])
+    return elf.build_buffer(place, asm.code_buffer(), ro, 0)
+}
