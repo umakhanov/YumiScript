@@ -615,36 +615,6 @@ Web Push and the signatures ES256 (sign in with Apple) need the curve P-256 and 
 * **Not covered:** a machine whose attacker measures its current or its caches from the next virtual machine; faults brought in on purpose; the swap file. Copies of secrets in the lists of the program itself are not cleared.
 * The older `selfhost/cli/p256.yus` signs Android packages on the developer's own machine. It is not constant in time, says so, and no server uses it.
 
-## SEC-56 (`std.accounts`, internal builds between the first and the present files of 1.0.0; never published): the first who registers is the owner
-
-* **What:** the first account of a site got the role `admin`. Between the start of a new site and the registration of its owner a stranger could be quicker and had the tables of the site. Severity high for a site that is open to all from its first minute.
-* **Fix:** being the first gives nothing. While nobody has the role, the terminal shows a link with 128 random bits, `/register?owner=...`; who registers with it gets the role, and the link is taken away in the same step of the database. All processes of a site know the same link. It is gone as soon as somebody has the role, also by `accounts.set_role`.
-* **Left:** the link stands in the terminal, so also in the journal of a service: whoever reads the journal before the owner has registered can use it.
-* **Test:** `tests/apps/test_accounts.py`: a quicker stranger, a guessed link, a used one, a new start, eight at once.
-
-## SEC-57 (`std.database`, `web.run(workers = ...)`, the state of `std.telegram`): the time of a request ends inside of a transaction
-
-* **What:** `catch` does not see the end of `web.timeout` (30 seconds by default) or a cancelled task, and only `catch` gave the connection back. The transaction stayed open: later requests got 200 and their changes were lost at the next stop, others waited until their own time ran out. After a slow query the next request got an error. Severity high.
-* **Fix:** `finally` gives the connection back. One whose answer nobody has read, or with an open transaction, ends; the database takes back what was open and the next statement gets a new one.
-* **Published:** 1.0.0 has it. Until it is built anew: `web.timeout(app, 0)`, or no waiting (`time.sleep`, a request to another service) inside of `database.atomic`.
-* **Test:** `tests/apps/test_accounts.py`, `OutOfTime` (a file) and `OutOfTimePostgres` (a server of PostgreSQL 18).
-
-## SEC-58 (`std.database`): one request keeps the database for itself
-
-* **What:** a request with question after question took the connection again before the woken ones came to it. Severity medium.
-* **Fix:** the connection is given to the first in the row. 1.0.0 has it. **Test:** `OutOfTime`, `OutOfTimePostgres`.
-
-## SEC-59 to SEC-61 (`std.accounts`, `web.api`, internal builds between the first and the present files of 1.0.0; never published)
-
-* **SEC-59:** passwords sent at the same moment all passed the guard before the first was counted (30 of 30 instead of 5). One visitor's passwords are now compared one after the other.
-* **SEC-60:** behind a proxy without `web.trust_proxy(app)` forty wrong passwords of a stranger closed the sign-in and the registration for everybody; with it, one visitor with IPv6 had 2^64 addresses to guess from. The first case is now seen, told in the log, and only names are counted; a /64 is one visitor.
-* **SEC-61:** a key of one `web.api` opened every other one with the same database. **Test:** `tests/apps/test_accounts.py`.
-
-## SEC-62 (`std.telegram`, `markdown = true`, internal builds between the first and the present files of 1.0.0; never published): a picture that looks like code
-
-* **What:** `!![x](https://...)`, an escaped backtick or a fence closed by another one brought a picture past the filter, so an AI that was talked into it could send words of the chat to a stranger's address. Severity medium.
-* **Fix:** code only by the strict rules of CommonMark, in doubt none. How Telegram itself reads such text was not tried. **Test:** `tests/apps/test_telegram_more.py`.
-
 ## One request and the other visitors (measured with 1.0, limits as they are by default)
 
 A request is read without a pause, so the others wait that long. The longest that we could make: 8 MB of a form with one file 0.07 s, 100 parts with 16 KiB of lines each 0.43 s, 250 KB of JSON for a class 0.04 s, on a busy

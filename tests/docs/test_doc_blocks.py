@@ -261,7 +261,7 @@ class StandardLibraryTable(unittest.TestCase):
         text = (ROOT / "STANDARD_LIBRARY.md").read_text(encoding="utf-8")
         members = json.loads(re.search(r"^let STD_MEMBERS = (.*)$", (ROOT / "selfhost/analyzer_std.yus").read_text(encoding="utf-8"), re.M).group(1))
         rows = re.findall(r"^- native \*\*std\.(\w+)\*\*: (.+)$", text, re.M)
-        self.assertEqual([m for m, _ in rows], ["ui", "draw", "api", "grpc", "accounts", "site", "html", "chart", "qr", "video", "image", "email", "archive", "crypto", "clib", "secrets", "parallel", "web"])
+        self.assertEqual([m for m, _ in rows], ["ui", "draw", "api", "grpc", "html", "chart", "qr", "video", "image", "email", "archive", "crypto", "clib", "secrets", "parallel", "web"])
         for module, names in rows:
             self.assertEqual(sorted({n.strip() for n in names.split(",")} - set(members[module])), [], module)
 
@@ -278,7 +278,7 @@ class StandardLibraryTable(unittest.TestCase):
         from yumiscript_core import stdlib
         text = (ROOT / "STANDARD_LIBRARY.md").read_text(encoding="utf-8")
         names = set(re.findall(r"std\.(\w+)", text))
-        known = set(stdlib.MODULES) | {"web", "ui", "game", "ai", "telegram", "decimal", "tasks", "draw", "api", "grpc", "html", "chart", "qr", "video", "image", "email", "archive", "clib", "secrets", "parallel", "accounts", "site"}
+        known = set(stdlib.MODULES) | {"web", "ui", "game", "ai", "telegram", "decimal", "tasks", "draw", "api", "grpc", "html", "chart", "qr", "video", "image", "email", "archive", "clib", "secrets", "parallel"}
         # names that appear as `std.module.member` in the prose are checked by the table test; here only the module part
         self.assertEqual(sorted(n for n in names if n not in known), [])
 

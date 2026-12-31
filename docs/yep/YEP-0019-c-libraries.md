@@ -15,7 +15,7 @@ print(cosine(0.0))                                   // 1.0
 ## Specification
 * `import std.clib` is always needed (other std modules work without the line): it is the visible sign that the program leaves the safe ground.
 * `clib.open(name)`: `"z"` finds `libz.so`, `libz.so.0` … `libz.so.39`; a name with `.so` or `/` is taken as it is. On Windows `"z"` is `z.dll` or `libz.dll`, on macOS `libz.dylib`, also in `/usr/lib` and of Homebrew. Windows: a name alone is looked for in the system folder, then beside the program, never in the current folder or in `PATH`, where a stranger can put a file; a path is taken as it is. `library.has(name)`: does it have this function?
-* `library.function("NAME(TYPE, ...) -> TYPE")` gives an ordinary function, up to 12 arguments. Without `->` it gives `null`. After every call what C printed is written out, so that it stands in the right order with `print`; a function that prints nothing is quicker with `library.function("...", prints = false)`.
+* `library.function("NAME(TYPE, ...) -> TYPE")` gives an ordinary function, up to 12 arguments. Without `->` it gives `null`.
 
 | Type | in C | in YumiScript |
 |---|---|---|

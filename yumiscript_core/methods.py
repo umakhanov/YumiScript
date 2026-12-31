@@ -8,15 +8,15 @@ from .contracts import OrderedSet
 from .frontend import CHANGERS, YumiScriptError
 
 FUNCTION_NAMES = {}          # method -> the names of its parameters; one that starts with ? may be left out
-for _line in ("split ?separator ?limit", "lines", "trim ?characters", "upper", "lower", "replace old new ?count", "starts text", "ends text", "find item", "has item", "count item",
+for _line in ("split ?separator ?limit", "lines", "trim ?characters", "upper", "lower", "replace old new ?count", "starts text", "ends text", "find item", "has item",
               "add item ?n", "insert index item", "remove key", "sort ?key ?reverse", "top n", "reverse", "map function", "keep function", "join separator", "first", "last",
               "get key ?default", "keys", "values", "items"):
     _name, *_params = _line.split()
     FUNCTION_NAMES[_name] = _params
-OF_TEXT = ("split", "lines", "trim", "upper", "lower", "replace", "starts", "ends", "find", "has", "reverse", "count")
-OF_LIST = ("add", "insert", "remove", "has", "find", "sort", "reverse", "map", "keep", "join", "first", "last", "get", "count")
+OF_TEXT = ("split", "lines", "trim", "upper", "lower", "replace", "starts", "ends", "find", "has")
+OF_LIST = ("add", "insert", "remove", "has", "find", "sort", "reverse", "map", "keep", "join", "first", "last", "get")
 OF_MAP = ("get", "has", "add", "remove", "sort", "top", "keys", "values", "items")
-OF_RANGE = ("find", "has", "sort", "reverse", "map", "keep", "join", "first", "last", "get", "count")   # what only reads a list
+OF_RANGE = ("find", "has", "sort", "reverse", "map", "keep", "join", "first", "last", "get")   # what only reads a list
 LABELS = {int: 'an int', float: 'a float', bool: 'a bool', type(None): 'null', tuple: 'a tuple', frozenset: 'a set', OrderedSet: 'a set'}
 
 
@@ -67,11 +67,6 @@ def t_replace(text, old, new, count=None):
 def t_find(text, part):
     at = text.find(text_argument('find', part))
     return None if at < 0 else at                  # not -1: that is the place of the last letter
-
-
-def t_count(text, part):
-    if text_argument('count', part) == '': raise YumiScriptError('count needs a text to look for that is not empty')
-    return text.count(part)
 
 
 def l_find(items, item):
@@ -130,11 +125,11 @@ def has(value, item):
 
 
 READERS = {
-    (1, 'split'): t_split, (1, 'lines'): t_lines, (1, 'trim'): t_trim, (1, 'upper'): str.upper, (1, 'lower'): str.lower, (1, 'reverse'): lambda text: text[::-1], (1, 'replace'): t_replace,
+    (1, 'split'): t_split, (1, 'lines'): t_lines, (1, 'trim'): t_trim, (1, 'upper'): str.upper, (1, 'lower'): str.lower, (1, 'replace'): t_replace,
     (1, 'starts'): lambda text, part: text.startswith(text_argument('starts', part)), (1, 'ends'): lambda text, part: text.endswith(text_argument('ends', part)),
-    (1, 'find'): t_find, (1, 'has'): has, (1, 'count'): t_count,
+    (1, 'find'): t_find, (1, 'has'): has,
     (2, 'has'): has, (2, 'find'): l_find, (2, 'sort'): l_sort, (2, 'reverse'): lambda items: items[::-1], (2, 'map'): lambda items, f: [called(f, x) for x in items],
-    (2, 'keep'): lambda items, f: [x for x in items if called(f, x)], (2, 'join'): l_join, (2, 'first'): l_end(0), (2, 'last'): l_end(-1), (2, 'get'): l_get, (2, 'count'): lambda items, item: sum(x == item for x in items),
+    (2, 'keep'): lambda items, f: [x for x in items if called(f, x)], (2, 'join'): l_join, (2, 'first'): l_end(0), (2, 'last'): l_end(-1), (2, 'get'): l_get,
     (3, 'sort'): m_sort, (3, 'top'): m_top, (3, 'get'): lambda table, key, default=None: table.get(key, default), (3, 'has'): has, (3, 'keys'): list, (3, 'values'): lambda table: list(table.values()),
     (3, 'items'): lambda table: [[key, value] for key, value in table.items()],
 }

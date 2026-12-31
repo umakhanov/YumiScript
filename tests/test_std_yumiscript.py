@@ -1470,7 +1470,7 @@ class CoverageAndDocs(unittest.TestCase):
             for name in row["missing"]:
                 self.assertIn((row["module"], name), self.coverage.NOT_PORTED_REASON, f"std.{row['module']}.{name} is neither ported nor explained")
             for name in row["extra"]:
-                self.assertIn((row["module"], name), {("database", "notify"), ("database", "listen"), ("database", "next_notification"), ("database", "unlisten"), ("database", "close_listener"), ("database", "copy_from"), ("database", "copy_to"), ("database", "rename"), ("database", "drop"), ("database", "change"), ("database", "step"), ("database", "columns"), ("database", "tables")}, f"unexpected extra export std.{row['module']}.{name}")
+                self.assertIn((row["module"], name), {("database", "notify"), ("database", "listen"), ("database", "next_notification"), ("database", "unlisten"), ("database", "close_listener"), ("database", "copy_from"), ("database", "copy_to"), ("database", "rename"), ("database", "drop"), ("database", "change"), ("database", "step")}, f"unexpected extra export std.{row['module']}.{name}")
 
     def test_every_ported_name_has_a_differential_case(self):
         """Static check on this file: each ported function appears as the function of at least one Case(...) of its module."""
@@ -1495,7 +1495,6 @@ class CoverageAndDocs(unittest.TestCase):
                     ("database", "open"), ("database", "close"), ("database", "kind"), ("database", "query"), ("database", "execute"), ("database", "transaction"), ("database", "atomic"), ("database", "find"), ("database", "get"), ("database", "count"), ("database", "insert"), ("database", "update"), ("database", "delete"),
                     ("database", "blob"), ("database", "model"), ("database", "save"), ("database", "load"), ("database", "all"), ("database", "remove"), ("database", "migrate"), ("database", "rollback"), ("database", "schema_version"), ("database", "migration_status"), ("database", "backup"), ("database", "restore"),
                     ("database", "any_of"), ("database", "none_of"), ("database", "is_not"), ("database", "more"), ("database", "less"), ("database", "at_least"), ("database", "at_most"), ("database", "like"), ("database", "ilike"),
-                    ("database", "has"), ("database", "same"), ("database", "search"), ("database", "either"), ("database", "page"), ("database", "add"), ("database", "totals"), ("database", "linked"),  # tests/test_database_words.py, beside the reference
                                                                                                                        ("http", "request"), ("http", "json"), ("http", "quote"), ("http", "unquote"), ("http", "join"),
                                                                                                                        ("threading", "map"), ("async", "gather")}:  # sqlite, http, database: need std.net / the helper process, tests/test_native_sqlite.py, tests/test_native_http.py (http.join against urljoin: tests/apps/test_std_html_archive_chart.py), tests/test_native_database*.py (the whole database set is compared with the reference there); threading.map and async.gather take functions (a Case holds data only), tests/test_native_threading.py
                     missing.append(f"std.{row['module']}.{name}")

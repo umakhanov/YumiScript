@@ -11,7 +11,7 @@ let name = "  Ann Lee "
 print(name.trim().upper())
 let words = "red green blue".split()
 print(words, len(words), words[0], words[-1])
-print("green" in words, "ree" in "green", "green".find("n"), "green".count("e"))
+print("green" in words, "ree" in "green", "green".find("n"))
 print("a-b".replace("-", "+"), "photo.png".ends(".png"), "one\ntwo".lines())
 print("hello"[0:2], "hello"[2:], "hello"[:-1])
 ```

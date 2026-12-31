@@ -9,7 +9,7 @@
 | Я хочу | Откройте по порядку |
 |---|---|
 | **первый день**: понять, что такое программа | [FIRST_DAY_RU.md](FIRST_DAY_RU.md): 15 идей и пять программ; потом [EXERCISES.md](EXERCISES.md) |
-| **первый сайт** | [Сайт за семь дней](course/ru/README.md), с нуля; правила коротко: [SITES_RU.md](SITES_RU.md); восемь готовых: [examples/sites](../examples/sites/README.md); потом [TUTORIAL_WEBAPP_RU.md](TUTORIAL_WEBAPP_RU.md): база, вход, API |
+| **первый сайт** | раздел сайта в [FIRST_DAY_RU.md](FIRST_DAY_RU.md), потом [TUTORIAL_WEBAPP_RU.md](TUTORIAL_WEBAPP_RU.md): база, вход, API за час |
 | **первый бот** | [TUTORIAL_RU.md](../TUTORIAL_RU.md), шаг 6 (проверка без токена), потом [TUTORIAL_BOT_RU.md](TUTORIAL_BOT_RU.md) |
 | **первая игра** или окно | [TUTORIAL_UI_RU.md](TUTORIAL_UI_RU.md), потом готовые игры: `yumiscript init river --template game2d`, `--template game3d` |
 | **перейти с** другого языка | [Python](LEARN_VS_PYTHON_RU.md), [JavaScript](FROM_JAVASCRIPT.md), [C#](FROM_CSHARP.md), [C++](FROM_CPP.md) |
@@ -25,9 +25,8 @@
 | Продавать в Telegram за звёзды, альбомы, видео | [STARS_AND_FILMS.md](STARS_AND_FILMS.md) |
 | Фото: другой размер, текст на картинке, WebP | [PICTURES_RU.md](PICTURES_RU.md) |
 | Вы хотите сделать на странице то, для чего берут JavaScript | [WITHOUT_JAVASCRIPT.md](WITHOUT_JAVASCRIPT.md) |
-| Вы хотите знать, чего YumiScript не хватает против Python, C++, C# и JavaScript | [FEATURES_VS_RU.md](FEATURES_VS_RU.md); что дальше: [PROPOSALS_2_0.md](PROPOSALS_2_0.md), быстрый запуск |
+| Вы хотите знать, чего YumiScript не хватает против Python, C++, C# и JavaScript | [FEATURES_VS_RU.md](FEATURES_VS_RU.md); что дальше: [PLAN_1_1_RU.md](PLAN_1_1_RU.md), быстрый запуск |
 | Вы хотите знать, что 1.0 обещает сохранить и как перейти с 0.6 | [COMPATIBILITY_1_0.md](COMPATIBILITY_1_0.md) |
-| **Обзор с программами**: страница из готовых частей, вход и роли, бот с кнопками, 3D, игры | [OVERVIEW_RU.md](OVERVIEW_RU.md) |
 | Написать и запустить первую программу | [QUICKSTART.md](../QUICKSTART.md) |
 | Пошаговый учебник по языку | [TUTORIAL_RU.md](../TUTORIAL_RU.md) |
 | Тексты, списки и словари: всё нужное на одной странице | [TEXT_LISTS_MAPS_RU.md](TEXT_LISTS_MAPS_RU.md) |
@@ -90,7 +89,7 @@
 | I want | Open in this order |
 |---|---|
 | **the first day**: what a program is | [FIRST_DAY_EN.md](FIRST_DAY_EN.md): 15 ideas and five programs; then [EXERCISES.md](EXERCISES.md) |
-| **the first site** | [A site in seven days](course/en/README.md), from nothing; the rules in short: [SITES_EN.md](SITES_EN.md); eight that are ready: [examples/sites](../examples/sites/README.md); then [TUTORIAL_WEBAPP_EN.md](TUTORIAL_WEBAPP_EN.md) |
+| **the first site** | the site in [FIRST_DAY_EN.md](FIRST_DAY_EN.md), then [TUTORIAL_WEBAPP_EN.md](TUTORIAL_WEBAPP_EN.md): database, login, API in an hour |
 | **the first bot** | [the template](../yumiscript_core/templates/telegram/README.md), tried without a token; more in [TUTORIAL_BOT_RU.md](TUTORIAL_BOT_RU.md) (Russian) |
 | **the first game** or a window | [TUTORIAL_UI_EN.md](TUTORIAL_UI_EN.md), then the finished games: `yumiscript init river --template game2d`, `--template game3d` |
 | **to come from** another language | [Python](LEARN_VS_PYTHON_RU.md) (Russian), [JavaScript](FROM_JAVASCRIPT.md), [C#](FROM_CSHARP.md), [C++](FROM_CPP.md) |
@@ -151,7 +150,6 @@
 | Security | [SECURITY.md](../SECURITY.md) |
 | Running the tests of the project | [TESTING.md](TESTING.md) |
 | What YumiScript runs on | [PLATFORMS.md](PLATFORMS.md) |
-| **An overview with programs**: a page out of ready sections, sign-in and roles, bots with buttons, 3D, games | [OVERVIEW_EN.md](OVERVIEW_EN.md) |
 | What changed | [CHANGELOG.md](../CHANGELOG.md), [RELEASE_NOTES_1.0.0.md](../RELEASE_NOTES_1.0.0.md) |
 | How the compiler and the virtual machine work | [ARCHITECTURE.md](../ARCHITECTURE.md), [COMPILER.md](../COMPILER.md), [VIRTUAL_MACHINE.md](../VIRTUAL_MACHINE.md), [BUILD_ON_YUMISCRIPT.md](BUILD_ON_YUMISCRIPT.md) |
 | Taking part in the development | [CONTRIBUTING.md](../CONTRIBUTING.md) |

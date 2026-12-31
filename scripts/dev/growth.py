@@ -74,13 +74,6 @@ FORMS["a set"] = lambda n: "let a = collections.unique([" + many(n, str, ", ") +
 FORMS["a call with many"] = lambda n: "print(max(" + many(n, str, ", ") + "))\n"
 FORMS["statements"] = lambda n: "var x = 0\n" + "x += 1\n" * n + "print(x)\n"
 FORMS["statements in a function"] = lambda n: "fn f() {\n    var x = 0\n" + "    x = x * 3 % 1000 + 1\n" * n + "    return x\n}\nprint(f())\n"
-FORMS["parts of a page"] = lambda n: 'web.get("/", fn() => page("a") {\n' + many(n, lambda i: '    card(padding = %d, hover = "lift") {\n        title("t%d")\n        text("x")\n    }\n' % (i % 40, i)) + "})\n"
-FORMS["parts in parts"] = lambda n: many(n, lambda i: 'fn p%d() => page("a") { ' % i + "card { " * 12 + 'text("x")' + " }" * 12 + " }\n") + "print(1)\n"
-FORMS["parts that choose"] = lambda n: 'fn home(xs) => page("a") {\n' + many(n, lambda i: '    for x in xs { if x > %d { text(str(x)) } else { button("b", "/b") } }\n' % i) + "}\nprint(1)\n"
-FORMS["lists by loops"] = lambda n: "let xs = [1, 2]\n" + many(n, lambda i: "let v%d = [for x in xs { if x > 1 { x * %d } }]\n" % (i, i)) + "print(v0)\n"
-FORMS["a list by loops in loops"] = lambda n: "let xs = [1]\n" + many(n, lambda i: "print(" + "[for x in xs { " * 8 + "x" + " }]" * 8 + ")\n")
-FORMS["short functions"] = lambda n: many(n, lambda i: "fn f%d(a, b = 2) => a * b + %d\n" % (i, i)) + "print(f0(1))\n"
-FORMS["pairs"] = lambda n: "let xs = [(1, 2)]\n" + many(n, lambda i: "for (a, b) in xs { print(a + b + %d) }\nlet (c%d, d%d) = xs[0]\n" % (i, i, i)) + "print(c0)\n"
 FORMS["prints"] = lambda n: many(n, lambda i: 'print("line %d")\n' % i)
 FORMS["variables"] = lambda n: many(n, lambda i: "let v%d = %d\n" % (i, i)) + "print(v0)\n"
 FORMS["variables of a function"] = lambda n: "fn f() {\n" + many(n, lambda i: "    let v%d = %s\n" % (i, i if i == 0 else "v%d + 1" % (i - 1))) + "    return v0\n}\nprint(f())\n"

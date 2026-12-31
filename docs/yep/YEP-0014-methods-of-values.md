@@ -19,19 +19,18 @@ print(fruits.sort().join(" < "), fruits.has("fig"), fruits.find("plum"))
 | `s.trim()` `s.upper()` `s.lower()` `s.replace(old, new)` | a new text; `s.trim("/")` takes these characters off both ends, `s.replace(old, new, 1)` changes at most so many places |
 | `s.starts(x)` `s.ends(x)` `s.has(x)` | true or false |
 | `s.find(x)` | the place, `null` when it is not there (before 0.9: -1) |
-| `s.count(x)` `s.reverse()` | how many times it is there (places do not overlap); the letters from the last to the first |
 
 | list | |
 |---|---|
 | `xs.add(x)` `xs.insert(i, x)` | change the variable |
 | `xs.remove(i)` | changes the variable, gives the item |
-| `xs.has(x)` `xs.find(x)` `xs.count(x)` | is it there; its place, `null` when not; how many times |
+| `xs.has(x)` `xs.find(x)` | is it there; its place, `null` when not |
 | `xs.sort(key = null, reverse = false)` `xs.reverse()` `xs.map(f)` `xs.keep(f)` | a new list |
 | `xs.join(separator)` | a text; the items are shown as `print` shows them |
 | `xs.first()` `xs.last()` | the item; an empty list is an error |
 | `xs.get(i)` `xs.get(i, instead)` | the item at this place, `null` or `instead` when there is no such place (0.9.0); -1 is the last one, as in `xs[-1]`; anything but an int is an error |
 
-A range has those that only read: `find has count sort reverse map keep join first last get`, as in `range(5).map(f)`. `first`, `last` and `has` make no list.
+A range has those that only read: `find has sort reverse map keep join first last get`, as in `range(5).map(f)`. `first`, `last` and `has` make no list.
 
 | map | |
 |---|---|

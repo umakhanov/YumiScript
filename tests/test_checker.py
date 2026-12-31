@@ -48,7 +48,7 @@ FAILS = {
     'abstract class A(x) { }\nA(1)': ["2:1: E222 A is abstract, no object can be made of it"],
     'class A(x) {\n    fn f() { return 1 }\n    fn f() { return 2 }\n}': ["1:1: E222 A has f twice"],
     'class A(x) { }\nclass B(x) extends A { }': ["2:1: E222 B has the field x, and A above it has it too: only the new fields are written here"],
-    'let xs = [1]\nxs.append(2)': ["2:3: E223 a list has no method append, it has add, insert, remove, has, find, sort, reverse, map, keep, join, first, last, get, count"],
+    'let xs = [1]\nxs.append(2)': ["2:3: E223 a list has no method append, it has add, insert, remove, has, find, sort, reverse, map, keep, join, first, last, get"],
     'let m = {"a": 1}\nprint(m["b"])': ['2:7: E224 this map has no b, it has a'],
     'print("n: " + 5)': ['1:7: E224 a text + a number does not exist: write + str(...), or put it into a text with f"${...}"'],
     'fn half(n: int) { return "x" + n }\nhalf(1)': ['1:26: E224 a text + a number does not exist: write + str(...), or put it into a text with f"${...}"'],

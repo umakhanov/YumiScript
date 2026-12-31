@@ -20,7 +20,7 @@ STD = ROOT / "selfhost" / "std"
 # program instead of calling a runtime function (driver.visit); their text travels in the bundle like the runtime
 # (selfhost/std/_sqlite_client.yus is a symbolic link to ecosystem/sqlite/sqlite.yus, the client of the syslib SQLite helper: std/sqlite.yus imports it by that name)
 STD_VARIANTS = ["_debug", "_ui_host_web", "_values"]  # files that the compiler puts in place of another one for a target (driver.yus: visit)
-STD_MODULES = ["decimal", "datetime", "random", "compression", "network", "statistics", "config", "xml", "regex", "testing", "errors", "validation", "sqlite", "database", "web", "ui", "draw", "http", "html", "chart", "site", "qr", "video", "accounts", "image", "archive", "game", "ai", "api", "grpc", "email", "threading", "telegram", "async", "tasks", "parallel", "clib", "secrets"]
+STD_MODULES = ["decimal", "datetime", "random", "compression", "network", "statistics", "config", "xml", "regex", "testing", "errors", "validation", "sqlite", "database", "web", "ui", "draw", "http", "html", "chart", "qr", "video", "image", "archive", "game", "ai", "api", "grpc", "email", "threading", "telegram", "async", "tasks", "parallel", "clib", "secrets"]
 
 
 def std_file(name):

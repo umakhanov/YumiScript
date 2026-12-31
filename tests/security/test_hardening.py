@@ -88,7 +88,7 @@ class HeapCheckMode(unittest.TestCase):
     """YUMI_HEAP_CHECK=1, the runtime's sanitizer mode: a runtime with a deliberately injected memory bug (a copy of selfhost/native/rt
     given with --runtime-dir) must run silently without the mode and be stopped with status 70 and a `YumiScript heap check:` line with it."""
 
-    GROW = """    rt_move(d, ld(b, 24), ld(b, 8) * 8)
+    GROW = """    memcpy(d, ld(b, 24), ld(b, 8) * 8)
     rt_blk_free(ld(b, 24), cap * 8)
     st(b, 16, shr(bytes, 3))
     st(b, 24, d)"""
@@ -126,7 +126,7 @@ class HeapCheckMode(unittest.TestCase):
         self.assertIn("YumiScript heap check: " + expected, checked.err)
 
     def test_write_after_free_is_found(self):
-        runtime = self.buggy_runtime("rt_uaf", """    rt_move(d, ld(b, 24), ld(b, 8) * 8)
+        runtime = self.buggy_runtime("rt_uaf", """    memcpy(d, ld(b, 24), ld(b, 8) * 8)
     let old = ld(b, 24)
     rt_blk_free(old, cap * 8)
     if cap >= 8 { st(old, 8, 12345) }
@@ -135,7 +135,7 @@ class HeapCheckMode(unittest.TestCase):
         self.check(runtime, "write to freed memory")
 
     def test_double_free_is_found(self):
-        runtime = self.buggy_runtime("rt_double", """    rt_move(d, ld(b, 24), ld(b, 8) * 8)
+        runtime = self.buggy_runtime("rt_double", """    memcpy(d, ld(b, 24), ld(b, 8) * 8)
     let old = ld(b, 24)
     rt_blk_free(old, cap * 8)
     if cap >= 8 { rt_blk_free(old, cap * 8) }

@@ -1,1 +1,0 @@
-print(*sorted([5, 2, 9, 1], reverse=True))

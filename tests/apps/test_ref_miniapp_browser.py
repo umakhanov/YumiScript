@@ -268,12 +268,11 @@ class TestMiniAppInChromium(unittest.TestCase):
         self.clean(page)
 
     def test_session_token_expiry_signs_in_again_silently(self):
-        # (the end of a session is a whole second: with 1 the new one, made at x.98, was over before the request was repeated)
-        self.start("--ttl", "2")
+        self.start("--ttl", "1")
         page = self.page(PHONE, user={"id": 7001, "first_name": "Ttl"})
         self.open(page)
         first = R.get_json(self.app.base + "/metrics")[1]["sessions"]
-        time.sleep(3.6)
+        time.sleep(2.6)
         self.add_with_main_button(page, "after expiry")                 # the token is dead: the page signs in again by itself and repeats the request
         self.assertEqual(R.get_json(self.app.base + "/metrics")[1]["sessions"], first + 1, "the server signed the user in once more")
         self.assertEqual(page.locator("#toast:not([hidden])").count(), 0, "no error was shown")

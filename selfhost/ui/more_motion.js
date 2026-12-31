@@ -91,15 +91,6 @@
     }, { passive: true });
   }
 
-  // ---- a button that comes a little towards the mouse
-  function magnet(el) {
-    if (!mouse || calm) return;
-    const k = Number(el.dataset.magnet); let r = null;
-    el.addEventListener("pointerenter", () => { r = el.getBoundingClientRect(); });
-    el.addEventListener("pointermove", (e) => { if (r) el.style.translate = ((e.clientX - r.left - r.width / 2) * k).toFixed(1) + "px " + ((e.clientY - r.top - r.height / 2) * k).toFixed(1) + "px"; }, { passive: true });
-    el.addEventListener("pointerleave", () => { r = null; el.style.translate = ""; });
-  }
-
   // ---- a row that is turned by hand
   function carousel(box) {
     const row = box.querySelector(".turn"), names = box.dataset.turn.split("|"), bar = document.createElement("div");
@@ -121,7 +112,7 @@
     const once = (what, act) => each(el, what, (one) => { if (!known.has(one)) { known.add(one); act(one); } });
     once("[data-pin]", (one) => pins.add({ el: one, at: -1, kids: "scenes" in one.dataset ? [...one.firstElementChild.children] : [] }));
     once("[data-roll]", (one) => rolls.add({ el: one, how: one.dataset.roll, speed: Number(one.dataset.speed || 0), now: null }));
-    once("[data-turn]", carousel); once("[data-magnet]", magnet);
+    once("[data-turn]", carousel);
     once("[data-later]", (one) => ready.then(() => { if (near) near.observe(one); else one.src = one.dataset.later; }));
     once(".mv:not([data-roll]),[data-count],video[data-quiet]", (one) => { if (calm && one.tagName === "VIDEO") { one.pause(); one.controls = true; } later(one); });
   }

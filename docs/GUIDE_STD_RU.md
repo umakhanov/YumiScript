@@ -217,9 +217,7 @@ let TEXTS = {
 }
 web.get(app, "/", fn(req) {
     let say = web.texts(req, TEXTS)
-    return page(say("hello", {"name": "Аня"}), language = web.language(req, ["ru", "en"])) {
-        text(say("cakes", {"n": 3}))
-    }
+    return web.page(ui.html(say("hello", {"name": "Аня"}), ui.text(say("cakes", {"n": 3})), {"language": web.language(req, ["ru", "en"])}))
 })
 ```
 
@@ -236,11 +234,11 @@ fn enter(req, person) { web.session_set(req, "user", person["service"] + ":" + p
 web.login_with(app, "google", id = secrets.env("GOOGLE_ID"), secret = secrets.env("GOOGLE_SECRET"), done = enter)
 web.login_with(app, "telegram", id = secrets.env("TELEGRAM_ID"), secret = secrets.env("TELEGRAM_SECRET"), done = enter)
 web.login_with(app, "apple", id = "com.cakes.site", secret = web.apple_secret("TEAM123456", "KEY1234567", secrets.env("APPLE_KEY")), done = enter)
-web.get(app, "/", fn(req) => page("Вход") {
-    link("Войти через Google", "/login/google?to=/orders")
-    link("Войти через Telegram", "/login/telegram")
-    link("Войти через Apple", "/login/apple")
-})
+web.get(app, "/", fn(req) => web.page(ui.html("Вход", [
+    ui.link("Войти через Google", "/login/google?to=/orders"),
+    ui.link("Войти через Telegram", "/login/telegram"),
+    ui.link("Войти через Apple", "/login/apple")
+])))
 ```
 
 В `person` есть `service`, `id`, `name`, `email`, `picture`, у Telegram ещё `username` и `phone`. Почта стоит там, только если сервис её подтвердил, иначе текст пустой. Запоминайте `service` и `id`: почта и имя могут смениться.
@@ -289,12 +287,13 @@ print(crypto.check_password("correct horse", kept), crypto.check_password("wrong
 `web.get`, `web.post`, `web.put`, `web.patch`, `web.delete` берут параметры запроса из параметров функции. Имя из пути (`:id`) берётся из пути, остальные — из адреса (`get`, `delete`) или из тела JSON либо формы (`post`, `put`, `patch`). Параметр `req` — весь запрос.
 
 ```yumiscript native
-web.get("/hello/:name", fn(name, times: int = 1) => {"text": "Hello, $name", "times": times})
-web.post("/sum", fn(a: int, b: int = a) => a + b)
+let app = web.app()
+web.get(app, "/hello/:name", fn(name, times: int = 1) => {"text": "Hello, $name", "times": times})
+web.post(app, "/sum", fn(a: int, b: int = a) => a + b)
 var books = {1: {"title": "Dune"}}
-web.get("/books/:id", fn(id: int) => books[id])
-web.delete("/books/:id", fn(id: int) { books.remove(id) })
-web.run(8000)
+web.get(app, "/books/:id", fn(id: int) => books[id])
+web.delete(app, "/books/:id", fn(id: int) { books.remove(id) })
+web.run(app, 8000)
 ```
 
 - Книги с таким `id` нет: ответ 404. Так отвечает `books[id]`, когда ключ взят из пути; другой ненайденный ключ это ошибка программы, ответ 500 ([YEP-0022](yep/YEP-0022-the-address-names-nothing.md)).

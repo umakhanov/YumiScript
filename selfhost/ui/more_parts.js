@@ -1,8 +1,6 @@
 // tabs, a table that sorts itself, a copy button, a countdown, a line about cookies, "this came into sight"
 (() => {
   const M = YumiScriptMore;
-  // a link to a place of the same page closes the window it stands in
-  M.up(".popup", (box) => box.addEventListener("click", (e) => { const a = e.target.closest("a[href^='#']"); if (a && box.matches(":popover-open")) box.hidePopover(); }));
   let numbers = 0;
   M.up(".tabs", (box) => {
     const list = document.createElement("div"); list.className = "tab-list"; list.setAttribute("role", "tablist");

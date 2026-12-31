@@ -419,9 +419,6 @@ fn lex_chars(chars: &[char], mut line: u32, mut col: u32) -> Result<Vec<Token>, 
     let mut literals: Vec<bool> = Vec::new();
     let mut braces: Vec<Option<usize>> = Vec::new();
     let mut after_parameters: Option<usize> = None;
-    // the braces with parts, `card { ... }`, are such a body too, those of `if VALUE {` are not; a `for` in [ ] makes a list: (the open ( and [ around an `if` or `for`
-    // that waits for them, is it a `for`) (docs/yep/YEP-0035-parts-in-braces.md, YEP-0036-lists-by-loops.md)
-    let mut waiting: Vec<(usize, bool)> = Vec::new();
     let mut previous = "";
     let starts = |at: usize, text: &str| text.chars().enumerate().all(|(k, c)| chars.get(at + k) == Some(&c));
     while pos < chars.len() {
@@ -564,18 +561,6 @@ fn lex_chars(chars: &[char], mut line: u32, mut col: u32) -> Result<Vec<Token>, 
                 if after_parameters == Some(literals.len()) {
                     braces.push(Some(depth));
                     depth = 0;
-                } else if waiting.last().is_some_and(|w| w.0 == literals.len())
-                    && matches!(previous, "ID" | "NUMBER" | "STRING" | "FSTRING" | ")" | "]" | "}" | "true" | "false" | "null")
-                {
-                    if waiting.pop().is_some_and(|w| w.1) {
-                        braces.push(Some(depth));
-                        depth = 0;
-                    } else {
-                        braces.push(None);
-                    }
-                } else if previous == "ID" || previous == ")" {
-                    braces.push(Some(depth));
-                    depth = 0;
                 } else {
                     braces.push(None);
                 }
@@ -587,7 +572,6 @@ fn lex_chars(chars: &[char], mut line: u32, mut col: u32) -> Result<Vec<Token>, 
                 }
             }
             "=>" => after_parameters = None,
-            "if" | "for" => waiting.push((literals.len(), token_kind == "for")),
             _ => {}
         }
         if token_kind != "COMMENT" && token_kind != "SPACE" && !is_newline {

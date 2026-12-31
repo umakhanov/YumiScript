@@ -56,8 +56,8 @@
 | std.config | 2 | load, parse | - | - | - | - |
 | std.crypto | 9 | - | - | - | all 9: cryptography is excluded by the rules | - |
 | std.csv | 3 | - | - | - | all 3: not started | - |
-| std.database | 42 | add, any_of, at_least, at_most, either, has, ilike, is_not, less, like, linked, more, none_of, page, same, search, totals | all, atomic, backup, blob, close, count, delete, execute, find, get, insert, kind, load, migrate, migration_status, model, open, query, remove, restore, rollback, save, schema_version, transaction, update | - | - | change, close_listener, columns, copy_from, copy_to, drop, listen, next_notification, notify, rename, step, tables, unlisten |
-| std.datetime | 12 | add, date, days, format, local, moment, now, parts, timestamp, today, utc, weekday | - | - | - | - |
+| std.database | 34 | any_of, at_least, at_most, ilike, is_not, less, like, more, none_of | all, atomic, backup, blob, close, count, delete, execute, find, get, insert, kind, load, migrate, migration_status, model, open, query, remove, restore, rollback, save, schema_version, transaction, update | - | - | change, close_listener, copy_from, copy_to, drop, listen, next_notification, notify, rename, step, unlisten |
+| std.datetime | 11 | add, date, days, format, local, now, parts, timestamp, today, utc, weekday | - | - | - | - |
 | std.decimal | 23 | abs, add, compare, div, format, from_minor, is_decimal, is_zero, max, min, modes, mul, neg, parse, round, scale, sign, strip, sub, sum, to_int, to_minor, to_str | - | - | - | - |
 | std.encoding | 8 | base64, bytes_to_int, int_to_bytes, text, unbase64, utf8 | - | - | base64url (added to the reference and native runtime in G2 round 6; the pure-YumiScript port is not started); unbase64url (added to the reference and native runtime in G2 round 6; the pure-YumiScript port is not started) | - |
 | std.errors | 2 | fail, make | - | - | - | - |
@@ -76,14 +76,12 @@
 | std.statistics | 4 | mean, median, stdev, variance | - | - | - | - |
 | std.string | 16 | ends_with, is_alnum, is_digit, is_identifier, is_letter, is_space, join, lower, replace, split, starts_with, trim, upper, valid_code | chars, slice | - | - | - |
 | std.system | 5 | - | - | - | all 5: platform primitive (environment, exit) | - |
-| std.tasks | 17 | at, cancel, done, drain, every, failed, gather, map, queue, shutdown, sleep, spawn, stats, stop, submit, timeout, wait | - | - | - | - |
+| std.tasks | 16 | cancel, done, drain, every, failed, gather, map, queue, shutdown, sleep, spawn, stats, stop, submit, timeout, wait | - | - | - | - |
 | std.testing | 2 | equal, require | - | - | - | - |
 | std.threading | 1 | - | - | map (same results, order and errors; `workers` green threads (rt/coro.yus) take the items w, w + workers, ...; sleeps overlap, CPU work is not sped up; tests/test_native_threading.py, tests/test_native_coroutines.py) | - | - |
 | std.time | 3 | - | - | - | all 3: platform primitive (clock, sleep) | - |
 | std.validation | 3 | identifier, in_range, matches | - | - | - | - |
 | std.xml | 1 | parse | - | - | - | - |
-
-Reference names in 33 modules: 241.  PORTED pure: 146; PRIMITIVE-BACKED: 34; PARTIAL: 3; NOT PORTED: 58.  In the 26 modules that have a file here: 183 of 201 names (146 pure).
 
 Reference names in 33 modules: 231.  PORTED pure: 136; PRIMITIVE-BACKED: 34; PARTIAL: 3; NOT PORTED: 58.  In the 26 modules that have a file here: 173 of 191 names (136 pure).
 

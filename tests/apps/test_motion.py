@@ -206,7 +206,7 @@ web.run(app, 0)
         blocks = {name: re.findall(r"```yumiscript native\n(.*?)\n```", (ROOT / f"docs/MOTION_{name}.md").read_text(), re.S) for name in ("EN", "RU")}
         self.assertEqual(blocks["EN"], blocks["RU"])
         for effect in ("appear", "hover", "tilt", "glow", "animate", "on_scroll", "parallax", "reading_bar", "pinned", "scenes", "write", "flow", "count_up", "marquee", "carousel", "backdrop", "over", "glass", "zoom", "video", "embed", "gradient", "fade_out", "fluid", "font"):
-            self.assertTrue(any(re.search(rf"\b{effect}(?:\(| = | {{)", one) for one in blocks["EN"]), effect)
+            self.assertTrue(any(f"ui.{effect}(" in one for one in blocks["EN"]), effect)
         r = self.said("let parts = [" + ",\n".join(blocks["EN"]) + "]\nprint(len(parts), len(ui.html(\"All\", parts, {\"page_change\": \"zoom\"})) > 9000)")
         self.assertEqual(r.stdout, f"{len(blocks['EN'])} true\n", r.stderr)
 

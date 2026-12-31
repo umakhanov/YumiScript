@@ -615,29 +615,25 @@ class Swarm:
         self.deflate = deflate
         self.texts = [[] for _ in self.peers]
 
-    def take(self, i):
-        """The complete frames that peer i has read already."""
-        for op, rsv1, payload in self.peers[i].frames():
-            if op != 1:
-                continue
-            if rsv1:
-                payload = zlib.decompressobj(-15).decompress(payload + b"\x00\x00\xff\xff")
-            self.texts[i].append(json.loads(payload))
-
     def pump(self, seconds):
         """Reads from all sockets for up to `seconds`; stops early when nothing arrived for a second (0.3 s was a pause of a busy machine)."""
         end = time.monotonic() + seconds
         quiet = time.monotonic() + 1
         byfd = {p.fileno(): i for i, p in enumerate(self.peers)}
-        for i in range(len(self.peers)):         # what came in one read with the answer 101: nothing more has to come for the last client, and its hello was never looked at
-            self.take(i)
         while time.monotonic() < end:
             r, _, _ = select.select(list(byfd), [], [], 0.05)
             if r:
                 quiet = time.monotonic() + 1
             for fd in r:
-                self.peers[byfd[fd]].pull()
-                self.take(byfd[fd])
+                i = byfd[fd]
+                p = self.peers[i]
+                p.pull()
+                for op, rsv1, payload in p.frames():
+                    if op != 1:
+                        continue
+                    if rsv1:
+                        payload = zlib.decompressobj(-15).decompress(payload + b"\x00\x00\xff\xff")
+                    self.texts[i].append(json.loads(payload))
             if not r and time.monotonic() > quiet:
                 break
 

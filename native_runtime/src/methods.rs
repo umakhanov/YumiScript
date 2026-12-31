@@ -11,15 +11,15 @@ pub struct Method {
 }
 
 pub const HIDDEN: &[&str] = &["\u{1}cut", "\u{1}unpack", "\u{1}form", "\u{1}changes", "\u{1}change", "\u{1}div", "\u{1}gap"];
-const OF_TEXT: &[&str] = &["split", "lines", "trim", "upper", "lower", "replace", "starts", "ends", "find", "has", "reverse", "count"];
-const OF_LIST: &[&str] = &["add", "insert", "remove", "has", "find", "sort", "reverse", "map", "keep", "join", "first", "last", "get", "count"];
+const OF_TEXT: &[&str] = &["split", "lines", "trim", "upper", "lower", "replace", "starts", "ends", "find", "has"];
+const OF_LIST: &[&str] = &["add", "insert", "remove", "has", "find", "sort", "reverse", "map", "keep", "join", "first", "last", "get"];
 const OF_MAP: &[&str] = &["get", "has", "add", "remove", "sort", "top", "keys", "values", "items"];
 /// Is it the name of a method of texts, lists, maps or ranges?
 pub fn is_name(name: &str) -> bool {
     [OF_TEXT, OF_LIST, OF_MAP, OF_RANGE].iter().any(|names| names.contains(&name))
 }
 
-const OF_RANGE: &[&str] = &["find", "has", "sort", "reverse", "map", "keep", "join", "first", "last", "get", "count"];
+const OF_RANGE: &[&str] = &["find", "has", "sort", "reverse", "map", "keep", "join", "first", "last", "get"];
 
 /// The parameters of a method and how many of them must be given.
 fn parameters(name: &str) -> (&'static [&'static str], usize) {
@@ -29,7 +29,7 @@ fn parameters(name: &str) -> (&'static [&'static str], usize) {
         "join" => (&["separator"], 1),
         "replace" => (&["old", "new", "count"], 2),
         "starts" | "ends" => (&["text"], 1),
-        "find" | "has" | "count" => (&["item"], 1),
+        "find" | "has" => (&["item"], 1),
         "add" => (&["item", "n"], 1),
         "top" => (&["n"], 1),
         "insert" => (&["index", "item"], 2),
@@ -272,7 +272,6 @@ pub fn call(m: &Method, args: &[Value], ask: &mut dyn FnMut(&Value, Vec<Value>) 
             }
             Ok(list(lines))
         }
-        (Value::Str(s), "reverse") => Ok(Value::str(&s.chars().rev().collect::<String>())),
         (Value::Str(s), "replace") => {
             let old = text(name, &args[0])?;
             if old.is_empty() {
@@ -287,11 +286,6 @@ pub fn call(m: &Method, args: &[Value], ask: &mut dyn FnMut(&Value, Vec<Value>) 
         (Value::Str(s), "starts") => Ok(Value::Bool(s.starts_with(text(name, &args[0])?))),
         (Value::Str(s), "ends") => Ok(Value::Bool(s.ends_with(text(name, &args[0])?))),
         (Value::Str(s), "find") => Ok(s.find(text(name, &args[0])?).map_or(Value::Null, |at| Value::Int(s[..at].chars().count() as i64))),
-        (Value::Str(s), "count") => match text(name, &args[0])? {
-            "" => err("count needs a text to look for that is not empty"),
-            part => Ok(Value::Int(s.matches(part).count() as i64)),
-        },
-        (Value::List(l), "count") => Ok(Value::Int(l.iter().filter(|v| equal(v, &args[0])).count() as i64)),
         (Value::List(l), "find") => Ok(l.iter().position(|v| equal(v, &args[0])).map_or(Value::Null, |at| Value::Int(at as i64))),
         (Value::List(l), "first" | "last") => match if name == "first" { l.first() } else { l.last() } {
             Some(v) => Ok(v.clone()),

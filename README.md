@@ -1,9 +1,5 @@
 # YumiScript
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg"><img src="docs/images/logo-light.svg" alt="YumiScript" width="360"></picture>
-
-**[Learn, try it in the browser, read the documentation](https://umkh7.com/YumiScript/)**: the official site, in English and [Russian](https://umkh7.com/YumiScript/ru/).
-
 A programming language for sites, bots, games, windows and scripts. Short to write, checked before it starts, and what
 such programs need is already inside. Files end in `.yus`. *По-русски: [ниже](#yumiscript-по-русски).*
 
@@ -14,25 +10,26 @@ The guest book on the left, whole:
 ```yumiscript native
 var notes = []
 
-web.get("/", fn() => page("Guest book") {
-    title("Guest book")
-    form("/add") {
-        field("Your words", name = "words")
-        submit("Add")
-    }
-    list(notes)
-})
+fn home() {
+    return web.page(ui.html("Guest book", [
+        ui.title("Guest book"),
+        ui.form("/add", [ui.field("Your words", name = "words"), ui.submit("Add")]),
+        ui.list(notes)
+    ]))
+}
 
-web.post("/add", fn(words) {
+fn add(words) {
     if words != "" { notes.add(words) }
     return web.redirect("/")
-})
+}
 
-web.run(8000)
+let app = web.app()
+web.get(app, "/", home)
+web.post(app, "/add", add)
+web.run(app, 8000)
 ```
 
-No HTML, no JavaScript, no packages to install. A course of seven days for people who never programmed: [in Russian](docs/course/ru/README.md).
-A hundred small tasks beside Python, counted: [docs/TASKS_100.md](docs/TASKS_100.md).
+No HTML, no JavaScript, no packages to install.
 
 ![Two sites written in YumiScript: the page of an invented lamp and a chat with several models](docs/images/sites.webp)
 
@@ -44,7 +41,7 @@ The games in the first picture: `yumiscript init river --template game2d`, `cd r
 (on Linux a window needs Chrome, Chromium, Edge or the package `libwebkit2gtk-4.1-0`).
 
 > **Status: 1.0.0, stable.** A program that runs with 1.0 runs with every 1.x ([what is promised](docs/COMPATIBILITY_1_0.md), in Russian).
-> Tested on Linux x86-64, on macOS 26 (Apple processors, 102 checks; earlier files also on macOS 15.8 and 27.2) and on Windows Server 2025 (88 checks). Tell us how it went: [Issues](https://github.com/umakhanov/YumiScript/issues).
+> Tested on Linux x86-64, on macOS 15.8 (Apple processors, 102 checks; an earlier build also on macOS 27.2) and on Windows Server 2025 (88 checks). Tell us how it went: [Issues](https://github.com/umakhanov/YumiScript/issues).
 
 ## Start
 
@@ -83,7 +80,7 @@ and bots need `openssl` 3; `yumiscript doctor` says what is missing. Every relea
 - **Speed of built programs.** 30 small tasks: from level with Python 3.13 (adding very long integers) to 70 times faster;
   beside C++ (g++ -O2) from half of the time to 3 times as long ([numbers](docs/PERFORMANCE.md)). `yumiscript run`
   builds the program too before it starts: a small one begins after about 0.01 s, a small site after 1.2 s.
-- **The library.** Whole pages out of ready sections, sign-in and roles, sites and HTTPS, WebSocket, REST, GraphQL and gRPC, SQLite and PostgreSQL, Telegram bots, AI services,
+- **The library.** Sites and HTTPS, WebSocket, REST, GraphQL and gRPC, SQLite and PostgreSQL, Telegram bots, AI services,
   charts, 2D and 3D drawing, archives, passwords, work on all cores ([all of it](STANDARD_LIBRARY.md)).
 - **One command.** `run`, `build`, `check`, `test`, `fmt`, `debug`, `profile`, a package manager, 15 project templates, an
   extension for VS Code.
@@ -102,7 +99,6 @@ for beginners has not been measured with people yet. More: [known limits](KNOWN_
 | A web application in an hour | [TUTORIAL_WEBAPP_EN](docs/TUTORIAL_WEBAPP_EN.md) |
 | Windows and games | [TUTORIAL_UI_EN](docs/TUTORIAL_UI_EN.md) |
 | All documents | [README_DOCS](docs/README_DOCS.md) |
-| An overview, with programs | [OVERVIEW_EN](docs/OVERVIEW_EN.md) |
 | What changed | [RELEASE_NOTES_1.0.0](RELEASE_NOTES_1.0.0.md) |
 
 ## How it is made
@@ -127,18 +123,14 @@ the Apache License 2.0. The compiler and the tools are under the GNU GPL v3 with
 
 # YumiScript (по-русски)
 
-**[Учиться, попробовать прямо в браузере, прочитать документацию](https://umkh7.com/YumiScript/ru/)**: официальный сайт.
-
 Язык программирования для сайтов, ботов, игр, окон и скриптов. Коротко пишется, проверяется до запуска, а всё, что нужно
 таким программам, уже внутри. Файлы — `.yus`. Гостевая книга с картинки написана целиком вверху страницы: без HTML,
 JavaScript и установки пакетов. Страницы с движением и 3D тоже пишутся только на YumiScript ([как](docs/MOTION_RU.md)): оба сайта
 со второй картинки лежат в этом репозитории целиком, это [страница лампы](examples/reference_apps/landing/README.md) и [чат с ИИ](examples/reference_apps/aggregator/README.md)
 с кредитами, картинками, видео и ботом. Платные службы в нём проверены на имитаторах.
 
-Никогда не программировали? [Сайт за семь дней](docs/course/ru/README.md): курс с нуля.
-
 > **Статус: 1.0.0, стабильный выпуск.** Программа, которая работает в 1.0, работает во всех 1.x ([что обещано](docs/COMPATIBILITY_1_0.md)). Проверено на Linux
-> x86-64, на macOS 26 (процессоры Apple, 102 проверки; прежние файлы и на macOS 15.8 и 27.2) и на Windows Server 2025 (88 проверок).
+> x86-64, на macOS 15.8 (процессоры Apple, 102 проверки; более ранняя сборка и на macOS 27.2) и на Windows Server 2025 (88 проверок).
 > Расскажите, как прошло: [Issues](https://github.com/umakhanov/YumiScript/issues), можно по-русски.
 
 **Начать.** Скачайте архив для своей системы со [страницы выпусков](https://github.com/umakhanov/YumiScript/releases).
@@ -158,7 +150,7 @@ JavaScript и установки пакетов. Страницы с движе�
 - Сайты и HTTPS, SQLite и PostgreSQL, Telegram-боты, ИИ-сервисы, графики, 2D и 3D, работа на всех ядрах, 15 шаблонов проектов.
 
 **Чего нет.** Языком пока пользовались немногие, общего хранилища пакетов ещё нет, для iPhone сборки нет, проще ли он новичкам, на людях
-ещё не измерено. Подробно: [ограничения](KNOWN_LIMITATIONS.md) и [108 возможностей рядом с Python, C++, C# и JavaScript](docs/FEATURES_VS_RU.md), из них 20 нет (3 намеренно).
+ещё не измерено. Подробно: [ограничения](KNOWN_LIMITATIONS.md) и [108 возможностей рядом с Python, C++, C# и JavaScript](docs/FEATURES_VS_RU.md), из них 20 нет.
 
 **Куда дальше:** [первый день](docs/FIRST_DAY_RU.md) · [по программе каждого вида](examples/kinds/README.md) ·
 [сравнение с Python](docs/LEARN_VS_PYTHON_RU.md) · [веб-приложение за час](docs/TUTORIAL_WEBAPP_RU.md) ·

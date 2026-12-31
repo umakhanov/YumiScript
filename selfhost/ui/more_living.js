@@ -15,18 +15,14 @@ float n(vec3 x){vec3 i=floor(x),f=fract(x);f=f*f*(3.-2.*f);return mix(mix(mix(h(
 float q=n(p*1.6+vec3(0,0,s)),w=n(p*2.1+vec3(q*2.6,q*1.4,s*1.3)),v=n(vec3(u.x*1.1+w*1.9,u.y*2.4-q*1.2,s*.8+w));
 float f=pow(.5+.5*sin(v*9.+u.x*2.+w*4.),3.);vec3 o=mix(a,b,smoothstep(.2,.8,w));o=mix(o,c,smoothstep(.45,.95,v));
 o*=.10+1.05*f*smoothstep(.15,.9,v+.25*q);o+=c*pow(f,8.)*.28;float e=k*o.r+k*o.g+k*o.b;gl_FragColor=vec4(o*k,clamp(e,0.,1.));}`;
-  // a body in space that breathes: a ball whose skin is moved by noise, lit from two sides, with a rim of light.  A ray that passes the skin by less than a point still takes a share
-  // of its colour (`j`), so the outline is smooth at every density of the screen
+  // a body in space that breathes: a ball whose skin is moved by noise, lit from two sides, with a rim of light
   const ORB = HEAD + `float d(vec3 p){float s=t*.35;return length(p)-1.-.20*(n(p*1.7+vec3(0,s,s*.6))-.5)-.05*sin(p.y*5.+s*2.+3.*n(p*1.2+s));}
-void main(){vec2 u=(gl_FragCoord.xy-.5*r)/min(r.x,r.y)*2.7;float ul=length(u);if(ul>1.35){gl_FragColor=vec4(0);return;}
-vec3 o=vec3(0,0,3.4),w=normalize(vec3(u,-3.));float px=3.1/min(r.x,r.y),mid=-dot(o,w),half_=sqrt(max(mid*mid-10.1,0.)),z=mid-half_,far=mid+half_+.25,g=9.,at=z;
-for(int i=0;i<64;i++){float x=d(o+w*z);if(x<g){g=x;at=z+x*.9;}if(x<.0015||z>far)break;z+=max(x*.75,.003);}
-float cov=1.-smoothstep(.0015,.0015+1.6*px,g);vec3 q=vec3(0),s=vec3(0);float al=0.;
-if(cov>0.){vec3 p=o+w*at;vec2 e=vec2(.012,0);vec3 v=normalize(vec3(d(p+e.xyy)-d(p-e.xyy),d(p+e.yxy)-d(p-e.yxy),d(p+e.yyx)-d(p-e.yyx)));
+void main(){vec2 u=(gl_FragCoord.xy-.5*r)/min(r.x,r.y)*2.7;vec3 o=vec3(0,0,3.4),w=normalize(vec3(u,-3.));float z=2.,g=9.;bool hit=false;
+for(int i=0;i<44;i++){float x=d(o+w*z);g=min(g,x);if(x<.004){hit=true;break;}z+=x*.75;if(z>5.4)break;}
+vec3 q=vec3(0);float al=0.;if(hit){vec3 p=o+w*z;vec2 e=vec2(.012,0);vec3 v=normalize(vec3(d(p+e.xyy)-d(p-e.xyy),d(p+e.yxy)-d(p-e.yxy),d(p+e.yyx)-d(p-e.yyx)));
 vec3 l=normalize(vec3(-.6+m.x,.8+m.y,.7)),y=normalize(vec3(.9,-.5,.25));float f=pow(1.-max(dot(v,-w),0.),2.6),i=max(dot(v,l),0.),j=max(dot(v,y),0.);
-float bands=.5+.5*sin(6.*n(p*1.3+t*.1)+v.y*4.+f*5.);vec3 sk=mix(a,b,bands);s=sk*(.05+.55*i*i)+c*.75*j*j+mix(b,c,bands)*f*1.5+vec3(1)*pow(max(dot(reflect(w,v),l),0.),42.)*.75;s=min(s,1.);}
-float ed=smoothstep(.03,.0,g),ha=exp(-max(g,0.)*3.4)*.42*smoothstep(1.34,.95,ul);q=mix(b,c,.5)*ed*.9+mix(b,a,.5+.5*u.y/2.7)*ha;al=max(ed,ha);
-q=mix(q,s,cov);al=mix(al,1.,cov);gl_FragColor=vec4(q*k,al*min(k,1.));}`;
+float bands=.5+.5*sin(6.*n(p*1.3+t*.1)+v.y*4.+f*5.);vec3 sk=mix(a,b,bands);q=sk*(.05+.55*i*i)+c*.75*j*j+mix(b,c,bands)*f*1.5;q+=vec3(1)*pow(max(dot(reflect(w,v),l),0.),42.)*.75;al=1.;}
+float ha=exp(-max(g,0.)*3.4)*(hit?0.:.42)*smoothstep(1.34,.95,length(u));if(!hit){float ed=smoothstep(.03,.0,g);q+=mix(b,c,.5)*ed*.9;al=ed;}q+=mix(b,a,.5+.5*u.y/2.7)*ha;al=max(al,ha);gl_FragColor=vec4(q*k,al*min(k,1.));}`;
 
   // ui.paint: every layer adds a light of its colour; the numbers were checked where the page was written
   const LAYERS = {
@@ -91,11 +87,9 @@ q=mix(q,s,cov);al=mix(al,1.,cov);gl_FragColor=vec4(q*k,al*min(k,1.));}`;
     canvas.setAttribute("aria-hidden", "true"); box.append(canvas);
     const draw = kind === "paint" ? shader(canvas, paint(JSON.parse(d.layers)), colors, strength) : kind === "silk" ? shader(canvas, SILK, colors, strength) : kind === "orb" ? shader(canvas, ORB, colors, strength) : kind === "grain" ? grain(canvas, strength) : kind === "grid" ? grid(canvas, colors, strength) : dots(canvas, kind, colors, strength);
     if (!draw) { canvas.remove(); box.dataset.plain = ""; return; }
-    let turn = 0, best = 1; let shown = false, asked = false, last = 0, slow = 0, quick = 0, x = 0, y = 0, tx = 0, ty = 0, w = 0, h = 0;
-    // the soft ones are drawn with few points; the body has an outline, so it gets the real points of the screen, up to about a million
-    const most = () => { const wide = Math.max(1, box.clientWidth), dense = Math.min(2, devicePixelRatio || 1); return kind === "orb" ? Math.min(dense, Math.sqrt(1.1e6 / (wide * Math.max(1, box.clientHeight)))) : heavy ? Math.min(1, 900 / wide) : dense; };
+    let turn = 0; const best = heavy ? Math.min(1, 900 / Math.max(1, box.clientWidth)) : Math.min(2, devicePixelRatio || 1); let shown = false, asked = false, last = 0, slow = 0, quick = 0, x = 0, y = 0, tx = 0, ty = 0, w = 0, h = 0;
     // never coarser than one point for two of the page: less than that is seen as blocks
-    const fine = () => { best = most(); return heavy ? Math.max(Math.min(best, 0.5), best * able.share) : best; };
+    const fine = () => (heavy ? Math.max(Math.min(best, 0.5), best * able.share) : best);
     const size = () => { const nw = Math.max(1, Math.round(box.clientWidth * fine())), nh = Math.max(1, Math.round(box.clientHeight * fine())); if (nw !== w || nh !== h) { w = canvas.width = nw; h = canvas.height = nh; } };
     const frame = (now) => {
       asked = false;
@@ -108,7 +102,7 @@ q=mix(q,s,cov);al=mix(al,1.,cov);gl_FragColor=vec4(q*k,al*min(k,1.));}`;
       // by one step; a step that was too much is tried again only after twice the time
       if (gap > 22 && gap < 600) {
         quick = 0;
-        if (++slow > 4) { slow = 0; if (now - able.rose < 3000) { able.wait = Math.min(3600, able.wait * 2); able.rose = 0; } if (able.share > 0.35) able.share = Math.max(0.35, able.share * (gap > 45 ? 0.6 : 0.8)); else if (able.skip < 3 && gap > 36) able.skip++; }
+        if (++slow > 4) { slow = 0; if (now - able.rose < 3000) { able.wait = Math.min(3600, able.wait * 2); able.rose = 0; } if (able.share > 0.5) able.share = Math.max(0.5, able.share * (gap > 45 ? 0.6 : 0.8)); else if (able.skip < 3 && gap > 36) able.skip++; }
       } else {
         slow = Math.max(0, slow - 0.25);
         if (++quick > able.wait && (able.skip || able.share < 1)) { quick = 0; able.rose = now; if (able.skip) able.skip--; else able.share = Math.min(1, able.share * 1.25); }

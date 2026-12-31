@@ -3,7 +3,6 @@ import calendar
 import configparser
 import csv
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo, available_timezones
 from functools import wraps
 import hashlib
 import hmac
@@ -127,45 +126,13 @@ def _day(value):
     return _moment(value)
 
 
-def _place(zone):
-    if zone is None:
-        return None
-    if not isinstance(zone, str):
-        raise TypeError('expected the name of a time zone such as "Europe/Moscow"')
-    try:
-        return ZoneInfo({"Z": "UTC"}.get(zone, zone))
-    except (OSError, ValueError, KeyError):
-        low = zone.lower().replace(" ", "_")
-        near = sorted(n for n in available_timezones() if n.lower() == low or n.lower().endswith("/" + low))
-        near = [n for n in near if not n.startswith(("US/", "Etc/", "posix/", "right/"))]
-        raise ValueError(f"there is no time zone {zone!r}" + (f'; did you mean "{near[0]}"?' if near else "")) from None
-
-
-def _clock(text, zone=None):
-    place = _place(zone)
-    form = 'expected a day and a time such as "2027-01-05 09:00"'
-    if not isinstance(text, str) or len(text) not in (10, 16, 19):
-        raise ValueError(f"{form}, got {text!r}")
-    day = _moment(text[:10])
-    if len(text) > 10:
-        m = re.fullmatch(r"[ T](\d\d):(\d\d)(?::(\d\d))?", text[10:], re.A)
-        if not m:
-            raise ValueError(f"{form}, got {text!r}")
-        hour, minute, second = (int(x or 0) for x in m.groups())
-        if hour > 23 or minute > 59 or second > 59:
-            raise ValueError("no such time: " + text[11:])
-        day = day.replace(hour=hour, minute=minute, second=second)
-    return _local(day.replace(tzinfo=place).timestamp() if place else day.timestamp(), zone)
-
-
-def _local(value, zone=None):
-    place = _place(zone)
+def _local(value):
     if isinstance(value, str):
         value = _timestamp(value)
     elif type(value) not in (int, float):
         raise TypeError("expected seconds or a moment with its time zone")
     try:
-        return datetime.fromtimestamp(math.floor(value), timezone.utc).astimezone(place).isoformat()
+        return datetime.fromtimestamp(math.floor(value), timezone.utc).astimezone().isoformat()
     except (OverflowError, ValueError):
         raise ValueError("the year is out of range 1..9999") from None
 
@@ -471,7 +438,7 @@ MODULES = {
     "csv": {"parse": data.csv_parse, "encode": data.csv_encode, "records": more.csv_records},
     "xml": {"parse": data.xml_parse},
     "time": {"unix": time.time, "monotonic": time.monotonic, "sleep": concurrency.sleep},
-    "datetime": {"utc": _utc, "timestamp": _timestamp, "date": _date, "today": lambda zone=None: _local(time.time(), zone)[:10], "now": lambda zone=None: _local(time.time(), zone), "moment": _clock, "local": _local, "add": _add,
+    "datetime": {"utc": _utc, "timestamp": _timestamp, "date": _date, "today": lambda: _local(time.time())[:10], "now": lambda: _local(time.time()), "local": _local, "add": _add,
                  "days": lambda first, second: (_day(second) - _day(first)).days, "weekday": lambda value: WEEKDAYS[_moment(value).weekday()], "parts": _parts, "format": _format_date},
     "random": {"integer": SYSTEM_RANDOM.randint, "choice": SYSTEM_RANDOM.choice,
                "real": SYSTEM_RANDOM.random, "shuffle": more.shuffle, "sample": more.sample},
