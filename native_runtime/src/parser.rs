@@ -165,6 +165,68 @@ pub struct Parser {
     /// those of them that are files or packages: ALIAS.NAME can be a type
     file_modules: Vec<String>,
     std_used: Vec<(String, Token)>,
+    /// May braces with parts follow a value here?  Not in `if VALUE {`, where they begin the block of the `if` (docs/yep/YEP-0035-parts-in-braces.md)
+    parts_may: bool,
+    parts_open: usize,
+    /// the same for the names of std.ui, which count on in a list that a loop makes there
+    names_open: usize,
+    /// where the brackets of the calls around this place begin that may have braces behind them
+    open_calls: Vec<usize>,
+    parts_line: u32,
+    /// why no `return` may stand here, when it is not that a function is missing
+    no_return: &'static str,
+    /// the { of `add(a, b) {`, where no function `add` is: more likely the word fn is missing than that parts are meant
+    no_return_at: Option<Pos>,
+    /// the names that the file declares anywhere, looked for when a bare name of std.ui stands in it
+    below: Option<std::collections::HashSet<String>>,
+}
+
+const NO_COMMA: &str = "no comma between parts: each of them stands on a line of its own";
+
+/// Words that begin a block in other languages.
+const OTHER_BLOCKS: &[&str] = &[
+    "do", "loop", "forever", "repeat", "unless", "until", "switch", "function", "def", "func", "elif", "elseif", "elsif", "foreach", "begin", "main", "init", "constructor", "try", "catch", "finally",
+    "class", "struct", "enum", "interface", "match", "case", "with", "using", "defer", "async", "namespace", "module",
+];
+
+/// The calls of std.ui that give one part, never null and never a list.
+const ALWAYS: &[&str] = &[
+    "title", "heading", "text", "words", "span", "link", "link_to", "button", "row", "column", "grid", "card", "field", "area", "choice", "date", "toggle", "slider", "form", "submit", "hidden",
+    "picture", "icon", "table", "list", "region", "menu", "item", "tabs", "fold", "popup", "popup_button", "slot", "video", "progress",
+];
+
+type Words = std::collections::HashMap<String, Vec<String>>;
+
+/// The generated lists of `selfhost/partnames.yus`: a name of std.ui -> its own parameters that are words of a look (none when it takes no look); the words of a look; what moves a part -> its parameters.
+fn part_words<T>(ask: impl FnOnce(&std::collections::HashMap<String, Option<Vec<String>>>, &std::collections::HashSet<String>, &Words) -> T) -> T {
+    use crate::json::J;
+    fn read(start: &str) -> Vec<(String, J)> {
+        let line = include_str!("../../selfhost/partnames.yus").lines().find_map(|l| l.strip_prefix(start)).unwrap_or("{}");
+        if let Ok(J::Obj(pairs)) = crate::json::parse(line) { pairs } else { Vec::new() }
+    }
+    fn texts(value: J) -> Option<Vec<String>> {
+        let J::Arr(items) = value else { return None };
+        Some(items.into_iter().filter_map(|i| if let J::Str(s) = i { Some(s) } else { None }).collect())
+    }
+    thread_local! {
+        static LISTS: (std::collections::HashMap<String, Option<Vec<String>>>, std::collections::HashSet<String>, Words) = (
+            read("let PARTS = ").into_iter().map(|(name, own)| (name, texts(own))).collect(),
+            read("let STYLES = ").into_iter().map(|(name, _)| name).collect(),
+            read("let EFFECTS = ").into_iter().map(|(name, words)| (name, texts(words).unwrap_or_default())).collect(),
+        );
+    }
+    LISTS.with(|l| ask(&l.0, &l.1, &l.2))
+}
+
+/// The names of std.ui, which need no `ui.` where parts are made: the generated list of `selfhost/partnames.yus`.
+fn is_part_name(name: &str) -> bool {
+    thread_local! {
+        static NAMES: std::collections::HashSet<&'static str> = {
+            let line = include_str!("../../selfhost/partnames.yus").lines().find_map(|l| l.strip_prefix("let PARTS = {")).unwrap_or("");
+            line.split('"').skip(1).step_by(2).collect()
+        };
+    }
+    NAMES.with(|names| names.contains(name))
 }
 
 /// The std modules whose names need no import (docs/yep/YEP-0013-imports.md): the generated list of `selfhost/analyzer_std.yus`.
@@ -179,7 +241,7 @@ fn is_std_name(name: &str) -> bool {
 }
 
 pub fn parse(source: &str) -> Res<Vec<Node>> {
-    Parser { ts: lex(source)?, i: 0, in_function: false, loop_depth: 0, nesting: 0, blocks_open: 0, nulls: 0, types_open: 0, type_names: Vec::new(), bound: Default::default(), above: Above::Nothing, modules: Vec::new(), file_modules: Vec::new(), std_used: Vec::new() }.program("EOF")
+    Parser { ts: lex(source)?, i: 0, in_function: false, loop_depth: 0, nesting: 0, blocks_open: 0, nulls: 0, types_open: 0, type_names: Vec::new(), bound: Default::default(), above: Above::Nothing, modules: Vec::new(), file_modules: Vec::new(), std_used: Vec::new(), parts_may: true, parts_open: 0, names_open: 0, open_calls: Vec::new(), parts_line: 0, no_return: "return outside a function", no_return_at: None, below: None }.program("EOF")
 }
 
 fn node(kind: Kind, t: &Token) -> Node {
@@ -360,6 +422,40 @@ fn text_parts(text: &str, t: &Token, parts: &mut Vec<Part>) {
     parts.push(Part::Text(chars[position..].iter().collect()));
 }
 
+/// The statements of the braces, each value put into the list `name`; parts: a list is its items and null is nothing.
+fn gathered(lines: Vec<Node>, name: &str, parts: bool) -> Vec<Node> {
+    let mut out = Vec::new();
+    for one in lines {
+        let pos = one.pos;
+        let at = |kind: Kind| Node { kind, pos };
+        match one.kind {
+            Kind::Expr(value) => {
+                let it = format!("\u{1}v{}:{}", pos.0, pos.1);
+                let read = || Box::new(at(Kind::Name(it.clone())));
+                let add = |more: Node| at(Kind::Assign { name: name.to_string(), value: Box::new(at(Kind::Binary { op: "+", left: Box::new(at(Kind::Name(name.to_string()))), right: Box::new(more) })) });
+                if !parts {
+                    out.push(add(at(Kind::List(vec![*value]))));
+                    continue;
+                }
+                out.push(at(Kind::Declare { name: it.clone(), value, mutable: false, annotation: None }));
+                let some = at(Kind::Binary { op: "!=", left: read(), right: Box::new(at(Kind::Literal(Lit::Null))) });
+                let single = at(Kind::If { cond: Box::new(some), yes: vec![add(at(Kind::List(vec![*read()])))], no: Vec::new() });
+                out.push(at(Kind::If { cond: Box::new(at(Kind::Is { value: read(), of: Type::List(Box::new(Type::Any)) })), yes: vec![add(*read())], no: vec![single] }));
+            }
+            Kind::If { cond, yes, no } => out.push(at(Kind::If { cond, yes: gathered(yes, name, parts), no: gathered(no, name, parts) })),
+            Kind::While { cond, body } => out.push(at(Kind::While { cond, body: gathered(body, name, parts) })),
+            Kind::For { name: item, seq, body, place } => out.push(at(Kind::For { name: item, seq, body: gathered(body, name, parts), place })),
+            Kind::Try { body, name: problem, handler, fin } => out.push(at(Kind::Try { body: gathered(body, name, parts), name: problem, handler: handler.map(|h| gathered(h, name, parts)), fin })),
+            Kind::Match { subject, arms, default } => {
+                let arms = arms.into_iter().map(|arm| Arm { body: gathered(arm.body, name, parts), ..arm }).collect();
+                out.push(at(Kind::Match { subject, arms, default: gathered(default, name, parts) }))
+            }
+            kind => out.push(at(kind)),
+        }
+    }
+    out
+}
+
 impl Parser {
     fn t(&self) -> &Token {
         &self.ts[self.i]
@@ -420,6 +516,9 @@ impl Parser {
         self.skip();
         while self.t().kind != end {
             if self.t().kind == "EOF" {
+                if self.parts_open > 0 {
+                    return self.fail(format!("a }} is missing: the braces of a part begin in line {} and end nowhere", self.parts_line));
+                }
                 return self.fail(format!("expected {}", end));
             }
             let statement = self.statement()?;
@@ -428,7 +527,12 @@ impl Parser {
                 _ => out.push(statement),
             }
             if self.t().kind != end && self.t().kind != "NL" {
-                return self.fail("expected newline or semicolon");
+                return self.fail(match self.t().kind {
+                    "," if self.parts_open > 0 => NO_COMMA,
+                    ":" if self.parts_open > 0 => "in these braces stand parts, not names with values",
+                    _ if self.parts_open > 0 => "each part stands on a line of its own",
+                    _ => "expected newline or semicolon",
+                });
             }
             self.skip();
         }
@@ -440,11 +544,22 @@ impl Parser {
         }
         Ok(out)
     }
+    /// `make`, where braces with parts may follow a value or may not
+    fn within<T>(&mut self, may: bool, make: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
+        let before = std::mem::replace(&mut self.parts_may, may);
+        let made = make(self);
+        self.parts_may = before;
+        made
+    }
+    /// a value behind which a block begins: `if VALUE {`
+    fn header(&mut self) -> Res<Node> {
+        self.within(false, |p| p.expr(0))
+    }
     fn block(&mut self) -> Res<Vec<Node>> {
         self.need("{")?;
         self.blocks_open += 1;
         self.not_deeper(self.blocks_open, MAX_NESTING)?;
-        let out = self.program("}")?;
+        let out = self.within(true, |p| p.program("}"))?;
         self.blocks_open -= 1;
         self.need("}")?;
         Ok(out)
@@ -584,7 +699,25 @@ impl Parser {
         Ok(params)
     }
 
+    /// what a function does: `{ ... }`, or `=> VALUE`, which is a `return` (docs/yep/YEP-0002-function-literals.md, YEP-0037-short-functions.md)
+    fn body_of(&mut self, place: &Token, literal: bool) -> Res<Vec<Node>> {
+        if self.t().kind == "{" || self.t().kind != "=>" && !literal {
+            return self.scoped_block(true);
+        }
+        self.need("=>")?;
+        let value = self.expr(0)?;
+        Ok(vec![node(Kind::Return(Some(Box::new(value))), place)])
+    }
     fn call_args(&mut self, token: &Token, callee: Node) -> Res<Node> {
+        let known = self.open_calls.len();
+        if self.parts_may {
+            self.open_calls.push(self.i - 1);
+        }
+        let made = self.within(true, |p| p.call_args_(token, callee));
+        self.open_calls.truncate(known);
+        made
+    }
+    fn call_args_(&mut self, token: &Token, callee: Node) -> Res<Node> {
         let (mut positional, mut named): (Vec<Node>, Vec<(String, Node)>) = (Vec::new(), Vec::new());
         while self.t().kind != ")" {
             if self.t().kind == "ID" && self.peek(1).kind == "=" {
@@ -696,7 +829,8 @@ impl Parser {
                     return Err(SourceError::at("self is implicit", method.line, method.col));
                 }
                 let result = if self.accept("->").is_some() { Some(self.type_spec()?) } else { None };
-                let body = if abstract_method { None } else { Some(self.scoped_block(true)?) };
+                let place = self.t().clone();
+                let body = if abstract_method { None } else { Some(self.body_of(&place, false)?) };
                 self.above = outside.clone();
                 methods.push(MethodNode { name: method.text().to_string(), params: arguments, result, body });
                 if self.t().kind != "}" {
@@ -710,19 +844,19 @@ impl Parser {
     }
 
     fn match_block(&mut self, token: &Token) -> Res<Node> {
-        let subject = self.expr(0)?;
+        let subject = self.header()?;
         self.need("{")?;
         self.skip();
         let mut arms = Vec::new();
         let mut default = Vec::new();
         while self.word("case") {
             self.take();
-            let mut patterns = vec![self.expr(0)?];
+            let mut patterns = vec![self.header()?];
             while self.accept(",").is_some() {
                 self.skip();
-                patterns.push(self.expr(0)?);
+                patterns.push(self.header()?);
             }
-            let condition = if self.accept("if").is_some() { Some(self.expr(0)?) } else { None };
+            let condition = if self.accept("if").is_some() { Some(self.header()?) } else { None };
             arms.push(Arm { patterns, condition, body: self.block()? });
             self.skip();
         }
@@ -818,9 +952,17 @@ impl Parser {
         }
         if k == "let" || k == "var" {
             self.take();
+            // (let (a, b) = value, the brackets of `for (a, b) in`: docs/yep/YEP-0039-pairs-in-loops.md)
+            let round = self.t().kind == "(" && self.peek(1).kind == "ID" && self.peek(2).kind == ",";
+            if round {
+                self.take();
+            }
             let mut names = vec![(self.bind()?.text().to_string(), self.annotation()?)];
             while self.accept(",").is_some() {
                 names.push((self.bind()?.text().to_string(), self.annotation()?));
+            }
+            if round {
+                self.need(")")?;
             }
             self.need("=")?;
             let declared = |(name, annotation), value| node(Kind::Declare { name, value: Box::new(value), mutable: k == "var", annotation }, &t);
@@ -838,13 +980,14 @@ impl Parser {
             let outer = self.above.clone();
             let params = self.parameters()?;
             let result = if self.accept("->").is_some() { Some(self.type_spec()?) } else { None };
-            let body = self.scoped_block(true)?;
+            let place = self.t().clone();
+            let body = self.body_of(&place, false)?;
             self.above = outer;
             return Ok(node(Kind::Fn { name, params, body, result }, &t));
         }
         if k == "if" {
             self.take();
-            let cond = self.expr(0)?;
+            let cond = self.header()?;
             let yes = self.block()?;
             let mut no = Vec::new();
             let old = self.i;
@@ -858,30 +1001,36 @@ impl Parser {
         }
         if k == "while" {
             self.take();
-            let cond = self.expr(0)?;
+            let cond = self.header()?;
             let body = self.scoped_block(false)?;
             return Ok(node(Kind::While { cond: Box::new(cond), body }, &t));
         }
         if k == "for" {
             self.take();
-            let mut name = self.bind()?.text().to_string();
+            let (mut name, mut begin) = self.loop_name()?;
             let mut place = None;
             if self.accept(",").is_some() {
                 // for WHERE, WHAT in ... (docs/yep/YEP-0006-for-with-two-names.md)
-                let second = self.bind()?;
-                if second.text() == name {
-                    return Err(SourceError::at(format!("duplicate loop variable {}", name), second.line, second.col));
+                let at = self.t().clone();
+                let (second, more) = self.loop_name()?;
+                if second == name {
+                    return Err(SourceError::at(format!("duplicate loop variable {}", name), at.line, at.col));
                 }
-                place = Some(std::mem::replace(&mut name, second.text().to_string()));
+                begin.extend(more);
+                place = Some(std::mem::replace(&mut name, second));
             }
             self.need("in")?;
-            let seq = self.expr(0)?;
-            let body = self.scoped_block(false)?;
+            let seq = self.header()?;
+            begin.extend(self.scoped_block(false)?);
+            let body = begin;
             return Ok(node(Kind::For { name, seq: Box::new(seq), body, place }, &t));
         }
         if k == "return" {
             if !self.in_function {
-                return self.fail("return outside a function");
+                if let Some((line, col)) = self.no_return_at {
+                    return Err(SourceError::at("expected newline or semicolon", line, col));
+                }
+                return self.fail(self.no_return);
             }
             self.take();
             let value = if matches!(self.t().kind, "NL" | "}" | "EOF") { None } else { Some(Box::new(self.expr(0)?)) };
@@ -889,7 +1038,7 @@ impl Parser {
         }
         if k == "break" || k == "continue" {
             if self.loop_depth == 0 {
-                return self.fail("loop control outside a loop");
+                return self.fail(if self.parts_open > 0 { "the braces of a part cannot end a loop around them" } else { "loop control outside a loop" });
             }
             self.take();
             return Ok(node(if k == "break" { Kind::Break } else { Kind::Continue }, &t));
@@ -906,11 +1055,18 @@ impl Parser {
             let value = self.expr(0)?;
             return compound(&t, expr, op.1, value);
         }
+        if self.t().kind == "," && self.parts_open > 0 && self.peek(1).kind == "NL" {
+            return self.fail(NO_COMMA);
+        }
         if self.t().kind == "," {
             // a, b = b, a (docs/yep/YEP-0012-unpacking.md)
             let mut targets = vec![expr];
+            let comma = self.t().clone();
             while self.accept(",").is_some() {
                 targets.push(self.expr(0)?);
+            }
+            if self.parts_open > 0 && self.t().kind != "=" {
+                return Err(SourceError::at(NO_COMMA, comma.line, comma.col));
             }
             self.need("=")?;
             for target in &targets {
@@ -985,6 +1141,32 @@ impl Parser {
         Ok((before, parts))
     }
 
+    /// The name behind `for`, or (a, b) for values that are lists of two (docs/yep/YEP-0039-pairs-in-loops.md): the name, what stands at the beginning of the body.
+    fn loop_name(&mut self) -> Res<(String, Vec<Node>)> {
+        let t = self.t().clone();
+        if t.kind != "(" || self.peek(1).kind != "ID" || self.peek(2).kind != "," {
+            return Ok((self.bind()?.text().to_string(), Vec::new()));
+        }
+        self.take();
+        let mut names = vec![self.bind()?.text().to_string()];
+        while self.accept(",").is_some() {
+            let next = self.bind()?;
+            if names.iter().any(|n| n == next.text()) {
+                return Err(SourceError::at(format!("duplicate loop variable {}", next.text()), next.line, next.col));
+            }
+            names.push(next.text().to_string());
+        }
+        self.need(")")?;
+        let (hidden, whole) = (format!("\u{1}t{}:{}", t.line, t.col), format!("\u{1}{}:{}:0", t.line, t.col));
+        let number = |i: usize| literal(Lit::Int(BigInt::from(i)), &t);
+        let declare = |name: String, value: Node| node(Kind::Declare { name, value: Box::new(value), mutable: false, annotation: None }, &t);
+        let mut begin = vec![declare(whole.clone(), hidden_call(&t, "unpack", vec![node(Kind::Name(hidden.clone()), &t), number(names.len())]))];
+        for (i, name) in names.into_iter().enumerate() {
+            begin.push(declare(name, node(Kind::Index { object: Box::new(node(Kind::Name(whole.clone()), &t)), index: Box::new(number(i)) }, &t)));
+        }
+        Ok((hidden, begin))
+    }
+
     /// `TARGET.add(...)`, `.insert`, `.remove` may change the target (docs/yep/YEP-0014-methods-of-values.md).
     fn changing(&mut self, t: &Token, call: Node) -> Res<Node> {
         let Kind::Call { callee, args } = &call.kind else { return Ok(call) };
@@ -1013,7 +1195,7 @@ impl Parser {
     fn branch(&mut self) -> Res<Node> {
         self.need("{")?;
         self.skip();
-        let value = self.expr(0)?;
+        let value = self.within(true, |p| p.expr(0))?;
         self.skip();
         if self.t().kind != "}" {
             return self.fail("a branch of an if that gives a value is one expression");
@@ -1024,7 +1206,7 @@ impl Parser {
 
     /// `if C { A } else { B }` as a value (docs/yep/YEP-0011-if-as-a-value.md)
     fn choice(&mut self, t: &Token) -> Res<Node> {
-        let cond = Box::new(self.expr(0)?);
+        let cond = Box::new(self.header()?);
         let yes = Box::new(self.branch()?);
         self.skip();
         if self.accept("else").is_none() {
@@ -1041,6 +1223,9 @@ impl Parser {
 
     /// `LEFT[index]` or `LEFT[from:to]` (docs/yep/YEP-0010-slices.md)
     fn part(&mut self, t: &Token, left: Node) -> Res<Node> {
+        self.within(true, |p| p.part_(t, left))
+    }
+    fn part_(&mut self, t: &Token, left: Node) -> Res<Node> {
         self.take();
         let start = if self.t().kind == ":" { literal(Lit::Null, t) } else { self.expr(0)? };
         if self.accept(":").is_none() {
@@ -1085,7 +1270,7 @@ impl Parser {
                             match piece {
                                 Piece::Text(text) => text_parts(text, &t, &mut parts),
                                 Piece::Code(tokens) => {
-                                    let outer = (std::mem::replace(&mut self.ts, tokens.clone()), self.i);
+                                    let outer = (std::mem::replace(&mut self.ts, tokens.clone()), self.i, std::mem::take(&mut self.open_calls));
                                     self.i = 0;
                                     let mut value = self.expr(0)?;
                                     if self.t().kind == "FORMAT" {
@@ -1095,7 +1280,7 @@ impl Parser {
                                     }
                                     parts.push(Part::Expr(value));
                                     self.need("}")?;
-                                    (self.ts, self.i) = outer;
+                                    (self.ts, self.i, self.open_calls) = outer;
                                 }
                             }
                         }
@@ -1107,13 +1292,7 @@ impl Parser {
                 let outer = self.above.clone();
                 let params = self.parameters()?;
                 let result = if self.accept("->").is_some() { Some(self.type_spec()?) } else { None };
-                let body = if self.t().kind == "{" {
-                    self.scoped_block(true)?
-                } else {
-                    self.need("=>")?;
-                    let value = self.expr(0)?;
-                    vec![node(Kind::Return(Some(Box::new(value))), &t)]
-                };
+                let body = self.body_of(&t, true)?;
                 self.above = outer;
                 node(Kind::Lambda { params, body, result }, &t)
             }
@@ -1132,6 +1311,11 @@ impl Parser {
                         return Err(SourceError::at(format!("super is for calls: super.{}(...)", name), t.line, t.col));
                     }
                     node(Kind::Super(name), &dot)
+                } else if is_part_name(t.text()) && self.is_bare_part(t.text()) {
+                    if !self.std_used.iter().any(|(name, _)| name == "ui") {
+                        self.std_used.push(("ui".to_string(), t.clone()));
+                    }
+                    node(Kind::Member { object: Box::new(node(Kind::Name("ui".to_string()), &t)), name: t.text().to_string() }, &t)
                 } else {
                     node(Kind::Name(t.text().to_string()), &t)
                 }
@@ -1144,7 +1328,7 @@ impl Parser {
                 if self.accept(")").is_some() {
                     node(Kind::Tuple(Vec::new()), &t)
                 } else {
-                    let first = self.expr(0)?;
+                    let first = self.within(true, |p| p.expr(0))?;
                     if self.accept(",").is_some() {
                         let mut items = vec![first];
                         items.extend(self.items(")")?);
@@ -1160,6 +1344,7 @@ impl Parser {
                 let items = self.items("}")?;
                 node(Kind::Set(items), &t)
             }
+            "[" if self.t().kind == "for" => self.looped()?,
             "[" => {
                 let items = self.items("]")?;
                 node(Kind::List(items), &t)
@@ -1169,10 +1354,10 @@ impl Parser {
                 self.skip_lines();
                 if self.t().kind != "}" {
                     loop {
-                        let key = self.expr(0)?;
+                        let key = self.within(true, |p| p.expr(0))?;
                         self.need(":")?;
                         self.skip_lines();
-                        let value = self.expr(0)?;
+                        let value = self.within(true, |p| p.expr(0))?;
                         pairs.push((key, value));
                         self.skip_lines();
                         if self.accept(",").is_none() {
@@ -1285,6 +1470,173 @@ impl Parser {
     }
 
     /// What stands behind a value: `.NAME`, `(...)`, `[...]`, and after `?.NAME` everything else of the chain: nothing of it is worked out when the value is null.
+    /// `CALL { ... }`: what stands in the braces belongs to it (docs/yep/YEP-0035-parts-in-braces.md; selfhost/parser.yus has the same)
+    fn with_parts(&mut self, t: &Token, left: Node) -> Res<Node> {
+        let here = self.t().clone();
+        let (callee, args, mut named) = match left.kind {
+            Kind::Call { callee, args } => (callee, args, Vec::new()),
+            Kind::NamedCall { callee, args, named } => (callee, args, named),
+            _ => (Box::new(left), Vec::new(), Vec::new()),
+        };
+        if named.iter().any(|(name, _)| name == "children") {
+            return self.fail("the parts stand in the braces already: leave children = ... out");
+        }
+        let name = format!("\u{1}p{}:{}", here.line, here.col);
+        let called = if let Kind::Name(called) = &callee.kind { Some(called.clone()) } else { None };
+        let unknown = called.as_ref().is_some_and(|c| !self.is_declared(c));
+        if unknown && called.is_some_and(|c| OTHER_BLOCKS.contains(&c.as_str())) {
+            return self.fail("expected newline or semicolon");
+        }
+        let before = (self.in_function, self.loop_depth, self.no_return);
+        let at_before = std::mem::replace(&mut self.no_return_at, if unknown { Some((here.line, here.col)) } else { None });
+        (self.in_function, self.loop_depth, self.no_return) = (false, 0, "no return in the braces of a part: a value on a line of its own is a part");
+        if self.parts_open == 0 {
+            self.parts_line = here.line;
+        }
+        self.parts_open += 1;
+        self.names_open += 1;
+        let lines = self.block()?;
+        self.parts_open -= 1;
+        self.names_open -= 1;
+        (self.in_function, self.loop_depth, self.no_return) = before;
+        self.no_return_at = at_before;
+        let parts = if lines.iter().all(|one| matches!(&one.kind, Kind::Expr(value) if self.is_always_part(value))) {
+            node(Kind::List(lines.into_iter().map(|one| if let Kind::Expr(value) = one.kind { *value } else { one }).collect()), &here)
+        } else {
+            let mut body = vec![node(Kind::Declare { name: name.clone(), value: Box::new(node(Kind::List(Vec::new()), &here)), mutable: true, annotation: None }, &here)];
+            body.extend(gathered(lines, &name, true));
+            body.push(node(Kind::Return(Some(Box::new(node(Kind::Name(name), &here)))), &here));
+            node(Kind::Call { callee: Box::new(node(Kind::Lambda { params: Params::default(), body, result: None }, &here)), args: Vec::new() }, &here)
+        };
+        named.push(("children".to_string(), parts));
+        Ok(self.styled(node(Kind::NamedCall { callee, args, named }, t)))
+    }
+    /// `card(padding = 20, tilt = 8)`: what is said about the look of a part goes to its parameter `style`, what moves it is put around it (docs/yep/YEP-0038-looks-by-name.md)
+    fn styled(&self, call: Node) -> Node {
+        let pos = call.pos;
+        let at = |kind: Kind| Node { kind, pos };
+        let Kind::NamedCall { callee, args, named } = call.kind else { return call };
+        let own = match &callee.kind {
+            Kind::Member { name, .. } if self.is_of_ui(&callee) => part_words(|parts, _, _| parts.get(name).cloned().flatten()),
+            _ => None,
+        };
+        let Some(own) = own else { return at(Kind::NamedCall { callee, args, named }) };
+        let (mut looks, mut moves, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+        for (name, value) in named {
+            if name == "id" && !own.contains(&name) {
+                moves.push(("mark".to_string(), value));
+                continue;
+            }
+            let (is_look, is_move) = part_words(|_, styles, effects| (styles.contains(&name) && !own.contains(&name), effects.contains_key(&name)));
+            if is_move && (name != "hover" || matches!(value.kind, Kind::Literal(_))) {
+                moves.push((name, value));
+            } else if is_look {
+                looks.push((at(Kind::Literal(Lit::Str(name))), value));
+            } else {
+                rest.push((name, value));
+            }
+        }
+        if !looks.is_empty() {
+            let looks = at(Kind::Map(looks));
+            match rest.iter().position(|(name, _)| name == "style") {
+                Some(i) => {
+                    let before = std::mem::replace(&mut rest[i].1, at(Kind::Break));
+                    rest[i].1 = at(Kind::Binary { op: "+", left: Box::new(before), right: Box::new(looks) });
+                }
+                None => rest.push(("style".to_string(), looks)),
+            }
+        }
+        let mut made = at(if rest.is_empty() { Kind::Call { callee, args } } else { Kind::NamedCall { callee, args, named: rest } });
+        for (name, value) in moves {
+            let words = part_words(|_, _, effects| effects[&name].clone());
+            let around = Box::new(at(Kind::Member { object: Box::new(at(Kind::Name("ui".to_string()))), name }));
+            let word = |key: &Node| match &key.kind {
+                Kind::Literal(Lit::Str(s)) if words.contains(s) => Some(s.clone()),
+                _ => None,
+            };
+            made = at(match value.kind {
+                Kind::Literal(Lit::Bool(true)) => Kind::Call { callee: around, args: vec![made] },
+                Kind::Map(pairs) if !pairs.is_empty() && pairs.iter().all(|(key, _)| word(key).is_some()) => {
+                    let named = pairs.into_iter().filter_map(|(key, v)| word(&key).map(|k| (k, v))).collect();
+                    Kind::NamedCall { callee: around, args: vec![made], named }
+                }
+                kind => Kind::Call { callee: around, args: vec![made, Node { kind, pos: value.pos }] },
+            });
+        }
+        made
+    }
+    /// `[for x in xs { x * 2 }]`: a list made by a loop (docs/yep/YEP-0036-lists-by-loops.md); every value of a line is an item as it is, null and lists too
+    fn looped(&mut self) -> Res<Node> {
+        let here = self.t().clone();
+        let name = format!("\u{1}l{}:{}", here.line, here.col);
+        let before = (self.in_function, self.loop_depth, self.no_return, self.parts_open, self.parts_may);
+        (self.in_function, self.loop_depth, self.no_return, self.parts_open, self.parts_may) =
+            (false, 0, "no return in a list that a loop makes: a value on a line of its own is an item", 0, true);
+        let at_before = self.no_return_at.take();
+        let lines = vec![self.statement()?];
+        self.no_return_at = at_before;
+        (self.in_function, self.loop_depth, self.no_return, self.parts_open, self.parts_may) = before;
+        self.skip_lines();
+        self.need("]")?;
+        let mut body = vec![node(Kind::Declare { name: name.clone(), value: Box::new(node(Kind::List(Vec::new()), &here)), mutable: true, annotation: None }, &here)];
+        body.extend(gathered(lines, &name, false));
+        body.push(node(Kind::Return(Some(Box::new(node(Kind::Name(name), &here)))), &here));
+        Ok(node(Kind::Call { callee: Box::new(node(Kind::Lambda { params: Params::default(), body, result: None }, &here)), args: Vec::new() }, &here))
+    }
+    fn is_always_part(&self, value: &Node) -> bool {
+        let (Kind::Call { callee, args } | Kind::NamedCall { callee, args, .. }) = &value.kind else { return false };
+        let Kind::Member { name, .. } = &callee.kind else { return false };
+        self.is_of_ui(callee) && (ALWAYS.contains(&name.as_str()) || part_words(|_, _, effects| effects.contains_key(name)) && args.first().is_some_and(|a| self.is_always_part(a)))
+    }
+    /// ui.NAME, where `ui` is the library
+    fn is_of_ui(&self, callee: &Node) -> bool {
+        let Kind::Member { object, .. } = &callee.kind else { return false };
+        matches!(&object.kind, Kind::Name(from) if from == "ui")
+            && (!self.bound.contains("ui") || self.modules.iter().any(|m| m == "ui"))
+            && !self.file_modules.iter().any(|m| m == "ui")
+    }
+    /// NAME(...) or NAME { ... } with a name of std.ui, where parts are made; a name of the program is stronger, also one that stands further below
+    fn is_bare_part(&mut self, name: &str) -> bool {
+        if !matches!(self.t().kind, "(" | "{") {
+            return false;
+        }
+        // (card(size = fluid(20, 40)) { ... }: the brackets belong to a call with braces)
+        if self.names_open == 0 && !(self.parts_may && self.braces_behind(self.i)) && !self.open_calls.iter().any(|at| self.braces_behind(*at)) {
+            return false;
+        }
+        !self.is_declared(name)
+    }
+    /// Does a { follow at this place, or behind the brackets that begin here?
+    fn braces_behind(&self, from: usize) -> bool {
+        if self.ts[from].kind == "{" {
+            return true;
+        }
+        let (mut at, mut depth) = (from, 0i32);
+        loop {
+            match self.ts[at].kind {
+                "EOF" => return false,
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth -= 1,
+                _ => {}
+            }
+            at += 1;
+            if depth == 0 {
+                return self.ts[at].kind == "{";
+            }
+        }
+    }
+    /// Does the file declare this name anywhere, above or below?
+    fn is_declared(&mut self, name: &str) -> bool {
+        if self.bound.contains(name) {
+            return true;
+        }
+        let ts = &self.ts;
+        let below = self.below.get_or_insert_with(|| {
+            let declares = |t: &Token| matches!(t.kind, "fn" | "let" | "var") || t.kind == "ID" && matches!(t.text(), "class" | "struct" | "enum" | "interface" | "as");
+            ts.windows(2).filter(|pair| pair[1].kind == "ID" && declares(&pair[0])).map(|pair| pair[1].text().to_string()).collect()
+        });
+        below.contains(name)
+    }
     fn chain_of(&mut self, start: &Token, mut left: Node) -> Res<Node> {
         let mut steps = 0;
         loop {
@@ -1297,8 +1649,14 @@ impl Parser {
                 left = node(Kind::Member { object: Box::new(left), name }, &dot);
             } else if op == "(" {
                 self.take();
-                let call = self.call_args(start, left)?;
+                let mut call = self.call_args(start, left)?;
+                // (braces with parts belong to the call: with_parts looks at its words)
+                if self.t().kind != "{" || !self.parts_may {
+                    call = self.styled(call);
+                }
                 left = self.changing(start, call)?;
+            } else if op == "{" && self.parts_may && matches!(left.kind, Kind::Name(_) | Kind::Member { .. } | Kind::Call { .. } | Kind::NamedCall { .. }) {
+                left = self.with_parts(start, left)?;
             } else if op == "[" {
                 left = self.part(start, left)?;
             } else if self.pair("[") {
@@ -1376,6 +1734,9 @@ impl Parser {
         }
     }
     fn items(&mut self, end: &str) -> Res<Vec<Node>> {
+        self.within(true, |p| p.items_(end))
+    }
+    fn items_(&mut self, end: &str) -> Res<Vec<Node>> {
         let mut out = Vec::new();
         self.skip_lines();
         if self.t().kind != end {

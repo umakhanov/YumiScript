@@ -52,6 +52,7 @@
 - **Готовые файлы SQL** по-прежнему работают. `database.migrate(db, "migrations")` выполняет файлы `001_имя.sql` по порядку и помнит, что выполнено; `rollback` берёт `001_имя.down.sql`.
 - **Без SQL.** `insert`, `get`, `find`, `count`, `update`, `delete`; `model`, `save`, `load` для записей одной таблицы.
 - **Условия.** `database.find(db, "goods", {"kind": "tea", "price": database.more(100)})`. Значение значит «равно», `null` значит «пусто». Остальное: `more`, `less`, `at_least`, `at_most`, `is_not("")`, `is_not(null)`, `any_of([1, 2])`, `none_of([1, 2])`, `like("чай%")`, в PostgreSQL `ilike`. Список или словарь вместо значения это ошибка, поэтому то, что прислал посетитель, условием не станет. `null` он прислать может: ключ или код берите с типом (`fn(code: str)`).
+- **Поиск, страницы, итоги.** `has("чай")` и `same("анна")` не смотрят на большие и маленькие буквы; `either([…])`: одно из условий; `search(слова, ["name", "about"])` для поля поиска. `database.page(db, "goods", 2, 10)` даёт `{"rows", "page", "pages", "total"}`, `database.totals(db, "orders", by = "state", of = "cents")` суммы, `database.add(db, "goods", {"stock": -1}, {"id": 5})` складывает в самой базе, `database.linked` ставит строки на место номеров.
 - **Деньги.** Храните целыми копейками или текстом от `std.decimal`: столбец `REAL` превратит точное число в приблизительное.
 - **Соединения PostgreSQL.** `database.open(url, pool = 8)`: не больше `pool` сразу (1..64). Если все заняты, вызов ждёт до 10 секунд и падает с ошибкой. Оборванное соединение заменяется само, но запрос, который шёл в этот момент, не повторяется: он мог выполниться.
 - **Уведомления PostgreSQL.** `listen(db, каналы)`, `next_notification(слушатель, секунды)`, `notify(db, канал, текст)`. Внутри `atomic` уведомление уходит вместе с `COMMIT`. После обрыва слушателя открывают заново, пропущенное потеряно.
@@ -76,6 +77,8 @@
 - **HTTPS.** `web.https(app, "fullchain.pem", "privkey.pem")`, нужен OpenSSL 3.0 или новее. При запуске проверяются права на ключ, срок и пара «ключ и сертификат». TLS 1.0 и 1.1 выключены. Параметры: `host`, `max_connections` (256), `max_per_ip` (64), `handshake_timeout` (15), `idle_timeout` (120), `allow_loose_key`.
 - **WebSocket.** `web.websocket(app, "/chat", fn(conn) { … }, options)`, `ws_receive`, `ws_send`, `ws_close`, комнаты через `web.hub()`, `ws_join` и `ws_broadcast`. Ключи `options`: `subprotocols`, `subprotocol_required`, `deflate` (сжатие, обычно выключено), `deflate_threshold`, `deflate_level`, `deflate_max_ratio`. Подробно: [docs/stages/H3_REPORT.md](docs/stages/H3_REPORT.md).
 - **Поток ответов.** `web.stream` и `web.sse`; рассылка событий всем: `web.hub()` и `sse_publish`.
+- **API с ключами.** `let api = web.api(app, "/api", keys = db, limit = 100)`, ключи: `web.new_key`, `web.keys`, `web.end_key`, чей ключ пришёл: `web.key(req)`. Несколько процессов из самой программы: `web.run(app, workers = 4)`. Байты по WebSocket: `ws_send_bytes`.
+- **Вход с регистрацией и ролями** готов в `std.accounts`: `accounts.start(app, db)`, `accounts.only(mine)`, `accounts.who(req)`, `accounts.admin(app, "/admin", db, ["goods"])`. **Страница из готовых частей**: `std.site`. Примеры: [OVERVIEW_RU](docs/OVERVIEW_RU.md).
 - **Вход.** `session_get`, `session_set`, `session_rotate` (вызывайте после входа), `login_guard` против перебора паролей.
 
 ## Боты: std.telegram
@@ -83,6 +86,8 @@
 Учебник: [docs/TUTORIAL_BOT_RU.md](docs/TUTORIAL_BOT_RU.md). `telegram.serve({"start": start, "*": echo})` это целый бот, ключ берётся из `TELEGRAM_BOT_TOKEN`. Ответ: `telegram.reply(ctx, "текст")`, данные: `ctx["text"]`, `ctx["chat"]`, `ctx["user"]`.
 
 - **Больше команд:** `telegram.bot`, `command`, `text`, `callback`, `message`, `run`; кнопки `inline` и `keyboard`.
+- **Кнопки со значением и страницы:** `telegram.button("Купить", "buy", 5)` и `telegram.pressed(bot, "buy", fn(ctx, id) { … })`; список по страницам: `telegram.pages` и `telegram.show`.
+- **Ещё:** `remind`, `broadcast`, `vote`, `on_inline`, `on_join`, `mute`, `ban`, `stream`, `set_commands`, `typing`; почему Telegram отказал: `telegram.why(problem)`. Кто открыл Mini App: `telegram.visitor(req)`.
 - **Разметка:** `reply`, `send` и `edit` с `html = true`; слова человека пропускают через `html.escape`. Своё сообщение меняют `telegram.edit(ctx, "текст", message = что вернул reply)`, окно вместо подсказки: `telegram.answer(ctx, "текст", alert = true)`.
 - **Разговор по шагам:** `goto(ctx, "имя шага")`, `step_handler`, `form`, `finish`.
 - **Повторы.** Сообщение может прийти дважды, если программа упала на середине. То, что нельзя сделать дважды, закрывают `telegram.once(ctx, "ключ")`.
@@ -121,6 +126,8 @@
 
 - native **std.ui**: run, text, title, link, button, field, area, choice, date, slider, toggle, picture, open_file, list, tap, progress, column, row, grid, card, dialog, keyed, part, every, after, stop, task, request, go, back, place, keep, kept, notice, notify, copy, save_file, today, theme, html, page_style, page_script, page_icon, alert, heading, words, span, unseen, skip, link_to, region, menu, item, icon, form, submit, hidden, trap, table, slot, piece, wants_piece, mark, appear, theme_button, said, follow, main_button, back_button, haptic, telegram, account, connect, window_title, page_address, show_address, focus, clock, tabs, fold, popup, popup_button, sortable, movable, drag, drop, drop_files, when_pasted, when_seen, copy_button, countdown, consent, file, upload, camera, record, sketch, crop, shrink, viewfinder, audio, frame, youtube, widget, notices_button, map, editor, share, position, print_page, shortcut, unsaved, scroll_to, screen
 - native **std.ui**, движение ([docs/MOTION_RU.md](docs/MOTION_RU.md)): appear, hover, tilt, glow, animate, on_scroll, parallax, reading_bar, pinned, scenes, write, flow, count_up, marquee, carousel, over, backdrop, glass, zoom, video, embed, page_change; значения для стилей: gradient, fade_out, fluid, font.
+- native **std.ui**, данные и 3D: chart, model, shared, sideways, trace, magnet.
+- native **std.draw**, игры: level, mover, burst, effect, music, pad, behind, path, model, cylinder, cone, ring.
 - native **std.draw**: canvas, rect, circle, line, label, sprite, scene, box, cube, ball, texture, image, hit, distance, sound, play
 
 ## Чужие службы: std.api, std.grpc, std.ai
@@ -138,8 +145,10 @@
 
 Руководство с проверенными примерами: [docs/GUIDE_STD_RU.md](docs/GUIDE_STD_RU.md).
 
-Есть и в эталоне: `files.walk`, `files.lines`, `files.remove_tree`, `math.bit_and` и другие биты, `csv.records`, `json.encode(value, 2)`, `json.load`, `json.save`, `regex.groups`, `http.join`, `cli.options`, дни и моменты в `std.datetime`. Остальное есть только в нативных программах:
+Есть и в эталоне: `files.walk`, `files.lines`, `files.remove_tree`, `math.bit_and` и другие биты, `csv.records`, `json.encode(value, 2)`, `json.load`, `json.save`, `regex.groups`, `http.join`, `cli.options`, дни и моменты в `std.datetime`, тоже по часам другого места (`datetime.now("Asia/Tokyo")`, `datetime.moment("2027-01-05 09:00", "Europe/Moscow")`), дела по часам `tasks.at("09:00", f, "Europe/Moscow")`. Остальное есть только в нативных программах:
 
+- native **std.accounts**: start, only, who, admin, set_role, set_password
+- native **std.site**: page, body, look, hero, strip, reasons, story, steps, numbers, gallery, prices, voices, questions, call, footer, free
 - native **std.html**: parse, escape
 - native **std.chart**: bar, line, pie
 - native **std.qr**: cells, png, read, svg, terminal

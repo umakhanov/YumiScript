@@ -12,8 +12,11 @@ switch points.  A pure CPU loop cannot be interrupted in AST mode
 """
 from contextlib import contextmanager
 from functools import wraps
+import datetime
 import json
+import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -443,6 +446,161 @@ def every(seconds, fn, name=None, immediately=False):
     return Periodic(seconds, fn, str(name or getattr(fn, "__name__", "job")), bool(immediately))
 
 
+DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+SHORT_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+_memories = set()
+
+
+def _minute(text):
+    m = re.fullmatch(r"(\d{1,4}):(\d\d)", text, re.A)
+    if not m or int(m[1]) > 23 or int(m[2]) > 59:
+        raise ValueError(f'a time is written "09:00", not {text!r}')
+    return int(m[1]) * 60 + int(m[2])
+
+
+def _field(text, low, high, what, names=(), base=0):
+    """one field of cron: *, 5, 1-5, */15, 10-20/2, a list with commas"""
+    out = set()
+
+    def one(word):
+        if word in names:
+            return list(names).index(word) + base
+        if not re.fullmatch(r"\d{1,4}", word, re.A) or not low <= int(word) <= high:
+            raise ValueError(f"{what} is {low} to {high}, not {word!r}")
+        return int(word)
+    for piece in text.lower().split(","):
+        step, bad = piece.split("/"), ValueError(f"{what}: {piece!r} is not understood")
+        if len(step) > 2 or (len(step) == 2 and (not re.fullmatch(r"\d{1,4}", step[1], re.A) or int(step[1]) < 1)):
+            raise bad
+        ends, first, last = step[0].split("-"), low, high
+        if step[0] != "*":
+            first = one(ends[0])
+            last = one(ends[1]) if len(ends) == 2 else high if len(step) == 2 else first
+        if len(ends) > 2 or first > last:
+            raise bad
+        out.update(range(first, last + 1, int(step[1]) if len(step) == 2 else 1))
+    return out
+
+
+def _plan(times, days, zone):
+    """-> (minutes of the day, fits(date), zone); the same rules and texts as selfhost/std/_when.yus"""
+    from yumiscript_core import stdlib
+    stdlib._place(zone)
+    if isinstance(times, str) and len(times.split()) == 5:
+        if days is not None:
+            raise ValueError("the days stand in the line of cron already")
+        f = times.split()
+        minutes, hours = _field(f[0], 0, 59, "the minute"), _field(f[1], 0, 23, "the hour")
+        dates, months = _field(f[2], 1, 31, "the day of the month"), _field(f[3], 1, 12, "the month", SHORT_MONTHS, 1)
+        week = {n % 7 for n in _field(f[4], 0, 7, "the day of the week", ["sun", "mon", "tue", "wed", "thu", "fri", "sat"])}
+        either = f[2][0] != "*" and f[4][0] != "*"
+        return sorted(h * 60 + m for h in hours for m in minutes), lambda d: d.month in months and (any if either else all)((d.day in dates, d.isoweekday() % 7 in week)), zone
+    given = times.split(",") if isinstance(times, str) else times
+    if not isinstance(given, list) or not given:
+        raise ValueError('a time is written "09:00", several ["09:00", "18:30"], a line of cron "*/15 9-18 * * 1-5"')
+    for one in given:
+        if not isinstance(one, str):
+            raise ValueError(f'a time is written "09:00", not {one!r}')
+    minutes = sorted({_minute(one.strip()) for one in given})
+    if days is None:
+        return minutes, lambda d: True, zone
+    wanted = days if isinstance(days, list) else [days]
+    if not wanted:
+        raise ValueError('days is a list such as ["Monday", "Friday"] or [1, 15]')
+    for d in wanted:
+        if not (d in DAYS or (type(d) is int and (1 <= d <= 31 or d == -1))):
+            raise ValueError(f'a day is "Monday" ... "Sunday", or its number in the month, 1 to 31 and -1 for the last one, not {d!r}')
+    return minutes, lambda d: DAYS[d.weekday()] in wanted or d.day in wanted or (-1 in wanted and (d + datetime.timedelta(1)).day == 1), zone
+
+
+def _next(plan, after):
+    from yumiscript_core import stdlib
+    minutes, fits, zone = plan
+    start = stdlib._moment(stdlib._local(after, zone))
+    for n in range(3000):
+        day = start.date() + datetime.timedelta(n)
+        if fits(day):
+            for t in minutes:
+                if n == 0 and t < start.hour * 60 + start.minute - 120:
+                    continue
+                at = stdlib._timestamp(stdlib._clock(f"{day} {t // 60:02}:{t % 60:02}", zone))
+                if at > after:
+                    return at
+    raise ValueError("such a day never comes")
+
+
+def _remembered(file):
+    if not os.path.exists(file):
+        return {}
+    try:
+        with open(file, encoding="utf-8") as f:
+            out = json.load(f)
+    except ValueError:
+        out = None
+    if not isinstance(out, dict):
+        raise ValueError(file + " is not a file of this function: name another one")
+    return out
+
+
+def _remember(file, label, moment):
+    with open(file + ".new", "w", encoding="utf-8") as f:
+        json.dump({**_remembered(file), label: moment}, f)
+    os.replace(file + ".new", file)
+
+
+class Clock(Periodic):
+    def __init__(self, plan, first, memory, fn, name):
+        self.plan, self.due, self.memory = plan, first, memory
+        super().__init__(0, fn, name, False)
+
+    def loop(self, immediately):
+        ctx = Context(None, self.name)
+        ctx.cancel = self.stopped
+        _local.ctx = ctx
+        while not self.stopped.is_set() and not SHUTDOWN.is_set() and os.environ.get("YUMI_WORKER_INDEX", "0") == "0":
+            left = self.due - time.time()
+            if left > 0:
+                self.stopped.wait(min(20.0, left))
+                continue
+            if self.memory:
+                _remember(self.memory, self.name, time.time())
+            try:
+                with running():
+                    self.fn()
+                self.runs += 1
+            except Cancelled:
+                break
+            except BaseException as exc:
+                self.errors += 1
+                log_error("job " + self.name, exc)
+            self.due = _next(self.plan, max(self.due, time.time()))
+        with _registry_lock:
+            _registry.discard(self)
+
+
+def at(times, fn, zone=None, days=None, memory=None, name=None):
+    _check_callable(fn)
+    enter()
+    plan, now = _plan(times, days, zone), time.time()
+    first = _next(plan, now)
+    label = str(name) if name else "at " + (times if isinstance(times, str) else ", ".join(times))
+    if memory is not None:
+        if not isinstance(memory, str) or not memory:
+            raise ValueError('memory is the name of a file, for example "jobs.json"')
+        if (memory, label) in _memories:
+            raise ValueError(f'two jobs with the name {label!r} in {memory}: give each a name of its own, name = "news"')
+        _memories.add((memory, label))
+        last = _remembered(memory).get(label)
+        if last is None:
+            _remember(memory, label, now)
+        else:
+            first = min(first, _next(plan, last))
+    return Clock(plan, first, memory, fn, label)
+
+
+at.yumiscript_names = True
+
+
 def stop(target, timeout=10):
     if isinstance(target, Queue):
         return target.stop(timeout)
@@ -529,5 +687,5 @@ def reset_shutdown():
 
 BINDINGS = {"spawn": spawn, "wait": wait, "cancel": cancel, "done": done, "failed": failed,
             "queue": make_queue, "submit": submit, "drain": drain, "stats": stats,
-            "every": every, "stop": stop, "gather": gather, "map": map_items, "sleep": sleep,
+            "every": every, "at": at, "stop": stop, "gather": gather, "map": map_items, "sleep": sleep,
             "timeout": run_with_timeout, "shutdown": shutdown}

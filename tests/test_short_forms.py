@@ -16,12 +16,38 @@ from test_native_closures import ClosureCase
 
 ROOT = Path(__file__).resolve().parent.parent
 SEED = ROOT / "bootstrap/yumic-seed"
-PROGRAMS = ["first_is_a_call", "errors_of_operators", "truths_again", "insert_into_empty", "promise_and_try", "enum_below", "fast_chain", "whole_for_float", "whole_in_maps", "told_lists", "whole_for_float_tasks", "text_limits", "field_contracts", "fast_loops", "structs_are_values", "match_class", "match_class_more", "list_get", "decimal_keys", "object_float_methods", "for_pairs", "text_expressions", "print_end", "in_and_compound", "parts_and_choices", "value_methods", "map_methods", "contracts_in_place", "float_locals", "between", "whole_division", "places", "ranges_and_names", "error_kinds", "types_of_other_files", "long_numbers", "decimal_order", "quick_checks", "object_fields", "object_methods", "truth_lists", "long_division", "classes_own_fields", "classes_super", "classes_is", "classes_json", "classes_own_errors", "join_maps", "match_several", "null_index", "null_ways", "enum_loops", "sets_same", "deep_calls", "json_depth", "ways_together", "errors_same", "decimal_is_no_text", "found_by_changes", "cannot_be_put", "names_like_ours", "statistics_far", "types_in_blocks", "tuples_stay", "held_by_two", "float_as_place", "power_of_negative", "let_in_a_loop", "every_is_waited_for", "data_at_once", "text_lines", "match_and_throw", "default_names"]
+PROGRAMS = ["names_in_texts", "parts", "loop_lists", "first_is_a_call", "errors_of_operators", "truths_again", "insert_into_empty", "promise_and_try", "enum_below", "fast_chain", "whole_for_float", "whole_in_maps", "told_lists", "whole_for_float_tasks", "text_limits", "field_contracts", "fast_loops", "structs_are_values", "match_class", "match_class_more", "list_get", "decimal_keys", "object_float_methods", "for_pairs", "text_expressions", "print_end", "in_and_compound", "parts_and_choices", "value_methods", "map_methods", "contracts_in_place", "float_locals", "between", "whole_division", "places", "ranges_and_names", "error_kinds", "types_of_other_files", "long_numbers", "decimal_order", "quick_checks", "object_fields", "object_methods", "truth_lists", "long_division", "classes_own_fields", "classes_super", "classes_is", "classes_json", "classes_own_errors", "join_maps", "match_several", "null_index", "null_ways", "enum_loops", "sets_same", "deep_calls", "json_depth", "ways_together", "errors_same", "decimal_is_no_text", "found_by_changes", "cannot_be_put", "names_like_ours", "statistics_far", "types_in_blocks", "tuples_stay", "held_by_two", "float_as_place", "power_of_negative", "let_in_a_loop", "every_is_waited_for", "data_at_once", "text_lines", "match_and_throw", "default_names"]
 # library modules that the two virtual machines do not have: they refuse the program before its first line, and `yumiscript run` builds it natively
 NATIVE_ONLY = {"data_at_once": "standard library module std.regex (not ported to the Rust runtime yet)", "every_is_waited_for": "standard library module std.tasks (not ported to the Rust runtime yet)", "statistics_far": "standard library module std.statistics (not ported to the Rust runtime yet)", "whole_for_float_tasks": "standard library module std.tasks (not ported to the Rust runtime yet)", "decimal_keys": "standard library module std.decimal (not ported to the Rust runtime yet)", "decimal_is_no_text": "standard library module std.decimal (not ported to the Rust runtime yet)", "decimal_order": "standard library module std.decimal (not ported to the Rust runtime yet)"}
 # source, line, column, text
 ERRORS = [
     ('let a = 1\nprint(f"x ${a + }")', 2, 17, "expected expression, got }"),
+    # docs/yep/YEP-0035-parts-in-braces.md
+    ('let p = card {\n    text("a"),\n    text("b")\n}', 2, 14, "no comma between parts: each of them stands on a line of its own"),
+    ('let p = card { text("a"), text("b") }', 1, 25, "no comma between parts: each of them stands on a line of its own"),
+    ('let p = card {\n    "a": 1\n}', 2, 8, "in these braces stand parts, not names with values"),
+    ('fn f() {\n    let p = card {\n        return text("a")\n    }\n}', 3, 9, "no return in the braces of a part: a value on a line of its own is a part"),
+    ("for i in range(2) {\n    let p = card { break }\n}", 2, 20, "the braces of a part cannot end a loop around them"),
+    ('let p = card {\n    text("a")\n    row {\n        text("b")\n}\n', 6, 1, "a } is missing: the braces of a part begin in line 1 and end nowhere"),
+    ("fn f(children) { }\nf(children = [1]) { 2 }", 2, 19, "the parts stand in the braces already: leave children = ... out"),
+    ('let p = card { text("a") text("b") }', 1, 26, "each part stands on a line of its own"),
+    ("if card { 1 } { }", 1, 15, "expected newline or semicolon"),
+    # docs/yep/YEP-0036-lists-by-loops.md, docs/yep/YEP-0037-short-functions.md
+    ("fn f(xs) { return [for x in xs { return x }] }", 1, 34, "no return in a list that a loop makes: a value on a line of its own is an item"),
+    ("let a = [for x in [1] { x }, 2]", 1, 28, "expected ], got ,"),
+    ("let a = [for x in [1] { x, 2 }]", 1, 30, "expected =, got }"),
+    ("let a = [x for x in [1]]", 1, 12, "expected ], got for"),
+    ("fn f(x) => { x }", 1, 16, "expected :, got }"),
+    ("let (a, b = 1, 2", 1, 11, "expected ), got ="),
+    ("let (a) = 1", 1, 5, "expected ID, got ("),
+    ("for (a) in [1] { }", 1, 5, "expected ID, got ("),
+    ("add(a, b) {\n    return a + b\n}", 1, 11, "expected newline or semicolon"),
+    ("do {\n    print(1)\n} while (true)", 1, 4, "expected newline or semicolon"),
+    ("for (a, a) in [1] { }", 1, 9, "duplicate loop variable a"),
+    ("for (a, 1) in [1] { }", 1, 9, "expected ID, got NUMBER"),
+    ("for i, (a, b in [1] { }", 1, 14, "expected ), got in"),
+    ("fn f(x) x", 1, 9, "expected {, got ID"),
+    ("fn f(x) =>", 1, 11, "expected expression, got EOF"),
     ('print(f"x ${}")', 1, 11, "empty ${}: write an expression inside, or $$ for the character $"),
     ('print(f"x ${  }")', 1, 11, "empty ${}: write an expression inside, or $$ for the character $"),
     ('print(f"x ${ 1")', 1, 11, "missing } after ${ (the character $ itself is written $$)"),

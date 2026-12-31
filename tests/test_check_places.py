@@ -10,7 +10,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SEED = Path(os.environ.get("YUMIC", ROOT / "bootstrap" / "yumic-seed"))
-FIRST = 'fn html(text) { return "<" + "b" + ">" + text }\nprint(html("k"))\n'
+# (in one line until 1.1; since then a whole chain of texts is made in one go and the parameter is read first, so the program would not come to the fault any more)
+FIRST = 'fn html(text) { let begin = "<" + "b"; return begin + ">" + text }\nprint(html("k"))\n'
 PLACES = "selfhost/native/places.yus"
 # name -> (file, what stands there, what is put there); every one is a mistake that somebody could make
 FAULTS = {

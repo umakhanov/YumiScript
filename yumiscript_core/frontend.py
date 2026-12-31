@@ -1,6 +1,7 @@
 import ast
 import os
 import re
+from pathlib import Path
 from .contracts import ARITY, PRIMITIVES, TypeSpec
 from dataclasses import dataclass, replace
 
@@ -205,6 +206,9 @@ def template_token(source, pos, line, col, filename):
     return Token('FSTRING', block_text(source, pos + 4, end - 3, block) if long else source[pos + 2:end - 1], line, col, filename, parts=tuple(parts)), end
 
 
+# what a value can end with: a { behind it begins a block or parts, any other one a map
+ENDS_A_VALUE = frozenset(('ID', 'NUMBER', 'STRING', 'FSTRING', ')', ']', '}', 'true', 'false', 'null'))
+
 def lex(source, filename="", line=1, col=1):
     if source.startswith("\ufeff") and col == 1:  # a leading UTF-8 byte order mark (EF BB BF) is not part of the program; columns count from the first real character (KL-50); a mark anywhere else is still an error
         source = source[1:]
@@ -212,6 +216,7 @@ def lex(source, filename="", line=1, col=1):
     depth = 0
     # A function literal's body `fn(x) { ... }` may stand inside ( ) or [ ], and its newlines still end statements (selfhost/lexer.yus has the same rule).
     literals = []; braces = []; after_parameters = -1; previous = ''
+    waiting = []        # the braces with parts, `card { ... }`, are such a body too, those of `if VALUE {` are not; a `for` in [ ] makes a list: (the open ( and [ around an `if` or `for` that waits for them, is it a `for`) (docs/yep/YEP-0035-parts-in-braces.md, YEP-0036-lists-by-loops.md)
     while pos < len(source):
         m = PATTERN.match(source, pos)
         location = Token('', None, line, col, filename)
@@ -263,12 +268,17 @@ def lex(source, filename="", line=1, col=1):
             if literals and literals.pop(): after_parameters = len(literals)
         elif kind == '{':
             if after_parameters >= 0 and after_parameters == len(literals): braces.append(depth); depth = 0
+            elif waiting and waiting[-1][0] == len(literals) and previous in ENDS_A_VALUE:
+                if waiting.pop()[1]: braces.append(depth); depth = 0
+                else: braces.append(-1)
+            elif previous in ('ID', ')'): braces.append(depth); depth = 0
             else: braces.append(-1)
             after_parameters = -1
         elif kind == '}':
             outer = braces.pop() if braces else -1
             if outer >= 0: depth = outer
         elif kind == '=>': after_parameters = -1
+        elif kind in ('if', 'for'): waiting.append((len(literals), kind == 'for'))
         if kind not in ('COMMENT', 'SPACE') and raw != '\n': previous = kind
         if '\n' in raw:
             line += raw.count('\n')
@@ -285,6 +295,7 @@ class Node:
 
 CHANGERS = ('add', 'insert', 'remove')       # the methods of lists and maps that change the variable they are called on (docs/yep/YEP-0014-methods-of-values.md)
 _STD = None
+_PARTS = None
 
 
 def std_names():
@@ -295,6 +306,15 @@ def std_names():
         try: _STD = frozenset(n for n in std_modules() if n[0] != '_' and n != 'clib')
         except OSError: _STD = frozenset()
     return _STD
+
+
+def part_names():
+    """the names of std.ui, which need no `ui.` where parts are made, and the words of a look: the generated lists of selfhost/partnames.yus"""
+    global _PARTS
+    if _PARTS is None:
+        from . import partnames
+        _PARTS = [partnames.PARTS, partnames.STYLES, partnames.EFFECTS]
+    return _PARTS
 
 
 def has_call(x):
@@ -314,6 +334,12 @@ class Parser:
         self.loop_depth = 0
         self.above = None            # what `super` is here: None nothing, False a variable, True the parent of the class, or the name of a class without a parent
         self.type_names = set()
+        self.parts_may = True        # may braces with parts follow a value here?  Not in `if VALUE {`, where they begin the block of the `if`
+        self.parts_open = self.parts_line = self.names_open = 0
+        self.open_calls = []         # where the brackets of the calls around this place begin that may have braces behind them
+        self.no_return_at = None     # the { of `add(a, b) {`, where no function `add` is: more likely the word fn is missing than that parts are meant
+        self.no_return = ''          # why no `return` may stand here, when it is not that a function is missing
+        self.below = None            # the names that the file declares anywhere
     @property
     def t(self): return self.ts[self.i]
     def take(self): t = self.t; self.i += 1; return t
@@ -337,17 +363,30 @@ class Parser:
     def program(self, end='EOF'):
         out = []; self.skip()
         while self.t.kind != end:
+            if self.t.kind == 'EOF' and self.parts_open: self.fail(f'a }} is missing: the braces of a part begin in line {self.parts_line} and end nowhere')
             if self.t.kind == 'EOF': self.fail(f'expected {end}')
             statement = self.statement()
             if statement.kind == 'group': out += statement.args[0]
             else: out.append(statement)
-            if self.t.kind not in (end,'NL'): self.fail('expected newline or semicolon')
+            if self.t.kind not in (end,'NL'):
+                if self.parts_open and self.t.kind == ',': self.fail(self.NO_COMMA)
+                if self.parts_open and self.t.kind == ':': self.fail('in these braces stand parts, not names with values')
+                self.fail('each part stands on a line of its own' if self.parts_open else 'expected newline or semicolon')
             self.skip()
         if end == 'EOF':       # a std module that is used and not declared anywhere is imported (docs/yep/YEP-0013-imports.md)
             out = [self.node('std_import', token, name, name) for name, token in self.std_used.items() if name not in self.bound] + out
         return out
+    NO_COMMA = 'no comma between parts: each of them stands on a line of its own'
+    def within(self, may, make, *given):
+        """make(...), where braces with parts may follow a value or may not"""
+        before, self.parts_may = self.parts_may, may
+        try: return make(*given)
+        finally: self.parts_may = before
+    def header(self):
+        """a value behind which a block begins: `if VALUE {`"""
+        return self.within(False, self.expr)
     def block(self):
-        self.need('{'); self.blocks_open += 1; self.not_deeper(self.blocks_open, self.MAX_NESTING); out = self.program('}'); self.blocks_open -= 1; self.need('}'); return out
+        self.need('{'); self.blocks_open += 1; self.not_deeper(self.blocks_open, self.MAX_NESTING); out = self.within(True, self.program, '}'); self.blocks_open -= 1; self.need('}'); return out
     def scoped_block(self, function=False):
         previous = self.in_function, self.loop_depth
         if function:
@@ -434,7 +473,17 @@ class Parser:
         self.need(')')
         return params, defaults
 
+    def body_of(self, place, literal=False):
+        """what a function does: `{ ... }`, or `=> VALUE`, which is a `return` (docs/yep/YEP-0002-function-literals.md, YEP-0037-short-functions.md)"""
+        if self.t.kind == '{' or self.t.kind != '=>' and not literal: return self.scoped_block(True)
+        self.need('=>')
+        return [self.node('return', place, self.expr())]
     def call_args(self, token, callee):
+        if self.parts_may: self.open_calls.append(self.i - 1)
+        try: return self.within(True, self.call_args_, token, callee)
+        finally:
+            if self.parts_may: self.open_calls.pop()
+    def call_args_(self, token, callee):
         positional, named = [], {}
         while self.t.kind != ')':
             if self.t.kind == 'ID' and self.ts[self.i + 1].kind == '=':
@@ -507,7 +556,7 @@ class Parser:
                 if 'self' in arguments:
                     raise YumiScriptError('self is implicit', method)
                 result = self.type_spec() if self.accept('->') else None
-                body = None if abstract else self.scoped_block(function=True)
+                body = None if abstract else self.body_of(self.t)
                 self.above = outside
                 methods.append((method.value, arguments, optional, result, body))
                 if self.t.kind != '}':
@@ -517,7 +566,7 @@ class Parser:
         return self.node('record', token, kind, name, params, defaults, parent, interfaces, methods, own)
 
     def match_block(self, token):
-        subject = self.expr()
+        subject = self.header()
         self.need('{')
         self.skip()
         arms = []
@@ -525,11 +574,11 @@ class Parser:
         while self.word('case'):
             self.take()
             first = self.ts[self.i]
-            patterns = [self.expr()]
+            patterns = [self.header()]
             while self.accept(','):
                 self.skip()
-                patterns.append(self.expr())
-            condition = self.expr() if self.accept('if') else None
+                patterns.append(self.header())
+            condition = self.header() if self.accept('if') else None
             pattern = patterns[0] if len(patterns) == 1 and condition is None else self.node('cases', first, patterns, condition)
             arms.append((pattern, self.block()))
             self.skip()
@@ -598,8 +647,12 @@ class Parser:
             self.take()
             return self.node('throw', t, self.expr())
         if k in ('let','var'):
-            self.take(); names = [(self.bind().value, self.annotation())]
+            self.take()
+            # (let (a, b) = value, the brackets of `for (a, b) in`: docs/yep/YEP-0039-pairs-in-loops.md)
+            round_ = self.t.kind == '(' and self.ts[self.i + 1].kind == 'ID' and self.ts[self.i + 2].kind == ',' and bool(self.take())
+            names = [(self.bind().value, self.annotation())]
             while self.accept(','): names.append((self.bind().value, self.annotation()))
+            if round_: self.need(')')
             self.need('=')
             if len(names) == 1: return self.node('declare',t,names[0][0],self.expr(),k=='var',names[0][1])
             before, parts = self.unpack(t, len(names))
@@ -610,33 +663,34 @@ class Parser:
             outer = self.above
             params, defaults = self.parameters()
             result = self.type_spec() if self.accept('->') else None
-            body = self.scoped_block(function=True)
+            body = self.body_of(self.t)
             self.above = outer
             if defaults:
                 return self.node('fn_defaults', t, name, params, body, result, defaults)
             return self.node('fn', t, name, params, body, result)
         if k == 'if':
-            self.take(); cond = self.expr(); yes = self.block(); no = []
+            self.take(); cond = self.header(); yes = self.block(); no = []
             old = self.i; self.skip()
             if self.accept('else'):
                 no = [self.statement()] if self.t.kind == 'if' else self.block()
             else: self.i = old
             return self.node('if',t,cond,yes,no)
         if k == 'while':
-            self.take(); cond = self.expr(); return self.node('while',t,cond,self.scoped_block())
+            self.take(); cond = self.header(); return self.node('while',t,cond,self.scoped_block())
         if k == 'for':
-            self.take(); name = self.bind().value; where = ()
+            self.take(); name, begin = self.loop_name(); where = ()
             if self.accept(','):       # for WHERE, WHAT in ...: args are (what, sequence, body, where), docs/yep/YEP-0006-for-with-two-names.md
-                second = self.bind()
-                if second.value == name: raise YumiScriptError(f'duplicate loop variable {name}', second)
-                name, where = second.value, (name,)
-            self.need('in'); seq = self.expr()
-            return self.node('for',t,name,seq,self.scoped_block(),*where)
+                at = self.t; second, more = self.loop_name(); begin = begin + more
+                if second == name: raise YumiScriptError(f'duplicate loop variable {name}', at)
+                name, where = second, (name,)
+            self.need('in'); seq = self.header()
+            return self.node('for',t,name,seq,begin + self.scoped_block(),*where)
         if k == 'return':
-            if not self.in_function: self.fail('return outside a function')
+            if not self.in_function and self.no_return_at: raise YumiScriptError('expected newline or semicolon', self.no_return_at)
+            if not self.in_function: self.fail(self.no_return or 'return outside a function')
             self.take(); return self.node(k,t,None if self.t.kind in ('NL','}','EOF') else self.expr())
         if k in ('break','continue'):
-            if not self.loop_depth: self.fail('loop control outside a loop')
+            if not self.loop_depth: self.fail('the braces of a part cannot end a loop around them' if self.parts_open else 'loop control outside a loop')
             self.take()
             return self.node(k,t)
         if k == 'ID' and self.ts[self.i+1].kind == '=':
@@ -645,9 +699,12 @@ class Parser:
         if self.t.kind in ('+=','-=','*=','/='):
             op = self.take().kind[0]
             return self.compound(t, expr, op, self.expr())
+        comma = self.t
+        if self.t.kind == ',' and self.parts_open and self.ts[self.i + 1].kind == 'NL': self.fail(self.NO_COMMA)
         if self.t.kind == ',':          # a, b = b, a (docs/yep/YEP-0012-unpacking.md)
             targets = [expr]
             while self.accept(','): targets.append(self.expr())
+            if self.parts_open and self.t.kind != '=': raise YumiScriptError(self.NO_COMMA, comma)
             self.need('=')
             for target in targets: self.assignment(t, target, None)
             before, parts = self.unpack(t, len(targets))
@@ -685,6 +742,20 @@ class Parser:
             return before, [self.node('index', t, whole, self.node('literal', t, i)) for i in range(count)]
         if len(values) != count: raise YumiScriptError(f'{count} names, but {len(values)} values', t)
         return before, [hold(i, value) for i, value in enumerate(values)]
+    def loop_name(self):
+        """the name behind `for`, or (a, b) for values that are lists of two (docs/yep/YEP-0039-pairs-in-loops.md): the name, what stands at the beginning of the body"""
+        t = self.t
+        if t.kind != '(' or self.ts[self.i + 1].kind != 'ID' or self.ts[self.i + 2].kind != ',': return self.bind().value, []
+        self.take()
+        hidden = f'\x01t{t.line}:{t.col}'; names = [self.bind().value]
+        while self.accept(','):
+            token = self.bind()
+            if token.value in names: raise YumiScriptError(f'duplicate loop variable {token.value}', token)
+            names.append(token.value)
+        self.need(')')
+        whole = f'\x01{t.line}:{t.col}:0'
+        begin = [self.node('declare', t, whole, self.hidden_call(t, 'unpack', self.node('name', t, hidden), self.node('literal', t, len(names))), False, None)]
+        return hidden, begin + [self.node('declare', t, name, self.node('index', t, self.node('name', t, whole), self.node('literal', t, i)), False, None) for i, name in enumerate(names)]
     def hidden_call(self, t, name, *args): return self.node('call', t, self.node('name', t, '\x01' + name), list(args))
     def assignment(self, t, target, value):
         """TARGET = VALUE; the value None: only the check that it is a target"""
@@ -728,13 +799,14 @@ class Parser:
     def choice(self, t):
         """if C { A } else { B } as a value (docs/yep/YEP-0011-if-as-a-value.md)"""
         def branch():
-            self.need('{'); self.skip(); value = self.expr(); self.skip()
+            self.need('{'); self.skip(); value = self.within(True, self.expr); self.skip()
             if self.t.kind != '}': self.fail('a branch of an if that gives a value is one expression')
             self.take(); return value
-        condition = self.expr(); yes = branch(); self.skip()
+        condition = self.header(); yes = branch(); self.skip()
         if not self.accept('else'): self.fail('an if that gives a value needs an else')
         return self.node('choose', t, condition, yes, self.choice(self.take()) if self.t.kind == 'if' else branch())
-    def part(self, t, left):
+    def part(self, t, left): return self.within(True, self.part_, t, left)
+    def part_(self, t, left):
         """[index] or [from:to] (docs/yep/YEP-0010-slices.md)"""
         self.take()
         start = self.node('literal', t, None) if self.t.kind == ':' else self.expr()
@@ -778,6 +850,118 @@ class Parser:
             name = f'\x01j{t.line}:{t.col}'
             return self.node('choose', t, self.is_null(t, value), nothing(), self.node('once', t, name, key, there(Node('name', (name,), key.token))))
         return self.unless_null(t, left, of)
+    def with_parts(self, t, left):
+        """CALL { ... }: what stands in the braces belongs to it (docs/yep/YEP-0035-parts-in-braces.md, selfhost/parser.yus has the same)"""
+        here = self.t
+        if left.kind == 'named_call' and 'children' in left.args[2]: raise YumiScriptError('the parts stand in the braces already: leave children = ... out', here)
+        name = f'\x01p{here.line}:{here.col}'
+        name_ = left.args[0] if left.kind == 'name' else left.args[0].args[0] if left.kind == 'call' and left.args[0].kind == 'name' else None
+        unknown = name_ is not None and not self.is_declared(name_)
+        if unknown and name_ in self.OTHER_BLOCKS: self.fail('expected newline or semicolon')
+        before = self.in_function, self.loop_depth, self.no_return, self.no_return_at
+        self.in_function, self.loop_depth, self.no_return, self.no_return_at = False, 0, 'no return in the braces of a part: a value on a line of its own is a part', here if unknown else None
+        if not self.parts_open: self.parts_line = here.line
+        self.parts_open += 1; self.names_open += 1
+        lines = self.block()
+        self.parts_open -= 1; self.names_open -= 1
+        self.in_function, self.loop_depth, self.no_return, self.no_return_at = before
+        if all(one.kind == 'expr' and self.is_always_part(one.args[0]) for one in lines): parts = self.node('list', here, [one.args[0] for one in lines])
+        else:
+            body = [self.node('declare', here, name, self.node('list', here, []), True, None), *self.gathered(lines, name), self.node('return', here, self.node('name', here, name))]
+            parts = self.node('call', here, self.node('lambda', here, {}, body, None, {}), [])
+        callee, given, named = left, [], {}
+        if left.kind in ('call', 'named_call'): callee, given = left.args[:2]
+        if left.kind == 'named_call': named = left.args[2]
+        return self.styled(self.node('named_call', t, callee, given, {**named, 'children': parts}))
+    def looped(self):
+        """[for x in xs { x * 2 }]: a list made by a loop (docs/yep/YEP-0036-lists-by-loops.md); every value of a line is an item as it is, null and lists too"""
+        here = self.t; name = f'\x01l{here.line}:{here.col}'
+        before = self.in_function, self.loop_depth, self.no_return, self.parts_open, self.parts_may, self.no_return_at
+        self.no_return_at = None
+        self.in_function, self.loop_depth, self.no_return, self.parts_open, self.parts_may = False, 0, 'no return in a list that a loop makes: a value on a line of its own is an item', 0, True
+        lines = [self.statement()]
+        self.in_function, self.loop_depth, self.no_return, self.parts_open, self.parts_may, self.no_return_at = before
+        self.skip_lines(); self.need(']')
+        body = [self.node('declare', here, name, self.node('list', here, []), True, None), *self.gathered(lines, name, False), self.node('return', here, self.node('name', here, name))]
+        return self.node('call', here, self.node('lambda', here, {}, body, None, {}), [])
+    ALWAYS = frozenset("""title heading text words span link link_to button row column grid card field area choice date toggle slider form submit hidden picture icon table list region menu item tabs fold popup popup_button slot video
+        progress""".split())
+    def is_always_part(self, e):
+        """a call of std.ui that gives one part, never null and never a list"""
+        if e.kind not in ('call', 'named_call') or not self.is_of_ui(e.args[0]): return False
+        return e.args[0].args[1] in self.ALWAYS or e.args[0].args[1] in part_names()[2] and bool(e.args[1]) and self.is_always_part(e.args[1][0])
+    def styled(self, call):
+        """card(padding = 20, tilt = 8): what is said about the look of a part goes to its parameter `style`, what moves it is put around it (docs/yep/YEP-0038-looks-by-name.md)"""
+        if call.kind != 'named_call' or not self.is_of_ui(call.args[0]): return call
+        own = part_names()[0].get(call.args[0].args[1], 0)
+        if own == 0: return call
+        t = call.token; styles, effects = part_names()[1:]; looks, moves, rest = [], [], {}
+        for name, value in call.args[2].items():
+            if name == 'id' and 'id' not in own: moves.append(('mark', value))
+            elif name in effects and (name != 'hover' or value.kind == 'literal'): moves.append((name, value))
+            elif name in styles and name not in own: looks.append((self.node('literal', t, name), value))
+            else: rest[name] = value
+        if not looks and not moves: return call
+        if looks:
+            looks = self.node('map', t, looks)
+            rest['style'] = self.node('binary', t, '+', rest['style'], looks) if 'style' in rest else looks
+        made = self.node('named_call', t, call.args[0], call.args[1], rest) if rest else self.node('call', t, *call.args[:2])
+        for name, value in moves:
+            around = self.node('member', t, self.node('name', t, 'ui'), name)
+            if value.kind == 'literal' and value.args[0] is True: made = self.node('call', t, around, [made])
+            elif value.kind == 'map' and value.args[0] and all(k.kind == 'literal' and k.args[0] in effects[name] for k, _ in value.args[0]):
+                made = self.node('named_call', t, around, [made], {k.args[0]: v for k, v in value.args[0]})
+            else: made = self.node('call', t, around, [made, value])
+        return made
+    def is_of_ui(self, callee):
+        """ui.NAME, where `ui` is the library"""
+        if callee.kind != 'member': return False
+        from_ = callee.args[0]
+        return from_.kind == 'name' and from_.args[0] == 'ui' and ('ui' not in self.bound or 'ui' in self.modules) and 'ui' not in self.file_modules
+    def gathered(self, lines, name, parts=True):
+        """the statements of the braces, each value put into the list; parts: a list is its items and null is nothing"""
+        out = []
+        for one in lines:
+            k, a, t = one.kind, one.args, one.token
+            if k == 'expr':
+                value = f'\x01v{t.line}:{t.col}'; it = self.node('name', t, value); all_ = self.node('name', t, name)
+                add = lambda more: self.node('assign', t, name, self.node('binary', t, '+', all_, more))
+                if not parts: out.append(add(self.node('list', t, [a[0]]))); continue
+                out.append(self.node('declare', t, value, a[0], False, None))
+                out.append(self.node('if', t, self.node('is', t, it, TypeSpec('list', (TypeSpec('any'),))), [add(it)],
+                                     [self.node('if', t, self.node('binary', t, '!=', it, self.node('literal', t, None)), [add(self.node('list', t, [it]))], [])]))
+            elif k == 'if': out.append(self.node('if', t, a[0], self.gathered(a[1], name, parts), self.gathered(a[2], name, parts)))
+            elif k == 'while': out.append(self.node('while', t, a[0], self.gathered(a[1], name, parts)))
+            elif k == 'for': out.append(self.node('for', t, a[0], a[1], self.gathered(a[2], name, parts), *a[3:]))
+            elif k == 'try': out.append(self.node('try', t, self.gathered(a[0], name, parts), a[1], None if a[2] is None else self.gathered(a[2], name, parts), a[3]))
+            elif k == 'match': out.append(self.node('match', t, a[0], [(pattern, self.gathered(body, name, parts)) for pattern, body in a[1]], self.gathered(a[2], name, parts)))
+            else: out.append(one)
+        return out
+    def is_bare_part(self, name):
+        """NAME(...) or NAME { ... } with a name of std.ui, where parts are made; a name of the program is stronger, also one that stands further below"""
+        if self.t.kind not in ('(', '{'): return False
+        # (card(size = fluid(20, 40)) { ... }: the brackets belong to a call with braces)
+        if not self.names_open and not (self.parts_may and self.braces_behind(self.i)) and not any(map(self.braces_behind, self.open_calls)): return False
+        return not self.is_declared(name)
+    def braces_behind(self, at):
+        """does a { follow at this place, or behind the brackets that begin here?"""
+        if self.ts[at].kind == '{': return True
+        depth = 0
+        while True:
+            kind = self.ts[at].kind
+            if kind == 'EOF': return False
+            depth += (kind in ('(', '[', '{')) - (kind in (')', ']', '}'))
+            at += 1
+            if not depth: return self.ts[at].kind == '{'
+    # words that begin a block in other languages
+    OTHER_BLOCKS = frozenset('''do loop forever repeat unless until switch function def func elif elseif elsif foreach begin main init constructor try catch finally class struct enum interface match case with using defer async namespace
+        module'''.split())
+    def is_declared(self, name):
+        """does the file declare this name anywhere, above or below?"""
+        if name in self.bound: return True
+        if self.below is None:
+            self.below = {b.value for a, b in zip(self.ts, self.ts[1:]) if b.kind == 'ID' and (a.kind in ('fn', 'let', 'var') or a.kind == 'ID' and a.value in ('class', 'struct', 'enum', 'interface', 'as'))}
+        return name in self.below
     def chain_of(self, start, left):
         """what stands behind a value without a space of its own: .NAME, (...), [...], ?.NAME, ?[KEY]"""
         steps = 0
@@ -788,7 +972,10 @@ class Parser:
                 dot = self.take()
                 left = self.node('member', dot, left, self.need('ID').value)
             elif op == '(':
-                self.take(); left = self.changing(self.call_args(start, left))
+                self.take(); left = self.call_args(start, left)
+                # (braces with parts belong to the call: with_parts looks at its words)
+                left = self.changing(left if self.t.kind == '{' and self.parts_may else self.styled(left))
+            elif op == '{' and self.parts_may and left.kind in ('name', 'member', 'call', 'named_call'): left = self.with_parts(start, left)
             elif op == '[': left = self.part(start, left)
             elif self.pair('.') or self.pair('['):
                 self.nulls += 1; self.not_deeper(self.nulls, self.MAX_NULLS)
@@ -845,23 +1032,19 @@ class Parser:
             for piece in t.parts or (t.value,):
                 if isinstance(piece, str): parts += self.text_parts(piece, t)
                 else:
-                    outer = self.ts, self.i
-                    self.ts, self.i = piece, 0
+                    outer = self.ts, self.i, self.open_calls
+                    self.ts, self.i, self.open_calls = piece, 0, []
                     try:
                         value = self.expr()
                         if self.t.kind == 'FORMAT': value = self.hidden_call(self.t, 'form', value, self.node('literal', self.t, self.take().value))
                         parts.append(value); self.need('}')
-                    finally: self.ts, self.i = outer
+                    finally: self.ts, self.i, self.open_calls = outer
             left = self.node('template', t, parts)
         elif k == 'fn':
             outer = self.above
             params, defaults = self.parameters()
             result = self.type_spec() if self.accept('->') else None
-            if self.t.kind == '{':
-                body = self.scoped_block(True)
-            else:
-                self.need('=>')
-                body = [self.node('return', t, self.expr())]
+            body = self.body_of(t, True)
             self.above = outer
             left = self.node('lambda', t, params, body, result, defaults)
         elif k == 'if': left = self.choice(t)
@@ -873,6 +1056,8 @@ class Parser:
                 name = self.need('ID').value
                 if self.t.kind != '(': raise YumiScriptError(f'super is for calls: super.{name}(...)', t)
                 left = self.node('super', dot, name, self.node('name', t, 'self'))
+            elif t.value in part_names()[0] and self.is_bare_part(t.value):
+                left = self.node('member', t, self.node('name', t, 'ui'), t.value); self.std_used.setdefault('ui', t)
             else: left = self.node('name',t,t.value)
             if t.value in std_names(): self.std_used.setdefault(t.value, t)
         elif k in ('-','+','!','not'): left = self.node('unary',t,k,self.expr(7 if k in ('-','+') else 3))
@@ -880,7 +1065,7 @@ class Parser:
             if self.accept(')'):
                 left = self.node('tuple', t, [])
             else:
-                first = self.expr()
+                first = self.within(True, self.expr)
                 if self.accept(','):
                     left = self.node('tuple', t, [first, *self.items(')')])
                 else:
@@ -889,12 +1074,13 @@ class Parser:
         elif k == '@':
             self.need('{')
             left = self.node('set', t, self.items('}'))
+        elif k == '[' and self.t.kind == 'for': left = self.looped()
         elif k == '[': left = self.node('list',t,self.items(']'))
         elif k == '{':
             pairs=[]; self.skip_lines()
             if self.t.kind != '}':
                 while True:
-                    key=self.expr(); self.need(':'); self.skip_lines(); pairs.append((key,self.expr())); self.skip_lines()
+                    key=self.within(True, self.expr); self.need(':'); self.skip_lines(); pairs.append((key,self.within(True, self.expr))); self.skip_lines()
                     if not self.accept(','): break
                     self.skip_lines()
                     if self.t.kind == '}': break
@@ -948,7 +1134,8 @@ class Parser:
     def skip_lines(self):
         """Line ends where a map, a set or an expression cannot end yet (YEP-0003); a `;` still ends the statement."""
         while self.t.kind == 'NL' and self.t.value == '\n': self.take()
-    def items(self,end):
+    def items(self,end): return self.within(True, self.items_, end)
+    def items_(self,end):
         out=[]; self.skip_lines()
         if self.t.kind != end:
             while True:

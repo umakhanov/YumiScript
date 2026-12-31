@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .runtime import KINDS
 from .contracts import NotExact, TypeSpec, as_float, wants_float
-from .frontend import KEYWORDS, YumiScriptError, Node, Parser
+from .frontend import KEYWORDS, YumiScriptError, Node, Parser, part_names
 from . import fsprobe
 
 BUILTINS = frozenset("print input len range int float str abs min max sum round append ord chr".split())
@@ -432,7 +432,7 @@ class Analysis:
                     self.issue("E107", f"unknown standard module: {a[0]}", t)
                 # The import path can contain the same name as its alias.
                 marker = self.offsets[id(t)]
-                plain = t.value == alias and t.kind == "ID" and self.tokens[marker+1].value != "as"
+                plain = t.kind == "ID" and (t.value == alias and self.tokens[marker+1].value != "as" or alias == "ui" and t.value in part_names()[0])
                 if plain:      # `import std.json`, or no import at all: the place is the name itself (docs/yep/YEP-0013-imports.md)
                     if self.tokens[marker-1].value != ".":
                         self.rename_complete = False

@@ -86,7 +86,7 @@ def make_tree(base, runtime):
     for name, body in runtime.items():
         (native / "rt" / (name + ".yus")).write_bytes(body)
     (Path(base) / "selfhost" / "std").mkdir(parents=True)  # the std modules bundled with the runtime (STD_MODULES)
-    for name in ("_debug", "decimal", "datetime", "random", "compression", "network", "statistics", "config", "xml", "tasks", "parallel", "clib", "secrets", "regex", "testing", "errors", "validation", "sqlite", "database", "web", "ui", "draw", "http", "html", "chart", "qr", "video", "image", "archive", "game", "ai", "api", "grpc", "email", "threading", "telegram", "async", "_ui_host_web", "_values"):
+    for name in ("_debug", "decimal", "datetime", "random", "compression", "network", "statistics", "config", "xml", "tasks", "parallel", "clib", "secrets", "regex", "testing", "errors", "validation", "sqlite", "database", "web", "ui", "draw", "http", "html", "chart", "qr", "video", "accounts", "site", "image", "archive", "game", "ai", "api", "grpc", "email", "threading", "telegram", "async", "_ui_host_web", "_values"):
         (Path(base) / "selfhost" / "std" / (name + ".yus")).write_bytes(("// std.%s stand-in\n" % name).encode())
     (Path(base) / "selfhost" / "std" / "_py.yus").write_bytes(b"// helper file imported by a std module\n")
     (Path(base) / "selfhost" / "std" / "sqlite.yus").write_bytes(b'// std.sqlite stand-in\nimport "_sqlite_client.yus" as client\nimport "_sqlscan.yus" as sqlscan\n')
@@ -121,7 +121,7 @@ def copy_real_tree(dest):
     for name in ("driver.yus", "rtbundle.yus"):
         shutil.copy(ROOT / "selfhost" / "native" / name, dest / "selfhost" / "native" / name)
     (dest / "selfhost" / "std").mkdir(parents=True)
-    for std_file in ("decimal", "datetime", "random", "compression", "network", "statistics", "config", "xml", "tasks", "parallel", "clib", "secrets", "regex", "testing", "errors", "validation", "sqlite", "database", "web", "ui", "draw", "collections", "http", "html", "chart", "qr", "video", "image", "archive", "game", "ai", "api", "grpc", "email", "threading", "telegram", "async", *(p.stem for p in (ROOT / "selfhost" / "std").glob("_*.yus"))):
+    for std_file in ("decimal", "datetime", "random", "compression", "network", "statistics", "config", "xml", "tasks", "parallel", "clib", "secrets", "regex", "testing", "errors", "validation", "sqlite", "database", "web", "ui", "draw", "collections", "http", "html", "chart", "qr", "video", "accounts", "site", "image", "archive", "game", "ai", "api", "grpc", "email", "threading", "telegram", "async", *(p.stem for p in (ROOT / "selfhost" / "std").glob("_*.yus"))):
         shutil.copy(ROOT / "selfhost" / "std" / (std_file + ".yus"), dest / "selfhost" / "std" / (std_file + ".yus"))
     shutil.copytree(ROOT / "selfhost" / "build", dest / "selfhost" / "build", ignore=shutil.ignore_patterns("__pycache__"))   # std.compression imports deflate/gzip/zipwriter
     shutil.copy(ROOT / "selfhost" / "errtext.yus", dest / "selfhost" / "errtext.yus")      # zipreader imports it (std.archive)

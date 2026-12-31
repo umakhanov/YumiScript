@@ -278,8 +278,8 @@ def reference_blob(source, name):
         return {"error": {"detail": exc.detail, "line": position[0], "col": position[1]}}
 
 
-SELFHOST_MODULES = ("lexer", "analyzer_std", "parser", "values", "compiler", "analyzer", "compile_main", "yumic")
-SELFHOST_LIBRARIES = ("lexer", "analyzer_std", "parser", "values", "compiler")  # what the Stage 1 compiler program links with (the parser knows the std names: docs/yep/YEP-0013-imports.md)
+SELFHOST_MODULES = ("lexer", "analyzer_std", "partnames", "parser", "values", "compiler", "analyzer", "compile_main", "yumic")
+SELFHOST_LIBRARIES = ("lexer", "analyzer_std", "partnames", "parser", "values", "compiler")  # what the Stage 1 compiler program links with (the parser knows the std names: docs/yep/YEP-0013-imports.md)
 
 
 @unittest.skipUnless(CARGO, "cargo is not installed")

@@ -9,11 +9,11 @@ fn enter(req, person) { web.session_set(req, "user", person["service"] + ":" + p
 web.login_with(app, "google", id = secrets.env("GOOGLE_ID"), secret = secrets.env("GOOGLE_SECRET"), done = enter)
 web.login_with(app, "telegram", id = secrets.env("TELEGRAM_ID"), secret = secrets.env("TELEGRAM_SECRET"), done = enter)
 web.login_with(app, "apple", id = "com.cakes.site", secret = web.apple_secret("TEAM123456", "KEY1234567", secrets.env("APPLE_KEY")), done = enter)
-web.get(app, "/", fn(req) => web.page(ui.html("Login", [
-    ui.link("Login with Google", "/login/google?to=/orders"),
-    ui.link("Login with Telegram", "/login/telegram"),
-    ui.link("Login with Apple", "/login/apple")
-])))
+web.get(app, "/", fn(req) => page("Login") {
+    link("Login with Google", "/login/google?to=/orders")
+    link("Login with Telegram", "/login/telegram")
+    link("Login with Apple", "/login/apple")
+})
 ```
 
 `person` has `service`, `id`, `name`, `email`, `picture`, and from Telegram also `username` and `phone`. The mail address is there only when the service has confirmed it. Keep `service` and `id`: a name and an address can change.

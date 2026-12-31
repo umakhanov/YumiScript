@@ -187,9 +187,18 @@ class Fake(BaseHTTPRequestHandler):
             result = True
         elif method == "getFile":
             result = {"file_id": data.get("file_id"), "file_path": "documents/file.bin", "file_size": len(DUMMY_FILE)}
+        elif method == "getChatMember":
+            result = {"status": "administrator" if data.get("user_id") in server.admins else "member", "user": {"id": data.get("user_id"), "is_bot": False, "first_name": "Tester"}}
+        elif method == "stopPoll":
+            last = server.polls[-1] if server.polls else {"question": "", "options": []}
+            result = {"id": f"poll-{len(server.polls)}", "question": last["question"], "options": [{"text": one, "voter_count": 0} for one in last["options"]], "total_voter_count": 0, "is_closed": True}
         else:
             result = {"message_id": number, "username": "test_bot", "date": int(time.time()),
-                      "chat": {"id": data.get("chat_id"), "type": "private"}}
+                      "chat": {"id": data.get("chat_id"), "type": "supergroup" if type(data.get("chat_id")) is int and data["chat_id"] < 0 else "private"}}
+            if method == "sendPoll":
+                options = data["options"] if isinstance(data.get("options"), list) else []
+                server.polls.append({"question": str(data.get("question", "")), "options": [str(one.get("text", "")) if isinstance(one, dict) else str(one) for one in options]})
+                result["poll"] = {"id": f"poll-{len(server.polls)}"}
         if failure == "drop":
             self.close_connection = True
             return
@@ -267,7 +276,8 @@ def expand(item, update_id):
     """Scenario shorthand -> a full Telegram update. Full updates (with update_id) pass through unchanged.
 
     {"text": "/start", "chat": 5}   {"callback": "buy:1", "chat": 5}   {"photo": true, "chat": 5, "caption": "x"}
-    {"document": "a.pdf", "chat": 5}   {"inline": "query text", "user": 5}   optional: user, type, name, message_id"""
+    {"document": "a.pdf", "chat": 5}   {"inline": "query text", "user": 5}   optional: user, type, name, message_id
+    {"join": "Ann", "chat": -7}   {"vote": [1], "user": 5, "poll": "poll-1"}   "to": 4 makes it an answer to a message of person 4"""
     if not isinstance(item, dict):
         raise ValueError("an update must be an object")
     if "update_id" in item:
@@ -277,13 +287,23 @@ def expand(item, update_id):
     if type(user) is not int:
         raise ValueError('"chat" or "user" (an integer id) is required')
     sender = {"id": user, "is_bot": False, "first_name": item.get("name", "Tester")}
-    place = {"id": chat if type(chat) is int else user, "type": item.get("type", "private")}
+    place = {"id": chat if type(chat) is int else user}
+    place["type"] = item.get("type", "supergroup" if place["id"] < 0 else "private")
     if "inline" in item:
         return {"update_id": update_id, "inline_query": {"id": str(update_id), "from": sender, "query": str(item["inline"]), "offset": ""}}
     if "callback" in item:
         return {"update_id": update_id, "callback_query": {"id": str(update_id), "from": sender, "chat_instance": "sim", "data": str(item["callback"]),
                                                            "message": {"message_id": item.get("message_id", 1), "date": 0, "chat": place}}}
+    if "vote" in item:
+        return {"update_id": update_id, "poll_answer": {"poll_id": str(item.get("poll", "poll-1")), "user": sender, "option_ids": item["vote"] if isinstance(item["vote"], list) else [item["vote"]]}}
     message = {"message_id": update_id, "date": int(time.time()), "chat": place, "from": sender}
+    if "join" in item:
+        names = item["join"] if isinstance(item["join"], list) else [item["join"]]
+        message["new_chat_members"] = [{"id": user + n, "is_bot": False, "first_name": str(name)} for n, name in enumerate(names)]
+    if "to" in item:
+        if type(item["to"]) is not int:
+            raise ValueError('"to" is the id of the person whose message this one answers')
+        message["reply_to_message"] = {"message_id": 1, "date": 0, "chat": place, "from": {"id": item["to"], "is_bot": False, "first_name": f"Tester {item['to']}"}, "text": "..."}
     if "photo" in item:
         message["photo"] = [{"file_id": f"photo-{update_id}", "file_unique_id": f"u{update_id}", "width": 640, "height": 480}]
     if "document" in item:
@@ -295,8 +315,8 @@ def expand(item, update_id):
         message["text"] = text
         if text.startswith("/"):
             message["entities"] = [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]
-    if not any(k in message for k in ("text", "photo", "document", "caption")):
-        raise ValueError('an update needs "text", "callback", "photo", "document" or "inline"')
+    if not any(k in message for k in ("text", "photo", "document", "caption", "new_chat_members")):
+        raise ValueError('an update needs "text", "callback", "photo", "document", "inline", "join" or "vote"')
     return {"update_id": update_id, "message": message}
 
 
@@ -308,6 +328,7 @@ class Simulator(ThreadingHTTPServer):
         self.updates, self.failures, self.calls, self.history = list(updates), failures or {}, [], []
         self.lock, self.hold, self.strict, self.on_call = threading.Lock(), hold, strict, on_call
         self.redeliver, self.webhook, self.max_offset, self.hang_seconds = [], None, 0, 30
+        self.admins, self.polls = [], []
         self.counter = max([u["update_id"] for u in self.updates], default=0)
 
     def next_id(self):
@@ -356,12 +377,31 @@ def load_scenario(path):
                                                  for v in failures.values()):
         raise ValueError('"failures" maps a Bot API method to a list of 429, 5xx, "drop" or "hang"')
     return {"updates": updates, "failures": {k: list(v) for k, v in failures.items()}, "expect": data.get("expect", []),
-            "redeliver": bool(data.get("redeliver", False))}
+            "redeliver": bool(data.get("redeliver", False)), "admins": _admins(data.get("admins", []))}
+
+
+def _admins(ids):
+    if not isinstance(ids, list):
+        raise ValueError('"admins" is a list of ids: the administrators of the groups')
+    return ids
+
+
+def words_of(data):
+    """the words of a call that a person reads: a text, the words under a picture, a rich message, a question with its answers, the answers of the inline mode"""
+    if "text" in data or "caption" in data:
+        return str(data.get("text", data.get("caption", "")))
+    if isinstance(data.get("rich_message"), dict):
+        return str(data["rich_message"].get("markdown", data["rich_message"].get("html", "")))
+    if "question" in data and isinstance(data.get("options"), list):
+        return str(data["question"]) + ": " + ", ".join(str(one.get("text", "")) if isinstance(one, dict) else str(one) for one in data["options"])
+    if isinstance(data.get("results"), list):
+        return ", ".join(str(one.get("title", one.get("id", ""))) if isinstance(one, dict) else "" for one in data["results"])
+    return ""
 
 
 def describe(method, data, files, problems):
     chat = data.get("chat_id", "")
-    text = str(data.get("text", data.get("caption", "")))
+    text = words_of(data)
     line = f"  bot -> {method}" + (f" chat={chat}" if chat != "" else "") + (f" {text!r}" if text else "")
     markup = data.get("reply_markup")
     if isinstance(markup, dict) and markup.get("inline_keyboard"):
@@ -383,6 +423,9 @@ def check_expectations(expect, calls):
         if "reply_contains" in rule:
             results.append((f"a reply contains {rule['reply_contains']!r}" + (f" (chat {chat})" if chat is not None else ""),
                             any(str(rule["reply_contains"]) in t for t in pool)))
+        elif "shows" in rule:
+            results.append((f"the bot shows {rule['shows']!r}" + (f" (chat {chat})" if chat is not None else ""),
+                            any(str(rule["shows"]) in words_of(d) for m, d, _ in calls if m != "getUpdates" and (chat is None or d.get("chat_id") == chat))))
         elif "reply_count" in rule:
             results.append((f"{rule['reply_count']} reply(ies)" + (f" in chat {chat}" if chat is not None else ""), len(pool) == rule["reply_count"]))
         elif "no_reply_to" in rule:
@@ -397,6 +440,7 @@ def run_checked(scenario, bot_file, project, redeliver=False, timeout=30.0, out=
     state_dir = tempfile.mkdtemp(prefix="yumiscript-sim-")
     server = Simulator(scenario["updates"], scenario["failures"], True, 0, True,
                        on_call=lambda m, d, f, p: out(describe(m, d, f, p)))
+    server.admins = scenario.get("admins", [])
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True).start()
     root = str(Path(__file__).resolve().parent.parent)
     env = {**os.environ, "TELEGRAM_BOT_TOKEN": "123456:SIMULATOR_TOKEN_NOT_REAL", "TELEGRAM_API_URL": server.url,
@@ -470,6 +514,7 @@ def run_checked(scenario, bot_file, project, redeliver=False, timeout=30.0, out=
 def serve_forever(scenario, port, out=print):
     server = Simulator(scenario["updates"], scenario["failures"], True, port, True,
                        on_call=lambda m, d, f, p: out(describe(m, d, f, p)))
+    server.admins = scenario.get("admins", [])
     out(f"Telegram simulator: {server.url}")
     out(f"In another terminal run your bot with:  TELEGRAM_API_URL={server.url} TELEGRAM_BOT_TOKEN=123456:SIMULATOR_TOKEN_NOT_REAL yumiscript run")
     out(f"Send a message to it:  curl -s {server.url}/_sim/updates -d '{{\"text\": \"/start\", \"chat\": 5}}'")

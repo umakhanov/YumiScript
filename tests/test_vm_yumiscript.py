@@ -46,6 +46,7 @@ KNOWN_GAPS = {
     # examples/kinds: `yumiscript run` builds these two
     "command.yus": "uses std.cli.options, which only built programs have",
     "kinds/game.yus": "uses std.draw, a module of built programs",
+    "shop/main.yus": "uses std.draw, a module of built programs",
 }
 # programs the Rust VM and the VM-in-YumiScript both run, but the second is not fast enough in the native runtime's copy-on-write
 # model (an index write into a container held in a scope costs O(size)): they must still end within the timeout

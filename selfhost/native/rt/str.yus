@@ -77,6 +77,15 @@ fn rt_str_from(p, n) {
     return s
 }
 
+// n ASCII bytes
+fn rt_ascii_part(p, n) {
+    if n == 1 { return rt_ascii(ldb(p, 0)) }
+    let s = rt_str_new(n)
+    rt_move(s + 8, p, n)
+    st(s, 0, bor(ld(s, 0), 512))
+    return s
+}
+
 // the same for a part of a text that nobody marks afterwards: one ASCII character is always the same object
 fn rt_str_part(p, n) {
     if n == 1 {
@@ -95,6 +104,156 @@ fn rt_failure_text(v) {
     memcpy(s + 8, v + 8, n)
     st(s, 0, bor(bor(ld(s, 0), band(ld(v, 0), 512)), 4096))
     return s
+}
+
+// ---- A TEXT OF SEVERAL PARTS: f"$name: ${n}", "<b>" + name + "</b>".  The compiler works out the parts and hands them over one by one; the text is made once, in its full length, instead of one
+// text more for every part.  A whole number is written straight into it.
+let CAT_MOST = 64
+var cat_parts = 0
+var cat_n = 0
+var cat_size = 0
+var cat_high = 0             // is there a sign beyond ASCII in a part?
+
+fn rt_cat_begin() {
+    if cat_parts == 0 { cat_parts = rt_blk_alloc(CAT_MOST * 8, 1) }
+    cat_n = 0
+    cat_size = 0
+    cat_high = 0
+    return 0
+}
+
+fn rt_cat_any(v) {
+    var part = v
+    if band(v, 1) == 1 {
+        let x = sar(v, 1)
+        if x < 0 { cat_size = cat_size + 1 + fl_count(0 - x) } else { cat_size = cat_size + fl_count(x) }
+    } else {
+        if v < 4096 or band(ld(v, 0), 8447) != T_STR { part = rt_str(v) }
+        let h = ld(part, 0)
+        cat_size = cat_size + shr(h, 16)
+        if band(h, 512) == 0 { cat_high = 1 }
+    }
+    st(cat_parts, cat_n * 8, part)
+    cat_n = cat_n + 1
+    return 0
+}
+
+// a part behind a `+` has to be a text itself
+fn rt_cat_text(v) {
+    if band(v, 1) == 1 or v < 4096 { return rt_add("", v) }
+    if band(ld(v, 0), 8447) != T_STR { return rt_add("", v) }
+    return rt_cat_any(v)
+}
+
+// a part for the text that s holds; when s is no text the parts are added as they are.  shown: the part is str(v)
+fn rt_cat_next(s, v, shown) {
+    if band(s, 1) == 0 and s >= 4096 {
+        if band(ld(s, 0), 8447) == T_STR {
+            if shown == 1 { return rt_cat_any(v) }
+            return rt_cat_text(v)
+        }
+    }
+    st(cat_parts, cat_n * 8, if shown == 1 { rt_str(v) } else { v })
+    cat_n = cat_n + 1
+    return 0
+}
+
+fn rt_cat_write(at) {
+    var p = at
+    var i = 0
+    let n = cat_n
+    let parts = cat_parts
+    while i < n {
+        let v = ld(parts, i * 8)
+        st(parts, i * 8, 0)
+        if band(v, 1) == 1 {
+            var x = sar(v, 1)
+            if x < 0 {
+                stb(p, 0, 45)
+                p = p + 1
+                x = 0 - x
+            }
+            let digits = fl_count(x)
+            fl_put_digits(p, digits, x)
+            p = p + digits
+        } else {
+            let size = shr(ld(v, 0), 16)
+            rt_move(p, v + 8, size)
+            p = p + size
+        }
+        i = i + 1
+    }
+    cat_n = 0
+    return 0
+}
+
+fn rt_cat_make() {
+    if cat_n == 1 {
+        let only = ld(cat_parts, 0)
+        if band(only, 1) == 0 { return only }
+    }
+    if cat_size > 12288 and rt_mem_can(cat_size + 8) == 0 { return rt_fail("out of memory") }
+    let s = rt_str_new(cat_size)
+    rt_cat_write(s + 8)
+    if cat_high == 0 { st(s, 0, bor(ld(s, 0), 512)) }
+    return s
+}
+
+// ---- A TEXT THAT GROWS: `s += part` in a loop.  The text that rt_cat_own makes for the variable has room behind its end and the mark GROWS: nothing but this variable holds it, so the next
+// parts are written behind it, and n additions cost n steps and not n * n.  Whatever reads the variable to keep or to hand on its value takes the mark away first (rt_text_done; ir3.yus
+// calls it for every variable that grows this way), and then the text is one like all others, which never changes.
+let GROWS = 32768
+
+fn rt_text_done(v) {
+    if band(v, 1) == 1 or v < 4096 { return v }
+    let h = ld(v, 0)
+    if band(h, 33023) == 32769 { st(v, 0, h - GROWS) }
+    return v
+}
+
+fn rt_cat_own(s) {
+    if band(s, 1) == 1 or s < 4096 { return rt_cat_plain(s) }
+    let h = ld(s, 0)
+    if band(h, 8447) != T_STR { return rt_cat_plain(s) }
+    let na = shr(h, 16)
+    let total = na + cat_size
+    var out = s
+    if band(h, GROWS) == 0 or total + 16 > ld(mem_lookup(band(s, MEM_PMASK)), PH_SIZE) {
+        // twice as long when it has grown before
+        var room = total + shr(total, 3) + 16
+        if band(h, GROWS) != 0 { room = total * 2 + 16 }
+        if room > 12288 and rt_mem_can(room + 8) == 0 {
+            room = total + 16
+            if rt_mem_can(room + 8) == 0 { return rt_fail("out of memory") }
+        }
+        out = mem_alloc_k(room + 8, MEM_K_RAW, 0)
+        rt_move(out + 8, s + 8, na)
+        if na == 0 { st(out, 8, 0) }
+        // (the rest of the last word is zero, as in every text)
+        st(out, 8 + na, 0)
+    }
+    let last = band(total + 7, -8)
+    if last > band(na + 7, -8) { st(out, last, 0) }
+    rt_cat_write(out + 8 + na)
+    var flags = T_STR + GROWS
+    if cat_high == 0 { flags = bor(flags, band(h, 512)) }
+    st(out, 0, bor(flags, shl(total, 16)))
+    return out
+}
+
+// the variable holds no text after all: one addition after the other
+fn rt_cat_plain(s) {
+    var sum = s
+    var i = 0
+    let n = cat_n
+    while i < n {
+        let v = ld(cat_parts, i * 8)
+        st(cat_parts, i * 8, 0)
+        if n == 1 { sum = rt_add_own(sum, v) } else { sum = rt_add(sum, v) }
+        i = i + 1
+    }
+    cat_n = 0
+    return sum
 }
 
 fn rt_concat(a, b) {
@@ -545,7 +704,7 @@ fn rt_join(sep, parts) {
     var i = 0
     while i < n {
         let p = ld(d, i * 8)
-        if rt_tag(p) != T_STR {
+        if rt_form(p) != T_STR {
             return rt_sfail("join", rt_concat(rt_concat(rt_concat("sequence item ", rt_str(shl(i, 1) + 1)), ": expected str instance, "), rt_concat(rt_type_name(p), " found")))
         }
         total = total + shr(ld(p, 0), 16)
@@ -558,12 +717,12 @@ fn rt_join(sep, parts) {
     i = 0
     while i < n {
         if i > 0 {
-            memcpy(r + at, sep + 8, sn)
+            rt_move(r + at, sep + 8, sn)
             at = at + sn
         }
         let p = ld(d, i * 8)
         let pn = shr(ld(p, 0), 16)
-        memcpy(r + at, p + 8, pn)
+        rt_move(r + at, p + 8, pn)
         at = at + pn
         i = i + 1
     }
@@ -798,6 +957,23 @@ fn rt_int(v) {
     if tag != T_STR { return rt_fail(rt_concat("int() argument must be a string, a bytes-like object or a real number, not ", rt_quote(rt_type_name(v)))) }
     if band(ld(v, 0), 8192) != 0 { return rt_dec_refuse() }
     let n = shr(ld(v, 0), 16)
+    if n <= 18 {
+        // digits and nothing else, the usual case
+        var x = 0
+        var at = 0
+        if n > 1 { at = ldb(v, 8) == 45 }
+        let sign = at
+        while at < n {
+            let c = ldb(v + 8, at) - 48
+            if c < 0 or c > 9 { break }
+            x = x * 10 + c
+            at = at + 1
+        }
+        if at == n and n > 0 {
+            if sign == 1 { return 1 - x * 2 }
+            return x * 2 + 1
+        }
+    }
     rt_ws_trim(v + 8, n)
     var i = ws_start
     let end = ws_end

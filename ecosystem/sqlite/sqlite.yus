@@ -13,6 +13,7 @@
 // Failures are thrown as the text "sqlite error CODE: message" (CODE = SQLite's extended result code; sqlite.error_code(text) extracts it) and never end the session.
 // Limits of the helper: text parameters end at the first NUL, at most 61 parameters, one database per helper (open a second helper for a second file), one statement per exec/query.
 import std.process as process
+import std.coro as coro
 import std.string as string
 import std.collections as collections
 import std.system as system
@@ -232,6 +233,18 @@ fn gone(p) {
     return null
 }
 
+// Nobody will read the answer that is on its way (the time of a request ran out): this helper ends now, and SQLite takes back what was not committed.  A green thread of its own waits for the end of
+// the process: the one that calls may have been cancelled, and then it cannot wait for anything
+fn cut(db) {
+    let p = db["proc"]
+    try { process.kill(p, 9) } catch { }
+    try { coro.start(fn() {
+        gone(p)
+        coro.exit()
+    }) } catch { gone(p) }
+    return null
+}
+
 // For a program that keeps one helper and has no transaction open: ask(connection), and once more with a new helper when the old one was gone before the statement.
 // current() gives the connection, or makes one; forget() drops it
 fn steady(current, forget, ask) {
@@ -264,10 +277,11 @@ fn recv(db) {
     return string.split(line, "\t")
 }
 
-// the response lines of request id up to ok / err
-fn finish(db, id) {
+// the response lines of request id up to ok / err.  maps: every row becomes a map as soon as it is read
+fn finish(db, id, maps = false) {
     let rows = collections.list_builder()
     var columns = []
+    var names = []
     var large = false
     while true {
         let f = recv(db)
@@ -278,8 +292,17 @@ fn finish(db, id) {
         if f[0] != id or len(f) < 2 { broken(db, "out of step (expected " + id + ", got " + f[0][:40] + ")") }
         if f[1] == "cols" {
             columns = f
+            if maps { for name in f[2:] { names.add(unescape_text(name)) } }
         } else if f[1] == "row" {
-            rows.push(f)
+            if maps {
+                var m = {}
+                var i = 2
+                for name in names {
+                    m[name] = decode(f[i])
+                    i = i + 1
+                }
+                rows.push(m)
+            } else { rows.push(f) }
         } else if f[1] == "ok" {
             if large { throw "sqlite error 18: " + ROW_LARGE }
             return {"cols": columns, "rows": rows.to_list(), "ok": f}
@@ -435,20 +458,7 @@ fn query(db, sql, ps) {
 }
 
 // rows as maps column name -> value (duplicate column names: the last wins)
-fn query_maps(db, sql, ps) {
-    let r = query(db, sql, ps)
-    let out = collections.list_builder()
-    for row in r["rows"] {
-        var m = {}
-        var i = 0
-        while i < len(r["columns"]) {
-            m[r["columns"][i]] = row[i]
-            i = i + 1
-        }
-        out.push(m)
-    }
-    return out.to_list()
-}
+fn query_maps(db, sql, ps) { return finish(db, send(db, "query", [sql] + params(ps)), true)["rows"] }
 
 // the first row of a query as a map, or null
 fn query_one(db, sql, ps) {

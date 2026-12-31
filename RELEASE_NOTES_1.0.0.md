@@ -2,20 +2,59 @@
 
 *YumiScript Programming Language — founded by Alzhanbek Umakhanov (2026). Official release of the YumiScript project.*
 
-**Status: stable.** Archives for Linux x86-64, macOS on Apple processors and Windows x86-64. Tested on Linux x86-64 with the whole set of tests, on macOS 15.8 with 102 checks (an earlier build also on macOS 27.2), on Windows Server 2025 with 88, on Ubuntu 22.04 and 24.04 with 36; programs for Linux on ARM64 on a real processor, for Android in an emulator (14 and 15).
-A number below has its source beside it; what has none is not claimed.
+**Learn it and try it in the browser:** [the official site](https://umkh7.com/YumiScript/), in English and Russian.
+
+**Status: stable.** Archives for Linux x86-64, macOS on Apple processors and Windows x86-64. Tested on Linux x86-64 with the whole set of tests and two hours of load, on macOS 26 with 102 checks, on Windows Server 2025 with 88, on Ubuntu 22.04 and 24.04 with 36; programs for Linux on ARM64 on a real processor, for Android in an emulator (14 and 15). What was not tested: [report](reports/RELEASE_READINESS_1.0.0.md).
 
 ## The promise
 
 A program that runs with 1.0 runs with every 1.x and does the same. What that covers, what it does not and how something is replaced: [COMPATIBILITY_1_0](docs/COMPATIBILITY_1_0.md) (in Russian).
 The list of public names with their arguments: [PUBLIC_NAMES](docs/PUBLIC_NAMES.txt); a test fails when one disappears.
 
-## Before 1.0
+## These files take the place of the first ones
 
-This is the first version that is published here. While it was made the language was called Mantos; the command `migrate-name` changes a project from that time. 0.4 to 0.9 were internal; what they could and what was wrong in them is in the [CHANGELOG](CHANGELOG.md) and, faults of security one by one, in the [SECURITY_AUDIT_REPORT](docs/security/SECURITY_AUDIT_REPORT.md). All faults of security that were found are repaired in 1.0.0. The search was done by the authors; nobody from outside has audited YumiScript.
-Whoever got an internal version: build the servers again, and see "Programs of 0.6" below.
+The first files with the number 1.0.0 were on this page for less than two days (from 30 December 2026). They are gone: this is the only 1.0.0. The language is simpler now, and faults are repaired. **Whoever has the old files: load these, and build sites with a database anew**, because a request that ran out of time inside of `database.atomic` could make later visitors lose what they had saved (SEC-57). `SHA256SUMS` tells the files apart.
+
+While the language was made it was called Mantos; `migrate-name` changes a project from that time. 0.4 to 0.9 were internal: [CHANGELOG](CHANGELOG.md), and faults of security one by one in the [SECURITY_AUDIT_REPORT](docs/security/SECURITY_AUDIT_REPORT.md). The search was done by the authors; nobody from outside has looked at the language yet.
+
+## A site is written the way it looks
+
+```yumiscript check
+web.get("/", fn() => page("Tea") {
+    title("Tea")
+    card(padding = 24, hover = "lift", appear = "up") {
+        text("Hot and strong.")
+        button("The menu", "/menu")
+    }
+})
+web.run()
+```
+
+- **Parts in braces**, one on each line, without commas, brackets in brackets or `ui.` ([0035](docs/yep/YEP-0035-parts-in-braces.md)).
+- **Looks and movement by name**: `card(padding = 24, tilt = 8, hover = "lift")` ([0038](docs/yep/YEP-0038-looks-by-name.md)).
+- **A site without ceremony**: `web.get("/", …)` and `web.run()`; `web.app()` only for several sites.
+- **`yumiscript dev main.yus`**: the page renews itself when the file is saved; `--phone` opens it on a phone in the same Wi-Fi.
+- **[A site in seven days](docs/course/en/README.md)**, a course for people who never programmed, and [eight sites](examples/sites/README.md) to begin with. Whether seven days are enough is not known yet: nobody outside the project has gone through it.
 
 ## What is in it
+
+### The newest
+
+- A new list by a loop: `[for x in xs { x * 2 }]`, with `if` and everything else inside ([0036](docs/yep/YEP-0036-lists-by-loops.md)).
+- A function that is one value: `fn area(a, b) => a * b` ([0037](docs/yep/YEP-0037-short-functions.md)).
+- Pairs: `for (name, price) in goods`, `let (a, b) = point` ([0039](docs/yep/YEP-0039-pairs-in-loops.md)).
+- `text.reverse()`, `text.count("a")`, `xs.count(1)`.
+- While you work on a site, an error of a page shows the line and an advice in the terminal, and with `yumiscript dev` in the browser too. A visitor of a built site never sees it.
+- Advice for all new forms, in English and Russian; sixteen more for pages.
+- **A page out of ready sections, `std.site`**: a title, reasons, steps, prices, voices, questions, one line each. Seven looks; the phone and the movement are taken care of.
+- **Sign-in, roles and the page of the owner, `std.accounts`**: registration, sign-in, closed parts of a site, a page where the owner changes the tables of the database.
+- **Telegram**: buttons with a value, lists by pages, polls, `@bot words` in any chat, groups, mailings that remember who has had them, reminders, answers that grow, one word for every refusal.
+- **Databases**: search without regard to capital letters, pages, sums, adding in place, rows in the place of numbers.
+- **An API for other programs**: keys, limits, errors as JSON; several processes with `web.run(app, workers = 4)`; bytes over WebSocket.
+- **3D on pages and in games**: models from Blender (`.glb`), soft shadows, reflections, cylinders, cones and rings.
+- **Pages that move**: charts, pictures that fly to the next page, a row that passes sideways, lines that draw themselves.
+- **Games**: a level out of rows of text, movement that stops at walls, a camera, sparks, sounds without files, buttons for fingers, gamepads.
+- **Time zones by name and jobs by the clock.**
 
 ### Shorter
 
@@ -47,6 +86,8 @@ Whoever got an internal version: build the servers again, and see "Programs of 0
 
 ### Speed
 
+- **Sites**: `GET /health` 21,924 answers a second from one process (FastAPI 9,216, Flask 3,821). A row by its key 7,968 (FastAPI 7,200), twenty rows 5,293 (4,609), a new row 4,945 (FastAPI is a little ahead with 5,080).
+- **61 small tasks**: 46 of them are faster than Python 3.13, with every task where Python is faster in [PERFORMANCE](docs/PERFORMANCE.md).
 - **30 small tasks** on a quiet Linux x86-64 machine: a built program is as fast as Python 3.13 in the worst one (sums of very long whole numbers) and up to 70 times faster in the best. Beside C++ (`g++ -O2`, 24 of the tasks) it takes from half of the time to 3 times as long, in half of them at most 1.7 times.
 - **Everyday work with data**, processor time beside Python 3.13:
 
@@ -59,6 +100,7 @@ Whoever got an internal version: build the servers again, and see "Programs of 0
   | replace, search and split 50 MB of text | 0.83 | 1.46 |
   | SQLite, by the clock: 100,000 rows as one list | 0.83 | 0.29 |
   | SQLite, by the clock: 100,000 inserts one by one, 20,000 reads | 1.68 | 0.40 |
+  | SQLite, by the clock: read 100,000 rows of three values | 0.18 | 0.12 |
 
 - **`https://` addresses and bots work on a new Mac and a new Windows** without installing anything: the archives for them bring the program `openssl` 3.5.10, built from the source of OpenSSL.
 - **`yumiscript run` builds the program and starts it**: `print(1)` takes about 0.01 s in all, as Python does, and a loop of a million rounds 0.015 s (Python 0.1 s). A small site starts after 1.2 s.
@@ -96,6 +138,8 @@ All 221 examples, templates and libraries of the internal 0.6.2 were built and r
 # YumiScript 1.0.0 (кратко по-русски)
 
 **Обещание:** программа, которая работает в 1.0, будет работать во всех 1.x ([что именно обещано](docs/COMPATIBILITY_1_0.md)).
+**Файлы заменены.** Первые файлы 1.0.0 лежали здесь меньше двух дней, вместо них вышли эти. У кого старые: скачайте снова и соберите сайты с базой заново (SEC-57).
+**Сайт пишется так, как выглядит:** `page("Чай") { title("Чай") … }`. Курс [«Сайт за семь дней»](docs/course/ru/README.md) для тех, кто никогда не программировал; с настоящими новичками он ещё не проверен.
 **Это первый официальный выпуск.** Пока язык делали, он назывался Mantos. Версии 0.4–0.9 были внутренними; все найденные в них ошибки безопасности исправлены, список открыт: [SECURITY_AUDIT_REPORT](docs/security/SECURITY_AUDIT_REPORT.md). Посторонние YumiScript не проверяли.
 **Что внутри:** библиотека без `import`, действия у текстов и списков, `${…}` в тексте, `match` по классам, `user?.name`, `value ?? other`, объекты в JSON, проверка до запуска с подсказками по-русски, отладчик, сайты с анимацией и 3D без JavaScript, базы без SQL-файлов, оплата Telegram Stars, фото и видео, окна и игры, чужие API и ИИ, HTTPS. Полный список: [CHANGELOG](CHANGELOG.md).
 **Скорость:** на 30 маленьких задачах собранная программа идёт от вровень с Python до 70 раз быстрее, рядом с C++ в худшей втрое дольше. CSV, JSON и сортировка быстрее Python.

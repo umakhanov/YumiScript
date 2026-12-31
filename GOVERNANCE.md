@@ -19,7 +19,7 @@ after public discussion; the reasons are recorded in the YEP.
 **Official releases** are made only from the protected `main` branch, are tagged `vX.Y.Z`, and are signed with the
 project's release key (`RELEASE_VERIFICATION.md`). Nobody else may present a release as official.
 
-**Openness.** The plan (`docs/PLAN_1_1_RU.md`), accepted YEPs and release notes are public. The project encourages forks to
+**Openness.** The plan (`docs/PROPOSALS_2_0.md`), accepted YEPs and release notes are public. The project encourages forks to
 send their improvements upstream so that the official YumiScript evolves together with the community.
 
 **Code of conduct.** Be respectful, technical and honest; harassment is not accepted. The Core Team enforces this.

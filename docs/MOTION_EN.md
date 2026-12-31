@@ -9,7 +9,7 @@ A page to begin with: `yumiscript init mypage --template landing`. A large examp
 **Coming into sight**
 
 ```yumiscript native
-ui.appear(ui.card([ui.text("Hello")]), "blur", delay = 0.2)
+ui.appear(ui.card { text("Hello") }, "blur", delay = 0.2)
 ```
 
 Kinds: `up`, `down`, `left`, `right`, `zoom`, `blur`, `fade`, `flip`. `again = true`: every time.
@@ -17,7 +17,11 @@ Kinds: `up`, `down`, `left`, `right`, `zoom`, `blur`, `fade`, `flip`. `again = t
 **A list, one after another**
 
 ```yumiscript native
-ui.appear(ui.grid([ui.text("one"), ui.text("two"), ui.text("three")]), stagger = 0.1)
+ui.appear(ui.grid {
+    text("one")
+    text("two")
+    text("three")
+}, stagger = 0.1)
 ```
 
 `stagger` is the pause between two parts, in seconds.
@@ -33,7 +37,7 @@ Kinds: `lift`, `grow`, `press`, `shine`.
 **Leaning towards the mouse**
 
 ```yumiscript native
-ui.tilt(ui.card([ui.text("Card")]), 8)
+ui.tilt(ui.card { text("Card") }, 8)
 ```
 
 The number is in degrees.
@@ -41,7 +45,7 @@ The number is in degrees.
 **A light under the mouse**
 
 ```yumiscript native
-ui.glow(ui.card([ui.text("Card")]), "#7aa2ff")
+ui.glow(ui.card { text("Card") }, "#7aa2ff")
 ```
 
 **A movement of your own**
@@ -85,7 +89,9 @@ ui.reading_bar()
 **The page stands still**
 
 ```yumiscript native
-ui.pinned([ui.on_scroll(ui.title("Big"), [{"scale": 0.4}, {"scale": 1.5}])], screens = 3)
+ui.pinned(screens = 3) {
+    on_scroll(ui.title("Big"), [{"scale": 0.4}, {"scale": 1.5}])
+}
 ```
 
 For three screens of scrolling. `on_scroll` inside follows that time.
@@ -93,7 +99,11 @@ For three screens of scrolling. `on_scroll` inside follows that time.
 **Scenes one after another**
 
 ```yumiscript native
-ui.scenes([ui.title("Morning"), ui.title("Day"), ui.title("Night")])
+ui.scenes {
+    title("Morning")
+    title("Day")
+    title("Night")
+}
 ```
 
 **A text piece by piece**
@@ -121,7 +131,7 @@ ui.count_up(12500, after = "+")
 **A running row**
 
 ```yumiscript native
-ui.marquee(["Fast", "Quiet", "Light"].map(fn(word) => ui.span(word)), seconds = 30)
+ui.marquee(seconds = 30) { ["Fast", "Quiet", "Light"].map(fn(word) => span(word)) }
 ```
 
 It stands still under the mouse.
@@ -129,7 +139,10 @@ It stands still under the mouse.
 **A row that is turned**
 
 ```yumiscript native
-ui.carousel([ui.card([ui.text("One")]), ui.card([ui.text("Two")])], "Reviews", seconds = 5)
+ui.carousel(label = "Reviews", seconds = 5) {
+    card { text("One") }
+    card { text("Two") }
+}
 ```
 
 Without `seconds` it moves by hand only.
@@ -137,7 +150,7 @@ Without `seconds` it moves by hand only.
 **A living background**
 
 ```yumiscript native
-ui.over(ui.backdrop("silk", ["#13d39a", "#4a62ff"]), [ui.title("On light")])
+ui.over(ui.backdrop("silk", ["#13d39a", "#4a62ff"])) { title("On light") }
 ```
 
 Kinds: `aurora`, `silk`, `orb`, `stars`, `particles`, `grid`, `grain`. `ui.over` puts parts in front of any background: a picture, a film, a 3D scene.
@@ -145,7 +158,7 @@ Kinds: `aurora`, `silk`, `orb`, `stars`, `particles`, `grid`, `grain`. `ui.over`
 **Glass**
 
 ```yumiscript native
-ui.glass(ui.card([ui.text("Clear")]))
+ui.glass(ui.card { text("Clear") })
 ```
 
 `ui.glass(item, tint = "#0b0f17", cover = 0.95)`: dark glass for a bar over a text.
@@ -153,7 +166,7 @@ ui.glass(ui.card([ui.text("Clear")]))
 **A picture that comes nearer**
 
 ```yumiscript native
-ui.zoom(ui.picture("/files/hill.jpg", "A hill", {"aspect": "16 / 9", "fit": "cover"}))
+ui.zoom(ui.picture("/files/hill.jpg", "A hill", aspect = "16 / 9", fit = "cover"))
 ```
 
 `fit` cuts the picture to its frame.
@@ -169,7 +182,7 @@ Without sound it plays by itself; `sound = true` gives buttons. MP4 plays in eve
 **A program in the page**
 
 ```yumiscript native
-ui.embed("/lamp", "A lamp in 3D", {"height": 400})
+ui.embed("/lamp", "A lamp in 3D", height = 400)
 ```
 
 On the server: `web.program(app, "/lamp", "lamp.yus", {"inside": true})`. This is how a 3D scene of `std.draw` comes into a page.
@@ -177,7 +190,9 @@ On the server: `web.program(app, "/lamp", "lamp.yus", {"inside": true})`. This i
 **A picture that opens large**
 
 ```yumiscript native
-ui.lightbox(ui.picture("/small.jpg", "The sea"), [ui.picture("/large.jpg", "The sea")], "sea", "The sea")
+ui.lightbox(ui.picture("/small.jpg", "The sea"), name = "sea", label = "The sea") {
+    picture("/large.jpg", "The sea")
+}
 ```
 
 Arrows and a swipe go to the next one, Escape closes. Every window has its own name.
@@ -191,19 +206,27 @@ ui.compare(ui.picture("/before.jpg", "Before"), ui.picture("/after.jpg", "After"
 **Pictures of different heights, without holes**
 
 ```yumiscript native
-ui.masonry([ui.picture("/a.jpg", "One"), ui.picture("/b.jpg", "Two")], 260, gap = 12)
+ui.masonry(width = 260, gap = 12) {
+    picture("/a.jpg", "One")
+    picture("/b.jpg", "Two")
+}
 ```
 
 **Words over a picture, under the mouse**
 
 ```yumiscript native
-ui.column([ui.picture("/a.jpg", "One"), ui.reveal(ui.text("One"))], {"position": "relative"})
+ui.column(position = "relative") {
+    picture("/a.jpg", "One")
+    reveal(ui.text("One"))
+}
 ```
 
 **A light of your own**
 
 ```yumiscript native
-ui.over(ui.paint([["fog", "#ff8f6b", {"size": 1.4, "speed": 0.5}], ["rays", "#ffd9a0", {"amount": 0.6}]]), [ui.title("Morning")])
+ui.over(ui.paint([["fog", "#ff8f6b", {"size": 1.4, "speed": 0.5}], ["rays", "#ffd9a0", {"amount": 0.6}]])) {
+    title("Morning")
+}
 ```
 
 Layers: `fog`, `waves`, `rays`, `rings`, `lights`, `dots`. The graphics card adds them up for every point.
@@ -219,7 +242,13 @@ A phone shows it as it is.
 **One shape flows into another**
 
 ```yumiscript native
-ui.morph(["M12 2l3 7 7 3-7 3-3 7-3-7-7-3 7-3z", "M4 4h16v16H4z", "M12 3l9 18H3z"], 6, "#ffb86b", {"width": 200, "height": 200})
+ui.morph(
+    ["M12 2l3 7 7 3-7 3-3 7-3-7-7-3 7-3z", "M4 4h16v16H4z", "M12 3l9 18H3z"],
+    6,
+    "#ffb86b",
+    width = 200,
+    height = 200
+)
 ```
 
 **A menu for the keyboard**
@@ -247,61 +276,66 @@ ui.wave([0.2, 0.7, 1, 0.5, 0.3], share = 0.4, color = "#7aa2ff")
 **Gradient**
 
 ```yumiscript native
-ui.card([], {"background": ui.gradient(["#7aa2ff", ["#ff7ad9", 80]], 135)})
+ui.card(background = ui.gradient(["#7aa2ff", ["#ff7ad9", 80]], 135)) { }
 ```
 
 **Letters with a gradient**
 
 ```yumiscript native
-ui.title("Dawn", {"fill": ui.gradient(["#4aa8ff", "#ffc9a3"], 90)})
+ui.title("Dawn", fill = ui.gradient(["#4aa8ff", "#ffc9a3"], 90))
 ```
 
 **A size that fits every screen**
 
 ```yumiscript native
-ui.title("Large", {"size": ui.fluid(40, 120)})
+ui.title("Large", size = ui.fluid(40, 120))
 ```
 
 **Phone, tablet, computer**
 
 ```yumiscript native
-ui.grid([ui.text("a")], {"columns": [2, 1], "tablet": {"columns": [1]}, "phone": {"gap": 8}, "desktop": {"gap": 40}})
+ui.grid(columns = [2, 1], tablet = {"columns": [1]}, phone = {"gap": 8}, desktop = {"gap": 40}) {
+    text("a")
+}
 ```
 
 **Mouse, finger, keyboard**
 
 ```yumiscript native
-ui.link("Go", "/", {"hover": {"color": "#7aa2ff"}, "active": {"scale": 0.97}, "focus": {"outline": "2px solid"}})
+ui.link("Go", "/", hover = {"color": "#7aa2ff"}, active = {"scale": 0.97}, focus = {"outline": "2px solid"})
 ```
 
 **A grid with names**
 
 ```yumiscript native
-ui.grid([ui.text("menu", {"area": "menu"}), ui.text("page", {"area": "page"})], {"areas": ["menu page"], "columns": [1, 3]})
+ui.grid(areas = ["menu page"], columns = [1, 3]) {
+    text("menu", area = "menu")
+    text("page", area = "page")
+}
 ```
 
 **Fading out**
 
 ```yumiscript native
-ui.picture("/files/hill.jpg", "A hill", {"mask": ui.fade_out("bottom")})
+ui.picture("/files/hill.jpg", "A hill", mask = ui.fade_out("bottom"))
 ```
 
 **Mixing with what is behind**
 
 ```yumiscript native
-ui.title("Light", {"blend": "screen"})
+ui.title("Light", blend = "screen")
 ```
 
 **A font of your own**
 
 ```yumiscript native
-ui.title("Mine", {"font": ui.font("Mine", "/files/mine.woff2")})
+ui.title("Mine", font = ui.font("Mine", "/files/mine.woff2"))
 ```
 
 **Other look for less movement**
 
 ```yumiscript native
-ui.card([], {"rotate": 4, "still": {"rotate": 0}})
+ui.card(rotate = 4, still = {"rotate": 0}) { }
 ```
 
 ## From page to page

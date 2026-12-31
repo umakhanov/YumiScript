@@ -7,6 +7,10 @@
 // verify_init_data, session_token, check_session, auth_store (memory or SQLite file), revoke_session, revoke_user_sessions, web_app_button, set_menu_button.
 // Every public name of the reference is provided.
 //
+// 1.1, without a reference: why (one word for a refusal), button / pressed / pages / show, share_button, on_inline, vote / on_vote / end_vote, on_join, is_chat_admin, replied, mention, mute, unmute,
+// ban, unban, kick, broadcast, remind / reminders / forget_reminder, set_commands, typing, stream, markdown = true, visitor.  Written after the pages of Bot API 10.5 (November 2026) and tried
+// against imitators only.
+//
 // Without a reference: payment with Telegram Stars (sell, sell_link, on_order, on_paid, on_refund, refund, payments, check_payments, cancel_subscription, pay_support), several pictures and
 // films in one message (album, disk_file), every other kind of update (on), the test environment of Telegram (TELEGRAM_TEST=1).  Checked against the pages of core.telegram.org and an
 // imitator; no real payment has been made.
@@ -31,6 +35,7 @@ import std.system as system
 import std.io as io
 import std.json as jsonlib
 import std.crypto as crypto
+import std.random as random
 import std.encoding as encoding
 import std.files as files
 import std.coro as coro
@@ -38,6 +43,7 @@ import std.signal as signal
 import std.net as net
 import "_py.yus" as py
 import "regex.yus" as regex
+import "datetime.yus" as datetime
 import "web.yus" as web
 import "_sqlite_client.yus" as sqlclient
 import "../../ecosystem/http/http.yus" as http
@@ -64,7 +70,7 @@ let _SAFE_RETRY = ["getMe", "getFile", "getChat", "getChatMember", "getWebhookIn
 var _tg_watch = null      // the std.signal watcher of a running bot.run (null otherwise)
 var _tg_by_signal = false // bot.run was stopped by SIGINT / SIGTERM
 var _tg_running = 0       // how many bots of this program run: a signal ends all of them
-let _UNLIMITED = ["getMe", "getUpdates", "getFile", "getChat", "getChatMember", "getWebhookInfo", "setWebhook", "deleteWebhook", "answerCallbackQuery", "setMyCommands", "answerPreCheckoutQuery", "createInvoiceLink", "getStarTransactions", "refundStarPayment", "editUserStarSubscription"]
+let _UNLIMITED = ["getMe", "getUpdates", "getFile", "getChat", "getChatMember", "getWebhookInfo", "setWebhook", "deleteWebhook", "answerCallbackQuery", "setMyCommands", "answerPreCheckoutQuery", "createInvoiceLink", "getStarTransactions", "refundStarPayment", "editUserStarSubscription", "answerInlineQuery", "sendRichMessageDraft", "sendChatAction"]
 
 // the state of every bot, keyed by the bot's number (YumiScript maps are values: state lives in module variables, never in a field)
 var _bot_counter = 0
@@ -220,6 +226,13 @@ fn _db_close(b) {
     return null
 }
 
+fn _db_cut(b) {
+    if not py.has(_DB, b.id) { return null }
+    let db = _DB[b.id]
+    _DB.remove(b.id)
+    sqlclient.cut(db)
+}
+
 // one statement at a time on the helper connection: the chats of a batch run as green threads and the helper's answers would interleave
 var _db_busy = false
 var _deep = 0
@@ -238,14 +251,19 @@ fn _dbq(b, sql, params) {
     while _db_busy { time.sleep(0.0005) }
     _db_busy = true
     var out = null
+    var whole = false
     try {
         out = sqlclient.steady(fn() => _db_open(b), fn() => _db_close(b), fn(db) => sqlclient.query(db, sql, params))["rows"]
+        whole = true
     } catch problem {
-        _db_busy = false
+        whole = true
         if py.is_str(problem) and string.starts_with(problem, "sqlite") { _db_failed(problem) }
         throw problem
+    } finally {
+        // the time of a request can run out here, and only `finally` sees it: the answer that is on its way must not meet the next question
+        if not whole { _db_cut(b) }
+        _db_busy = false
     }
-    _db_busy = false
     return out
 }
 
@@ -254,14 +272,19 @@ fn _dbx(b, sql, params) {
     while _db_busy { time.sleep(0.0005) }
     _db_busy = true
     var out = null
+    var whole = false
     try {
         out = sqlclient.steady(fn() => _db_open(b), fn() => _db_close(b), fn(db) => sqlclient.exec(db, sql, params))
+        whole = true
     } catch problem {
-        _db_busy = false
+        whole = true
         if py.is_str(problem) and string.starts_with(problem, "sqlite") { _db_failed(problem) }
         throw problem
+    } finally {
+        // the time of a request can run out here, and only `finally` sees it: the answer that is on its way must not meet the next question
+        if not whole { _db_cut(b) }
+        _db_busy = false
     }
-    _db_busy = false
     return out
 }
 
@@ -728,7 +751,11 @@ fn _failure_text(problem) {
 fn _log_error(name, text) {
     var shown = text
     if len(shown) > 500 { shown = string.slice(shown, 0, 500) }
-    io.write_err(jsonlib.encode({"level": "error", "message": name + ": " + shown}) + "\n")
+    var line = {"level": "error", "message": name + ": " + shown}
+    // the words of Telegram help nobody who has not read its manual
+    let row = _why_row(shown)
+    if row != null and name != "telegram on_error" { line["advice"] = if _speaks_russian() { row[3] } else { row[2] } }
+    io.write_err(jsonlib.encode(line) + "\n")
 }
 
 fn _report(b, update, text) {
@@ -1065,6 +1092,7 @@ fn run(b, timeout = 25, max_polls = null) {
         let begin = b.money.begin
         begin(b)
     }
+    _wake_clock(b)
     if _tg_watch == null {
         _tg_by_signal = false
         _tg_watch = signal.watch(["INT", "TERM"])
@@ -1453,14 +1481,18 @@ fn set_state(ctx, value) {
 
 // ---------------------------------------------------------------- sending
 // send(bot, chat, "text"): chat is a number, or "@name" of a channel or a group.  A text of more than 4096 letters goes in several messages, the buttons stand under the last one, which is the answer.
-// html = true: <b>, <i>, <a href>, <code>, <pre>, <blockquote>; what a person wrote goes through html.escape first
-fn send(b, chat, text, markup = null, html = false) {
+// html = true: <b>, <i>, <a href>, <code>, <pre>, <blockquote>; what a person wrote goes through html.escape first.  markdown = true: headings, tables, lists, code, as an AI writes them
+fn send(b, chat, text, markup = null, html = false, markdown = false) {
     _need_bot(b)
     if not py.is_int(chat) and not (py.is_str(chat) and string.starts_with(chat, "@")) { _fail("Telegram reply requires a chat ID") }
-    return _write(b, {"chat_id": chat}, text, markup, html)
+    return _write(b, {"chat_id": chat}, text, markup, html, markdown)
 }
 
-fn _write(b, place, text, markup, html) {
+fn _write(b, place, text, markup, html, markdown = false) {
+    if markdown {
+        if html { _fail("telegram: html = true or markdown = true, not both") }
+        return _write_rich(b, place, text, markup)
+    }
     let parts = if html { [text] } else { _parts(text) }
     var sent = null
     for i, part in parts {
@@ -1474,8 +1506,8 @@ fn _write(b, place, text, markup, html) {
 }
 
 // Telegram counts in UTF-16: a letter behind U+FFFF, most of the emoji, is two.  The cut is at a line, else at a word, else where 4096 are full
-fn _parts(text) {
-    if not py.is_str(text) or len(text) <= 2048 { return [text] }
+fn _parts(text, most = 4096) {
+    if not py.is_str(text) or len(text) <= most div 2 { return [text] }
     let letters = string.chars(text)
     let all = len(letters)
     var out = []
@@ -1487,7 +1519,7 @@ fn _parts(text) {
         var word = -1
         while i < all {
             size = size + (if ord(letters[i]) > 65535 { 2 } else { 1 })
-            if size > 4096 { break }
+            if size > most { break }
             if letters[i] == "\n" { line = i } else if letters[i] == " " { word = i }
             i = i + 1
         }
@@ -1520,10 +1552,10 @@ fn _answer_place(ctx) {
     return place
 }
 
-fn reply(ctx, text, markup = null, html = false) {
+fn reply(ctx, text, markup = null, html = false, markdown = false) {
     if not py.is_int(ctx["chat"]) { _fail("Telegram reply requires a chat ID") }
     if html and py.is_str(text) { _no_strange_links(ctx, text) }
-    return _write(ctx["bot"], _answer_place(ctx), text, markup, html)
+    return _write(ctx["bot"], _answer_place(ctx), text, markup, html, markdown)
 }
 
 // the message under whose button the person pressed; message = what reply or send gave: a message of the bot itself, for an answer that grows
@@ -1563,6 +1595,7 @@ fn delete(ctx, message = null) {
 
 // alert = true: a window that the person closes.  A press that Telegram has forgotten (the bot was away) cannot be answered any more; the work of the button goes on
 fn answer(ctx, text = "", alert = false) {
+    if str(ctx["callback_id"]) in _PRESSES { _PRESSES[str(ctx["callback_id"])] = true }
     var data = {"callback_query_id": ctx["callback_id"], "text": text}
     if alert { data["show_alert"] = true }
     try { return _call_raw(ctx["bot"], "answerCallbackQuery", data, 15) } catch problem {
@@ -2590,6 +2623,796 @@ fn _claim_once(store, key, until) {
     }
 }
 
+// ---------------------------------------------------------------- 1.1: why Telegram refused, in one word
+// [what stands in the words of Telegram, the word for it, advice in English, advice in Russian]; the first that fits
+let _WHY = [
+    [["can't parse entities"], "bad_html", "the marks of the text are wrong. What a person wrote goes through html.escape(...), and every <b> has its </b>", "ошибка в разметке текста. Слова человека пропускают через html.escape(...), и у каждого <b> есть </b>"],
+    [["voice_messages_forbidden"], "no_voice", "this person does not take voice messages (Telegram Premium, a privacy setting). Send the sound as a file: telegram.upload(bot, chat, \"audio\", \"a.mp3\"), or write", "этот человек запретил голосовые сообщения (настройка приватности). Отправьте звук файлом: telegram.upload(bot, chat, \"audio\", \"a.mp3\"), или напишите текстом"],
+    [["blocked by the user"], "blocked", "the person has stopped the bot. Take them out of the mailing; they come back with /start", "человек остановил бота. Уберите его из рассылки, он вернётся командой /start"],
+    [["user is deactivated"], "gone", "this account was deleted", "этот аккаунт удалён"],
+    [["can't initiate conversation"], "never_started", "a bot cannot write first: the person has to press Start", "бот не может написать первым: человек должен нажать «Начать»"],
+    [["bot was kicked", "bot is not a member"], "not_there", "the bot was taken out of this group or channel, or was never in it. Add it again", "бота убрали из этой группы или канала, или его там не было. Добавьте его снова"],
+    [["can't send messages to bots"], "a_bot", "this is another bot, and bots do not write to each other", "это другой бот, а боты друг другу не пишут"],
+    [["chat not found", "peer_id_invalid", "user not found", "participant_id_invalid"], "no_chat", "Telegram knows no such chat for this bot: the number is wrong, or the person has never written to this bot. A channel is \"@its_name\"", "такого чата у этого бота нет: номер неверный, или человек никогда не писал этому боту. Канал пишут как \"@его_имя\""],
+    [["administrator of the chat", "can't remove chat owner", "can't restrict self", "user_admin_invalid"], "an_admin", "the owner and the administrators of a group cannot be silenced or removed by a bot", "владельца и администраторов группы бот не может заглушить или удалить"],
+    [["not enough rights", "have no rights", "administrator rights", "admin_required", "write_forbidden", "right_forbidden", "only for supergroups"], "no_right", "the bot may not do this here. Make it an administrator of the group, with the right for it; some rights exist only in supergroups", "боту здесь это нельзя. Сделайте его администратором группы с нужным правом; часть прав есть только в супергруппах"],
+    [["is not modified"], "same", "the message says exactly this already. telegram.edit takes that for done", "в сообщении уже стоит ровно это. telegram.edit считает это сделанным"],
+    [["message to edit not found", "message can't be edited", "message to delete not found", "message can't be deleted", "message to be replied not found", "message to copy not found", "message_id_invalid"], "no_message", "this message is gone, belongs to somebody else or is too old: a bot deletes messages of the last 48 hours", "этого сообщения нет, оно чужое или слишком старое: бот удаляет сообщения последних 48 часов"],
+    [["wrong file identifier", "wrong remote file", "file_reference", "wrong type of the web page content", "failed to get http url content", "invalid file id", "webpage_"], "bad_file", "Telegram cannot take this file: a file_id belongs to one bot only, and an address has to give the file itself. From the disk: telegram.upload(bot, chat, \"photo\", \"a.jpg\")", "Telegram не может взять этот файл: file_id годится только для того же бота, а по адресу должен лежать сам файл. С диска: telegram.upload(bot, chat, \"photo\", \"a.jpg\")"],
+    [["too long", "too_long"], "too_long", "a message has up to 4096 letters, the words under a picture 1024. telegram.reply cuts a long text without marks by itself", "в сообщении до 4096 знаков, под картинкой до 1024. Длинный текст без разметки telegram.reply делит сам"],
+    [["text is empty", "must be non-empty"], "empty", "the text is empty", "текст пустой"],
+    [["query is too old"], "too_late", "a button has to be answered within seconds. Call telegram.answer(ctx) first, then do the long work", "на кнопку отвечают за несколько секунд. Сначала telegram.answer(ctx), потом долгая работа"],
+    [["button_", "inline keyboard button", "keyboard button"], "bad_button", "a button has a text and one thing that it does: telegram.button(\"Buy\", \"buy\", 5) or telegram.button(\"Site\", \"https://example.com\")", "у кнопки есть текст и одно дело: telegram.button(\"Купить\", \"buy\", 5) или telegram.button(\"Сайт\", \"https://example.com\")"],
+    [["(429)", "too many requests"], "too_fast", "too many messages: about 30 in a second for all, one in a second for one chat, 20 in a minute for a group. Many people: telegram.broadcast", "слишком часто: около 30 сообщений в секунду всем, одно в секунду в один чат, 20 в минуту в группу. Многим сразу: telegram.broadcast"],
+    [["(401)", "(404)"], "bad_key", "Telegram does not know this key. Take it again from @BotFather", "Telegram не знает этого ключа. Возьмите его снова у @BotFather"],
+    [["(409)"], "two_copies", "this bot runs somewhere else too. Stop one of them", "этот бот запущен ещё где-то. Остановите один из них"],
+    [["(connection)"], "no_connection", "there is no way to Telegram: the internet, a VPN", "до Telegram не дойти: интернет, VPN"],
+    [["(500)", "(502)", "(503)", "(504)"], "telegram_down", "Telegram itself has trouble. Try again later", "неполадки у самого Telegram. Попробуйте позже"]
+]
+
+fn _why_row(words) {
+    if not ("telegram" in string.lower(words)) { return null }
+    let low = string.lower(words)
+    for row in _WHY { for part in row[0] { if part in low { return row } } }
+    return null
+}
+
+// catch problem { match telegram.why(problem) { case "blocked" { ... } } }.  The words: see _WHY; "other" for everything else, also for an error that has nothing to do with Telegram
+fn why(problem) {
+    let row = _why_row(str(problem))
+    return if row == null { "other" } else { row[1] }
+}
+
+fn _speaks_russian() {
+    let chosen = system.getenv("YUMI_LANG")
+    if _t(chosen) { return string.starts_with(chosen, "ru") }
+    for name in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        let v = system.getenv(name)
+        if _t(v) { return string.starts_with(v, "ru") }
+    }
+    return false
+}
+
+// ---------------------------------------------------------------- 1.1: buttons with a value, pages of buttons
+var _PRESSES = {}           // the presses that `pressed` works on: callback_query id -> has it been answered
+var _PAGES = {}             // the pages of every bot: "bot|name" -> what telegram.pages was told
+
+fn _key_ok(name) { return py.is_str(name) and regex.whole("[A-Za-z0-9_-]{1,32}", name) }
+
+/// a button: button("Buy", "buy", 5) calls what pressed(bot, "buy", fn(ctx, id) { ... }) has; button("Site", "https://example.com") opens an address
+fn button(text, action, value = null) {
+    if not py.is_str(text) or string.trim(text) == "" { _fail("telegram.button: a button needs a text") }
+    if not py.is_str(action) { _fail("telegram.button: expected the name of the work, for example \"buy\", or an https address") }
+    for start in ["https://", "http://", "tg://"] { if string.starts_with(action, start) { return {"text": text, "url": action} } }
+    if not _key_ok(action) { _fail("telegram.button: the name of the work has up to 32 Latin letters, digits, _ and -, not " + py.repr(action)) }
+    let data = if value == null { action } else { action + " " + _compact(value) }
+    if len(encoding.utf8(data)) > 64 { _fail("telegram.button: " + py.repr(data) + " is " + str(len(encoding.utf8(data))) + " bytes long, Telegram takes 64: give the number of the thing and keep the rest in your program") }
+    return {"text": text, "callback_data": data}
+}
+
+/// a button that lets the person choose a chat and puts the name of the bot and `words` there: the way to the answers of on_inline
+fn share_button(text, words = "") {
+    if not py.is_str(text) or string.trim(text) == "" or not py.is_str(words) or len(words) > 256 { _fail("telegram.share_button: expected the text of the button and up to 256 letters") }
+    return {"text": text, "switch_inline_query": words}
+}
+
+// [is it for this name, the value]; a value that this module did not write is for nobody: a changed program of Telegram can send anything
+fn _pressed_value(name, data) {
+    if not py.is_str(data) { return [false, null] }
+    if data == name { return [true, null] }
+    if not string.starts_with(data, name + " ") { return [false, null] }
+    try { return [true, jsonlib.parse(string.slice(data, len(name) + 1, len(data)))] } catch problem { return [false, null] }
+}
+
+/// the work of a button of telegram.button: fn(ctx), and fn(ctx, value) for a button with a value.  The press is answered by itself when the function has not done it
+fn pressed(b, name, f, pred = null, group = 0) {
+    if not _key_ok(name) { _fail("telegram.pressed: the name of the work has up to 32 Latin letters, digits, _ and -, as in telegram.button, not " + py.repr(name)) }
+    if not _callable(f) { _fail("telegram.pressed: expected a function: telegram.pressed(bot, \"buy\", fn(ctx, id) { ... })") }
+    fn mine(ctx) { return _pressed_value(name, ctx["data"])[0] and (pred == null or _t(pred(ctx))) }
+    fn work(ctx) {
+        let value = _pressed_value(name, ctx["data"])[1]
+        let id = str(ctx["callback_id"])
+        _PRESSES[id] = false
+        try { if value == null { f(ctx) } else { f(ctx, value) } } finally {
+            let said = _PRESSES[id]
+            _PRESSES.remove(id)
+            // the circle on the button ends.  Its failure must not hide the one of the function
+            if not said { try { answer(ctx) } catch problem { } }
+        }
+    }
+    return _register(b, "callback", null, work, mine, group)
+}
+
+/// Pages of buttons.  source(ctx, number) gives the whole list, or one page as database.page does; item(row) makes the button (or a list: the buttons of one line); `below`: lines that stand under
+/// every page; title: a text or fn(ctx, page).  telegram.show(ctx, name) shows it
+fn pages(b, name, title, source, item, size = 8, below = [], html = false) {
+    _need_bot(b)
+    if not _callable(source) or not _callable(item) { _fail("telegram.pages: expected two functions: telegram.pages(bot, \"goods\", \"Our goods\", fn(ctx, page) => goods, fn(one) => telegram.button(one[\"name\"], \"good\", one[\"id\"]))") }
+    if not py.is_int(size) or size < 1 or size > 50 { _fail("telegram.pages: size is 1 to 50 lines") }
+    _PAGES[b.id + "|" + str(name)] = {"title": title, "source": source, "item": item, "size": size, "below": below, "html": html}
+    return pressed(b, name, fn(ctx, at) {
+        if py.is_list(at) and len(at) == 2 and py.is_int(at[0]) { show(ctx, name, at[1], at[0]) }
+    })
+}
+
+fn _one_page(given, number, size) {
+    if py.is_map(given) and py.has(given, "rows") and py.has(given, "pages") { return given }
+    if not py.is_list(given) { _fail("telegram.pages: the function gives a list, or what database.page gives, not " + py.type_name(given)) }
+    let last = max(1, (len(given) + size - 1) div size)
+    let at = max(1, min(number, last))
+    return {"rows": given[(at - 1) * size:at * size], "page": at, "pages": last, "total": len(given)}
+}
+
+/// shows pages of telegram.pages: a new message for a command, in place of the old one for a button.  The functions of pages find `value` in ctx["value"]
+fn show(ctx, name, value = null, page = 1) {
+    let b = ctx["bot"]
+    if not ((b.id + "|" + str(name)) in _PAGES) { _fail("telegram.show: there are no pages " + py.repr(name) + "; telegram.pages(bot, " + py.repr(name) + ", ...) comes first") }
+    let menu = _PAGES[b.id + "|" + name]
+    let source = menu["source"]
+    let item = menu["item"]
+    var here = ctx
+    here["value"] = value
+    let number = if py.is_int(page) { max(1, page) } else { 1 }
+    let now = _one_page(source(here, number), number, menu["size"])
+    var rows = []
+    for one in now["rows"] {
+        let made = item(one)
+        rows.add(if py.is_list(made) { made } else { [made] })
+    }
+    if now["pages"] > 1 {
+        var way = []
+        if now["page"] > 1 { way.add(button("‹", name, [now["page"] - 1, value])) }
+        way.add(button(str(now["page"]) + " / " + str(now["pages"]), name, [now["page"], value]))
+        if now["page"] < now["pages"] { way.add(button("›", name, [now["page"] + 1, value])) }
+        rows.add(way)
+    }
+    let title = menu["title"]
+    let words = if _callable(title) { title(here, now) } else { title }
+    let markup = inline(rows + menu["below"])
+    if ctx["callback_id"] == null { return reply(ctx, words, markup, menu["html"]) }
+    return edit(ctx, words, markup, menu["html"])
+}
+
+// ---------------------------------------------------------------- 1.1: the list of commands, "is typing", marks of Markdown, an answer that grows
+/// the list behind the button "Menu": set_commands(bot, {"start": "Begin", "cart": "What you have chosen"}); language = "ru" for people with that language
+fn set_commands(b, all, language = null) {
+    _need_bot(b)
+    if not py.is_map(all) or len(all) > 100 { _fail("telegram.set_commands: expected a map: {\"start\": \"Begin\", \"help\": \"What I can do\"}") }
+    var list = []
+    for name in all {
+        let command = string.trim(str(name), "/")
+        if not regex.whole("[a-z0-9_]{1,32}", command) { _fail("telegram.set_commands: a command has small Latin letters, digits and _, not " + py.repr(name)) }
+        if not py.is_str(all[name]) or string.trim(all[name]) == "" or len(all[name]) > 256 { _fail("telegram.set_commands: " + py.repr(name) + " needs a text of up to 256 letters") }
+        list.add({"command": command, "description": all[name]})
+    }
+    var data = {"commands": list}
+    if language != null { data["language_code"] = language }
+    return _call(b, "setMyCommands", data, 15)
+}
+
+/// "is typing..." for five seconds, or until the next message; what = "upload_photo", "record_voice", "upload_document" ...
+fn typing(ctx, what = "typing") {
+    var data = _answer_place(ctx)
+    data["action"] = what
+    return _call(ctx["bot"], "sendChatAction", data, 15)
+}
+
+// Markdown that somebody else wrote (an AI, a visitor): its pictures would be fetched the moment it is shown, by an address that can carry away what the text knows, and its HTML could draw
+// buttons of this bot.  So a picture becomes a link and a < stands for itself; what is code stays as it is.  Who writes the text can also write it so that something only looks like code (a ` with
+// a \ in front, ``` in the middle of a line, a fence that is closed by another one), so it is code here only by the strict rules of CommonMark, and in doubt it is none (SEC-62)
+fn _calm_markdown(text) {
+    var out = []
+    var part = []               // the lines since the last empty one or the last fence
+    var fence = ""              // the signs that opened the code we are in
+    var inside = 0              // how far the text of the list stands in where that fence is
+    var item = 0                // the same of the list we are in, 0 for none
+    for line in string.split(text, "\n") {
+        let bare = string.trim(line)
+        let deep = len(line) - len(regex.replace("^ +", "", line))
+        if fence != "" and bare != "" and deep < inside { fence = "" }       // the list has ended, and the code with it
+        if fence != "" {
+            if deep <= inside + 3 and _run_of(bare) == len(bare) and bare[0:1] == fence[0:1] and len(bare) >= len(fence) { fence = "" }
+            out.add(line)
+            continue
+        }
+        if bare != "" and deep < item { item = 0 }
+        let run = _run_of(bare)
+        if run >= 3 and deep <= item + 3 and not (bare[0] == "`" and "`" in bare[run:]) {
+            out = out + _calm_lines(part) + [line]
+            part = []
+            fence = bare[0:run]
+            inside = item
+            continue
+        }
+        let mark = regex.groups("^( *(?:[-*+]|[0-9]{1,9}[.)]) {1,4})[^ ]", line)
+        if mark != [] and deep <= item + 3 { item = len(mark[0][0]) }
+        if bare == "" {
+            out = out + _calm_lines(part) + [line]
+            part = []
+        } else { part.add(line) }
+    }
+    return string.join("\n", out + _calm_lines(part))
+}
+
+// how many ` or ~ a line begins with
+fn _run_of(line) {
+    var n = 0
+    while n < len(line) and line[0] in ["`", "~"] and line[n] == line[0] { n = n + 1 }
+    return n
+}
+
+// Code between ` can go on in the next line or not, that depends on what the lines are (a title, a list).  Only what is code either way is left alone
+fn _calm_lines(lines) {
+    if lines == [] { return [] }
+    let whole = _code_in(string.join("\n", lines))
+    var at = 0
+    var out = []
+    for line in lines {
+        let alone = _code_in(line)
+        let made = collections.string_builder()
+        var held = 0            // of "!!![" every ! goes, or the next one would stand in front of the [
+        for i, c in line {
+            let code = alone[i] and whole[at + i]
+            if c == "!" and not code {
+                held = held + 1
+                continue
+            }
+            if held > 0 and c != "[" { made.push("!" * held) }
+            held = 0
+            made.push(if c == "<" and not code { "\\<" } else { c })
+        }
+        if held > 0 { made.push("!" * held) }
+        out.add(made.to_string())
+        at = at + len(line) + 1
+    }
+    return out
+}
+
+// for every letter: does it stand in code between two equal rows of `
+fn _code_in(text) {
+    var marks = []              // where rows of ` begin, and how long they are
+    var i = 0
+    let n = len(text)
+    while i < n {
+        if text[i] == "`" {
+            let from = i
+            while i < n and text[i] == "`" { i = i + 1 }
+            marks.add([from, i - from])
+        } else { i = i + 1 }
+    }
+    let out = collections.list_builder()
+    for c in range(n) { out.push(false) }
+    // for every row the next one of the same length, and the next one that is shorter by one
+    var last = {}
+    let same = collections.list_builder()
+    let less = collections.list_builder()
+    for k in range(len(marks)) {
+        same.push(0)
+        less.push(0)
+    }
+    for k in range(len(marks)) {
+        let m = len(marks) - 1 - k
+        same.set(m, last.get(marks[m][1], -1))
+        less.set(m, last.get(marks[m][1] - 1, -1))
+        last[marks[m][1]] = m
+    }
+    var m = 0
+    var free = 0
+    while m < len(marks) {
+        // a \ in front takes the first ` away, two of them are a \ and nothing more
+        var back = marks[m][0] - 1
+        while back >= free and text[back] == "\\" { back = back - 1 }
+        let taken = (marks[m][0] - 1 - back) % 2
+        let end = if taken == 1 { less.get(m) } else { same.get(m) }
+        if end < 0 or marks[m][1] == taken { m = m + 1 } else {
+            for at in range(marks[m][0], marks[end][0]) { out.set(at, true) }
+            free = marks[end][0] + marks[end][1]
+            m = end + 1
+        }
+    }
+    return out.to_list()
+}
+
+let _RICH = 30000           // Telegram takes 32768 letters
+
+// a message with Markdown; a server of the Bot API that knows no rich messages yet gets the text as it is
+fn _write_rich(b, place, text, markup) {
+    if not py.is_str(text) or string.trim(text) == "" { _fail("Telegram API error (400): Bad Request: message text is empty") }
+    let parts = _parts(text, _RICH)
+    var sent = null
+    for i, part in parts {
+        let under = if i == len(parts) - 1 { markup } else { null }
+        var data = place
+        data["rich_message"] = {"markdown": _calm_markdown(part)}
+        if under != null { data["reply_markup"] = under }
+        try { sent = _call_raw(b, "sendRichMessage", data, 15) } catch problem {
+            if not _is_error(problem) { throw problem }
+            if not (problem["code"] in [400, 404]) or why(_tg_text(problem)) in ["no_chat", "no_right", "bad_button", "no_message"] { _fail(_tg_text(problem)) }
+            sent = _write(b, place, part, under, false)
+        }
+    }
+    return sent
+}
+
+/// an answer that grows while it is made: stream(ctx, ai.stream(brain, ctx["text"])), or stream(ctx, fn(say) { say("the first half"); say("the first half and the second") }).
+/// The text is Markdown.  The answer is the message
+fn stream(ctx, source, markup = null) {
+    let b = ctx["bot"]
+    if not py.is_int(_g(ctx, "chat")) { _fail("Telegram reply requires a chat ID") }
+    let place = _answer_place(ctx)
+    let alone = is_private(ctx) and not py.has(place, "business_connection_id")
+    let draft = random.integer(1, 2000000000)
+    var last = time.monotonic() - 10.0
+    var shown = ""
+    var text = ""
+    var message = null
+    var trouble = 0
+    fn grow(now) {
+        text = now
+        // a private chat has drafts; elsewhere the message itself is written anew, and a group takes twenty in a minute
+        if trouble > 1 or time.monotonic() - last < (if alone { 1.0 } else { 3.5 }) or string.trim(now) == "" or now == shown or len(now) > _RICH { return null }
+        last = time.monotonic()
+        shown = now
+        var data = place
+        data["rich_message"] = {"markdown": _calm_markdown(now)}
+        try {
+            if alone {
+                data["draft_id"] = draft
+                _call_raw(b, "sendRichMessageDraft", data, 10)
+            } else if message == null { message = _call_raw(b, "sendRichMessage", data, 15) } else {
+                data["message_id"] = message["message_id"]
+                _call_raw(b, "editMessageText", data, 15)
+            }
+        } catch problem {
+            if not _is_error(problem) { throw problem }
+            if problem["code"] == 403 { _fail(_tg_text(problem)) }
+            trouble = trouble + 1
+        }
+    }
+    try { typing(ctx) } catch problem { }
+    var broke = null
+    try {
+        if _callable(source) { source(grow) } else {
+            while source.next() { grow(text + source.text) }
+        }
+    } catch problem { broke = problem }
+    if string.trim(text) == "" {
+        if broke != null { throw broke }
+        _fail("telegram.stream: nothing was said")
+    }
+    if message != null and len(text) <= _RICH {
+        var data = place
+        data["message_id"] = message["message_id"]
+        data["rich_message"] = {"markdown": _calm_markdown(text)}
+        if markup != null { data["reply_markup"] = markup }
+        try { _call_raw(b, "editMessageText", data, 15) } catch problem {
+            if not _is_error(problem) { throw problem }
+            if not ("not modified" in problem["words"]) { message = _write_rich(b, place, text, markup) }
+        }
+    } else { message = _write_rich(b, place, text, markup) }
+    // what had come is there; that it broke off is told to telegram.on_error
+    if broke != null { throw broke }
+    return message
+}
+
+// ---------------------------------------------------------------- 1.1: inline mode, @bot words in any chat
+/// on_inline(bot, fn(ctx, words) => [...]): what the person sees who writes "@bot words" in any chat; @BotFather, /setinline switches it on.  An answer is a text, or a map:
+/// "title", "text" (what is sent), "about" (a second line), "picture" (https: beside the words; without "text" the picture itself is sent), "html": true, "buttons": rows, "id", "url".
+/// The answers belong to the person who asks; everybody = true lets Telegram show them to all, for `seconds`
+fn on_inline(b, f, seconds = 10, everybody = false) {
+    _need_bot(b)
+    if not _callable(f) { _fail("telegram.on_inline: expected a function: telegram.on_inline(bot, fn(ctx, words) => [\"an answer\"])") }
+    if not py.is_int(seconds) or seconds < 0 or seconds > 86400 { _fail("telegram.on_inline: seconds is 0 to 86400") }
+    return on(b, "inline_query", fn(ctx) {
+        let query = ctx["update"]["inline_query"]
+        let from = if _digits_only(query["offset"], 1, 6) { int(query["offset"]) } else { 0 }
+        let all = f(ctx, query["query"])
+        if not py.is_list(all) { _fail("telegram.on_inline: the function gives a list of answers, not " + py.type_name(all)) }
+        var out = []
+        for i, one in all { if i >= from and i < from + 50 { out.add(_inline_answer(one, i)) } }
+        // the person has written the next letter already
+        try { return _call_raw(b, "answerInlineQuery", {"inline_query_id": query["id"], "results": out, "cache_time": seconds, "is_personal": not everybody, "next_offset": if len(all) > from + 50 { str(from + 50) } else { "" }}, 15) } catch problem {
+            if _is_error(problem) and "query is too old" in problem["words"] { return false }
+            if _is_error(problem) { _fail(_tg_text(problem)) }
+            throw problem
+        }
+    })
+}
+
+let _ANSWER = ["title", "text", "about", "picture", "html", "buttons", "id", "url"]
+
+fn _inline_answer(one, number) {
+    let where = "telegram.on_inline: answer " + str(number + 1) + ": "
+    if py.is_str(one) { return _inline_answer({"title": if len(one) > 60 { one[:60] + "…" } else { one }, "text": one}, number) }
+    if not py.is_map(one) { _fail(where + "expected a text or a map with title and text") }
+    // written as in the Bot API: it goes as it is
+    if py.has(one, "type") { return one }
+    for name in one { if not (name in _ANSWER) { _fail(where + "there is no " + py.repr(name) + ", an answer has: " + string.join(", ", _ANSWER)) } }
+    let text = _g(one, "text")
+    let picture = _g(one, "picture")
+    if picture != null and not (py.is_str(picture) and string.starts_with(picture, "https://")) { _fail(where + "the picture is an https address (a JPEG up to 5 MB)") }
+    if text == null and picture == null { _fail(where + "\"text\" is what is sent, or give a \"picture\"") }
+    var out = {"type": if text == null { "photo" } else { "article" }, "id": str(_g(one, "id") ?? number)}
+    let title = _g(one, "title") ?? text ?? ""
+    if text == null {
+        out["photo_url"] = picture
+        out["thumbnail_url"] = picture
+        if title != "" {
+            out["title"] = title
+            out["caption"] = title
+        }
+    } else {
+        if not py.is_str(text) or string.trim(text) == "" or len(text) > 4096 { _fail(where + "\"text\" has 1 to 4096 letters") }
+        out["title"] = if string.trim(str(title)) == "" { text } else { str(title) }
+        var message = {"message_text": text}
+        if _g(one, "html") == true { message["parse_mode"] = "HTML" }
+        out["input_message_content"] = message
+        if picture != null { out["thumbnail_url"] = picture }
+        if _g(one, "url") != null { out["url"] = one["url"] }
+    }
+    if _g(one, "about") != null { out["description"] = str(one["about"]) }
+    if _g(one, "buttons") != null { out["reply_markup"] = inline(one["buttons"]) }
+    if len(encoding.utf8(out["id"])) > 64 { _fail(where + "\"id\" has up to 64 bytes") }
+    return out
+}
+
+// ---------------------------------------------------------------- 1.1: polls
+var _VOTES = {}             // the texts of the answers of a poll: "bot|poll id" -> [...]; the last 1000 polls
+
+/// a poll: vote(bot, chat, "Where to?", ["Pizza", "Sushi"]).  many: several answers; secret: nobody sees who chose what (and on_vote hears nothing); right = 1: a quiz, the number of the right
+/// answer from 0, `because` explains it; seconds: it closes by itself (5 to 2628000).  The answer is the message, for end_vote
+fn vote(b, chat, question, answers, many = false, secret = false, right = null, because = "", seconds = null) {
+    _need_bot(b)
+    if not py.is_str(question) or string.trim(question) == "" or len(question) > 300 { _fail("telegram.vote: the question has 1 to 300 letters") }
+    if not py.is_list(answers) or len(answers) < 1 or len(answers) > 12 { _fail("telegram.vote: expected a list of 1 to 12 answers") }
+    for one in answers { if not py.is_str(one) or string.trim(one) == "" or len(one) > 100 { _fail("telegram.vote: an answer has 1 to 100 letters") } }
+    var data = {"chat_id": chat, "question": question, "options": answers.map(fn(one) => {"text": one}), "is_anonymous": secret, "allows_multiple_answers": many}
+    if right != null {
+        let all = if py.is_list(right) { right } else { [right] }
+        for n in all { if not py.is_int(n) or n < 0 or n >= len(answers) { _fail("telegram.vote: right is the number of an answer, from 0 to " + str(len(answers) - 1)) } }
+        data["type"] = "quiz"
+        data["correct_option_ids"] = all
+        if because != "" { data["explanation"] = because }
+    }
+    if seconds != null { data["open_period"] = seconds }
+    let sent = _call(b, "sendPoll", data, 15)
+    let id = _g(_g(sent, "poll"), "id")
+    if id != null {
+        if len(_VOTES) > 1000 { _VOTES = {} }
+        _VOTES[b.id + "|" + str(id)] = answers
+        if b.database != null {
+            _more_tables(b)
+            _dbx(b, "INSERT OR REPLACE INTO telegram_votes VALUES (?,?,?)", [b.identity, str(id), jsonlib.encode(answers)])
+        }
+    }
+    return sent
+}
+
+/// on_vote(bot, fn(ctx, answers) { ... }): somebody chose.  answers are the texts, [] when a vote was taken back; ctx["user"], ctx["sender"], ctx["poll"].  Not for a secret poll
+fn on_vote(b, f) {
+    _need_bot(b)
+    if not _callable(f) { _fail("telegram.on_vote: expected a function: telegram.on_vote(bot, fn(ctx, answers) { ... })") }
+    return on(b, "poll_answer", fn(ctx) {
+        let said = ctx["update"]["poll_answer"]
+        let id = str(said["poll_id"])
+        var texts = _VOTES.get(b.id + "|" + id, null)
+        if texts == null and b.database != null {
+            _more_tables(b)
+            let rows = _dbq(b, "SELECT answers FROM telegram_votes WHERE bot = ? AND poll = ?", [b.identity, id])
+            if len(rows) > 0 { texts = jsonlib.parse(rows[0][0]) }
+        }
+        var here = ctx
+        here["poll"] = id
+        // of a poll that this program does not remember only the numbers are known
+        f(here, said["option_ids"].map(fn(n) => if texts != null and n < len(texts) { texts[n] } else { n }))
+    })
+}
+
+/// closes a poll and says how it ended: {"question", "people", "votes": {"Pizza": 3, "Sushi": 1}}
+fn end_vote(b, message) {
+    _need_bot(b)
+    if not py.is_map(message) or _g(message, "message_id") == null { _fail("telegram.end_vote: expected what telegram.vote gave") }
+    let poll = _call(b, "stopPoll", {"chat_id": message["chat"]["id"], "message_id": message["message_id"]}, 15)
+    var votes = {}
+    for one in poll["options"] { votes[one["text"]] = one["voter_count"] }
+    return {"question": poll["question"], "people": poll["total_voter_count"], "votes": votes}
+}
+
+// ---------------------------------------------------------------- 1.1: groups
+var _CHIEFS = {}            // "bot|chat|user" -> [is it an administrator, until when that is believed]
+var _CAME = {}              // "bot|chat|user" -> when: Telegram can tell of one newcomer in two ways
+
+/// is the person who wrote an administrator of this group?  Also a filter: telegram.command(bot, "ban", ban, telegram.is_chat_admin).  An answer is believed for 30 seconds
+fn is_chat_admin(ctx) {
+    let b = ctx["bot"]
+    if not is_group(ctx) { return false }
+    // an administrator who writes in the name of the group itself
+    let as = _g(_g(ctx, "message"), "sender_chat")
+    if _t(as) and _g(ctx, "callback_id") == null { return as["id"] == ctx["chat"] }
+    if ctx["user"] == null { return false }
+    let key = b.id + "|" + str(ctx["chat"]) + "|" + str(ctx["user"])
+    let now = time.monotonic()
+    if key in _CHIEFS and _CHIEFS[key][1] > now { return _CHIEFS[key][0] }
+    let status = _g(_call(b, "getChatMember", {"chat_id": ctx["chat"], "user_id": ctx["user"]}, 15), "status")
+    if len(_CHIEFS) > 5000 { _CHIEFS = {} }
+    _CHIEFS[key] = [status in ["creator", "administrator"], now + 30.0]
+    return _CHIEFS[key][0]
+}
+
+/// the person whose message this one answers, or null: {"id", "first_name", ...}
+fn replied(ctx) {
+    let to = _g(_g(ctx, "message"), "reply_to_message")
+    // the first message of a topic stands there although nobody was answered
+    if not _t(to) or _t(_g(to, "forum_topic_created")) or _t(_g(to, "sender_chat")) { return null }
+    return _g(to, "from")
+}
+
+/// the name of a person as a link to them, for html = true
+fn mention(person) {
+    if not py.is_map(person) or not py.is_int(_g(person, "id")) { _fail("telegram.mention: expected a person: ctx[\"sender\"], telegram.replied(ctx)") }
+    let name = string.trim(str(_g(person, "first_name") ?? "") + " " + str(_g(person, "last_name") ?? ""))
+    var safe = if name == "" { str(person["id"]) } else { name }
+    for pair in [["&", "&amp;"], ["<", "&lt;"], [">", "&gt;"], ["\"", "&quot;"]] { safe = string.replace(safe, pair[0], pair[1]) }
+    return "<a href=\"tg://user?id=" + str(person["id"]) + "\">" + safe + "</a>"
+}
+
+/// on_join(bot, fn(ctx, person) { ... }): somebody has come into the group (not a bot).  In a large group make the bot an administrator, else Telegram does not tell it
+fn on_join(b, f) {
+    _need_bot(b)
+    if not _callable(f) { _fail("telegram.on_join: expected a function: telegram.on_join(bot, fn(ctx, person) { ... })") }
+    fn greet(ctx, person) {
+        if _g(person, "is_bot") == true { return null }
+        let key = b.id + "|" + str(ctx["chat"]) + "|" + str(person["id"])
+        let now = time.monotonic()
+        if key in _CAME and now - _CAME[key] < 120.0 { return null }
+        if len(_CAME) > 5000 { _CAME = {} }
+        _CAME[key] = now
+        f(ctx, person)
+    }
+    _register(b, "message", null, fn(ctx) { for person in ctx["message"]["new_chat_members"] { greet(ctx, person) } }, fn(ctx) => _t(_g(ctx["message"], "new_chat_members")), 0)
+    return on(b, "chat_member", fn(ctx) {
+        let change = ctx["update"]["chat_member"]
+        let there = ["member", "administrator", "creator", "restricted"]
+        fn is_in(one) { return one["status"] in there and _g(one, "is_member") != false }
+        if not is_in(change["old_chat_member"]) and is_in(change["new_chat_member"]) { greet(ctx, change["new_chat_member"]["user"]) }
+    }, is_group)
+}
+
+// the person to deal with: a number, a person, or the one whose message was answered
+fn _whom(where, ctx, who) {
+    if not is_group(ctx) { _fail("telegram." + where + ": this is for groups") }
+    if py.is_int(who) { return who }
+    let person = if who == null { replied(ctx) } else { who }
+    if not py.is_map(person) or not py.is_int(_g(person, "id")) { _fail("telegram." + where + ": whom? Answer a message of the person with this command, or name them: who = telegram.replied(ctx)") }
+    return person["id"]
+}
+
+// Telegram takes less than 30 seconds and more than 366 days for "for ever"
+fn _until(where, minutes) {
+    if not (py.is_int(minutes) or py.is_float(minutes)) or minutes < 1 or minutes > 525600 { _fail("telegram." + where + ": minutes is 1 to 525600 (a year); without it: for ever") }
+    return int(time.unix() + minutes * 60)
+}
+
+/// the person may read and not write, for so many minutes (null: for ever)
+fn mute(ctx, minutes = 60, who = null) {
+    let id = _whom("mute", ctx, who)
+    var data = {"chat_id": ctx["chat"], "user_id": id, "permissions": {"can_send_messages": false}}
+    if minutes != null { data["until_date"] = _until("mute", minutes) }
+    return _call(ctx["bot"], "restrictChatMember", data, 15)
+}
+
+let _MAY = ["can_send_messages", "can_send_audios", "can_send_documents", "can_send_photos", "can_send_videos", "can_send_video_notes", "can_send_voice_notes", "can_send_polls", "can_send_other_messages", "can_add_web_page_previews", "can_react_to_messages", "can_change_info", "can_invite_users", "can_pin_messages", "can_manage_topics"]
+
+/// the person may write again: whatever the group allows to all
+fn unmute(ctx, who = null) {
+    let id = _whom("unmute", ctx, who)
+    var may = {}
+    for name in _MAY { may[name] = true }
+    return _call(ctx["bot"], "restrictChatMember", {"chat_id": ctx["chat"], "user_id": id, "permissions": may}, 15)
+}
+
+/// out of the group, for so many minutes or for ever
+fn ban(ctx, minutes = null, who = null) {
+    let id = _whom("ban", ctx, who)
+    var data = {"chat_id": ctx["chat"], "user_id": id}
+    if minutes != null { data["until_date"] = _until("ban", minutes) }
+    return _call(ctx["bot"], "banChatMember", data, 15)
+}
+
+/// the person may come back
+fn unban(ctx, who = null) { return _call(ctx["bot"], "unbanChatMember", {"chat_id": ctx["chat"], "user_id": _whom("unban", ctx, who), "only_if_banned": true}, 15) }
+
+/// out of the group, and may come back at once
+fn kick(ctx, who = null) {
+    let id = _whom("kick", ctx, who)
+    ban(ctx, null, id)
+    return unban(ctx, id)
+}
+
+// ---------------------------------------------------------------- 1.1: a message to many
+var _TABLES = {}
+
+fn _more_tables(b) {
+    if b.database == null or b.id in _TABLES { return null }
+    _dbx(b, "CREATE TABLE IF NOT EXISTS telegram_mail (bot TEXT, name TEXT, chat TEXT, PRIMARY KEY(bot,name,chat))", [])
+    _dbx(b, "CREATE TABLE IF NOT EXISTS telegram_votes (bot TEXT, poll TEXT, answers TEXT, PRIMARY KEY(bot,poll))", [])
+    _dbx(b, "CREATE TABLE IF NOT EXISTS telegram_later (id INTEGER PRIMARY KEY AUTOINCREMENT, bot TEXT, chat INTEGER, user INTEGER, at REAL, body TEXT)", [])
+    _TABLES[b.id] = true
+}
+
+let _NOT_REACHED = ["blocked", "gone", "never_started", "no_chat", "not_there", "a_bot"]
+let _WRONG_FOR_ALL = ["bad_html", "too_long", "empty", "bad_button", "bad_file", "bad_key", "no_message"]
+
+class _Mailing(all, at = 0, sent = 0, before = 0, done = 0, alive = 0, trouble = null) {
+    var blocked = []
+    var failed = []
+    fn next() {
+        if self.trouble != null or self.at >= len(self.all) { return null }
+        self.at += 1
+        return self.all[self.at - 1]
+    }
+    fn went() { self.sent += 1 }
+    fn had() { self.before += 1 }
+    fn count() { self.done += 1 }
+    fn miss(chat) { self.blocked.add(chat) }
+    fn fail(chat, word, text) { self.failed.add({"chat": chat, "why": word, "words": text}) }
+    fn stop(problem) { self.trouble = problem }
+    fn enter() { self.alive += 1 }
+    fn leave() { self.alive -= 1 }
+}
+
+/// one message to many people, not faster than Telegram allows (about 25 in a second), and what became of it: {"sent", "blocked": [chats that cannot be reached any more], "failed": [{"chat", "why",
+/// "words"}], "before"}.  what: a text, fn(chat) => text (null: this one gets nothing), or a message, ctx["message"], with everything that is in it.  name = "sale 5 May": who has had this
+/// mailing does not get it again, also after a stop in the middle (the bot needs a database).  progress = fn(done, all) hears how far it is
+fn broadcast(b, people, what, markup = null, html = false, name = null, progress = null) {
+    _need_bot(b)
+    if not py.is_list(people) { _fail("telegram.broadcast: expected a list of chats: database.find(db, \"people\").map(fn(one) => one[\"chat\"])") }
+    let copied = py.is_map(what)
+    if copied and (_g(what, "message_id") == null or _g(_g(what, "chat"), "id") == null) or not copied and not py.is_str(what) and not _callable(what) { _fail("telegram.broadcast: expected a text, a function fn(chat) => text, or a message: ctx[\"message\"]") }
+    if name != null and b.database == null { _fail("telegram.broadcast: name needs a bot that remembers: telegram.bot(database = \"bot.db\")") }
+    var seen = {}
+    for chat in people {
+        if not py.is_int(chat) and not (py.is_str(chat) and string.starts_with(chat, "@")) { _fail("telegram.broadcast: a chat is a number or \"@name\", not " + py.repr(chat)) }
+        seen[chat] = true
+    }
+    _more_tables(b)
+    let work = _Mailing(seen.keys())
+    let all = len(work.all)
+    fn one(chat) {
+        let text = if _callable(what) { what(chat) } else { what }
+        if text == null { return null }
+        if name != null and _dbx(b, "INSERT OR IGNORE INTO telegram_mail VALUES (?,?,?)", [b.identity, str(name), str(chat)])["changes"] != 1 { return work.had() }
+        try {
+            if copied {
+                var data = {"chat_id": chat, "from_chat_id": what["chat"]["id"], "message_id": what["message_id"]}
+                if markup != null { data["reply_markup"] = markup }
+                _call(b, "copyMessage", data, 15)
+            } else { send(b, chat, text, markup, html) }
+            work.went()
+        } catch problem {
+            let word = why(problem)
+            if word in _NOT_REACHED { return work.miss(chat) }
+            // nothing went out: the next run may try this one again
+            if name != null { _dbx(b, "DELETE FROM telegram_mail WHERE bot=? AND name=? AND chat=?", [b.identity, str(name), str(chat)]) }
+            if word in _WRONG_FOR_ALL and not _callable(what) { throw problem }
+            work.fail(chat, word, str(problem))
+        }
+    }
+    fn worker() {
+        while not b.stopping {
+            let chat = work.next()
+            if chat == null { break }
+            try { one(chat) } catch problem { work.stop(problem) }
+            work.count()
+            if progress != null and work.done % 25 == 0 and work.done < all { try { progress(work.done, all) } catch problem { work.stop(problem) } }
+        }
+        work.leave()
+    }
+    // the first one alone: a text that Telegram does not take is not tried on everybody
+    let first = work.next()
+    if first != null {
+        one(first)
+        work.count()
+    }
+    for i in range(min(16, all - 1)) {
+        work.enter()
+        coro.start(fn() {
+            worker()
+            coro.exit()
+        })
+    }
+    while work.alive > 0 { time.sleep(0.01) }
+    if work.trouble != null { throw work.trouble }
+    if progress != null { progress(work.done, all) }
+    return {"sent": work.sent, "blocked": work.blocked, "failed": work.failed, "before": work.before}
+}
+
+// ---------------------------------------------------------------- 1.1: a message for later
+var _CLOCKS = {}
+
+fn _need_memory(where, b) { if b.database == null { _fail("telegram." + where + ": a reminder must outlive a stop of the program, so the bot needs a database: telegram.bot(database = \"bot.db\")") } }
+
+/// remind(ctx, 3600, "Time to go"): the text comes into this chat after so many seconds, also when the program was stopped in between.  At a day and an hour:
+/// remind(ctx, datetime.moment("2027-01-05 09:00", "Europe/Moscow"), "Time to go").  The answer is the number of the reminder
+fn remind(ctx, when, text, markup = null, html = false) {
+    var seconds = when
+    if py.is_str(when) {
+        try { seconds = datetime.timestamp(when) - time.unix() } catch problem { _fail("telegram.remind: expected seconds from now, or a moment: datetime.moment(\"2027-01-05 09:00\", \"Europe/Moscow\"), not " + py.repr(when)) }
+        if seconds < 0 { _fail("telegram.remind: " + when + " is over") }
+    }
+    let b = ctx["bot"]
+    _need_memory("remind", b)
+    if not (py.is_int(seconds) or py.is_float(seconds)) or seconds < 0 or seconds > 157680000 { _fail("telegram.remind: expected how many seconds from now, 0 to five years, not " + py.repr(seconds)) }
+    if not py.is_str(text) or string.trim(text) == "" or len(text) > 4096 { _fail("telegram.remind: the text has 1 to 4096 letters") }
+    if html { _no_strange_links(ctx, text) }
+    if not py.is_int(_g(ctx, "chat")) { _fail("Telegram reply requires a chat ID") }
+    _more_tables(b)
+    let waits = _dbq(b, "SELECT COUNT(*) FROM telegram_later WHERE bot=? AND chat=?", [b.identity, ctx["chat"]])[0][0]
+    if waits >= 1000 { _fail("telegram.remind: a thousand reminders wait in this chat already") }
+    let made = _dbx(b, "INSERT INTO telegram_later (bot, chat, user, at, body) VALUES (?,?,?,?,?)", [b.identity, ctx["chat"], ctx["user"], time.unix() + seconds, jsonlib.encode({"place": _answer_place(ctx), "text": text, "markup": markup, "html": html})])
+    _start_clock(b)
+    return made["rowid"]
+}
+
+/// what waits in this chat, the next first: [{"id", "at" (Unix seconds), "text", "user"}]
+fn reminders(ctx) {
+    let b = ctx["bot"]
+    _need_memory("reminders", b)
+    _more_tables(b)
+    return _dbq(b, "SELECT id, at, body, user FROM telegram_later WHERE bot=? AND chat=? ORDER BY at, id", [b.identity, ctx["chat"]]).map(fn(row) => {"id": row[0], "at": row[1], "text": jsonlib.parse(row[2])["text"], "user": row[3]})
+}
+
+/// takes a reminder of THIS chat away; false when there is none with that number
+fn forget_reminder(ctx, id) {
+    let b = ctx["bot"]
+    _need_memory("forget_reminder", b)
+    if not py.is_int(id) { _fail("telegram.forget_reminder: expected the number that telegram.remind gave") }
+    _more_tables(b)
+    return _dbx(b, "DELETE FROM telegram_later WHERE bot=? AND chat=? AND id=?", [b.identity, ctx["chat"], id])["changes"] == 1
+}
+
+fn _ring(b) {
+    for row in _dbq(b, "SELECT id, body, at, chat, user FROM telegram_later WHERE bot=? AND at <= ? ORDER BY at LIMIT 50", [b.identity, time.unix()]) {
+        // taken before it is sent: of two programs one sends it
+        if _dbx(b, "DELETE FROM telegram_later WHERE id=?", [row[0]])["changes"] != 1 { continue }
+        let body = jsonlib.parse(row[1])
+        try { _write(b, body["place"], body["text"], body["markup"], body["html"]) } catch problem {
+            if why(problem) in ["no_connection", "telegram_down", "too_fast"] {
+                _dbx(b, "INSERT INTO telegram_later (id, bot, chat, user, at, body) VALUES (?,?,?,?,?,?)", [row[0], b.identity, row[3], row[4], time.unix() + 30, row[1]])
+            } else { _log_error("telegram.remind", _failure_text(problem)) }
+        }
+    }
+}
+
+fn _start_clock(b) {
+    if b.id in _CLOCKS { return null }
+    _CLOCKS[b.id] = true
+    coro.start(fn() {
+        while not b.stopping {
+            try { _ring(b) } catch problem { _log_error("telegram.remind", _failure_text(problem)) }
+            time.sleep(1.0)
+        }
+        _CLOCKS.remove(b.id)
+        coro.exit()
+    })
+}
+
+// a program that starts again goes on with what waits; one that never used reminders has no table and no clock
+fn _wake_clock(b) {
+    if b.database == null or len(_dbq(b, "SELECT 1 FROM sqlite_master WHERE name='telegram_later'", [])) == 0 { return null }
+    if len(_dbq(b, "SELECT 1 FROM telegram_later WHERE bot=? LIMIT 1", [b.identity])) > 0 { _start_clock(b) }
+}
+
+// ---------------------------------------------------------------- 1.1: who has opened a Mini App
+/// the person behind a request of a Mini App, or null: the page sends  Authorization: tma <Telegram.WebApp.initData>.  {"id", "first_name", ...}; nothing else in the request may say who it is
+fn visitor(req, token = null, max_age = 86400) {
+    let given = _g(_g(req, "headers"), "authorization")
+    if not py.is_str(given) or not string.starts_with(string.lower(given), "tma ") { return null }
+    // no key is a fault of the program, not of the visitor
+    if not _token_ok(_token_of(token)) { _fail("a valid bot token is required to verify initData") }
+    try { return verify_init_data(string.slice(given, 4, len(given)), token, max_age)["user"] } catch problem { return null }
+}
+
 // ---------------------------------------------------------------- webhook and serve
 // "new", "busy" (here, or since less than a minute in another program with the same database) or "done"
 fn _hook_claim(b, id) {
@@ -2613,6 +3436,7 @@ fn webhook(b, secret) {
     }
     if not good { _fail("expected a Telegram webhook secret, 1–256 ASCII letters/digits/_/-") }
     if b.paid != null { _no_support(b) }
+    _wake_clock(b)
     fn handle(req) {
         var given = ""
         let headers = _g(req, "headers")

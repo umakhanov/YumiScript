@@ -75,7 +75,7 @@ class Archive(unittest.TestCase):
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         site = (self.user / "yumiscript-0.8/examples/first_day/4_site.yus").read_text(encoding="utf-8")
-        self.assertIn("web.run(app, 8000)", site)
+        self.assertIn("web.run(8000)", site)
         (self.user / "site.yus").write_text(site.replace("8000", str(port)), encoding="utf-8")
         server = subprocess.Popen([str(self.user / "yumiscript-0.8/yumiscript"), "run", "site.yus"], cwd=self.user, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                   env={"PATH": str(self.home / "nothing"), "HOME": str(self.user), "TMPDIR": str(self.home)}, start_new_session=True)

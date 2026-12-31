@@ -182,3 +182,28 @@ How it was done, and how it can be checked again:
 * How deep a runaway recursion comes ("called at ... (524285 times)") depends on the length of the environment: a count of a thousand and more is masked by the recorders and the replays.
 * `yumiscript check` tells E22x, W40x and W50x, the reference does not: the replay leaves these lines out, as `tests/test_ypm_commands.py` does.
 * `test_tools_native_v3`: `getrandom` at the start of a program (the keys of maps, security report of 1.0), as `tests/test_native_v3.py`. `test_tuples_port`: `(1, x)`, a text in a tuple has no quotes.
+
+## The second issue of 1.0.0 (31 December 2026)
+
+The first files of 1.0.0 were replaced by these before anybody was asked to use them (see the release notes). What was taken again against the first issue:
+
+* **Recordings that depend on the tree:** hashes, sizes, lists of files, line numbers, names of temporary folders, objects of git in copied repositories. No answer of a program changed by that.
+* **`std_reference.json`:** `std.coro.nudge` is new in the runtime; the snapshot says that the Rust machine does not have it.
+* **Sessions of the network** (`net/test_miniapp`, `test_platform`, `test_practical`, `test_templates`): the pages of the templates are written with parts in braces and got new rules of style. The first
+  byte that differs is each time a rule of the page's own style sheet (`.table[data-sort] thead`) or the hash of that sheet in the header `Content-Security-Policy`. Requests, codes of answers, cookies and
+  the data are what the same Python tests demand.
+
+* **`frontend_oracle.json`:** 5 of 500 sources made by chance (11, 143, 167, 175, 471) are refused with another first error. `hrow {}` and values in brackets over lines are read further than before
+  (parts in braces and lists by loops, YEP-0035 and 0036), so the error is met later. None of them is accepted now, and none that was accepted is refused; the reference and the compiler say the same.
+* **`snippets/wheel_oracle.json`:** the wheel has one file more, `yumiscript_core/partnames.py`.
+
+| Test | What changed | Why |
+|---|---|---|
+| `apps/test_ref_chat` (300 clients) | the client of the test looks at the frames that came in one read with the answer 101 | the last client had its greeting unread in its own buffer (994 bytes); the server had sent it. What is demanded is the same |
+| `apps/test_ref_miniapp_browser` (a session that ends) | the session lasts 2 seconds and not 1, the test waits 3.6 and not 2.6 | the end is a whole second: a session of 1 second made at x.98 was over before the page repeated its request |
+| `apps/test_accounts`, `test_visual`, `test_check_places`, `test_hardening`, `test_std_yumiscript`, `tests/docs/test_doc_blocks.py`, `test_build_yumiscript` | new modules in the lists, names of functions of the runtime, a wait for a picture that is drawn in place of a fixed 700 ms | the runtime and the library have grown; the reasons stand beside the lines |
+
+No limit of time was raised to make a test pass, no test was taken away.
+
+A fault that the comparison with the first issue found: `print(log, add("a"))`, where `add` does `log = log + [x]`, showed the list as it was after the call, because a saving of copies took such an
+assignment for harmless. Repaired; `tests/test_beside_calls.py` makes such programs by chance and holds them to the machine.

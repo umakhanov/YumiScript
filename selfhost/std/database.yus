@@ -54,12 +54,16 @@ let _MAX_ROWS = 100000
 // how a condition says something else than "is this value".  An object and not a list: JSON can bring lists, maps and texts, but never one of these, so what a visitor
 // sends is always only a value (SEC-54)
 class _Condition(sign, value) {}
+// several rules at once: every one of `all` (a map of conditions or another _Where) has to hold, and of every list in `any` at least one
+class _Where(all, any) {}
 let _WITH_A_LIST = ["IN", "NOT IN"]
 
 let _CODE_NAMES = {"1": "SQLITE_ERROR", "2": "SQLITE_INTERNAL", "3": "SQLITE_PERM", "4": "SQLITE_ABORT", "5": "SQLITE_BUSY", "6": "SQLITE_LOCKED", "7": "SQLITE_NOMEM", "8": "SQLITE_READONLY", "9": "SQLITE_INTERRUPT", "10": "SQLITE_IOERR", "11": "SQLITE_CORRUPT", "12": "SQLITE_NOTFOUND", "13": "SQLITE_FULL", "14": "SQLITE_CANTOPEN", "15": "SQLITE_PROTOCOL", "16": "SQLITE_EMPTY", "17": "SQLITE_SCHEMA", "18": "SQLITE_TOOBIG", "19": "SQLITE_CONSTRAINT", "20": "SQLITE_MISMATCH", "21": "SQLITE_MISUSE", "22": "SQLITE_NOLFS", "23": "SQLITE_AUTH", "24": "SQLITE_FORMAT", "25": "SQLITE_RANGE", "26": "SQLITE_NOTADB", "27": "SQLITE_NOTICE", "28": "SQLITE_WARNING", "100": "SQLITE_ROW", "101": "SQLITE_DONE", "261": "SQLITE_BUSY_RECOVERY", "262": "SQLITE_LOCKED_SHAREDCACHE", "264": "SQLITE_READONLY_RECOVERY", "266": "SQLITE_IOERR_READ", "267": "SQLITE_CORRUPT_VTAB", "270": "SQLITE_CANTOPEN_NOTEMPDIR", "275": "SQLITE_CONSTRAINT_CHECK", "283": "SQLITE_NOTICE_RECOVER_WAL", "513": "SQLITE_ERROR_MISSING_COLLSEQ", "516": "SQLITE_ABORT_ROLLBACK", "517": "SQLITE_BUSY_SNAPSHOT", "518": "SQLITE_LOCKED_VTAB", "520": "SQLITE_READONLY_CANTLOCK", "522": "SQLITE_IOERR_SHORT_READ", "526": "SQLITE_CANTOPEN_ISDIR", "531": "SQLITE_CONSTRAINT_COMMITHOOK", "769": "SQLITE_ERROR_RETRY", "773": "SQLITE_BUSY_TIMEOUT", "776": "SQLITE_READONLY_ROLLBACK", "778": "SQLITE_IOERR_WRITE", "782": "SQLITE_CANTOPEN_FULLPATH", "787": "SQLITE_CONSTRAINT_FOREIGNKEY", "1032": "SQLITE_READONLY_DBMOVED", "1034": "SQLITE_IOERR_FSYNC", "1038": "SQLITE_CANTOPEN_CONVPATH", "1043": "SQLITE_CONSTRAINT_FUNCTION", "1288": "SQLITE_READONLY_CANTINIT", "1294": "SQLITE_CANTOPEN_DIRTYWAL", "1299": "SQLITE_CONSTRAINT_NOTNULL", "1544": "SQLITE_READONLY_DIRECTORY", "1550": "SQLITE_CANTOPEN_SYMLINK", "1555": "SQLITE_CONSTRAINT_PRIMARYKEY", "1811": "SQLITE_CONSTRAINT_TRIGGER", "2067": "SQLITE_CONSTRAINT_UNIQUE", "2323": "SQLITE_CONSTRAINT_VTAB", "2579": "SQLITE_CONSTRAINT_ROWID", "2835": "SQLITE_CONSTRAINT_PINNED", "3091": "SQLITE_CONSTRAINT_DATATYPE"}
 
 // ---------------------------------------------------------------- handles (objects with identity: the open flag and the transaction depth change)
 class _Database(path, conn, closed = false, depth = 0, savepoints = 0, backend = "sqlite", url = "", owner = -2, held = 0, pool = null) {
+    var line = []       // the green threads that wait for the connection
+    var known = {}      // what the program says about its tables in database.model: {table: {column: "text unique"}}
     fn db_kind() { return "database" }
     // for std.telegram, which writes payments into the database of the program without bringing this module into bots that have none
     fn db_execute(sql, params) { return execute(self, sql, params) }
@@ -85,7 +89,8 @@ class _Tx(parent, closed = false, slot = null) {
 
 // PostgreSQL: one connection of the pool (see the section "PostgreSQL pool").  owner / held: the green thread that has it checked out (-2: nobody) and how many nested
 // calls of that thread; depth / sp: the transaction depth and the savepoint counter OF THIS CONNECTION; conn is null while the connection is being opened
-class _PgSlot(id, conn, owner = -2, held = 0, depth = 0, sp = 0) {
+class _PgSlot(id, conn, owner = -2, held = 0, depth = 0, sp = 0, used = 0.0) {
+    fn rest() { self.used = time.monotonic() }
     fn set_conn(c) { self.conn = c }
     fn set_owner(o) { self.owner = o }
     fn set_held(h) { self.held = h }
@@ -97,7 +102,7 @@ class _PgSlot(id, conn, owner = -2, held = 0, depth = 0, sp = 0) {
 }
 
 // the pool of a PostgreSQL handle: at most `limit` connections (slots, opened when needed), the listeners made from the handle
-class _PgPool(limit, slots, listeners, next_id = 1) {
+class _PgPool(limit, slots, listeners, next_id = 1, idle = 600) {
     fn set_slots(l) { self.slots = l }
     fn set_listeners(l) { self.listeners = l }
     fn take_id() {
@@ -107,7 +112,9 @@ class _PgPool(limit, slots, listeners, next_id = 1) {
 }
 
 // what database.listen returns: a connection of its own (never from the pool) that has issued LISTEN for `channels`
-class _Listener(conn, parent, channels, closed = false) {
+// again: fn() of the program, called after a lost connection was opened anew (null: a lost connection is an error)
+class _Listener(conn, parent, channels, closed = false, again = null) {
+    fn set_conn(c) { self.conn = c }
     fn db_kind() { return "listener" }
     fn mark_closed() { self.closed = true }
     fn set_channels(c) { self.channels = c }
@@ -204,8 +211,9 @@ fn _parent_of(path) {
     return parent
 }
 
-fn open(url, pool = 8) {
+fn open(url, pool = 8, idle = 600) {
     _current = "open"
+    if not (py.is_int(idle) or py.is_float(idle)) or idle < 1 or idle > 86400 { _fail("idle is 1 to 86400 seconds: how long a connection of PostgreSQL may wait for work") }
     if not py.is_str(url) or url == "" { _fail("database.open needs a file path or a postgresql:// URL") }
     if not py.is_int(pool) or pool < 1 or pool > 64 { _fail("pool size must be 1..64") }
     var scheme = ""
@@ -215,7 +223,7 @@ fn open(url, pool = 8) {
     }
     if scheme == "postgres" or scheme == "postgresql" {
         let db = _Database("", null, false, 0, 0, "postgres", url)
-        db.set_pool(_PgPool(pool, collections.list_builder(), collections.list_builder()))
+        db.set_pool(_PgPool(pool, collections.list_builder(), collections.list_builder(), 1, idle))
         // the first connection now: a wrong URL, user or password fails in open, as in the reference
         _pg_first(db)
         return db
@@ -385,6 +393,31 @@ fn _legacy(name, work) {
 // one connection, several green threads (std.web answers each request on its own): a statement holds the connection until its answer is read (the helper's
 // answers would otherwise interleave), a transaction holds it from BEGIN to COMMIT / ROLLBACK; the others wait (coro.yield), as the reference's threads wait
 // for SQLite's lock.  Without green threads nothing ever waits.
+// One statement at a time is on its way to the helper.  Who comes meanwhile sleeps in a row, and the connection is GIVEN to the first of it: to wake him and let everybody run for it meant that
+// one request with many questions in a loop always had it again before the others were awake, and they waited until it was through with all of them (SEC-58)
+fn _stand_in_line(db, me) {
+    db.line.add(me)
+    var has_it = false
+    try {
+        while db.held == 0 or db.owner != me { coro.park(1000) }
+        has_it = true
+    } finally {
+        // cancelled or out of time: the place in the row goes, and what was given in this very moment goes to the next one
+        if not has_it { if db.held > 0 and db.owner == me { _release(db) } else { db.line.remove(db.line.find(me)) } }
+    }
+    return null
+}
+
+fn _call_next(db) {
+    if len(db.line) > 0 {
+        let next = db.line.remove(0)
+        db.set_owner(next)
+        db.set_held(1)
+        coro.wake(next)
+    }
+    return null
+}
+
 fn _acquire(db) {
     if db.backend == "postgres" { return _pg_acquire(db) }
     let me = coro.self()
@@ -392,7 +425,7 @@ fn _acquire(db) {
         db.set_held(db.held + 1)
         return null
     }
-    while db.held > 0 { coro.yield() }
+    if db.held > 0 { return _stand_in_line(db, me) }
     db.set_owner(me)
     db.set_held(1)
     return null
@@ -432,20 +465,55 @@ fn _new_tx(db) {
 fn _release(db) {
     if db.backend == "postgres" { return _pg_release(db) }
     if db.held > 0 { db.set_held(db.held - 1) }
-    if db.held == 0 { db.set_owner(-2) }
+    if db.held == 0 {
+        db.set_owner(-2)
+        _call_next(db)
+    }
+    return null
+}
+
+// The end of the work with the connection.  whole: it ended by itself, with an answer or an error.  Not whole: the time of the request ran out or its task was cancelled, and no `catch` sees
+// that, only `finally`.  Then the answer of the statement is still on its way and a transaction may stand open: the next visitor would get the first and lose his changes in the second (SEC-57).
+// So that connection ends, the database takes back what was open, and the next statement gets a new one
+fn _let_go(db, whole) {
+    if whole { return _release(db) }
+    // the time is over for this work, not for putting things in order
+    let limit = coro.limit(0)
+    let ticks = coro.interrupt(false)
+    try {
+        _cut(db)
+        _release(db)
+    } finally {
+        coro.interrupt(ticks)
+        coro.limit(limit)
+    }
+    return null
+}
+
+fn _cut(db) {
+    if db.backend == "postgres" {
+        let slot = _pg_slot_for(db)
+        if slot != null and slot.conn != null { pg.mark_dead(slot.conn) }
+        return null
+    }
+    let conn = db.conn
+    db.set_conn(null)
+    if db.held <= 1 { db.set_depth(0) }
+    if conn != null { client.cut(conn) }
     return null
 }
 
 fn _run(db, sql, given) {
     _acquire(db)
     var out = null
+    var whole = false
     try {
         out = _run_held(db, sql, given)
+        whole = true
     } catch problem {
-        _release(db)
+        whole = true
         throw problem
-    }
-    _release(db)
+    } finally { _let_go(db, whole) }
     return out
 }
 
@@ -464,8 +532,25 @@ fn _sqlite_ready(db) {
     return null
 }
 
+// Another program is writing.  SQLite waits for it ten seconds and then gives up with SQLITE_BUSY; nothing of the statement was done, so outside of a transaction it is asked again, for half a
+// minute in all.  Inside of one only the program can begin anew
+let _BUSY_FOR = 30.0
+
 fn _sqlite_ask(db, ask, sql, params) {
-    _sqlite_ready(db)
+    var until = null      // asked for only when it was busy: the clock costs as much as a small part of the query
+    let began = 10.0      // so long SQLite itself has waited when it says so for the first time
+    while true {
+        try { return _sqlite_ask_once(db, ask, sql, params) } catch problem {
+            if db.depth > 0 or not ("database error SQLITE_BUSY" in str(problem)) { throw problem }
+            if until == null { until = time.monotonic() + _BUSY_FOR - began } else if time.monotonic() > until { throw problem }
+            time.sleep(0.02)
+        }
+    }
+}
+
+fn _sqlite_ask_once(db, ask, sql, params) {
+    // (in a transaction a helper that is gone ends it, whether it is seen here or at the write below)
+    if db.depth == 0 { _sqlite_ready(db) } else if db.conn == null { _fail(_LOST) }
     try { return ask(db.conn, sql, params) } catch problem { if str(problem) != client.NOT_TAKEN { _driver(problem) } }
     if db.depth > 0 { _fail(_LOST) }
     db.set_conn(_connect(db.path))
@@ -480,13 +565,14 @@ fn _run_held(db, sql, given) {
 fn _rows(db, sql, given) {
     _acquire(db)
     var out = null
+    var whole = false
     try {
         out = _rows_held(db, sql, given)
+        whole = true
     } catch problem {
-        _release(db)
+        whole = true
         throw problem
-    }
-    _release(db)
+    } finally { _let_go(db, whole) }
     return out
 }
 
@@ -549,13 +635,14 @@ fn _begin_sql(db) {
 fn _atomically(db, work) {
     _acquire(db)
     var out = null
+    var whole = false
     try {
         out = _atomically_body(db, work)
+        whole = true
     } catch problem {
-        _release(db)
+        whole = true
         throw problem
-    }
-    _release(db)
+    } finally { _let_go(db, whole) }
     return out
 }
 
@@ -598,13 +685,14 @@ fn _atomic_run(db, work, name) {
     // the connection first: another green thread's open transaction is not a nesting level of this one
     _acquire(db)
     var out = null
+    var whole = false
     try {
         out = _atomic_body(db, work, name)
+        whole = true
     } catch problem {
-        _release(db)
+        whole = true
         throw problem
-    }
-    _release(db)
+    } finally { _let_go(db, whole) }
     return out
 }
 
@@ -624,13 +712,8 @@ fn _atomic_body(db, work, name) {
         _run(db, "RELEASE SAVEPOINT " + sp, null)
         return inner
     }
-    _acquire(db)
-    try {
-        _run(db, _begin_sql(db), null)
-    } catch problem {
-        _release(db)
-        throw problem
-    }
+    // (the connection is held by _atomic_run, which also lets it go when the time runs out in the middle)
+    _run(db, _begin_sql(db), null)
     _set_depth(db, 1)
     let handle = _new_tx(db)
     var result = null
@@ -642,13 +725,9 @@ fn _atomic_body(db, work, name) {
         _current = name
         try { _run(db, "ROLLBACK", null) } catch ignored { }
         _set_depth(db, 0)
-        handle.finish()
-        _release(db)
         throw problem
-    }
+    } finally { handle.finish() }
     _set_depth(db, 0)
-    handle.finish()
-    _release(db)
     return result
 }
 
@@ -706,7 +785,7 @@ fn _expr(quoted, backend) {
 
 // a value to compare with; a list or a map is none
 fn _plain(value, column) {
-    if py.is_list(value) or py.is_map(value) or value is _Condition {
+    if py.is_list(value) or py.is_map(value) or value is _Condition or value is _Where {
         _fail("the condition of " + column + " is " + (if py.is_list(value) { "a list" } else if py.is_map(value) { "a map" } else { "a condition inside of another one" }) + ", expected one value, or database.is_not(\"\"), database.more(5), database.any_of([1, 2]) and the like")
     }
 }
@@ -740,8 +819,108 @@ fn none_of(values) { return _of_list("none_of", "NOT IN", values) }
 fn like(pattern) { return _condition("like", "LIKE", pattern) }
 fn ilike(pattern) { return _condition("ilike", "ILIKE", pattern) }
 
+// ---- words, whatever their letters: SQLite compares only A-Z with a-z, and what LIKE of PostgreSQL knows depends on how the database was made.  So the pattern itself names both letters:
+// "Чай" is [чЧ][аА][йЙ], for GLOB of SQLite and for ~ of PostgreSQL.  е and ё are one letter for whoever searches
+fn _any_case(text, backend) {
+    let out = collections.string_builder()
+    for c in text {
+        var both = c
+        for other in [string.lower(c), string.upper(c)] { if len(other) == 1 and not (other in both) { both = both + other } }
+        if both in ["еЕ", "Ее", "ёЁ", "Ёё"] { both = "еЕёЁ" }
+        if len(both) > 1 { out.push("[" + both + "]") } else if backend == "sqlite" { out.push(if c in ["*", "?", "["] { "[" + c + "]" } else { c }) } else {
+            let o = ord(c)
+            let plain = o > 127 or o >= 48 and o <= 57 or c == " " or c == "_"
+            out.push(if plain { c } else { "\\" + c })
+        }
+    }
+    return out.to_string()
+}
+
+fn _words(name, text) {
+    _current = name
+    if not py.is_str(text) { _fail("expected a text, not " + (if text == null { "null" } else { py.type_name(text) })) }
+    if len(text) > 1000 { _fail("the text to look for has up to 1000 letters") }
+    if "\u0000" in text { _fail("NUL in a text to look for") }
+    return text
+}
+
+/// a condition: the text has these letters somewhere in it, small or capital: {"name": database.has("чай")} finds "Зелёный Чай".  % and _ are letters like any other
+fn has(text) { return _Condition("HAS", _words("has", text)) }
+/// a condition: the same text, small or capital letters: {"name": database.same("анна")} finds "Анна"
+fn same(text) { return _Condition("SAME", _words("same", text)) }
+
+/// a whole condition: at least one of the maps holds, and always `always`: database.find(db, "tasks", database.either([{"done": false}, {"urgent": true}], always = {"user": 5}))
+fn either(choices, always = null) {
+    _current = "either"
+    if not py.is_list(choices) or len(choices) == 0 or len(choices) > 100 { _fail("expected a list of 1 to 100 maps: database.either([{\"a\": 1}, {\"b\": 2}])") }
+    for one in choices { if not (one is _Where) and (not py.is_map(one) or len(one) == 0) { _fail("expected maps of conditions, and an empty one is none") } }
+    return _Where(_always(always), [choices])
+}
+
+/// a whole condition for a search field: every word stands in one of the columns.  database.page(db, "goods", 1, where = database.search(q, ["name", "about"], always = {"sold": false})); an empty
+/// text finds everything
+fn search(text, columns, always = null) {
+    let given = _words("search", text ?? "")
+    if not py.is_list(columns) or len(columns) == 0 or len(columns) > 20 { _fail("expected the columns to look in: database.search(text, [\"name\", \"about\"])") }
+    // (what a visitor typed: of a longer text the first 20 words count)
+    let words = string.split(given)[0:20]
+    return _Where(_always(always), words.map(fn(word) => columns.map(fn(column) {
+        _ident(column)
+        var one = {}
+        one[column] = _Condition("HAS", word)
+        return one
+    })))
+}
+
+fn _always(given) {
+    if given == null { return [] }
+    if not py.is_map(given) and not (given is _Where) { _fail("always is a map of conditions: always = {\"user\": 5}") }
+    return [given]
+}
+
+// is there any rule in it?  A change or a removal without one would touch every row
+fn _rules(where) {
+    if where is _Where { return len(where.any) > 0 or len(where.all.keep(_rules)) > 0 }
+    return _truthy(where)
+}
+
+// [clause without WHERE, params]; the clause is empty when there is no rule
+fn _where_part(where, backend) {
+    if not (where is _Where) {
+        let part = _where_map(where, backend)
+        return [if part[0] == "" { "" } else { string.slice(part[0], 7, len(part[0])) }, part[1]]
+    }
+    var clauses = []
+    var params = []
+    for one in where.all {
+        let part = _where_part(one, backend)
+        if part[0] != "" {
+            clauses = clauses + ["(" + part[0] + ")"]
+            params = params + part[1]
+        }
+    }
+    for choices in where.any {
+        var sides = []
+        for one in choices {
+            let part = _where_part(one, backend)
+            sides = sides + ["(" + (if part[0] == "" { "1 = 1" } else { part[0] }) + ")"]
+            params = params + part[1]
+        }
+        clauses = clauses + ["(" + string.join(" OR ", sides) + ")"]
+    }
+    return [string.join(" AND ", clauses), params]
+}
+
 // [clause, params]
 fn _where(where, backend) {
+    if where is _Where {
+        let part = _where_part(where, backend)
+        return [if part[0] == "" { "" } else { " WHERE " + part[0] }, part[1]]
+    }
+    return _where_map(where, backend)
+}
+
+fn _where_map(where, backend) {
     if where == null or (py.is_map(where) and len(where) == 0) { return ["", []] }
     if not py.is_map(where) { _fail("where must be a map of column conditions") }
     var clauses = []
@@ -755,7 +934,11 @@ fn _where(where, backend) {
             let sign = cond.sign
             let value = cond.value
             if sign == "ILIKE" and backend != "postgres" { _fail("ilike is for PostgreSQL. In SQLite like() makes no difference between a and A already") }
-            if value == null { clauses = clauses + [col + " IS NOT NULL"] } else if sign in _WITH_A_LIST {
+            if sign == "HAS" or sign == "SAME" {
+                let inside = _any_case(value, backend)
+                clauses = clauses + [if backend == "sqlite" { col + " GLOB ?" } else { "CAST(" + col + " AS TEXT) ~ ?" }]
+                params = params + [if sign == "HAS" { if backend == "sqlite" { "*" + inside + "*" } else { inside } } else if backend == "sqlite" { inside } else { "^" + inside + "$" }]
+            } else if value == null { clauses = clauses + [col + " IS NOT NULL"] } else if sign in _WITH_A_LIST {
                 clauses = clauses + [col + " " + sign + " (" + string.join(", ", value.map(fn(one) => "?")) + ")"]
                 params = params + value
             } else {
@@ -824,6 +1007,124 @@ fn get(target, table, where) {
     let rows = _find(target, table, where, null, 1, 0, null)
     if len(rows) > 0 { return rows[0] }
     return null
+}
+
+// a handle and the name of a table, or a model: [handle, table, model or null, where the rest of the arguments begins]
+fn _table_of(target, table) {
+    if _kind(target) == "model" {
+        if table != null { _fail("a model has its table already: database." + _current + "(goods, ...) without the name; the rest by name: page = 2, where = {...}") }
+        return [target.target, target.table, target]
+    }
+    if not py.is_str(table) { _fail("expected the name of a table") }
+    return [target, table, null]
+}
+
+/// one page of a table for a site or a bot: {"rows", "page", "pages", "total"}.  database.page(db, "goods", 2, 10, order = "name") or, with a model, database.page(goods, page = 2, size = 10).
+/// A page that is not there is the nearest one that is
+fn page(target, table = null, page = 1, size = 20, where = null, order = null, columns = null) {
+    _current = "page"
+    let of = _table_of(target, table)
+    if not py.is_int(page) { _fail("page is a whole number, from 1") }
+    if not py.is_int(size) or size < 1 or size > 1000 { _fail("size is 1 to 1000 rows") }
+    let db = _resolve(of[0])
+    let clause = _where(where, db.backend)
+    let total = _rows(db, "SELECT COUNT(*) AS n FROM " + _ident(of[1]) + clause[0], clause[1])[0]["n"]
+    let last = max(1, (total + size - 1) div size)
+    let at = max(1, min(page, last))
+    // without an order a database may give the rows of two pages in any order at all
+    let by = if order != null { order } else if of[2] != null { of[2].key } else { _first_order(db, of[1]) }
+    var rows = _find(of[0], of[1], where, by, size, (at - 1) * size, columns)
+    if of[2] != null { rows = rows.map(fn(row) => _decode_row(of[2], row)) }
+    return {"rows": rows, "page": at, "pages": last, "total": total}
+}
+
+fn _first_order(db, table) { return if py.has(_table_columns(db, table), "id") { "id" } else { null } }
+
+/// adds to numbers of rows, in the database itself, so that two who do it at once do not take each other's: database.add(db, "goods", {"stock": -2}, {"id": 5}).  The answer is how many rows
+fn add(target, table, changes, where) {
+    _current = "add"
+    if not py.is_map(changes) or len(changes) == 0 { _fail("expected what to add: {\"stock\": -1}") }
+    if not _rules(where) { _fail("add needs a where condition") }
+    let db = _resolve(target)
+    let clause = _where(where, db.backend)
+    var sets = []
+    var params = []
+    for c in changes {
+        if not (py.is_int(changes[c]) or py.is_float(changes[c])) { _fail(str(c) + ": expected a number to add, below 0 to take away") }
+        let col = _ident(c)
+        sets = sets + [col + " = COALESCE(" + _expr(col, db.backend) + ", 0) + ?"]
+        params = params + [changes[c]]
+    }
+    return _execute(db, "UPDATE " + _ident(table) + " SET " + string.join(", ", sets) + clause[0], params + clause[1])
+}
+
+/// counts and sums for a report: totals(db, "orders", of = "cents") is {"count", "sum", "min", "max", "average"}; totals(db, "orders", by = "state", of = "cents") a list of them, one for each
+/// state, the largest count first.  No rows: count 0, sum 0 and null
+fn totals(target, table, by = null, of = null, where = null) {
+    _current = "totals"
+    let db = _resolve(target)
+    let clause = _where(where, db.backend)
+    var cols = "COUNT(*) AS n_rows"
+    if of != null {
+        let c = _expr(_ident(of), db.backend)
+        cols = cols + ", SUM(" + c + ") AS n_sum, MIN(" + c + ") AS n_min, MAX(" + c + ") AS n_max, AVG(" + c + ") AS n_avg"
+    }
+    // PostgreSQL gives sums and averages of whole numbers as exact texts
+    fn number(v) { return if not py.is_str(v) { v } else if "." in v or "e" in v { float(v) } else { int(v) } }
+    fn told(row) {
+        var out = {"count": row["n_rows"]}
+        if of != null { for pair in [["sum", "n_sum"], ["min", "n_min"], ["max", "n_max"], ["average", "n_avg"]] { out[pair[0]] = number(row[pair[1]]) } }
+        if of != null and out["sum"] == null { out["sum"] = 0 }
+        if out.get("average") != null { out["average"] = float(out["average"]) }
+        return out
+    }
+    if by == null { return told(_rows(db, "SELECT " + cols + " FROM " + _ident(table) + clause[0], clause[1])[0]) }
+    let group = _expr(_ident(by), db.backend)
+    return _rows(db, "SELECT " + group + " AS n_by, " + cols + " FROM " + _ident(table) + clause[0] + " GROUP BY " + group + " ORDER BY COUNT(*) DESC, CASE WHEN " + group + " IS NULL THEN 0 ELSE 1 END, " + group + " LIMIT 10000", clause[1]).map(fn(row) {
+        var out = {}
+        out[by] = row["n_by"]
+        return out + told(row)
+    })
+}
+
+/// puts the rows that numbers point to in their place: linked(db, orders, {"user": "users"}) turns order["user"] = 5 into the row of user 5, null when it is gone.  With a model the columns
+/// written "int -> users" are known: linked(orders, rows).  One question for a table, however many rows
+fn linked(target, rows, links = null) {
+    _current = "linked"
+    var db = target
+    var way = links
+    if _kind(target) == "model" {
+        db = target.target
+        if way == null {
+            way = {}
+            for name in target.columns {
+                let words = string.split(string.trim(str(target.columns[name])))
+                for i, word in words { if word == "->" and i + 1 < len(words) { way[name] = words[i + 1] } }
+            }
+        }
+    }
+    if not py.is_list(rows) or not py.is_map(way) or len(way) == 0 { _fail("expected rows and where their numbers point to: database.linked(db, orders, {\"user\": \"users\"})") }
+    var out = rows
+    for column in way {
+        var wanted = {}
+        for row in rows {
+            if not py.is_map(row) or not py.has(row, column) { _fail("a row has no " + py.repr(column)) }
+            if row[column] != null { wanted[row[column]] = true }
+        }
+        let ids = wanted.keys()
+        var known = {}
+        var from = 0
+        while from < len(ids) {
+            for row in _find(db, way[column], {"id": _of_list("linked", "IN", ids[from:from + 500])}, null, null, 0, null) { known[row["id"]] = row }
+            from = from + 500
+        }
+        out = out.map(fn(row) {
+            var changed = row
+            changed[column] = known.get(row[column])
+            return changed
+        })
+    }
+    return out
 }
 
 fn count(target, table, where = null) {
@@ -936,9 +1237,15 @@ fn _knows_json(db) {
     try { return int(words[0]) > 3 or int(words[0]) == 3 and int(words[1]) >= 38 } catch { return false }
 }
 
+// "Error binding parameter 4: type 'dict'" says nothing about which thing of the program it was
+fn _storable(table, values) {
+    for c in values { if py.is_map(values[c]) { _fail(str(table) + "." + str(c) + " cannot keep a map; a column of the kind \"json\" of database.model does, or take one value of it") } }
+}
+
 fn _insert(target, table, values, returning) {
     if py.is_list(values) and not py.is_tuple(values) { return _insert_all(target, table, values) }
     if not py.is_map(values) or len(values) == 0 { _fail("insert needs a nonempty map of values") }
+    _storable(table, values)
     var names = []
     var marks = []
     var params = []
@@ -966,7 +1273,8 @@ fn update(target, table, values, where) {
 
 fn _update(target, table, values, where) {
     if not py.is_map(values) or len(values) == 0 { _fail("update needs a nonempty map of values") }
-    if not _truthy(where) { _fail("update needs a where condition (use database.execute for a whole-table update)") }
+    _storable(table, values)
+    if not _rules(where) { _fail("update needs a where condition (use database.execute for a whole-table update)") }
     let db = _resolve(target)
     let clause = _where(where, db.backend)
     var sets = []
@@ -985,7 +1293,7 @@ fn delete(target, table, where) {
 }
 
 fn _delete(target, table, where) {
-    if not _truthy(where) { _fail("delete needs a where condition (use database.execute for a whole-table delete)") }
+    if not _rules(where) { _fail("delete needs a where condition (use database.execute for a whole-table delete)") }
     let db = _resolve(target)
     let clause = _where(where, db.backend)
     return _execute(db, "DELETE FROM " + _ident(table) + clause[0], clause[1])
@@ -1147,6 +1455,31 @@ fn _table_columns(db, table) {
     return out
 }
 
+/// the columns of a table as the database has them: {"name": {"kind": "text", "must": true, "default": false, "says": what database.model was told in this program, or ""}}; {} when there is no such table
+fn columns(target, table) {
+    _current = "columns"
+    let db = _resolve(target)
+    _ident(table)
+    let there = _table_columns(db, table)
+    var out = {}
+    // SQLite keeps yes and no as 1 and 0; what database.model was told about the column says more
+    let said = db.known.get(table, {})
+    for name in there {
+        let says = said.get(name, "")
+        let kind = if py.is_str(says) and says != "" { _rstrip_question(string.split(string.trim(says), " ")[0]) } else { there[name]["family"] }
+        out[name] = {"kind": kind, "must": there[name]["must"], "default": there[name]["default"], "says": if py.is_str(says) { says } else { "" }}
+    }
+    return out
+}
+
+/// the names of the tables, in the order of the alphabet
+fn tables(target) {
+    _current = "tables"
+    let db = _resolve(target)
+    let sql = if db.backend == "sqlite" { "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name" } else { "SELECT table_name AS name FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' ORDER BY table_name" }
+    return _rows(db, sql, []).map(fn(row) => row["name"])
+}
+
 fn _index_exists(db, name) {
     if db.backend == "sqlite" { return len(_rows(db, "SELECT 1 AS x FROM sqlite_master WHERE type = 'index' AND name = ?", [name])) > 0 }
     return len(_rows(db, "SELECT 1 AS x FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?", [name])) > 0
@@ -1193,6 +1526,7 @@ fn model(target, table, columns, index = null, unique = null, key = null) {
     for name in specs { if specs[name]["unique"] { uniques = uniques + [[name]] } }
     var copy = {}
     for name in columns { copy[name] = columns[name] }
+    db.known[str(table)] = copy
     if collections.contains(table, ".") {
         if len(indexes) + len(uniques) > 0 { _fail("a table of another schema has no index and unique here") }
         _execute(db, _create_table(db, place, specs, key != null, keys), null)
@@ -1656,6 +1990,7 @@ fn _word_after(text, mark) {
 
 // a table with a key of its own: the row of this key is made or changed
 fn _save_keyed(m, values) {
+    _storable(m.table, values)
     var names = []
     var params = []
     var sets = []
@@ -2992,8 +3327,7 @@ fn _pg_restore(db, source, replace) {
 //     transaction) is rolled back first, as psycopg_pool does; when that fails it is closed.
 //   * A transaction handle (`tx`) can only be used by the green thread that started the transaction (another thread would run on another connection, outside it).
 //   * `close(db)` closes every connection, also the checked-out ones, and every listener made from the handle.
-// Not done: connections that are idle for a long time are not closed or refreshed (a half-open TCP connection is found when it is used; the reference's pool closes
-// connections after 10 minutes idle / one hour of life), and a pool never shrinks below what it had to open.
+//   * Connections that were idle for `idle` seconds (600) are closed when another call ends, all but one.  A half-open TCP connection is found when it is used.
 fn _pg_slot_for(db) {
     let me = coro.self()
     let all = db.pool.slots.to_list()
@@ -3054,6 +3388,22 @@ fn _pg_acquire(db) {
     let pool = db.pool
     let started = time.monotonic()
     var slot = null
+    try { slot = _pg_wait_for(db, pool, me, started) } finally {
+        // out of time while it was being opened or looked at: the place in the pool is free again
+        if slot == null {
+            let limit = coro.limit(0)
+            let ticks = coro.interrupt(false)
+            try { for s in pool.slots.to_list() { if s.held > 0 and s.owner == me { _pg_drop_slot(pool, s) } } } finally {
+                coro.interrupt(ticks)
+                coro.limit(limit)
+            }
+        }
+    }
+    return null
+}
+
+fn _pg_wait_for(db, pool, me, started) {
+    var slot = null
     while slot == null {
         if db.closed { _fail("database is closed") }
         slot = _pg_take_idle(pool, me)
@@ -3074,7 +3424,7 @@ fn _pg_acquire(db) {
             time.sleep(0.0005)
         }
     }
-    return null
+    return slot
 }
 
 fn _pg_release(db) {
@@ -3091,12 +3441,30 @@ fn _pg_release(db) {
     }
     slot.set_depth(0)
     if keep {
+        slot.rest()
         slot.set_owner(-2)
         slot.set_held(0)
     } else {
         _pg_drop_slot(db.pool, slot)
     }
+    _pg_sweep(db.pool)
     return null
+}
+
+// connections that nobody has used for `idle` seconds are closed, all but one: after a crowded hour the server has its places back
+fn _pg_sweep(pool) {
+    let all = pool.slots.to_list()
+    if len(all) < 2 { return null }
+    let now = time.monotonic()
+    var left = len(all)
+    for s in all {
+        if left > 1 and s.held == 0 and s.conn != null and s.used > 0.0 and now - s.used > pool.idle {
+            s.set_held(1)
+            s.set_owner(-3)
+            _pg_drop_slot(pool, s)
+            left = left - 1
+        }
+    }
 }
 
 fn _pg_close_all(db) {
@@ -3169,8 +3537,10 @@ fn _listener_close(l) {
 }
 
 // listen(db, channels): a listener on a connection of its own (not from the pool; same URL, TLS and verification); channels: a name or a list of names
-fn listen(target, channels) {
+// again = fn() { ... }: a lost connection is opened anew by itself, and then this function is called: what was said in between is lost, so it reads the tables again
+fn listen(target, channels, again = null) {
     _current = "listen"
+    if again != null and not _callable(again) { _fail("again is a function that reads everything anew: database.listen(db, \"orders\", again = refresh)") }
     let db = _pg_database(target, "listen")
     var names = []
     if py.is_str(channels) {
@@ -3195,7 +3565,7 @@ fn listen(target, channels) {
         _pg_close_conn(conn)
         _pg_driver(problem)
     }
-    let l = _Listener(conn, db, names)
+    let l = _Listener(conn, db, names, false, again)
     let live = collections.list_builder()
     for old in db.pool.listeners.to_list() {
         if not old.closed { live.push(old) }
@@ -3214,10 +3584,34 @@ fn next_notification(listener, timeout = null) {
         if py.is_bool(timeout) or not (py.is_int(timeout) or py.is_float(timeout)) or timeout < 0 or timeout > 31536000 { _fail("timeout must be 0..31536000 seconds or null") }
         ms = int(timeout * 1000)
     }
-    try {
-        return pg.next_notification(l.conn, ms)
-    } catch problem {
-        _listener_lost(problem)
+    if l.again == null { try { return pg.next_notification(l.conn, ms) } catch problem { _listener_lost(problem) } }
+    let until = if ms == null { null } else { time.monotonic() + float(ms) / 1000.0 }
+    var pause = 0.2
+    while true {
+        // the time is over: once more only what has arrived, and never a wait
+        let left = if until == null { null } else { max(0, int((until - time.monotonic()) * 1000.0)) }
+        if l.conn != null {
+            try { return pg.next_notification(l.conn, left) } catch problem {
+                _pg_close_conn(l.conn)
+                l.set_conn(null)
+            }
+        }
+        if l.closed { _fail("the listener is closed") }
+        try {
+            let fresh = _pg_connect(l.parent.url, 60000, -1)
+            for n in l.channels { pg.simple(fresh, "LISTEN " + _channel_sql(n)) }
+            l.set_conn(fresh)
+            pause = 0.2
+        } catch problem {
+            if until != null and time.monotonic() + pause > until { return null }
+            time.sleep(pause)
+            pause = min(10.0, pause * 2.0)
+        }
+        if l.conn != null {
+            let read_again = l.again
+            read_again()
+            _current = "next_notification"
+        }
     }
 }
 
@@ -3264,6 +3658,7 @@ fn copy_from(target, sql, data) {
     if not py.is_str(data) { _fail("the data must be text") }
     _acquire(db)
     var out = null
+    var whole = false
     try {
         let conn = _pg_slot_for(db).conn
         try {
@@ -3271,11 +3666,11 @@ fn copy_from(target, sql, data) {
         } catch problem {
             _pg_driver(problem)
         }
+        whole = true
     } catch problem {
-        _release(db)
+        whole = true
         throw problem
-    }
-    _release(db)
+    } finally { _let_go(db, whole) }
     return out["affected"]
 }
 
@@ -3286,6 +3681,7 @@ fn copy_to(target, sql) {
     _copy_statement(sql, "copy_to", "... TO STDOUT")
     _acquire(db)
     var out = null
+    var whole = false
     try {
         let conn = _pg_slot_for(db).conn
         try {
@@ -3293,10 +3689,10 @@ fn copy_to(target, sql) {
         } catch problem {
             _pg_driver(problem)
         }
+        whole = true
     } catch problem {
-        _release(db)
+        whole = true
         throw problem
-    }
-    _release(db)
+    } finally { _let_go(db, whole) }
     return out["data"]
 }

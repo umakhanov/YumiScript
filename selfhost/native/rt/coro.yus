@@ -51,6 +51,8 @@ var co_scratch = 0
 // (blocking waits are covered by co_block's own deadline), and SA_RESTART restarts an interrupted read or write.
 let TICK_US = 10000
 var co_watch = 0
+var co_ticks = 0                      // 1: the timer runs.  It is not stopped when the last limit goes (a site sets one for every request) but by the first tick that finds none
+var co_spend = 0                      // how many live green threads have a CPU budget: only then the CPU time is counted at every switch
 var co_cpu_mark = 0
 var co_sig_ready = 0
 var co_alloc_mark = 0                // st_alloc when the running coroutine's allocation counter (record word 21) was last brought up to date
@@ -83,13 +85,45 @@ fn co_now() {
     return ld(co_scratch, 0) * 1000000000 + ld(co_scratch, 8)
 }
 
+// Stacks that wait for the next green thread: to map, protect, fill and unmap one costs more than a small request of a site.  At most CO_SPARE, and only stacks that were used no deeper than
+// CO_WARM: three rows of marks stand at that depth and below, and a thread that went deeper has written over them (if not, the memory is kept, nothing else).
+let CO_SPARE = 32
+let CO_WARM = 32768
+let CO_MARKS = 512
+let CO_MARK = 81985529216486895
+var co_spare = 0                      // the block of their addresses
+var co_spares = 0
+
+fn co_marks(lo, make) {
+    var row = 1
+    while row <= 3 {
+        let at = lo + CO_STACK + CO_GUARD - CO_WARM * row - CO_MARKS
+        var i = 0
+        while i < CO_MARKS {
+            if make == 1 { st(at, i, CO_MARK) } else if ld(at, i) != CO_MARK { return 0 }
+            i = i + 8
+        }
+        row = row + 1
+    }
+    return 1
+}
+
+fn co_keep(lo) {
+    if co_spares >= CO_SPARE { return 0 }
+    if co_marks(lo, 0) == 0 { return 0 }
+    if co_spare == 0 { co_spare = rt_blk_alloc_raw(CO_SPARE * 8, 1) }
+    st(co_spare, co_spares * 8, lo)
+    co_spares = co_spares + 1
+    return 1
+}
+
 // free the stack of a coroutine that finished, once we are running on another stack
 fn co_reap() {
     if co_zombie != 0 and co_zombie != co_cur {
         let z = co_rec(co_zombie)
         let lo = ld(z, 16)
         if lo != 0 {
-            sys(11, lo, CO_STACK + CO_GUARD)
+            if co_keep(lo) == 0 { sys(11, lo, CO_STACK + CO_GUARD) }
             // No address of the freed stack stays in the record (word 1 the stack pointer, 2 and 3 the ends, 9 the handler, 11 the limit): the collector reads the table for addresses,
             // and the kernel may give the same place to the heap.  One stale word then kept a list of 60 MB alive for ever (SEC-27).
             st(z, 8, 0)
@@ -121,7 +155,9 @@ fn co_scan_others() {
 }
 
 // the coroutine `i` can continue: it is ready, or what it waits for happened
-fn co_can_run(i, now) {
+// The clock is asked at most once in a round, and only when somebody waits for a time: co_round_now, 0: not yet
+var co_round_now = 0
+fn co_can_run(i) {
     let r = co_rec(i)
     let s = ld(r, 0)
     if s == CO_READY { return 1 }
@@ -131,7 +167,10 @@ fn co_can_run(i, now) {
         if ld(co_rec(on), 0) >= CO_DONE { return 1 }
     }
     let wake = ld(r, 32)
-    if wake != 0 and now >= wake { return 1 }
+    if wake != 0 {
+        if co_round_now == 0 { co_round_now = co_now() }
+        if co_round_now >= wake { return 1 }
+    }
     let fd = ld(r, 40)
     if fd >= 0 {
         let rev = rt_poll_one(fd, ld(r, 48), 0)
@@ -259,14 +298,19 @@ fn co_cpu_flush() {
 // count the live green threads with a CPU budget or an interrupting deadline; arm or disarm the tick timer to match
 fn co_watch_update() {
     var n = 0
+    var spend = 0
     var i = 0
     while i < co_n {
         let r = co_rec(i)
         let s = ld(r, 0)
-        if s >= CO_READY and s <= CO_BLOCKED and (ld(r, 176) != 0 or ld(r, 192) != 0) { n = n + 1 }
+        if s >= CO_READY and s <= CO_BLOCKED and (ld(r, 176) != 0 or ld(r, 192) != 0) {
+            n = n + 1
+            if ld(r, 176) != 0 { spend = spend + 1 }
+        }
         i = i + 1
     }
-    if n > 0 and co_watch == 0 {
+    co_spend = spend
+    if n > 0 and co_ticks == 0 {
         if co_sig_ready == 0 {
             let handler = sys(-8)
             if handler == 0 { return rt_fail("std.coro: this program has no tick handler") }
@@ -278,23 +322,26 @@ fn co_watch_update() {
             if sys(13, 27, act, 0, 8) < 0 { return rt_fail("std.coro: cannot install the CPU time signal handler") }
             co_sig_ready = 1
         }
-        co_cpu_mark = co_cpu_now()
         let it = co_scratch + 160
         st(it, 0, 0)
         st(it, 8, TICK_US)
         st(it, 16, 0)
         st(it, 24, TICK_US)
         if sys(38, 2, it, 0) < 0 { return rt_fail("std.coro: cannot start the CPU time timer") }   // setitimer(ITIMER_PROF)
-    }
-    if n == 0 and co_watch > 0 {
-        let it = co_scratch + 160
-        st(it, 0, 0)
-        st(it, 8, 0)
-        st(it, 16, 0)
-        st(it, 24, 0)
-        sys(38, 2, it, 0)
+        co_ticks = 1
     }
     co_watch = n
+    return 0
+}
+
+fn co_ticks_end() {
+    let it = co_scratch + 160
+    st(it, 0, 0)
+    st(it, 8, 0)
+    st(it, 16, 0)
+    st(it, 24, 0)
+    sys(38, 2, it, 0)
+    co_ticks = 0
     return 0
 }
 
@@ -302,7 +349,8 @@ fn co_watch_update() {
 // The unwinding is the deadline's (kind 2: `catch` does not take it, `finally` runs; only the try of coro.absorb() does)
 fn co_watch_check() {
     if co_tab == 0 { return 0 }
-    co_cpu_flush()
+    if co_watch == 0 { return co_ticks_end() }
+    if co_spend != 0 { co_cpu_flush() }
     let r = co_rec(co_cur)
     let budget = ld(r, 176)
     if budget != 0 and ld(r, 184) > budget {
@@ -321,7 +369,7 @@ fn co_watch_check() {
 
 fn co_switch(to) {
     co_alloc_flush()
-    if co_watch != 0 { co_cpu_flush() }
+    if co_spend != 0 { co_cpu_flush() }
     let from = co_cur
     let fr = co_rec(from)
     let tr = co_rec(to)
@@ -342,14 +390,17 @@ fn co_schedule() {
     co_reap()
     var chosen = 0 - 1
     while chosen < 0 {
-        let now = co_now()
+        co_round_now = 0
         var k = 1
         while chosen < 0 and k <= co_n {
             let i = wrem(co_cur + k, co_n)
-            if co_can_run(i, now) == 1 { chosen = i }
+            if co_can_run(i) == 1 { chosen = i }
             k = k + 1
         }
-        if chosen < 0 { co_idle(now) }
+        if chosen < 0 {
+            if co_round_now == 0 { co_round_now = co_now() }
+            co_idle(co_round_now)
+        }
     }
     if chosen == co_cur {
         st(co_rec(co_cur), 0, CO_RUNNING)
@@ -420,9 +471,17 @@ fn rt_coro_start(entry, over) {
         co_n = co_n + 1
     }
     let size = CO_STACK + CO_GUARD
-    let lo = sys(9, 0, size, 3, 16418, 0 - 1, 0)
-    if lo < 0 and lo > 0 - 4096 { return rt_fail("std.async: cannot allocate a stack for a green thread") }
-    sys(10, lo, CO_GUARD, 0)
+    var lo = 0
+    if co_spares > 0 {
+        co_spares = co_spares - 1
+        lo = ld(co_spare, co_spares * 8)
+    } else {
+        lo = sys(9, 0, size, 3, 16418, 0 - 1, 0)
+        if lo < 0 and lo > 0 - 4096 { return rt_fail("std.async: cannot allocate a stack for a green thread") }
+        sys(10, lo, CO_GUARD, 0)
+        // (the marks cost three pages, which a program with thousands of them would feel; without marks a stack is not kept)
+        if co_active < 32 { co_marks(lo, 1) }
+    }
     let top = lo + size
     let entry_at = rt_clos_entry(entry, 0)
     let sp = top - 64
@@ -627,6 +686,21 @@ fn rt_coro_wake(v) {
     return shl(0, 1) + 1
 }
 
+// nudge(index, ns): a green thread that waits for descriptors or for a time (net.poll, sleep) stops waiting, now or after ns nanoseconds, and looks again; a no-op for any other state.  The loop of a server is told this way
+// that an answer has gone out: the connection of it was not among those it waits for
+fn rt_coro_nudge(v, later) {
+    co_init()
+    let idx = sar(v, 1)
+    if idx < 0 or idx >= co_n { return 1 }
+    let r = co_rec(idx)
+    if ld(r, 0) == CO_BLOCKED and ld(r, 56) == 0 - 1 {
+        var at = 1
+        if later > 1 { at = co_now() + sar(later, 1) }
+        if ld(r, 32) == 0 or at < ld(r, 32) { st(r, 32, at) }
+    }
+    return 1
+}
+
 // self(): the index of the current green thread (0 = the main program)
 fn rt_coro_self() {
     co_init()
@@ -745,7 +819,7 @@ fn rt_coro_budget(v) {
     let n = sar(v, 1)
     var left = 0
     if ld(r, 176) != 0 {
-        if co_watch != 0 { co_cpu_flush() }
+        if co_spend != 0 { co_cpu_flush() }
         left = ld(r, 176) - ld(r, 184)
         if left < 1 { left = 1 }
     }
@@ -753,7 +827,7 @@ fn rt_coro_budget(v) {
         st(r, 176, n)
         st(r, 184, 0)
         co_watch_update()
-        if co_watch != 0 { co_cpu_mark = co_cpu_now() }
+        if co_spend != 0 { co_cpu_mark = co_cpu_now() }
     }
     return shl(left, 1) + 1
 }
