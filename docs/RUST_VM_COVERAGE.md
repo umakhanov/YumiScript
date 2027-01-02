@@ -6,10 +6,10 @@ the other executors only.  Method and the executors asked: the header of `script
 
 Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, profile v3), **YumiScript VM** (`yumiscript run` / `yumiscript-vm`), **Rust VM** (`native_runtime`).
 
-| executor | std names (of 302) |
+| executor | std names (of 324) |
 |---|---|
-| reference | 231 |
-| native | 302 |
+| reference | 252 |
+| native | 324 |
 | YumiScript VM | 100 |
 | Rust VM | 81 |
 
@@ -34,6 +34,7 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.coro.kind` | - | yes | - |
 | `std.coro.limit` | - | yes | - |
 | `std.coro.now` | - | yes | - |
+| `std.coro.nudge` | - | yes | - |
 | `std.coro.order` | - | yes | - |
 | `std.coro.park` | - | yes | - |
 | `std.coro.restore` | - | yes | - |
@@ -59,6 +60,7 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.csv.encode` | yes | yes | - |
 | `std.csv.parse` | yes | yes | - |
 | `std.csv.records` | yes | yes | - |
+| `std.database.add` | yes | yes | - |
 | `std.database.all` | yes | yes | - |
 | `std.database.any_of` | yes | yes | - |
 | `std.database.at_least` | yes | yes | - |
@@ -69,15 +71,18 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.database.close` | yes | yes | - |
 | `std.database.count` | yes | yes | - |
 | `std.database.delete` | yes | yes | - |
+| `std.database.either` | yes | yes | - |
 | `std.database.execute` | yes | yes | - |
 | `std.database.find` | yes | yes | - |
 | `std.database.get` | yes | yes | - |
+| `std.database.has` | yes | yes | - |
 | `std.database.ilike` | yes | yes | - |
 | `std.database.insert` | yes | yes | - |
 | `std.database.is_not` | yes | yes | - |
 | `std.database.kind` | yes | yes | - |
 | `std.database.less` | yes | yes | - |
 | `std.database.like` | yes | yes | - |
+| `std.database.linked` | yes | yes | - |
 | `std.database.load` | yes | yes | - |
 | `std.database.migrate` | yes | yes | - |
 | `std.database.migration_status` | yes | yes | - |
@@ -85,12 +90,16 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.database.more` | yes | yes | - |
 | `std.database.none_of` | yes | yes | - |
 | `std.database.open` | yes | yes | - |
+| `std.database.page` | yes | yes | - |
 | `std.database.query` | yes | yes | - |
 | `std.database.remove` | yes | yes | - |
 | `std.database.restore` | yes | yes | - |
 | `std.database.rollback` | yes | yes | - |
+| `std.database.same` | yes | yes | - |
 | `std.database.save` | yes | yes | - |
 | `std.database.schema_version` | yes | yes | - |
+| `std.database.search` | yes | yes | - |
+| `std.database.totals` | yes | yes | - |
 | `std.database.transaction` | yes | yes | - |
 | `std.database.update` | yes | yes | - |
 | `std.datetime.add` | yes | yes | - |
@@ -98,6 +107,7 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.datetime.days` | yes | yes | - |
 | `std.datetime.format` | yes | yes | - |
 | `std.datetime.local` | yes | yes | - |
+| `std.datetime.moment` | yes | yes | - |
 | `std.datetime.now` | yes | yes | - |
 | `std.datetime.parts` | yes | yes | - |
 | `std.datetime.timestamp` | yes | yes | - |
@@ -154,12 +164,23 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.io.read_line` | yes | yes | yes |
 | `std.io.write_err` | - | yes | - |
 | `std.logging.write` | yes | yes | - |
+| `std.math.acos` | yes | yes | - |
+| `std.math.asin` | yes | yes | - |
+| `std.math.atan` | yes | yes | - |
+| `std.math.atan2` | yes | yes | - |
 | `std.math.bit_and` | yes | yes | - |
 | `std.math.bit_not` | yes | yes | - |
 | `std.math.bit_or` | yes | yes | - |
 | `std.math.bit_xor` | yes | yes | - |
+| `std.math.degrees` | yes | yes | - |
+| `std.math.exp` | yes | yes | - |
+| `std.math.hypot` | yes | yes | - |
+| `std.math.log10` | yes | yes | - |
+| `std.math.log2` | yes | yes | - |
+| `std.math.radians` | yes | yes | - |
 | `std.math.shift_left` | yes | yes | - |
 | `std.math.shift_right` | yes | yes | - |
+| `std.math.tan` | yes | yes | - |
 | `std.net.accept` | - | yes | - |
 | `std.net.accept_some` | - | yes | - |
 | `std.net.close` | - | yes | - |
@@ -218,6 +239,7 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.statistics.stdev` | yes | yes | - |
 | `std.statistics.variance` | yes | yes | - |
 | `std.system.executable` | yes | yes | yes |
+| `std.tasks.at` | yes | yes | - |
 | `std.tasks.cancel` | yes | yes | - |
 | `std.tasks.done` | yes | yes | - |
 | `std.tasks.drain` | yes | yes | - |
@@ -260,6 +282,7 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.coro.kind` | - | yes | - |
 | `std.coro.limit` | - | yes | - |
 | `std.coro.now` | - | yes | - |
+| `std.coro.nudge` | - | yes | - |
 | `std.coro.order` | - | yes | - |
 | `std.coro.park` | - | yes | - |
 | `std.coro.restore` | - | yes | - |
@@ -280,6 +303,7 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.csv.encode` | yes | yes | - |
 | `std.csv.parse` | yes | yes | - |
 | `std.csv.records` | yes | yes | - |
+| `std.database.add` | yes | yes | - |
 | `std.database.all` | yes | yes | - |
 | `std.database.any_of` | yes | yes | - |
 | `std.database.at_least` | yes | yes | - |
@@ -290,15 +314,18 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.database.close` | yes | yes | - |
 | `std.database.count` | yes | yes | - |
 | `std.database.delete` | yes | yes | - |
+| `std.database.either` | yes | yes | - |
 | `std.database.execute` | yes | yes | - |
 | `std.database.find` | yes | yes | - |
 | `std.database.get` | yes | yes | - |
+| `std.database.has` | yes | yes | - |
 | `std.database.ilike` | yes | yes | - |
 | `std.database.insert` | yes | yes | - |
 | `std.database.is_not` | yes | yes | - |
 | `std.database.kind` | yes | yes | - |
 | `std.database.less` | yes | yes | - |
 | `std.database.like` | yes | yes | - |
+| `std.database.linked` | yes | yes | - |
 | `std.database.load` | yes | yes | - |
 | `std.database.migrate` | yes | yes | - |
 | `std.database.migration_status` | yes | yes | - |
@@ -306,12 +333,16 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.database.more` | yes | yes | - |
 | `std.database.none_of` | yes | yes | - |
 | `std.database.open` | yes | yes | - |
+| `std.database.page` | yes | yes | - |
 | `std.database.query` | yes | yes | - |
 | `std.database.remove` | yes | yes | - |
 | `std.database.restore` | yes | yes | - |
 | `std.database.rollback` | yes | yes | - |
+| `std.database.same` | yes | yes | - |
 | `std.database.save` | yes | yes | - |
 | `std.database.schema_version` | yes | yes | - |
+| `std.database.search` | yes | yes | - |
+| `std.database.totals` | yes | yes | - |
 | `std.database.transaction` | yes | yes | - |
 | `std.database.update` | yes | yes | - |
 | `std.datetime.add` | yes | yes | - |
@@ -319,6 +350,7 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.datetime.days` | yes | yes | - |
 | `std.datetime.format` | yes | yes | - |
 | `std.datetime.local` | yes | yes | - |
+| `std.datetime.moment` | yes | yes | - |
 | `std.datetime.now` | yes | yes | - |
 | `std.datetime.parts` | yes | yes | - |
 | `std.datetime.timestamp` | yes | yes | - |
@@ -361,14 +393,25 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.http.unquote` | yes | yes | - |
 | `std.io.write_err` | - | yes | - |
 | `std.logging.write` | yes | yes | - |
+| `std.math.acos` | yes | yes | - |
+| `std.math.asin` | yes | yes | - |
+| `std.math.atan` | yes | yes | - |
+| `std.math.atan2` | yes | yes | - |
 | `std.math.bit_and` | yes | yes | - |
 | `std.math.bit_not` | yes | yes | - |
 | `std.math.bit_or` | yes | yes | - |
 | `std.math.bit_xor` | yes | yes | - |
+| `std.math.degrees` | yes | yes | - |
 | `std.math.e` | yes | yes | yes |
+| `std.math.exp` | yes | yes | - |
+| `std.math.hypot` | yes | yes | - |
+| `std.math.log10` | yes | yes | - |
+| `std.math.log2` | yes | yes | - |
 | `std.math.pi` | yes | yes | yes |
+| `std.math.radians` | yes | yes | - |
 | `std.math.shift_left` | yes | yes | - |
 | `std.math.shift_right` | yes | yes | - |
+| `std.math.tan` | yes | yes | - |
 | `std.net.accept` | - | yes | - |
 | `std.net.accept_some` | - | yes | - |
 | `std.net.close` | - | yes | - |
@@ -426,6 +469,7 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.statistics.median` | yes | yes | - |
 | `std.statistics.stdev` | yes | yes | - |
 | `std.statistics.variance` | yes | yes | - |
+| `std.tasks.at` | yes | yes | - |
 | `std.tasks.cancel` | yes | yes | - |
 | `std.tasks.done` | yes | yes | - |
 | `std.tasks.drain` | yes | yes | - |
@@ -481,6 +525,7 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.coro.kind` | - | yes | - | - |
 | `std.coro.limit` | - | yes | - | - |
 | `std.coro.now` | - | yes | - | - |
+| `std.coro.nudge` | - | yes | - | - |
 | `std.coro.order` | - | yes | - | - |
 | `std.coro.park` | - | yes | - | - |
 | `std.coro.restore` | - | yes | - | - |
@@ -510,6 +555,7 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.csv.encode` | yes | yes | - | - |
 | `std.csv.parse` | yes | yes | - | - |
 | `std.csv.records` | yes | yes | - | - |
+| `std.database.add` | yes | yes | - | - |
 | `std.database.all` | yes | yes | - | - |
 | `std.database.any_of` | yes | yes | - | - |
 | `std.database.at_least` | yes | yes | - | - |
@@ -520,15 +566,18 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.database.close` | yes | yes | - | - |
 | `std.database.count` | yes | yes | - | - |
 | `std.database.delete` | yes | yes | - | - |
+| `std.database.either` | yes | yes | - | - |
 | `std.database.execute` | yes | yes | - | - |
 | `std.database.find` | yes | yes | - | - |
 | `std.database.get` | yes | yes | - | - |
+| `std.database.has` | yes | yes | - | - |
 | `std.database.ilike` | yes | yes | - | - |
 | `std.database.insert` | yes | yes | - | - |
 | `std.database.is_not` | yes | yes | - | - |
 | `std.database.kind` | yes | yes | - | - |
 | `std.database.less` | yes | yes | - | - |
 | `std.database.like` | yes | yes | - | - |
+| `std.database.linked` | yes | yes | - | - |
 | `std.database.load` | yes | yes | - | - |
 | `std.database.migrate` | yes | yes | - | - |
 | `std.database.migration_status` | yes | yes | - | - |
@@ -536,12 +585,16 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.database.more` | yes | yes | - | - |
 | `std.database.none_of` | yes | yes | - | - |
 | `std.database.open` | yes | yes | - | - |
+| `std.database.page` | yes | yes | - | - |
 | `std.database.query` | yes | yes | - | - |
 | `std.database.remove` | yes | yes | - | - |
 | `std.database.restore` | yes | yes | - | - |
 | `std.database.rollback` | yes | yes | - | - |
+| `std.database.same` | yes | yes | - | - |
 | `std.database.save` | yes | yes | - | - |
 | `std.database.schema_version` | yes | yes | - | - |
+| `std.database.search` | yes | yes | - | - |
+| `std.database.totals` | yes | yes | - | - |
 | `std.database.transaction` | yes | yes | - | - |
 | `std.database.update` | yes | yes | - | - |
 | `std.datetime.add` | yes | yes | - | - |
@@ -549,6 +602,7 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.datetime.days` | yes | yes | - | - |
 | `std.datetime.format` | yes | yes | - | - |
 | `std.datetime.local` | yes | yes | - | - |
+| `std.datetime.moment` | yes | yes | - | - |
 | `std.datetime.now` | yes | yes | - | - |
 | `std.datetime.parts` | yes | yes | - | - |
 | `std.datetime.timestamp` | yes | yes | - | - |
@@ -627,22 +681,33 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.json.parse` | yes | yes | yes | yes |
 | `std.json.save` | yes | yes | yes | yes |
 | `std.logging.write` | yes | yes | - | - |
+| `std.math.acos` | yes | yes | - | - |
+| `std.math.asin` | yes | yes | - | - |
+| `std.math.atan` | yes | yes | - | - |
+| `std.math.atan2` | yes | yes | - | - |
 | `std.math.bit_and` | yes | yes | - | - |
 | `std.math.bit_not` | yes | yes | - | - |
 | `std.math.bit_or` | yes | yes | - | - |
 | `std.math.bit_xor` | yes | yes | - | - |
 | `std.math.ceil` | yes | yes | yes | yes |
 | `std.math.cos` | yes | yes | yes | yes |
+| `std.math.degrees` | yes | yes | - | - |
 | `std.math.e` | yes | yes | - | yes |
+| `std.math.exp` | yes | yes | - | - |
 | `std.math.floor` | yes | yes | yes | yes |
 | `std.math.gcd` | yes | yes | yes | yes |
+| `std.math.hypot` | yes | yes | - | - |
 | `std.math.is_finite` | yes | yes | yes | yes |
 | `std.math.log` | yes | yes | yes | yes |
+| `std.math.log10` | yes | yes | - | - |
+| `std.math.log2` | yes | yes | - | - |
 | `std.math.pi` | yes | yes | - | yes |
+| `std.math.radians` | yes | yes | - | - |
 | `std.math.shift_left` | yes | yes | - | - |
 | `std.math.shift_right` | yes | yes | - | - |
 | `std.math.sin` | yes | yes | yes | yes |
 | `std.math.sqrt` | yes | yes | yes | yes |
+| `std.math.tan` | yes | yes | - | - |
 | `std.net.accept` | - | yes | - | - |
 | `std.net.accept_some` | - | yes | - | - |
 | `std.net.close` | - | yes | - | - |
@@ -726,6 +791,7 @@ Columns: **reference** (`python3 yumiscript.py`), **native** (`yumic build`, pro
 | `std.system.exit` | yes | yes | yes | yes |
 | `std.system.getenv` | yes | yes | yes | yes |
 | `std.system.platform` | yes | yes | yes | yes |
+| `std.tasks.at` | yes | yes | - | - |
 | `std.tasks.cancel` | yes | yes | - | - |
 | `std.tasks.done` | yes | yes | - | - |
 | `std.tasks.drain` | yes | yes | - | - |

@@ -67,9 +67,8 @@ yumiscript.toml
 Первая версия программы: сервер с одним адресом `/health`. Файл `src/main.yus`:
 
 ```yumiscript file=src/main.yus check
-let app = web.app()
-web.get(app, "/health", fn() => "ok")
-web.run(app, 8123)
+web.get("/health", fn() => "ok")
+web.run(8123)
 ```
 
 Адрес и функция: то, что функция вернула, получит тот, кто открыл адрес. Запустите. Команда не возвращается: сервер работает, пока вы не нажмёте Ctrl+C. Для команд ниже откройте второй терминал.
@@ -200,34 +199,47 @@ PASS /home/you/work/tasks/tests/test_db.yus
 
 ```yumiscript file=src/pages.yus check
 fn page(title, parts, status = 200) {
-    let body = ui.column([ui.title(title)] + parts, {"gap": 16, "max_width": 480, "margin": "0 auto", "padding": 24})
-    return web.page(ui.html(title, ui.region("main", [body])), status)
+    let body = ui.column(gap = 16, max_width = 480, margin = "0 auto", padding = 24) {
+        ui.title(title)
+        parts
+    }
+    return web.page(ui.page(title) { region("main") { body } }, status)
 }
 
 // the pages /login and /register differ in one word
 fn enter(title, address, problem = "", name = "") {
     return page(title, [
-        ui.form(address, [ui.column([
-            ui.field("Name", name, name = "name", rules = {"required": true}),
-            ui.field("Password", hidden = true, name = "password", rules = {"required": true}, problem = problem),
-            ui.submit(title)
-        ])]),
+        ui.form(address) {
+            column {
+                field("Name", name, name = "name", rules = {"required": true})
+                field("Password", hidden = true, name = "password", rules = {"required": true}, problem = problem)
+                submit(title)
+            }
+        },
         if address == "/login" { ui.link("I am new here", "/register") } else { ui.link("I have been here before", "/login") }
     ], if problem == "" { 200 } else { 422 })
 }
 
 fn board(tasks) {
-    let cards = tasks.map(fn(task) => ui.card([
-        ui.text(if task["done"] == 1 { "✓ " + task["title"] } else { task["title"] }),
-        ui.row([
-            ui.form(f"/tasks/${task["id"]}/mark", [ui.hidden("done", task["done"] == 0), ui.submit(if task["done"] == 1 { "Not done" } else { "Done" })]),
-            ui.form(f"/tasks/${task["id"]}/remove", [ui.submit("Delete")])
-        ])
-    ]))
+    let cards = tasks.map(fn(task) => ui.card {
+        text(if task["done"] == 1 { "✓ " + task["title"] } else { task["title"] })
+        row {
+            form(f"/tasks/${task["id"]}/mark") {
+                hidden("done", task["done"] == 0)
+                submit(if task["done"] == 1 { "Not done" } else { "Done" })
+            }
+            form(f"/tasks/${task["id"]}/remove") { submit("Delete") }
+        }
+    })
     return page("Tasks", [
-        ui.form("/tasks", [ui.column([ui.field("New task", name = "title", rules = {"required": true}), ui.submit("Add")])]),
-        if tasks == [] { ui.text("Nothing to do") } else { ui.column(cards) },
-        ui.form("/logout", [ui.submit("Log out")])
+        ui.form("/tasks") {
+            column {
+                field("New task", name = "title", rules = {"required": true})
+                submit("Add")
+            }
+        },
+        if tasks == [] { ui.text("Nothing to do") } else { ui.column { cards } },
+        ui.form("/logout") { submit("Log out") }
     ])
 }
 ```

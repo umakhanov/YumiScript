@@ -16,6 +16,7 @@ ones (counted by a search for the wanted word).  After rules for the kinds, befo
 mistakes_5.txt: what the author of examples/kinds typed wrongly himself; guards, not a measurement.
 
 Number 96 was `0 < age < 10` until 2026-12-23, when that began to mean what it says (YEP-0016); a mistake of the same kind stands in its place.
+Number 136 was `fn add(a, b) => a + b` and 336 `web.get("/", home)` without the site until 2026-12-30, when both began to mean what they say (YEP-0037, YEP-0035); mistakes of the same kind stand in their places.
 Hints are English or Russian (YUMI_LANG, else the system); both are checked here with the same mistakes.
 
 That a text is understood by people is NOT shown here: kits/beginners is for that.   Run:  cd tests/beginner && PYTHONPATH=$PWD/../.. python3 -m unittest test_mistakes

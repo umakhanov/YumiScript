@@ -51,6 +51,21 @@ fn rt_seal(s) {
     return s
 }
 
+// the last n - i (1 to 7) of the n bytes at p as one word, zeros behind them.  Nothing is read that could lie behind the end of the memory: with eight bytes and more the last eight are read,
+// with fewer a word that does not reach into the next page
+fn rt_last_bytes(p, i, n) {
+    let out = shl(i + 8 - n, 3)
+    if n >= 8 { return shr(ld(p, n - 8), out) }
+    if band(p, 4095) <= 4088 { return shr(shl(ld(p, 0), out), out) }
+    var w = 0
+    var k = n
+    while k > 0 {
+        k = k - 1
+        w = bor(shl(w, 8), ldb(p, k))
+    }
+    return w
+}
+
 fn rt_str_from(p, n) {
     let s = rt_str_new(n)
     if n > 96 {
@@ -67,13 +82,29 @@ fn rt_str_from(p, n) {
         st(d, i, w)
         i = i + 8
     }
-    while i < n {
-        let b = ldb(p, i)
-        seen = bor(seen, b)
-        stb(d, i, b)
-        i = i + 1
+    if i < n {
+        let w = rt_last_bytes(p, i, n)
+        seen = bor(seen, w)
+        st(d, i, w)
     }
     if band(seen, -9187201950435737472) == 0 { st(s, 0, bor(ld(s, 0), 512)) }
+    return s
+}
+
+// n ASCII bytes
+fn rt_ascii_part(p, n) {
+    if n == 1 { return rt_ascii(ldb(p, 0)) }
+    let s = rt_str_new(n)
+    if n > 96 { memcpy(s + 8, p, n) } else {
+        let d = s + 8
+        var i = 0
+        while i + 8 <= n {
+            st(d, i, ld(p, i))
+            i = i + 8
+        }
+        if i < n { st(d, i, rt_last_bytes(p, i, n)) }
+    }
+    st(s, 0, bor(ld(s, 0), 512))
     return s
 }
 
@@ -95,6 +126,156 @@ fn rt_failure_text(v) {
     memcpy(s + 8, v + 8, n)
     st(s, 0, bor(bor(ld(s, 0), band(ld(v, 0), 512)), 4096))
     return s
+}
+
+// ---- A TEXT OF SEVERAL PARTS: f"$name: ${n}", "<b>" + name + "</b>".  The compiler works out the parts and hands them over one by one; the text is made once, in its full length, instead of one
+// text more for every part.  A whole number is written straight into it.
+let CAT_MOST = 64
+var cat_parts = 0
+var cat_n = 0
+var cat_size = 0
+var cat_high = 0             // is there a sign beyond ASCII in a part?
+
+fn rt_cat_begin() {
+    if cat_parts == 0 { cat_parts = rt_blk_alloc(CAT_MOST * 8, 1) }
+    cat_n = 0
+    cat_size = 0
+    cat_high = 0
+    return 0
+}
+
+fn rt_cat_any(v) {
+    var part = v
+    if band(v, 1) == 1 {
+        let x = sar(v, 1)
+        if x < 0 { cat_size = cat_size + 1 + fl_count(0 - x) } else { cat_size = cat_size + fl_count(x) }
+    } else {
+        if v < 4096 or band(ld(v, 0), 8447) != T_STR { part = rt_str(v) }
+        let h = ld(part, 0)
+        cat_size = cat_size + shr(h, 16)
+        if band(h, 512) == 0 { cat_high = 1 }
+    }
+    st(cat_parts, cat_n * 8, part)
+    cat_n = cat_n + 1
+    return 0
+}
+
+// a part behind a `+` has to be a text itself
+fn rt_cat_text(v) {
+    if band(v, 1) == 1 or v < 4096 { return rt_add("", v) }
+    if band(ld(v, 0), 8447) != T_STR { return rt_add("", v) }
+    return rt_cat_any(v)
+}
+
+// a part for the text that s holds; when s is no text the parts are added as they are.  shown: the part is str(v)
+fn rt_cat_next(s, v, shown) {
+    if band(s, 1) == 0 and s >= 4096 {
+        if band(ld(s, 0), 8447) == T_STR {
+            if shown == 1 { return rt_cat_any(v) }
+            return rt_cat_text(v)
+        }
+    }
+    st(cat_parts, cat_n * 8, if shown == 1 { rt_str(v) } else { v })
+    cat_n = cat_n + 1
+    return 0
+}
+
+fn rt_cat_write(at) {
+    var p = at
+    var i = 0
+    let n = cat_n
+    let parts = cat_parts
+    while i < n {
+        let v = ld(parts, i * 8)
+        st(parts, i * 8, 0)
+        if band(v, 1) == 1 {
+            var x = sar(v, 1)
+            if x < 0 {
+                stb(p, 0, 45)
+                p = p + 1
+                x = 0 - x
+            }
+            let digits = fl_count(x)
+            fl_put_digits(p, digits, x)
+            p = p + digits
+        } else {
+            let size = shr(ld(v, 0), 16)
+            rt_move(p, v + 8, size)
+            p = p + size
+        }
+        i = i + 1
+    }
+    cat_n = 0
+    return 0
+}
+
+fn rt_cat_make() {
+    if cat_n == 1 {
+        let only = ld(cat_parts, 0)
+        if band(only, 1) == 0 { return only }
+    }
+    if cat_size > 12288 and rt_mem_can(cat_size + 8) == 0 { return rt_fail("out of memory") }
+    let s = rt_str_new(cat_size)
+    rt_cat_write(s + 8)
+    if cat_high == 0 { st(s, 0, bor(ld(s, 0), 512)) }
+    return s
+}
+
+// ---- A TEXT THAT GROWS: `s += part` in a loop.  The text that rt_cat_own makes for the variable has room behind its end and the mark GROWS: nothing but this variable holds it, so the next
+// parts are written behind it, and n additions cost n steps and not n * n.  Whatever reads the variable to keep or to hand on its value takes the mark away first (rt_text_done; ir3.yus
+// calls it for every variable that grows this way), and then the text is one like all others, which never changes.
+let GROWS = 32768
+
+fn rt_text_done(v) {
+    if band(v, 1) == 1 or v < 4096 { return v }
+    let h = ld(v, 0)
+    if band(h, 33023) == 32769 { st(v, 0, h - GROWS) }
+    return v
+}
+
+fn rt_cat_own(s) {
+    if band(s, 1) == 1 or s < 4096 { return rt_cat_plain(s) }
+    let h = ld(s, 0)
+    if band(h, 8447) != T_STR { return rt_cat_plain(s) }
+    let na = shr(h, 16)
+    let total = na + cat_size
+    var out = s
+    if band(h, GROWS) == 0 or total + 16 > ld(mem_lookup(band(s, MEM_PMASK)), PH_SIZE) {
+        // twice as long when it has grown before
+        var room = total + shr(total, 3) + 16
+        if band(h, GROWS) != 0 { room = total * 2 + 16 }
+        if room > 12288 and rt_mem_can(room + 8) == 0 {
+            room = total + 16
+            if rt_mem_can(room + 8) == 0 { return rt_fail("out of memory") }
+        }
+        out = mem_alloc_k(room + 8, MEM_K_RAW, 0)
+        rt_move(out + 8, s + 8, na)
+        if na == 0 { st(out, 8, 0) }
+        // (the rest of the last word is zero, as in every text)
+        st(out, 8 + na, 0)
+    }
+    let last = band(total + 7, -8)
+    if last > band(na + 7, -8) { st(out, last, 0) }
+    rt_cat_write(out + 8 + na)
+    var flags = T_STR + GROWS
+    if cat_high == 0 { flags = bor(flags, band(h, 512)) }
+    st(out, 0, bor(flags, shl(total, 16)))
+    return out
+}
+
+// the variable holds no text after all: one addition after the other
+fn rt_cat_plain(s) {
+    var sum = s
+    var i = 0
+    let n = cat_n
+    while i < n {
+        let v = ld(cat_parts, i * 8)
+        st(cat_parts, i * 8, 0)
+        if n == 1 { sum = rt_add_own(sum, v) } else { sum = rt_add(sum, v) }
+        i = i + 1
+    }
+    cat_n = 0
+    return sum
 }
 
 fn rt_concat(a, b) {
@@ -229,15 +410,16 @@ fn rt_str_eq(a, b) {
     let pa = a + 8
     let pb = b + 8
     var i = 0
+    if n < 8 {
+        // one word, without what stands behind the text
+        if n == 0 { return 1 }
+        return shl(bxor(ld(pa, 0), ld(pb, 0)), 64 - n * 8) == 0
+    }
     while i + 8 <= n {
         if ld(pa, i) != ld(pb, i) { return 0 }
         i = i + 8
     }
-    while i < n {
-        if ldb(pa, i) != ldb(pb, i) { return 0 }
-        i = i + 1
-    }
-    return 1
+    return ld(pa, n - 8) == ld(pb, n - 8)
 }
 
 // -1, 0, 1: byte order of UTF-8 equals code point order
@@ -263,7 +445,7 @@ fn rt_str_cmp(a, b) {
 }
 
 fn rt_len(v) {
-    if rt_form(v) == T_FLOATS or rt_form(v) == T_BOOLS { return shl(ld(v, 8), 1) + 1 }
+    if rt_form(v) >= T_FLOATS { return shl(ld(v, 8), 1) + 1 }
     let t = rt_tag_plain(v)
     if t == T_STR { return shl(rt_str_cp(v), 1) + 1 }
     if t == 0 { return rt_fail(rt_concat("object of type ", rt_concat(rt_quote(rt_type_name(v)), " has no len()"))) }
@@ -545,7 +727,7 @@ fn rt_join(sep, parts) {
     var i = 0
     while i < n {
         let p = ld(d, i * 8)
-        if rt_tag(p) != T_STR {
+        if rt_form(p) != T_STR {
             return rt_sfail("join", rt_concat(rt_concat(rt_concat("sequence item ", rt_str(shl(i, 1) + 1)), ": expected str instance, "), rt_concat(rt_type_name(p), " found")))
         }
         total = total + shr(ld(p, 0), 16)
@@ -557,13 +739,14 @@ fn rt_join(sep, parts) {
     var at = 8
     i = 0
     while i < n {
+        // up to eight bytes are one word; what it writes behind its end is overwritten by the next part
         if i > 0 {
-            memcpy(r + at, sep + 8, sn)
+            if sn <= 8 and at <= total { st(r + at, 0, ld(sep, 8)) } else { rt_move(r + at, sep + 8, sn) }
             at = at + sn
         }
         let p = ld(d, i * 8)
         let pn = shr(ld(p, 0), 16)
-        memcpy(r + at, p + 8, pn)
+        if pn <= 8 and at <= total { st(r + at, 0, ld(p, 8)) } else { rt_move(r + at, p + 8, pn) }
         at = at + pn
         i = i + 1
     }
@@ -606,13 +789,7 @@ fn rt_utf8(s) {
     if rt_tag(s) != T_STR { return rt_fail(rt_concat(rt_concat("std.encoding.utf8: ", rt_quote(rt_type_name(s))), " object has no attribute 'encode'")) }
     let n = shr(ld(s, 0), 16)
     if band(ld(s, 0), 512) == 0 { rt_utf8_check(s, n) }
-    let l = rt_list_new(n)
-    var i = 0
-    while i < n {
-        st(ld(l, 24), i * 8, shl(ldb(s + 8, i), 1) + 1)
-        i = i + 1
-    }
-    return l
+    return rt_bytes_list(s + 8, n)
 }
 
 // the message of a UTF-8 decoding error like CPython's: byte at `start`, `count` bytes long (count 0: only the first byte), reason text
@@ -620,7 +797,7 @@ fn rt_text_fail(d, start, count, reason) {
     var m = "std.encoding.text: 'utf-8' codec can't decode "
     if count <= 1 {
         let hex = rt_str_new(2)
-        let v = sar(ld(d, start * 8), 1)
+        let v = ldb(d, start)
         let hi = shr(v, 4)
         let lo = band(v, 15)
         if hi < 10 { stb(hex + 8, 0, 48 + hi) } else { stb(hex + 8, 0, 87 + hi) }
@@ -641,19 +818,20 @@ fn rt_text_fail(d, start, count, reason) {
 
 // std.encoding.text(bytes): a list of ints 0..255 as text; the bytes must be valid UTF-8 (the same errors as CPython's strict decoder)
 fn rt_text(bytes) {
-    if rt_tag(bytes) != T_LIST or band(ld(bytes, 0), 1024) != 0 { return rt_fail("std.encoding.text: expected list of bytes (integers in 0..255)") }
-    let it = rt_iter(bytes)
-    let n = ld(it, 8)
-    let d = ld(it, 24)
-    let s = rt_str_new(n)
-    var i = 0
-    while i < n {
-        let v = ld(d, i * 8)
-        if band(v, 1) == 0 or v < 1 or v > 511 { return rt_fail("std.encoding.text: expected list of bytes (integers in 0..255)") }
-        stb(s + 8, i, sar(v, 1))
-        i = i + 1
+    var s = 0
+    if rt_form(bytes) == T_BYTES {
+        s = rt_str_new(ld(bytes, 8))
+        memcpy(s + 8, ld(bytes, 24) - APART, ld(bytes, 8))
+    } else {
+        if rt_tag(bytes) != T_LIST or band(ld(bytes, 0), 1024) != 0 { return rt_fail("std.encoding.text: expected list of bytes (integers in 0..255)") }
+        s = rt_str_new(ld(bytes, 8))
+        if rt_bytes_of(s + 8, ld(bytes, 24), ld(bytes, 8)) == 0 { return rt_fail("std.encoding.text: expected list of bytes (integers in 0..255)") }
     }
-    i = 0
+    let n = shr(ld(s, 0), 16)
+    let d = s + 8
+    var i = 0
+    // text without any other letters than those of ASCII is the usual case
+    while i + 8 <= n and band(ld(d, i), -9187201950435737472) == 0 { i = i + 8 }
     while i < n {
         let b = ldb(s + 8, i)
         if b < 128 {
@@ -798,6 +976,23 @@ fn rt_int(v) {
     if tag != T_STR { return rt_fail(rt_concat("int() argument must be a string, a bytes-like object or a real number, not ", rt_quote(rt_type_name(v)))) }
     if band(ld(v, 0), 8192) != 0 { return rt_dec_refuse() }
     let n = shr(ld(v, 0), 16)
+    if n <= 18 {
+        // digits and nothing else, the usual case
+        var x = 0
+        var at = 0
+        if n > 1 { at = ldb(v, 8) == 45 }
+        let sign = at
+        while at < n {
+            let c = ldb(v + 8, at) - 48
+            if c < 0 or c > 9 { break }
+            x = x * 10 + c
+            at = at + 1
+        }
+        if at == n and n > 0 {
+            if sign == 1 { return 1 - x * 2 }
+            return x * 2 + 1
+        }
+    }
     rt_ws_trim(v + 8, n)
     var i = ws_start
     let end = ws_end

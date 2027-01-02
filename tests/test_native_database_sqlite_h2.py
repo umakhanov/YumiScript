@@ -100,7 +100,7 @@ if args[0] == "hold" {
     fn body(tx) {
         database.execute(tx, "INSERT INTO t VALUES (1)")
         print("holding")
-        time.sleep(12)
+        time.sleep(int(args[1]))
     }
     database.atomic(db, body)
     print("hold done")
@@ -108,7 +108,7 @@ if args[0] == "hold" {
     let t0 = time.monotonic()
     try { database.execute(db, "INSERT INTO t VALUES (2)") } catch e { print("B ERR", e) }
     let waited = time.monotonic() - t0
-    print("B waited about the busy timeout", waited >= 9.5 and waited < 12.0)
+    print("B waited about", int(waited / 10 + 0.5) * 10)
     print("B waits for the holder", step("holder done"))
     print("B later", database.execute(db, "INSERT INTO t VALUES (4)"), database.query(db, "SELECT count(*) AS n FROM t"))
 }
@@ -216,12 +216,24 @@ class SqliteReliabilityTests(SqliteCase):
         self.assertFalse(self.alive(helpers[0]), "the sqlite helper outlived its program")
 
     def test_a_writer_that_holds_the_lock_longer_than_the_busy_timeout(self):
+        # since 1.1 a statement outside of a transaction is asked again for half a minute (before: SQLITE_BUSY after ten seconds): twelve seconds are waited through ...
         binary = self.build(BUSY, "lite_busy")
-        holder = self.start(binary, "hold")
+        holder = self.start(binary, "hold", "12")
+        holder.expect("holding")
+        waiter = self.start(binary, "wait")
+        waiter.expect("B waited about 10")
+        self.assertFalse([line for line in waiter.lines if "B ERR" in line], waiter.lines)
+        for one in (holder, waiter):
+            one.kill()
+            one.p.wait()
+        for file in self.directory.glob("b.db*"):  # the second half begins with an empty base
+            file.unlink()
+        # ... and who holds the lock longer than that still gives the error, with the same words
+        holder = self.start(binary, "hold", "50")
         holder.expect("holding")
         waiter = self.start(binary, "wait")
         waiter.expect("B ERR")
-        waiter.expect("B waited about the busy timeout true")
+        waiter.expect("B waited about 30")
         waiter.expect("STEP holder done")
         holder.expect("hold done")
         waiter.send()

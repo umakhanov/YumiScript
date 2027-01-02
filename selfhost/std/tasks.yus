@@ -1,4 +1,4 @@
-// std.tasks in YumiScript for native programs: spawn, wait, cancel, done, failed, queue, submit, drain, stats, every, stop, gather, map, sleep, timeout, shutdown
+// std.tasks in YumiScript for native programs: at, spawn, wait, cancel, done, failed, queue, submit, drain, stats, every, stop, gather, map, sleep, timeout, shutdown
 // (the whole module of the reference: yumiscript_core/concurrency.py, documented in CONCURRENCY.md).
 //
 // The reference runs every task, queue worker and periodic job on an OS thread, but only ONE of them runs YumiScript code at a time (the interpreter lock): a thread
@@ -27,7 +27,11 @@ import std.coro as coro
 import std.string as string
 import std.time as time
 import std.io as io
+import std.json as jsonlib
+import std.files as files
+import std.system as system
 import "_py.yus" as py
+import "_when.yus" as when
 
 let _NS = 1000000000
 var _next_id = 0
@@ -537,6 +541,76 @@ fn every(seconds, f, name = null, immediately = false) {
     _registry.push(p)
     p.h = coro.start(fn() => _periodic_main(p))
     return p
+}
+
+// ---------------------------------------------------------------- at the clock
+var _memories = {}          // the names that stand in a file of `memory`: two jobs with one name would take each other's place
+
+/// a job by the clock: at("09:00", f), at(["09:00", "18:30"], f, "Europe/Moscow", days = ["Monday", "Friday"]), days = [1, -1] (the first and the last of the month), or a line of cron:
+/// at("*/15 9-18 * * 1-5", f).  zone: the name of a time zone; without it the clock of the computer.  memory = "jobs.json": a run that was missed, because the program stood still, comes at the
+/// next start, once.  Of several processes behind one port (--workers) only the first does it.  Ended with tasks.stop
+fn at(times, f, zone = null, days = null, memory = null, name = null) {
+    if not _callable(f) { py.fail("tasks.at", "expected a function") }
+    var plan = null
+    var first = 0.0
+    let now = time.unix()
+    try {
+        plan = when.plan(times, days, zone)
+        first = when.next(plan, now)
+    } catch problem { py.fail("tasks.at", string.replace(py.strip_position(problem), "std.datetime.now: ", "")) }
+    let label = if _truthy(name) { str(name) } else { "at " + (if py.is_str(times) { times } else { string.join(", ", times) }) }
+    if memory != null {
+        if not py.is_str(memory) or memory == "" { py.fail("tasks.at", "memory is the name of a file, for example \"jobs.json\"") }
+        if (memory + "|" + label) in _memories { py.fail("tasks.at", "two jobs with the name " + py.repr(label) + " in " + memory + ": give each a name of its own, name = \"news\"") }
+        _memories[memory + "|" + label] = true
+        let last = _remembered(memory).get(label)
+        if last == null { _remember(memory, label, now) } else { first = min(first, when.next(plan, last)) }
+    }
+    let p = _Periodic(_new_id(), 0, f, label, collections.list_builder(), false)
+    _registry.push(p)
+    let idle = system.getenv("YUMI_WORKER_INDEX", "0") != "0"
+    p.h = coro.start(fn() {
+        if not idle { _guarded(fn(x) => _clock_loop(p, plan, first, memory), p) }
+        p.finished = true
+        _discard(p.id)
+        _wake_all(p.waiters)
+        coro.exit()
+    })
+    return p
+}
+
+fn _remembered(file) {
+    if not files.exists(file) { return {} }
+    var all = null
+    try { all = jsonlib.load(file) } catch problem { all = null }
+    if not py.is_map(all) { py.fail("tasks.at", file + " is not a file of this function: name another one") }
+    return all
+}
+
+fn _remember(file, label, moment) {
+    var all = _remembered(file)
+    all[label] = moment
+    jsonlib.save(file, all)
+}
+
+fn _clock_loop(p, plan, first, memory) {
+    var due = first
+    while not p.stopped and not _shutting {
+        // in short steps: a computer that slept, or whose clock was set, is noticed
+        let left = due - time.unix()
+        if left > 0 {
+            if _await(fn() => p.stopped, p.waiters, coro.now() + _ns(min(20.0, left))) { break }
+            continue
+        }
+        // written down before it is done: a job that ends the program is not begun again and again
+        if memory != null { try { _remember(memory, p.name, time.unix()) } catch problem { _log_error("job " + p.name, str(problem)) } }
+        let o = _guarded(_periodic_call, p)
+        if o.kind == 0 { p.runs = p.runs + 1 } else if o.kind == 1 { break } else {
+            p.errors = p.errors + 1
+            _log_error("job " + p.name, o.value)
+        }
+        due = when.next(plan, max(due, time.unix()))
+    }
 }
 
 fn _signal_periodic(p) {

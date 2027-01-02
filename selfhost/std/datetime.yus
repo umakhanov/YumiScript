@@ -15,6 +15,7 @@ import std.system as system
 import std.time as time
 import "_py.yus" as py
 import "_num.yus" as num
+import "_zones.yus" as known_zones
 
 fn _leap(y) { return y % 4 == 0 and (y % 100 != 0 or y % 400 == 0) }
 
@@ -354,6 +355,9 @@ fn timestamp(text) {
 // A day is the text "2026-12-23", a moment the text "2026-12-23T14:05:09+08:00": they can be compared with <, sorted, printed, put into JSON or a database as they are.
 //   date(value)       the day of a day, of a moment or of seconds since 1970 (the last one in local time); refuses a day that does not exist
 //   today()  now()  local(value)      the local day; the local moment, whole seconds; seconds or a moment as a local moment
+//   today(zone)  now(zone)  local(value, zone)      the same in another place: "Europe/Moscow", "Asia/Almaty", "UTC"
+//   moment(text, zone = null)         "2027-01-05 09:00" on the clocks of that place as a moment with its time zone.  In spring, when the clocks jump over it: as much later; in autumn, when it
+//                                     comes twice: the first one
 //   add(day, days = 0, months = 0, years = 0)      a month that is too short ends the day early: 31 January + 1 month is 28 or 29 February
 //   days(from, to)    how many days later `to` is
 //   weekday(value)    "Monday" ... "Sunday"
@@ -415,20 +419,52 @@ fn date(value) {
     return _day_text(_read("date", value)[0])
 }
 
-fn today() { return native.slice(now(), 0, 10) }
+fn today(zone = null) { return native.slice(_local_text(int(time.unix()), _place("today", zone)), 0, 10) }
 
-fn now() { return _local_text(int(time.unix())) }
+fn now(zone = null) { return _local_text(int(time.unix()), _place("now", zone)) }
 
-fn local(value) {
-    if py.is_int(value) or py.is_float(value) { return _local_text(math.floor(value)) }
+/// the moment when the clocks of a place show this: moment("2027-01-05 09:00", "Europe/Moscow") is "2027-01-05T09:00:00+03:00"
+fn moment(text, zone = null) {
+    let place = _place("moment", zone)
+    let form = "expected a day and a time such as \"2027-01-05 09:00\""
+    if not py.is_str(text) or not (len(text) in [10, 16, 19]) { _bad("moment", form + ", got " + py.shown(text)) }
+    let day = _day_number(text)
+    if day == null { _bad("moment", "no such day: " + native.slice(text, 0, 10)) }
+    var clock = 0
+    if len(text) > 10 {
+        let digits = native.slice(text, 11, 13) + native.slice(text, 14, 16) + (if len(text) == 19 { native.slice(text, 17, 19) } else { "00" })
+        if not (text[10] in [" ", "T"]) or text[13] != ":" or (len(text) == 19 and text[16] != ":") or not _all_digits(digits) { _bad("moment", form + ", got " + py.shown(text)) }
+        let hour = int(native.slice(digits, 0, 2))
+        let minute = int(native.slice(digits, 2, 4))
+        let second = int(native.slice(digits, 4, 6))
+        if hour > 23 or minute > 59 or second > 59 { _bad("moment", "no such time: " + native.slice(text, 11, len(text))) }
+        clock = hour * 3600 + minute * 60 + second
+    }
+    return _local_text(_clock_seconds(place, day * 86400 + clock), place)
+}
+
+// the second at which the clocks of a place show `shown` (counted from 1970 as if it were UTC)
+fn _clock_seconds(place, shown) {
+    // a day earlier and a day later the clocks go by the rule before and by the rule behind a change
+    let before = _offset(place, shown - 86400)
+    let behind = _offset(place, shown + 86400)
+    if _offset(place, shown - before) == before { return shown - before }
+    if _offset(place, shown - behind) == behind { return shown - behind }
+    // the clocks have jumped over it
+    return shown - before
+}
+
+fn local(value, zone = null) {
+    let place = _place("local", zone)
+    if py.is_int(value) or py.is_float(value) { return _local_text(math.floor(value), place) }
     if not py.is_str(value) { _bad("local", "expected seconds or a moment with its time zone") }
     var seconds = 0.0
     try { seconds = timestamp(value) } catch problem { _bad("local", native.replace(py.strip_position(problem), "std.datetime.timestamp: ", "")) }
-    return _local_text(math.floor(seconds))
+    return _local_text(math.floor(seconds), place)
 }
 
-fn _local_text(seconds) {
-    let offset = _offset(seconds)
+fn _local_text(seconds, place) {
+    let offset = _offset(place, seconds)
     let shifted = seconds + offset
     let day = num.floordiv(shifted, 86400)
     let rest = shifted - day * 86400
@@ -500,9 +536,40 @@ fn format(value, pattern) {
 }
 
 // ---------------------------------------------------------------- the local time zone: TZif files (RFC 9636) and POSIX rules
-fn _offset(seconds) {
-    if _zone == null { _zone = _find_zone() }
-    let z = _zone
+// the zone of a name, or the local one
+fn _place(where, zone) {
+    if zone == null {
+        if _zone == null { _zone = _find_zone() }
+        return _zone
+    }
+    if not py.is_str(zone) { _bad(where, "expected the name of a time zone such as \"Europe/Moscow\"") }
+    if zone in _named { return _named[zone] }
+    var fine = zone != "" and not collections.contains(zone, "..") and not native.starts_with(zone, "/")
+    for c in zone { if not (c >= "a" and c <= "z" or c >= "A" and c <= "Z" or c >= "0" and c <= "9" or c in ["/", "_", "-", "+"]) { fine = false } }
+    var found = null
+    if fine {
+        // a small system has some names as folders: "Europe"
+        try { if files.exists(_ZONES + zone) { found = _zone_file(_ZONES + zone) } } catch problem { found = null }
+        if found == null { for row in known_zones.RULES { if zone in native.split(row[1], " ") { found = _plain_rule(row[0]) } } }
+        if found == null and zone in ["Etc/UTC", "Z"] { found = _plain_rule("UTC0") }
+    }
+    if found == null { _bad(where, "there is no time zone " + py.shown(zone) + _near(zone)) }
+    _named[zone] = found
+    return found
+}
+var _named = {}
+
+// "Moscow" or "europe/moscow" -> "; did you mean "Europe/Moscow"?"
+fn _near(zone) {
+    let low = native.replace(native.lower(zone), " ", "_")
+    for row in known_zones.RULES { for name in native.split(row[1], " ") {
+        let small = native.lower(name)
+        if small == low or native.ends_with(small, "/" + low) { return "; did you mean \"" + name + "\"?" }
+    } }
+    return ""
+}
+
+fn _offset(z, seconds) {
     let times = z["times"]
     if len(times) == 0 or seconds >= times[len(times) - 1] {
         if z["rule"] != null { return _rule_offset(z["rule"], seconds) }

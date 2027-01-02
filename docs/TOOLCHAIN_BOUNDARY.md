@@ -9,27 +9,27 @@ System libraries, the system ABI, machine code and system calls are not foreign 
 
 | zone | what it is | needed to build / run / ship YumiScript | files (by language) |
 |---|---|---|---|
-| `comparison-benchmark` | benchmarks: the same task in C, C++, Go, Rust, JavaScript and Python, only to compare speed with YumiScript | no: comparison only | 11 c, 25 c++, 14 go, 14 javascript, 113 python, 12 rust |
+| `comparison-benchmark` | benchmarks: the same task in C, C++, Go, Rust, JavaScript and Python, only to compare speed with YumiScript | no: comparison only | 11 c, 25 c++, 14 go, 14 javascript, 118 python, 12 rust |
 | `devengine` | the development engine of the project: the map of the repository, the task registry (next_task.py), the standard commands and the quality gate (gate.sh); it runs YumiScript tools and a Python script that only reads a JSON file | no: development aid only; never shipped (not in the release inventory) | 17 python, 10 shell |
 | `devtools` | recording-only tools: they take a snapshot of an oracle's answers once (CPython, the Python CLI, the Rust VM, real programs) into `tests/manifests`; the snapshot is data that YumiScript programs read | no: only to record again; never shipped | 82 python |
 | `legacy-helper` | optional accelerated helpers (C glue over the SQLite amalgamation, Go over crypto/tls) and their build scripts; the default helpers are the YumiScript programs of `selfhost/helpers` | no: optional; a build with a system C compiler and Go | 1 c, 1 go, 2 shell |
 | `platform-dev` | developer scripts of the cross-target work (verifying Wine, WebAssembly and Mach-O outputs, fetching test tools) | no: only to verify other targets | 14 python, 15 shell |
 | `ported-script` | a script whose job is now done by a YumiScript program (the replacement is named in the rule); kept as the reference the YumiScript program was checked against, or as the tool that took the recording | no: the YumiScript program replaces it | 10 python |
-| `reference-python` | the Python reference implementation of YumiScript (the oracle: `yumiscript.py`, `yumiscript_core`) and the Python test suite that compares the YumiScript tools with it | no: optional; the YumiScript tools do not call it | 341 python |
+| `reference-python` | the Python reference implementation of YumiScript (the oracle: `yumiscript.py`, `yumiscript_core`) and the Python test suite that compares the YumiScript tools with it | no: optional; the YumiScript tools do not call it | 454 python |
 | `reference-rust` | the Rust reference VM and CLI (`native_runtime`, with its vendored crates): an optional second reference | no: optional | 109 rust |
-| `reference-script` | a script whose second side is the Python reference (fuzzers, differential harnesses, the Python wheel and its installation check) or a helper of the Python test suite | no: only to compare with the Python reference | 20 python, 2 shell |
-| `test-fixture` | programs and data that tests start or read (a C ABI probe, generated test data, Python applications of the interoperability tests) | no: only inside a test | 2 c, 114 python, 1 shell |
-| `web-asset` | JavaScript that runs in a browser or in the Node host of a WebAssembly page (templates and examples of web applications, the editor extension): web code, not a toolchain language | only as browser-side code of the project that includes it | 22 javascript |
+| `reference-script` | a script whose second side is the Python reference (fuzzers, differential harnesses, the Python wheel and its installation check) or a helper of the Python test suite | no: only to compare with the Python reference | 21 python, 2 shell |
+| `test-fixture` | programs and data that tests start or read (a C ABI probe, generated test data, Python applications of the interoperability tests) | no: only inside a test | 2 c, 119 python, 1 shell |
+| `web-asset` | JavaScript that runs in a browser or in the Node host of a WebAssembly page (templates and examples of web applications, the editor extension): web code, not a toolchain language | only as browser-side code of the project that includes it | 25 javascript |
 
 ## Rules (the first rule that matches a file decides)
 
 | pattern | zone | files | note |
 |---|---|---|---|
 | `editors/**` | `web-asset` | 1 | the Visual Studio Code extension: one start file in JavaScript, which the editor demands (extension.js, no library); the language server and the debugger are YumiScript (editors/lsp, editors/dap) |
-| `selfhost/ui/*.js` | `web-asset` | 17 | the browser side of std.ui: draws parts and reports events, supplied by the toolchain |
+| `selfhost/ui/*.js` | `web-asset` | 20 | the browser side of std.ui: draws parts and reports events, supplied by the toolchain |
 | `selfhost/native/targets/wasm/host/*.js` | `web-asset` | 2 | the JavaScript host of the WebAssembly target (browser / Node) |
 | `yumiscript.py` | `reference-python` | 1 | the Python CLI (the oracle of the CLI parity table) |
-| `yumiscript_core/**` | `reference-python` | 38 | the Python reference implementation |
+| `yumiscript_core/**` | `reference-python` | 39 | the Python reference implementation |
 | `native_runtime/**` | `reference-rust` | 109 | the Rust reference VM and CLI, with the vendored crates in native_runtime/vendor |
 | `devtools/**` | `devtools` | 82 | recorders and classifiers of the test migration (G.3); every one writes data into tests/manifests or reports |
 | `devengine/**` | `devengine` | 3 | next_task.py (reads tasks.json) and gate.sh (starts YumiScript tools): the development engine; not in the release inventory |
@@ -46,24 +46,24 @@ System libraries, the system ABI, machine code and system calls are not foreign 
 | `scripts/cli_parity.py` | `ported-script` | 1 | replaced by `selfhost/build/cli_parity.yus` (recording: `devtools/record_cli_oracle.py`, which imports it) |
 | `scripts/ci_check.py` | `ported-script` | 1 | replaced by `selfhost/build/cicheck.yus`; its `--native` mode runs YumiScript programs only, the other mode starts the Python chain |
 | `scripts/github_release.sh` | `reference-script` | 1 | the owner's publication helper (`gh release create`); not used by a build, a test or a check |
-| `scripts/*.py` | `reference-script` | 14 | fuzzers, differential harnesses, the wheel installation check, benchmark and test-protocol writers: their second side is the Python reference |
+| `scripts/*.py` | `reference-script` | 15 | fuzzers, differential harnesses, the wheel installation check, benchmark and test-protocol writers: their second side is the Python reference |
 | `fuzzing/native/*.py` | `reference-script` | 2 | security tooling of 0.6.1: the coverage-guided fuzzer of the native compiler (`covfuzz.py`, drives `yumic --coverage`) and the run of the examples under the heap-check mode; not used by a build or a release |
 | `fuzzing/python/*.py` | `reference-script` | 1 | the Atheris harness of the Python reference front end (security audit) |
 | `.clusterfuzzlite/**` | `reference-script` | 1 | the ClusterFuzzLite build script of the Python reference front-end harness (security audit) |
 | `selfhost/std/coverage.py` | `reference-script` | 1 | the Python-side coverage of the standard library (the YumiScript side: `selfhost/build/std_coverage.yus`) |
 | `selfhost/vm/*.py` | `reference-script` | 2 | differential tools of the VM written in YumiScript against the Python reference |
 | `selfhost/native/bench*.py` | `comparison-benchmark` | 3 | benchmark drivers of the native backend |
-| `benchmarks/**` | `comparison-benchmark` | 185 | the same programs in other languages, to compare speed |
+| `benchmarks/**` | `comparison-benchmark` | 190 | the same programs in other languages, to compare speed |
 | `experiments/syslib/helpers/**` | `legacy-helper` | 4 | `sqlite_helper.c` (SQLite amalgamation) and `tls_pipe.go` (crypto/tls) with their reproducible build scripts and pins |
 | `experiments/syslib/bench.py` | `comparison-benchmark` | 1 | benchmark of the helper protocol |
 | `platform/**` | `platform-dev` | 29 | cross-target verification and fetch scripts |
 | `tests/platform/programs/*.c` | `test-fixture` | 2 | a C program that checks the system ABI the native ELF assumes |
-| `tests/apps/**` | `test-fixture` | 113 | applications in Python and shell that the interoperability tests start next to YumiScript programs |
+| `tests/apps/**` | `test-fixture` | 118 | applications in Python and shell that the interoperability tests start next to YumiScript programs |
 | `tests/g2_programs/dirs_tree.sh` | `test-fixture` | 1 | a shell script that makes the directory tree the analyzer-dirs port reads (symbolic links and modes the YumiScript std cannot create) |
 | `tests/fixtures/static_site/js/*.js` | `web-asset` | 1 | a script of the static site that the web server tests serve; it is only sent to a browser |
 | `tests/fixtures/telegram_stub.js` | `web-asset` | 1 | a stand-in for the script of Telegram in the Mini App tests: runs in a browser page |
 | `tests/g2_programs/gen_sha_rounds.py` | `test-fixture` | 1 | the generator of the SHA-256 round table used by a test (the table is data in the test) |
-| `tests/**` | `reference-python` | 302 | the Python test suite (unittest): the differential tests against the oracle and the tests of the tools; the YumiScript side is `tests/g2_programs` and the manifests |
+| `tests/**` | `reference-python` | 414 | the Python test suite (unittest): the differential tests against the oracle and the tests of the tools; the YumiScript side is `tests/g2_programs` and the manifests |
 
 ## Interpreter and compiler names in the YumiScript sources of the toolchain
 
@@ -82,4 +82,4 @@ fails when a listed name is no longer there.
 | `selfhost/build/zones.yus` | python3, python, pip, pip3, cargo, rustc, gcc, g++, clang, perl, ruby, npm, java | the list of names this check searches for (SPAWN_WORDS); nothing is started |
 | `selfhost/cli/yumiscript.yus` | gcc, clang | `yumiscript doctor` looks for a C compiler in $PATH to report it; the program is never started |
 
-Files in a foreign language: 952 (of 3721 tracked files).
+Files in a foreign language: 1079 (of 3909 tracked files).

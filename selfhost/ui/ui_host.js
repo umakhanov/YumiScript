@@ -12,7 +12,7 @@ button:disabled{opacity:.45;cursor:default}button:focus-visible,input:focus-visi
 textarea:focus-visible,select:focus-visible,a:focus-visible,.open_file:focus-within{outline:3px solid var(--accent);outline-offset:2px}a{color:var(--accent);overflow-wrap:anywhere}img{max-width:100%;height:auto;display:block;border-radius:var(--radius)}.tap{display:flex;flex-direction:column;align-items:stretch;gap:4px;width:100%;background:none;color:inherit;font-weight:400;text-align:start;padding:10px 12px}.open_file{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:8px 18px;border:1px dashed var(--line);border-radius:calc(var(--radius)*.75);color:var(--accent);font-weight:600;cursor:pointer}.open_file input{position:absolute;opacity:0;width:1px;height:1px}
 dialog{border:1px solid var(--line);border-radius:var(--radius);background:var(--surface);color:var(--text);padding:calc(var(--space)*1.6);width:min(440px,calc(100vw - 32px));max-height:85vh;overflow:auto}dialog[open]{display:flex;flex-direction:column;gap:var(--space)}dialog::backdrop{background:rgba(8,10,16,.55)}
 #yumiscript-notices{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);display:grid;gap:8px;width:max-content;max-width:calc(100vw - 32px);z-index:9}#yumiscript-notices p{background:var(--text);color:var(--background);padding:10px 16px;border-radius:var(--radius);box-shadow:0 6px 24px rgba(0,0,0,.25)}@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}canvas{max-width:100%;height:auto;display:block;touch-action:none;border-radius:var(--radius)}
-h2,h3,h4{margin:0;overflow-wrap:anywhere;line-height:1.2}h2{font-size:22px}h3{font-size:18px}h4{font-size:16px}nav{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space)}.slot{display:flex;flex-direction:column;gap:var(--space)}.unseen{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}.skip{position:absolute;left:-9999px;top:0;z-index:9;padding:10px 16px;background:var(--accent);color:var(--on_accent)}.skip:focus{left:8px;top:8px}.trap{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden}.icon{width:1.5em;height:1.5em;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}.list:where(.bare)>*{padding:0;border:0}h2 a,h3 a,h4 a{color:inherit;text-decoration:none}h2 a:hover,h3 a:hover,h4 a:hover{color:var(--accent)}.table{border-collapse:collapse;width:100%}.table th,.table td{text-align:start;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}.table th{font-size:14px;color:var(--muted)}@media(max-width:600px){.table thead{display:none}.table tr{display:block;padding:10px 0;border-bottom:1px solid var(--line)}.table td{display:grid;grid-template-columns:100px minmax(0,1fr);gap:8px;padding:3px 0;border:0}.table td::before{content:attr(data-label);color:var(--muted);font-size:14px}}.note{font-size:14px;color:var(--muted)}.problem{color:#c62f3b;font-weight:600}.alert,.flash{padding:12px 16px;border-radius:calc(var(--radius)*.75);border:2px solid #c62f3b;background:var(--surface)}.flash{border-color:#1f8a5b}[aria-invalid=true]{border-color:#c62f3b!important}@media(prefers-color-scheme:dark){.problem{color:#ff8a92}}
+h2,h3,h4{margin:0;overflow-wrap:anywhere;line-height:1.2}h2{font-size:22px}h3{font-size:18px}h4{font-size:16px}nav{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space)}.slot{display:flex;flex-direction:column;gap:var(--space)}.unseen{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}.skip{position:absolute;left:-9999px;top:0;z-index:9;padding:10px 16px;background:var(--accent);color:var(--on_accent)}.skip:focus{left:8px;top:8px}.trap{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden}.icon{width:1.5em;height:1.5em;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}.list:where(.bare)>*{padding:0;border:0}h2 a,h3 a,h4 a{color:inherit;text-decoration:none}h2 a:hover,h3 a:hover,h4 a:hover{color:var(--accent)}.table{border-collapse:collapse;width:100%}.table th,.table td{text-align:start;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}.table th{font-size:14px;color:var(--muted)}@media(max-width:600px){.table thead{display:none}.table tr{display:block;padding:10px 0;border-bottom:1px solid var(--line)}.table td{display:grid;grid-template-columns:100px minmax(0,1fr);gap:8px;padding:3px 0;border:0}.table td::before{content:attr(data-label);color:var(--muted);font-size:14px}.table[data-sort] thead,.table[data-sort] thead tr{display:flex;flex-wrap:wrap;gap:8px;border:0;padding:4px 0}.table[data-sort] th{padding:0;border:0}.table[data-sort] .sort{padding:8px 12px;border:1px solid var(--line);border-radius:999px}}.note{font-size:14px;color:var(--muted)}.problem{color:#c62f3b;font-weight:600}.alert,.flash{padding:12px 16px;border-radius:calc(var(--radius)*.75);border:2px solid #c62f3b;background:var(--surface)}.flash{border-color:#1f8a5b}[aria-invalid=true]{border-color:#c62f3b!important}@media(prefers-color-scheme:dark){.problem{color:#ff8a92}}
 .theme-button{display:none}.js .theme-button{display:inline-block}.said:empty{display:none}
 .menu{display:contents}.nav-toggle{display:none;width:44px;min-height:44px;padding:0;position:relative;background:none;border:1px solid var(--line);color:var(--text)}.nav-toggle .bars,.nav-toggle .bars::before,.nav-toggle .bars::after{content:"";position:absolute;left:11px;width:20px;height:2px;background:currentColor;border-radius:2px;transition:transform .2s}.nav-toggle .bars{top:20px}.nav-toggle .bars::before{left:0;top:-6px}.nav-toggle .bars::after{left:0;top:6px}.nav-open .bars{background:none!important}.nav-open .bars::before{background:var(--text)!important;transform:translateY(6px) rotate(45deg)}.nav-open .bars::after{background:var(--text)!important;transform:translateY(-6px) rotate(-45deg)}
 @media(max-width:799px){.js .nav-toggle{display:block}.nav{width:100%;flex-direction:column;align-items:stretch}.js .nav{display:none}.js.nav-open .nav{display:flex}}
@@ -98,6 +98,7 @@ h2,h3,h4{margin:0;overflow-wrap:anywhere;line-height:1.2}h2{font-size:22px}h3{fo
       else if (name === "quiet") item.name.className = v ? "unseen" : "";
       else if (name === "current") { if (v) el.setAttribute("aria-current", "page"); else el.removeAttribute("aria-current"); }
       else if (name === "lines" && item.kind === "icon") el.firstChild.setAttribute("d", v);
+      else if (name === "drawn") el.firstChild.setAttribute("pathLength", "1");
       else if (name === "start") el.start = v;
       else if (name === "text") (item.name || el).textContent = signs(v);
       else if (name === "send") item.input.dataset.send = v;
@@ -155,10 +156,11 @@ h2,h3,h4{margin:0;overflow-wrap:anywhere;line-height:1.2}h2{font-size:22px}h3{fo
     stats.sharp = sharp || full();
   }
   function fit(item) {
-    const el = item.el, ratio = sharp || full();
+    // fill: as large as the place and the height of the window allow, in the same proportions; the program still counts in its own units
+    const el = item.el, wide = item.fill && el.parentElement ? Math.max(80, Math.min(el.parentElement.clientWidth - (parseFloat(getComputedStyle(el.parentElement).paddingLeft) || 0) * 2, (innerHeight - 110) * item.width / item.height)) : item.width, ratio = (sharp || full()) * wide / item.width;
     if (el.width !== Math.round(item.width * ratio)) el.width = Math.round(item.width * ratio);
     if (el.height !== Math.round(item.height * ratio)) el.height = Math.round(item.height * ratio);
-    el.style.width = item.width + "px";
+    el.style.width = wide + "px"; if (item.fill) el.style.margin = "0 auto";
     el.dataset.unit = item.width;
     return ratio;
   }
@@ -170,22 +172,38 @@ h2,h3,h4{margin:0;overflow-wrap:anywhere;line-height:1.2}h2{font-size:22px}h3{fo
     g.setTransform(ratio, 0, 0, ratio, 0, 0);
     g.imageSmoothingEnabled = false;
     g.globalAlpha = 1;
-    g.fillStyle = item.background; g.fillRect(0, 0, item.width, item.height);
-    let color = "";
+    g.fillStyle = Array.isArray(item.background) ? fall(g, item.background, 0, item.height) : item.background; g.fillRect(0, 0, item.width, item.height);
+    // the camera: it glides to the shape that it follows and stays inside of the world
+    let left = 0, top = 0; const cam = item.camera;
+    if (cam) {
+      const now = performance.now(), to = [0, 1].map((k) => { const seen = k ? item.height : item.width, all = cam[2 + k]; return all && all <= seen ? (all - seen) / 2 : Math.max(0, Math.min((all || 1e9) - seen, cam[k] - seen / 2)); }), old = item.eye, k = old && now - item.seen < 500 && Math.hypot(to[0] - old[0], to[1] - old[1]) < item.width ? 1 - Math.exp((item.seen - now) / 90) : 1;
+      item.eye = old ? [old[0] + (to[0] - old[0]) * k, old[1] + (to[1] - old[1]) * k] : to; item.seen = now; [left, top] = item.eye.map((v) => Math.round(v * ratio) / ratio);
+    }
+    eyes.set(item.el, [left, top]);
+    for (const [share, shapes, texts] of item.far || []) { g.setTransform(ratio, 0, 0, ratio, -left * share * ratio, -top * share * ratio); figures(g, unpack(shapes), texts, ratio, true); }
+    g.setTransform(ratio, 0, 0, ratio, -left * ratio, -top * ratio); figures(g, f, t, ratio, Boolean(item.fill || cam));
+    if (window.YumiScriptMore && YumiScriptMore.over) { g.globalAlpha = 1; YumiScriptMore.over(g); }
+  }
+  // two colours (or more) are a run of colours from above to below
+  const eyes = new WeakMap(), paths = new Map(), fall = (g, all, from, to) => { const run = g.createLinearGradient(0, from, 0, to); all.forEach((c, i) => run.addColorStop(i / Math.max(1, all.length - 1), c)); return run; };
+  function figures(g, f, t, ratio, snap) {
+    let color = "", many = null;
     for (let i = 0; i + 10 < f.length; i += 11) {
       const kind = f[i], x = f[i + 1], y = f[i + 2], w = f[i + 3], h = f[i + 4], size = f[i + 8], turn = f[i + 9];
-      if (kind !== 5 && t[f[i + 5]] !== color) { color = t[f[i + 5]]; g.fillStyle = color; }
+      if (kind !== 5 && t[f[i + 5]] !== color) { color = t[f[i + 5]]; many = color.includes(" #") ? color.split(" ") : null; if (!many) g.fillStyle = color; }
       g.globalAlpha = Math.max(0, Math.min(1, f[i + 10]));
       let left = x, top = y;
       if (turn) { const mx = kind === 2 ? x : x + w / 2, my = kind === 2 ? y : y + h / 2; g.save(); g.translate(mx, my); g.rotate(turn); left = x - mx; top = y - my; }
-      if (kind === 1) { if (size) { g.beginPath(); g.roundRect(left, top, w, h, size); g.fill(); } else g.fillRect(left, top, w, h); }
+      if (many && kind !== 3) g.fillStyle = kind === 2 ? fall(g, many, top - w / 2, top + w / 2) : fall(g, many, top, top + (kind === 4 ? size : h));
+      if (kind === 1) { if (size) { g.beginPath(); g.roundRect(left, top, w, h, size); g.fill(); } else if (snap && !turn) { const a = Math.round(left * ratio) / ratio, b = Math.round(top * ratio) / ratio; g.fillRect(a, b, Math.round((left + w) * ratio) / ratio - a, Math.round((top + h) * ratio) / ratio - b); } else g.fillRect(left, top, w, h); }
       else if (kind === 2) { g.beginPath(); g.arc(left, top, w / 2, 0, 7); g.fill(); }
       else if (kind === 3) { g.strokeStyle = color; g.lineWidth = size; g.lineCap = "round"; g.beginPath(); g.moveTo(left, top); g.lineTo(left + w, top + h); g.stroke(); }
       else if (kind === 4) { g.font = "600 " + size + "px " + (getComputedStyle(document.body).fontFamily || "sans-serif"); g.textBaseline = "top"; g.textAlign = t[f[i + 7]]; g.fillText(t[f[i + 6]], left, top); }
+      else if (kind === 6) { const d = t[f[i + 6]]; if (!paths.has(d)) paths.set(d, new Path2D(d)); g.save(); g.translate(left + (w < 0 ? -w : 0), top + (h < 0 ? -h : 0)); g.scale(w / 24, h / 24); if (many) g.fillStyle = fall(g, many, 0, 24); g.fill(paths.get(d)); g.restore(); }
       else if (kind === 5) {
         const picture = textures.get(t[f[i + 7]]);
         // a negative width or height shows the picture mirrored
-        if (picture && picture.width) { if (w < 0 || h < 0) { g.save(); g.translate(left + (w < 0 ? -w : 0), top + (h < 0 ? -h : 0)); g.scale(w < 0 ? -1 : 1, h < 0 ? -1 : 1); g.drawImage(picture, 0, 0, Math.abs(w), Math.abs(h)); g.restore(); } else g.drawImage(picture, left, top, w, h); }
+        if (picture && picture.width) { g.imageSmoothingEnabled = picture.width > Math.abs(w) * ratio; if (w < 0 || h < 0) { g.save(); g.translate(left + (w < 0 ? -w : 0), top + (h < 0 ? -h : 0)); g.scale(w < 0 ? -1 : 1, h < 0 ? -1 : 1); g.drawImage(picture, 0, 0, Math.abs(w), Math.abs(h)); g.restore(); } else g.drawImage(picture, left, top, w, h); }
       }
       if (turn) g.restore();
     }
@@ -198,7 +216,7 @@ h2,h3,h4{margin:0;overflow-wrap:anywhere;line-height:1.2}h2{font-size:22px}h3{fo
   }
   function image(name, address) {
     const p = new Image();
-    p.onload = () => { textures.set(name, p); const all = (item) => { if (item.kind === "canvas") draw2(item); if (item.kind === "scene") { if (item.gl) item.gl.made.delete(name); draw3(item); } item.kids.forEach(all); }; if (root) all(root); };
+    p.onload = () => { textures.set(name, p); const all = (item) => { if (item.kind === "canvas") draw2(item); if (item.kind === "scene") { if (item.gl) item.gl.made.delete(name); if (item.space) item.space.forget(name); draw3(item); } item.kids.forEach(all); }; if (root) all(root); };
     p.src = asset(address);
   }
 
@@ -242,11 +260,14 @@ h2,h3,h4{margin:0;overflow-wrap:anywhere;line-height:1.2}h2{font-size:22px}h3{fo
     if (!colors.has(c)) { const g = document.createElement("canvas").getContext("2d", { willReadFrequently: true }); g.fillStyle = c; g.fillRect(0, 0, 1, 1); colors.set(c, [...g.getImageData(0, 0, 1, 1).data].slice(0, 3).map((v) => v / 255)); }
     return colors.get(c);
   }
-  // Solid(kind, x, y, z, w, h, d, turn_x, turn_y, turn_z, color, picture, glow)
+  // Solid(kind, x, y, z, w, h, d, turn_x, turn_y, turn_z, color, picture, glow, shine, metal, corner, play).  A scene with shadows is drawn by selfhost/ui/more_space.js
   function draw3(item) {
     if (item.shapes === undefined) return;
     fit(item);
-    if (item.gl === undefined && !(item.gl = open3(item))) {                    // asked once: a browser without WebGL would answer no at every frame, and slowly
+    if (item.real && item.gl === undefined && window.YumiScriptMore && YumiScriptMore.scene && YumiScriptMore.scene(item, unpack(item.shapes), textures, () => draw3(item))) return;
+    if (item.gl === undefined) item.gl = open3(item);                    // asked once: a browser without WebGL would answer no at every frame, and slowly
+    if (!item.gl && item.told !== item.el.width) {
+      item.told = item.el.width;
       const g = item.el.getContext("2d");
       if (g) { g.fillStyle = item.background; g.fillRect(0, 0, item.el.width, item.el.height); g.fillStyle = rgb(item.background)[1] > 128 ? "#000" : "#fff"; g.font = "16px sans-serif"; g.textAlign = "center"; g.fillText("This browser shows no 3D (WebGL)", item.el.width / 2, item.el.height / 2); }
     }
@@ -258,7 +279,7 @@ h2,h3,h4{margin:0;overflow-wrap:anywhere;line-height:1.2}h2{font-size:22px}h3{fo
     g.uniformMatrix4fv(s.vp, false, camera(item.camera, item.width / item.height));
     g.uniform3fv(s.light, norm(item.light)); g.uniform3fv(s.eye, item.camera.at); g.uniform3fv(s.back, back); g.uniform1f(s.fog, item.fog || 0);
     let bound = null;
-    for (let i = 0; i + 12 < f.length; i += 13) {
+    for (let i = 0; i + 16 < f.length; i += 17) {
       const name = t[f[i + 11]];
       if (name !== bound) {
         bound = name;
@@ -462,7 +483,7 @@ h2,h3,h4{margin:0;overflow-wrap:anywhere;line-height:1.2}h2{font-size:22px}h3{fo
       else if (op === "image") image(a, b);
       else if (op === "play") play(a, b);
       else if (op === "sound") sound(a, b, c);
-      else if (window.YumiScriptMore && YumiScriptMore.ops[op]) YumiScriptMore.ops[op](a, b);
+      else if (window.YumiScriptMore && YumiScriptMore.ops[op]) YumiScriptMore.ops[op](a, b, c, d);
       else if (op === "loop") { looping = a; if (a) requestAnimationFrame(frame); }
     }
     if (followers.size) settle(places);
@@ -477,12 +498,22 @@ h2,h3,h4{margin:0;overflow-wrap:anywhere;line-height:1.2}h2{font-size:22px}h3{fo
     return (busy = busy.then(now).catch(failed).finally(() => { queued--; }));
   }
   function failed(e) { looping = false; const b = document.createElement("pre"); b.id = "yumiscript-error"; b.style.cssText = "margin:16px;padding:16px;background:#7a1212;color:#fff;white-space:pre-wrap;border-radius:8px"; b.textContent = String(e && e.message || e); document.body.prepend(b); }
+  // a gamepad is the same keys: the stick and the cross are the arrows, the lower button is Space, the right one Enter, the others X and Y, start is Escape
+  let pad = new Set();
+  function gamepad() {
+    const one = navigator.getGamepads && document.hasFocus() ? [...navigator.getGamepads()].find((x) => x && x.connected) : null; if (!one) { if (pad.size) pad = new Set(); return; }
+    const now = new Set(), on = (i) => one.buttons[i] && one.buttons[i].pressed, [x, y] = one.axes;
+    if (x < -0.4 || on(14)) now.add("Left"); if (x > 0.4 || on(15)) now.add("Right"); if (y < -0.4 || on(12)) now.add("Up"); if (y > 0.4 || on(13)) now.add("Down");
+    ["Space", "Enter", "X", "Y"].forEach((k, i) => { if (on(i)) now.add(k); }); if (on(9)) now.add("Escape");
+    for (const k of now) if (!pad.has(k)) tapped.add(k); pad = now;
+  }
   async function frame(now) {
     if (!looping) return;
     const gap = now - (last || now), dt = Math.min(0.05, gap / 1000); last = now;
     measure(gap);
+    gamepad();
     // away: the page was hidden (another tab, a locked phone); no pictures are asked for then, and the program stands still
-    const event = { on: "frame", dt, away: gap > 1000, keys: [...new Set([...keys, ...tapped])], fresh: [...tapped], x: pointer.x, y: pointer.y, down: pointer.down || pointer.touched, tapped: pointer.touched };
+    const event = { on: "frame", dt, away: gap > 1000, keys: [...new Set([...keys, ...tapped, ...pad])], fresh: [...tapped], x: pointer.x, y: pointer.y, down: pointer.down || pointer.touched, tapped: pointer.touched };
     tapped.clear(); pointer.touched = false;
     await push(event);
     stats.frames++;
@@ -498,12 +529,12 @@ h2,h3,h4{margin:0;overflow-wrap:anywhere;line-height:1.2}h2{font-size:22px}h3{fo
       rules = { append: (css) => { const s = new CSSStyleSheet(); s.replaceSync(css); for (const r of s.cssRules) own.insertRule(r.cssText, own.cssRules.length); } };
     } catch (e) { rules = document.createElement("style"); document.head.append(rules); }
     telegram();
-    if (window.YumiScriptMore) { YumiScriptMore.host(push); rules.append(YumiScriptMore.css || ""); }
+    if (window.YumiScriptMore) { YumiScriptMore.host(push); YumiScriptMore.asset = asset; rules.append(YumiScriptMore.css || ""); }
     const unlock = () => { if (!audio && window.AudioContext) audio = new AudioContext(); if (audio && audio.state === "suspended") audio.resume().catch(() => {}); };
     addEventListener("keydown", (e) => { unlock(); if (looping && !/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) { const k = keyName(e); if (!e.repeat) tapped.add(k); keys.add(k); if (/^(Left|Right|Up|Down|Space)$/.test(k) && !/^(BUTTON|A)$/.test(e.target.tagName)) e.preventDefault(); } });
     addEventListener("keyup", (e) => keys.delete(keyName(e)));
     addEventListener("blur", () => { keys.clear(); pointer.down = false; });
-    const point = (e) => { const c = e.target.closest && e.target.closest("canvas"); if (c) { const r = c.getBoundingClientRect(); const k = c.dataset.unit / r.width; pointer.x = (e.clientX - r.left) * k; pointer.y = (e.clientY - r.top) * k; } return Boolean(c); };
+    const point = (e) => { const c = e.target.closest && e.target.closest("canvas"); if (c) { const r = c.getBoundingClientRect(); const k = c.dataset.unit / r.width; pointer.x = (e.clientX - r.left) * k; pointer.y = (e.clientY - r.top) * k; const eye = eyes.get(c); if (eye) { pointer.x += eye[0]; pointer.y += eye[1]; } } return Boolean(c); };
     addEventListener("pointerdown", (e) => { unlock(); if (point(e)) pointer.down = pointer.touched = true; });
     addEventListener("pointermove", point);
     addEventListener("pointerup", () => { pointer.down = false; });

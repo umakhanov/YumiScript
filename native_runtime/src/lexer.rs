@@ -84,6 +84,21 @@ pub fn is_id_start(c: char) -> bool {
     crate::unicode_data::is_word_start(c)
 }
 
+/// The end of the digits at `at`; one `_` may stand between two of them: 1_000_000.
+fn digits_end(chars: &[char], at: usize, radix: u32) -> usize {
+    let digit = |i: usize| chars.get(i).is_some_and(|d| d.is_digit(radix));
+    let mut e = at;
+    loop {
+        if digit(e) {
+            e += 1;
+        } else if e > at && chars.get(e) == Some(&'_') && digit(e + 1) {
+            e += 2;
+        } else {
+            return e;
+        }
+    }
+}
+
 /// Match a quoted literal starting at `at` (the opening quote): the body is any run of non-quote, non-backslash,
 /// non-newline characters or backslash-escaped characters. Returns the index after the closing quote.
 fn quoted(chars: &[char], at: usize) -> Option<usize> {
@@ -419,6 +434,9 @@ fn lex_chars(chars: &[char], mut line: u32, mut col: u32) -> Result<Vec<Token>, 
     let mut literals: Vec<bool> = Vec::new();
     let mut braces: Vec<Option<usize>> = Vec::new();
     let mut after_parameters: Option<usize> = None;
+    // the braces with parts, `card { ... }`, are such a body too, those of `if VALUE {` are not; a `for` in [ ] makes a list: (the open ( and [ around an `if` or `for`
+    // that waits for them, is it a `for`) (docs/yep/YEP-0035-parts-in-braces.md, YEP-0036-lists-by-loops.md)
+    let mut waiting: Vec<(usize, bool)> = Vec::new();
     let mut previous = "";
     let starts = |at: usize, text: &str| text.chars().enumerate().all(|(k, c)| chars.get(at + k) == Some(&c));
     while pos < chars.len() {
@@ -471,26 +489,24 @@ fn lex_chars(chars: &[char], mut line: u32, mut col: u32) -> Result<Vec<Token>, 
         } else if c == '\n' || c == ';' {
             (kind, end) = ("NL", pos + 1);
         } else if c == '0' && matches!(chars.get(pos + 1), Some('x' | 'X')) && chars.get(pos + 2).is_some_and(|d| d.is_ascii_hexdigit()) {
-            let mut e = pos + 2;
-            while e < chars.len() && chars[e].is_ascii_hexdigit() {
-                e += 1;
-            }
+            let e = digits_end(chars, pos + 2, 16);
             (kind, end) = ("NUMBER", e);
         } else if c == '0' && matches!(chars.get(pos + 1), Some('b' | 'B')) && matches!(chars.get(pos + 2), Some('0' | '1')) {
-            let mut e = pos + 2;
-            while e < chars.len() && matches!(chars[e], '0' | '1') {
-                e += 1;
-            }
+            let e = digits_end(chars, pos + 2, 2);
             (kind, end) = ("NUMBER", e);
         } else if c.is_ascii_digit() {
-            let mut e = pos;
-            while e < chars.len() && chars[e].is_ascii_digit() {
-                e += 1;
-            }
+            let mut e = digits_end(chars, pos, 10);
             if chars.get(e) == Some(&'.') && chars.get(e + 1).is_some_and(|d| d.is_ascii_digit()) {
-                e += 1;
-                while e < chars.len() && chars[e].is_ascii_digit() {
-                    e += 1;
+                e = digits_end(chars, e + 1, 10);
+            }
+            if matches!(chars.get(e), Some('e' | 'E')) {
+                // 1e6, 2.5e-3
+                let digits = if matches!(chars.get(e + 1), Some('+' | '-')) { e + 2 } else { e + 1 };
+                if chars.get(digits).is_some_and(|d| d.is_ascii_digit()) {
+                    e = digits;
+                    while e < chars.len() && chars[e].is_ascii_digit() {
+                        e += 1;
+                    }
                 }
             }
             (kind, end) = ("NUMBER", e);
@@ -516,6 +532,7 @@ fn lex_chars(chars: &[char], mut line: u32, mut col: u32) -> Result<Vec<Token>, 
         let mut value = Val::Text(raw.clone());
         match kind {
             "NUMBER" => {
+                let raw = raw.replace('_', "");
                 let radix = match raw.get(..2) {
                     Some("0x" | "0X") => 16,
                     Some("0b" | "0B") => 2,
@@ -524,7 +541,7 @@ fn lex_chars(chars: &[char], mut line: u32, mut col: u32) -> Result<Vec<Token>, 
                 value = if radix != 10 {
                     let value = BigInt::parse_bytes(raw[2..].as_bytes(), radix).filter(|v| raw.len() <= 3000 || raw.len() <= 15000 && v.to_str_radix(10).len() <= 4300);
                     Val::Int(value.ok_or_else(|| SourceError::at("invalid numeric literal", line, col))?)
-                } else if raw.contains('.') {
+                } else if raw.contains(['.', 'e', 'E']) {
                     Val::Float(raw.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or(()).map_err(|_| SourceError::at("invalid numeric literal", line, col))?)
                 } else {
                     Val::Int(raw.parse::<BigInt>().ok().filter(|_| raw.len() <= 4300).ok_or(()).map_err(|_| SourceError::at("invalid numeric literal", line, col))?)
@@ -561,6 +578,18 @@ fn lex_chars(chars: &[char], mut line: u32, mut col: u32) -> Result<Vec<Token>, 
                 if after_parameters == Some(literals.len()) {
                     braces.push(Some(depth));
                     depth = 0;
+                } else if waiting.last().is_some_and(|w| w.0 == literals.len())
+                    && matches!(previous, "ID" | "NUMBER" | "STRING" | "FSTRING" | ")" | "]" | "}" | "true" | "false" | "null")
+                {
+                    if waiting.pop().is_some_and(|w| w.1) {
+                        braces.push(Some(depth));
+                        depth = 0;
+                    } else {
+                        braces.push(None);
+                    }
+                } else if previous == "ID" || previous == ")" {
+                    braces.push(Some(depth));
+                    depth = 0;
                 } else {
                     braces.push(None);
                 }
@@ -572,6 +601,7 @@ fn lex_chars(chars: &[char], mut line: u32, mut col: u32) -> Result<Vec<Token>, 
                 }
             }
             "=>" => after_parameters = None,
+            "if" | "for" => waiting.push((literals.len(), token_kind == "for")),
             _ => {}
         }
         if token_kind != "COMMENT" && token_kind != "SPACE" && !is_newline {

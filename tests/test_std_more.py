@@ -185,6 +185,23 @@ class BitTests(Case):
         self.assertEqual(rows, [[str(n) for n in (a, b, a & b, a | b, a ^ b)] for a, b in ((int(r[0]), int(r[1])) for r in rows)])
 
 
+class NumberTests(Case):
+    def test_the_functions_of_numbers(self):
+        """math.tan ... math.hypot: the native program and the reference say the same to the last bit, and Python's own functions nearly so"""
+        import math
+        text, place = (ROOT / "tests/fixtures/number_functions.yus").read_text(), re.compile(r"^\S*?\.yus:\d+:\d+: ", re.M)
+        said = {who: place.sub("", subprocess.run(command, capture_output=True, text=True, timeout=200, env=os.environ).stdout) for who, command in self.commands("numbers", text).items()}
+        self.assertEqual(len(set(said.values())), 1, said)
+        lines = next(iter(said.values())).splitlines()
+        self.assertEqual(lines[0], "1.0 2.718281828459045 0.0 3.0 -3.0 3.0 -29.0 300.0 5.0 1.414213562373095e+200 0.0")
+        self.assertEqual(lines[2], "1.0 0.0")
+        for line in lines[-41:]:
+            i, *got = map(float, line.split())
+            want = [math.exp(i * 1.7), math.atan(i / 3), math.atan2(i, 7 - i), math.asin(i / 20), math.acos(i / 20), math.hypot(i, 0.1), math.log2(i + 21), math.degrees(i)]
+            for a, b in zip(got, want):
+                self.assertLessEqual(abs(a - b), 3 * math.ulp(b), line)
+
+
 class LineTests(Case):
     def test_the_lines_of_a_file(self):
         rng = random.Random(88)

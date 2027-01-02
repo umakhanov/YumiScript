@@ -80,6 +80,151 @@ BITS = {"bit_and": _bits("bit_and", lambda a, b: a & b), "bit_or": _bits("bit_or
         "shift_left": _bits("shift_left", lambda a, n: a << n if a else 0), "shift_right": _bits("shift_right", lambda a, n: a >> n)}
 
 
+# ---- the functions of numbers in selfhost/std/_more_math.yus, step for step the same: an answer has to be the same to the last bit
+def _number(x):
+    if type(x) not in (int, float):
+        raise ValueError("expected a number, not %s" % type(x).__name__)
+    try:
+        return x * 1.0
+    except OverflowError:
+        raise ValueError("int too large to convert to float") from None
+
+
+def _atan_of(x):
+    a = abs(x)
+    if a != a:
+        return x
+    if a >= 73786976294838206464.0:
+        return 1.5707963267948966 if x > 0 else -1.5707963267948966
+    if a < 0.00000001:
+        return x
+    t, high, low = a, 0.0, 0.0
+    if a >= 0.4375:
+        if a < 0.6875:
+            t, high, low = (2.0 * a - 1.0) / (2.0 + a), 0.4636476090008061, 2.2698777452961687e-17
+        elif a < 1.1875:
+            t, high, low = (a - 1.0) / (a + 1.0), 0.7853981633974483, 3.061616997868383e-17
+        elif a < 2.4375:
+            t, high, low = (a - 1.5) / (1.0 + 1.5 * a), 0.982793723247329, 1.3903311031230998e-17
+        else:
+            t, high, low = -1.0 / a, 1.5707963267948966, 6.123233995736766e-17
+    z = t * t
+    w = z * z
+    s1 = z * (0.3333333333333293 + w * (0.14285714272503466 + w * (0.09090887133436507 + w * (0.06661073137387531 + w * (0.049768779946159324 + w * 0.016285820115365782)))))
+    s2 = w * (-0.19999999999876483 + w * (-0.11111110405462356 + w * (-0.0769187620504483 + w * (-0.058335701337905735 + w * -0.036531572744216916))))
+    r = t - t * (s1 + s2) if a < 0.4375 else high - ((t * (s1 + s2) - low) - t)
+    return -r if x < 0 else r
+
+
+def _atan2_of(y, x):
+    if x != x or y != y:
+        return x + y
+    under, below = math.copysign(1, x) < 0, math.copysign(1, y) < 0
+    if y == 0:
+        r = math.pi if under else 0.0
+    elif x == 0:
+        r = 1.5707963267948966
+    elif math.isinf(x) and math.isinf(y):
+        r = 2.356194490192345 if under else 0.7853981633974483
+    elif math.isinf(x):
+        r = math.pi if under else 0.0
+    elif math.isinf(y):
+        r = 1.5707963267948966
+    else:
+        r = _atan_of(abs(y / x))
+        if under:
+            r = math.pi - (r - 1.2246467991473532e-16)
+    return -r if below else r
+
+
+def _unit(x):
+    from .runtime import display
+    v = _number(x)
+    if v < -1 or v > 1:
+        raise ValueError("a number from -1 to 1 is needed, not " + display(x))
+    return v
+
+
+def _asin(x):
+    v = _unit(x)
+    return v if v == 0 else _atan2_of(v, math.sqrt((1.0 - v) * (1.0 + v)))
+
+
+def _acos(x):
+    v = _unit(x)
+    return 2.0 * _atan2_of(math.sqrt(1.0 - v), math.sqrt(1.0 + v))
+
+
+def _tan(x):
+    v = _number(x)
+    return math.sin(v) / math.cos(v)
+
+
+def _two_to(k):
+    return 2 ** k * 1.0 if k >= 0 else 1.0 / (2 ** -k * 1.0)
+
+
+def _exp(x):
+    v = _number(x)
+    if v != v:
+        return v
+    if v == 1:
+        return math.e
+    if v > 709.782712893384:
+        if math.isinf(v):
+            return v
+        raise ValueError("the result is too large")
+    if v < -745.1332191019411:
+        return 0.0
+    k, high, low = 0, v, 0.0
+    if abs(v) > 0.34657359027997264:
+        k = int(1.4426950408889634 * v + (-0.5 if v < 0 else 0.5))
+        high = v - k * 0.6931471803691238
+        low = k * 1.9082149292705877e-10
+    r = high - low
+    t = r * r
+    c = r - t * (0.16666666666666602 + t * (-0.0027777777777015593 + t * (0.00006613756321437934 + t * (-0.0000016533902205465252 + t * 0.00000004138136797057238))))
+    y = 1.0 - ((low - (r * c) / (2.0 - c)) - high)
+    if k == 0:
+        return y
+    if k > 1023:
+        return y * 2.0 * _two_to(k - 1)
+    if k < -1021:
+        return y * _two_to(k + 1000) * _two_to(-1000)
+    return y * _two_to(k)
+
+
+def _log_to(base):
+    def run(x):
+        from .runtime import display
+        if type(x) not in (int, float):
+            raise ValueError("expected a number, not %s" % type(x).__name__)
+        if x <= 0:
+            raise ValueError("a number above 0 is needed, not " + display(x))
+        r = math.log(x) / (0.6931471805599453 if base == 2 else 2.302585092994046)
+        if r != r or abs(r) > 1000000000.0:
+            return r
+        whole = round(r)
+        if abs(r - whole) <= abs(whole) * 4.5e-16:
+            return whole * 1.0
+        return r
+    return run
+
+
+def _hypot(a, b):
+    x, y = abs(_number(a)), abs(_number(b))
+    most = max(x, y)
+    if 1e-140 < most < 1e150:
+        return math.sqrt(x * x + y * y)
+    if math.isinf(x) or math.isinf(y) or most == 0 or most != most:
+        return x + y
+    p, q = x / most, y / most
+    return most * math.sqrt(p * p + q * q)
+
+
+NUMBERS = {"tan": _tan, "asin": _asin, "acos": _acos, "atan": lambda x: _atan_of(_number(x)), "atan2": lambda y, x: _atan2_of(_number(y), _number(x)), "degrees": lambda x: _number(x) * 57.29577951308232,
+           "radians": lambda x: _number(x) * 0.017453292519943295, "exp": _exp, "log2": _log_to(2), "log10": _log_to(10), "hypot": _hypot}
+
 def csv_records(text):
     rows = [(n, row) for n, row in enumerate(data.csv_parse(text.removeprefix("\ufeff"))) if row]
     if not rows:

@@ -61,6 +61,8 @@ let c = clib.open(PATH)
 print("first line")
 c.function("say(text)")("жук")
 c.function("say(text)")(null)
+c.function("say(text)", prints = false)("later")
+c.function("say(text)")("now")
 print("after C")
 print(c.function("ints(int, int, int, int, int, int, int, int) -> int")(1, 2, 3, 4, 5, 6, 7, -8))
 print(c.function("many(float, float, float, float, float, float, float, float, float, float) -> float")(1, 2, 3, 4, 5, 6, 7, 8, 9, 0.5))
@@ -127,6 +129,8 @@ print(parallel.map(fn(x) => signed(x) * 2, range(5)))
 EXPECTED = """first line
 C says жук
 C says nothing
+C says later
+C says now
 after C
 76
 290.0

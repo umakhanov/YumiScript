@@ -21,6 +21,7 @@ let T_BOOLS = 19         // a list of true and false with a bit for each (list.y
 // what is added to the address of the items of a list in a form of its own (T_FLOATS, T_BOOLS): 0, and 2 ** 52 in a build with --check-elided (ir3.yus collect_runtime), no address then
 let APART = 0
 let T_FLOATS = 18        // a list whose items are all floats, kept as their 64 bits (list.yus): T_LIST + 16
+let T_BYTES = 50         // a list of whole numbers 0 .. 255, kept as bytes and always shared (list.yus): T_LIST + 48.  Every form of a list has a number from 18 up, no other object has
 let T_BIGINT = 8
 let T_CLOS = 9          // function value: [header: tag | words << 16][np][nreq][meta][entry for nreq..np][captured cells...]
 let T_CELL = 12         // a captured variable: [header][value]
@@ -65,9 +66,11 @@ fn rt_exit(code) {
 }
 
 // write the bytes of the string object s to a file descriptor
-fn rt_write(fd, s) {
-    var left = shr(ld(s, 0), 16)
-    var p = s + 8
+fn rt_write(fd, s) { return rt_write_bytes(fd, s + 8, shr(ld(s, 0), 16)) }
+
+fn rt_write_bytes(fd, from, n) {
+    var left = n
+    var p = from
     while left > 0 {
         let w = sys(1, fd, p, left)
         if w <= 0 { return rt_no_room(fd, 0 - w) }
@@ -93,13 +96,13 @@ fn rt_is_obj(w) {
     return 1
 }
 
-// What a value is.  A list that keeps its floats unboxed (T_FLOATS, list.yus) becomes an ordinary list when somebody asks: whoever then reads the items finds values.  The
+// What a value is.  A list that keeps its floats unboxed (T_FLOATS, list.yus) or its small numbers as bytes (T_BYTES) becomes an ordinary list when somebody asks: whoever then reads the items finds values.  The
 // functions that know the compact form look with rt_form first.
 fn rt_tag(w) {
     if band(w, 1) == 1 { return 0 }
     if w < 4096 { return 0 }
     let t = band(ld(w, 0), 255)
-    if t == T_FLOATS { return rt_floats_open(w) }
+    if t >= T_FLOATS { return rt_form_open(w, t) }
     return t
 }
 
@@ -818,6 +821,11 @@ fn rt_not(v) {
 // raw 0 / 1: structural equality like the reference (1 == true, lists and maps compare by content)
 fn rt_equal(a, b) {
     if a == b { return 1 }
+    if band(band(a, b), 1) == 1 { return 0 }
+    if band(bor(a, b), 1) == 0 and a >= 4096 and b >= 4096 {
+        // two texts (a decimal, 8192, is compared by its value)
+        if band(ld(a, 0), 8447) == T_STR and band(ld(b, 0), 8447) == T_STR { return rt_str_eq(a, b) }
+    }
     if rt_isnum(a) == 1 and rt_isnum(b) == 1 { return rt_numval(a) == rt_numval(b) }
     if rt_nk(a) != 0 and rt_nk(b) != 0 { return rt_num_cmp(a, b) == 0 }
     if rt_dec_any(a, b) == 1 { return rt_dec_eq(a, b) }
@@ -825,8 +833,9 @@ fn rt_equal(a, b) {
     var ta = band(ld(a, 0), 255)
     var tb = band(ld(b, 0), 255)
     if ta == T_FLOATS and tb == T_FLOATS { return rt_floats_eq(a, b) }
-    if ta == T_FLOATS { ta = rt_tag(a) }
-    if tb == T_FLOATS { tb = rt_tag(b) }
+    if ta == T_BYTES and tb == T_BYTES { return rt_packed_eq(a, b) }
+    if ta >= T_FLOATS { ta = rt_tag(a) }
+    if tb >= T_FLOATS { tb = rt_tag(b) }
     if ta != tb { return 0 }
     if ta == T_STR { return rt_str_eq(a, b) }
     if ta == T_LIST {
@@ -893,6 +902,10 @@ fn rt_cmp_fail(op, a, b) {
 
 // -1, 0, 1 (ints, bools, floats, strings, lists), 2 when a nan makes the order undefined; anything else is a type error naming the operator
 fn rt_compare(a, b, op) {
+    if band(band(a, b), 1) == 1 {
+        if a < b { return -1 }
+        return a > b
+    }
     if rt_isnum(a) == 1 and rt_isnum(b) == 1 {
         let x = rt_numval(a)
         let y = rt_numval(b)
@@ -950,7 +963,8 @@ fn rt_minl(xs) {
     var best = ld(d, 0)
     var i = 1
     while i < n {
-        best = rt_min2(best, ld(d, i * 8))
+        let v = ld(d, i * 8)
+        if band(band(v, best), 1) == 0 { best = rt_min2(best, v) } else if v < best { best = v }
         i = i + 1
     }
     return rt_share(best)
@@ -964,7 +978,8 @@ fn rt_maxl(xs) {
     var best = ld(d, 0)
     var i = 1
     while i < n {
-        best = rt_max2(best, ld(d, i * 8))
+        let v = ld(d, i * 8)
+        if band(band(v, best), 1) == 0 { best = rt_max2(best, v) } else if v > best { best = v }
         i = i + 1
     }
     return rt_share(best)
@@ -989,7 +1004,7 @@ fn rt_matches(v, code) {
     // a decimal value is a string object with flag 8192 (rt/decimal.yus): not a str (the reference: "incompatible value of type Dec")
     if code == 2 { return rt_tag(v) == T_STR and band(ld(v, 0), 8192) == 0 }
     if code == 3 { return v == TRUE or v == FALSE }
-    if code == 4 and rt_form(v) == T_FLOATS { return 1 }
+    if code == 4 and rt_form(v) >= T_FLOATS { return 1 }
     if code == 4 { return rt_tag(v) == T_LIST and band(ld(v, 0), 1024) == 0 }
     if code == 5 { return rt_tag(v) == T_MAP and band(ld(v, 0), 2048) == 0 }
     if code == 8 { return rt_tag(v) == T_MAP and band(ld(v, 0), 2048) != 0 }
@@ -1122,7 +1137,7 @@ fn rt_must_shared(v) {
     if band(v, 1) == 1 or v < 4096 { return 0 }
     let h = ld(v, 0)
     let t = band(h, 255)
-    if t != T_LIST and t != T_MAP and t != T_FLOATS or band(h, 256) != 0 { return 0 }
+    if t != T_LIST and t != T_MAP and t < T_FLOATS or band(h, 256) != 0 { return 0 }
     return rt_elided(9)
 }
 
@@ -1164,6 +1179,7 @@ fn rt_marked_inexact(v) {
 // the number in it that no float holds, 0 when there is none.  The way to it is marked: when something in v has the mark the number is in there, and another one here has no place for a
 // float at all
 fn rt_inexact_in(v) {
+    if band(ld(v, 0), 255) == T_MAP { rt_map_tidy(v) }
     var number = 0
     var i = 0
     while i < ld(v, 8) {
@@ -1235,6 +1251,7 @@ fn rt_written_part(v, tree, j, shape) {
     if shape == 0 or band(v, 1) == 1 or v < 4096 { return MISSING }
     let form = rt_tag(v)
     if form != T_LIST and form != T_MAP { return MISSING }
+    if form == T_MAP { rt_map_tidy(v) }
     let count = ld(v, 8)
     var n = 1
     var k = j
@@ -1392,9 +1409,9 @@ fn rt_tree_match(v, t, k) {
         return 0
     }
     if rt_matches(v, c) == 0 { return 0 }
-    if c == 4 and rt_form(v) == T_FLOATS {
+    if c == 4 and rt_form(v) >= T_FLOATS {
         if ld(v, 8) == 0 { return 1 }
-        return rt_tree_match(rt_floats_item(v), t, k + 1)
+        return rt_tree_match(rt_form_item(v), t, k + 1)
     }
     if (c == 4 or c == 9) and rt_tree_tok(t, k + 1) != 0 {
         var i = 0
@@ -1412,6 +1429,7 @@ fn rt_tree_match(v, t, k) {
     }
     if c == 5 {
         let vk = rt_tree_skip(t, k + 1)
+        rt_map_tidy(v)
         var i = 0
         while i < ld(v, 8) {
             let ent = ld(v, 24) + i * 24
@@ -1447,14 +1465,18 @@ fn rt_check(v, name, spec, code, element, key, at) {
     return v
 }
 
-// would the contract take an item of a list that keeps its floats unboxed?  One stands for all
-fn rt_floats_item(v) { return fl_box(ld(ld(v, 24) - APART, 0)) }
+// would the contract take an item of a list in a form of its own?  One stands for all
+fn rt_form_item(v) {
+    if rt_form(v) == T_BYTES { return 3 }
+    return fl_box(ld(ld(v, 24) - APART, 0))
+}
 
 fn rt_fits(v, code, element, key) {
-    if rt_form(v) == T_FLOATS {
+    if rt_form(v) >= T_FLOATS {
         if rt_matches(v, code) == 0 { return 0 }
-        if code == 0 or element == 0 or element == 7 or ld(v, 8) == 0 { return 1 }
-        return rt_matches(rt_floats_item(v), element)
+        if code == 0 or element == 0 or ld(v, 8) == 0 { return 1 }
+        if element == 7 and rt_form(v) == T_FLOATS { return 1 }
+        return rt_matches(rt_form_item(v), element)
     }
     var ok = rt_matches(v, code)
     var shape = code
@@ -1483,6 +1505,7 @@ fn rt_fits(v, code, element, key) {
         }
     }
     if ok == 1 and shape == 5 {
+        rt_map_tidy(v)
         var i = 0
         while i < ld(v, 8) {
             let ent = ld(v, 24) + i * 24
@@ -1496,6 +1519,15 @@ fn rt_fits(v, code, element, key) {
 // value is TYPE, case KIND: would the contract take it?
 fn rt_is(v, code, element, key) {
     if code == 1 and band(v, 1) == 1 { return TRUE }
+    // the kinds that are asked for all the time, without a look at the contents: the same answers as rt_matches gives
+    if code == 2 or element == 0 and key == 0 and (code == 4 or code == 5) {
+        if band(v, 1) == 1 or v < 4096 { return FALSE }
+        let head = ld(v, 0)
+        let t = band(head, 255)
+        if code == 2 { return rt_bool(t == T_STR and band(head, 8192) == 0) }
+        if code == 5 { return rt_bool(t == T_MAP and band(head, 2048) == 0) }
+        return rt_bool(t >= T_FLOATS or t == T_LIST and band(head, 1024) == 0)
+    }
     return rt_bool(rt_fits(v, code, element, key))
 }
 

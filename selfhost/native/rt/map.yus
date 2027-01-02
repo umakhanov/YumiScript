@@ -3,7 +3,15 @@
 // removes a key with MAP.remove(k) (rt_map_remove).  Keys: int, bool (== the int 0 / 1), str, null.
 //
 // Map layout: [header][count][capacity of entries][entries pointer][index pointer][index mask]
-// Entry (24 bytes): key, value, hash.  Index slot: entry number + 1 (0 = empty).
+// Entry (24 bytes): key, value, hash.  Index slot (4 bytes, so that more of them are in the cache at once): entry number + 1 (0 = empty); one word more than the slots need lies behind them.
+//
+// Up to MAP_SMALL entries there is no index (its pointer is 0): the few hashes are compared one after the other, which is as fast and saves half of the memory of a small map.
+//
+// A key that is removed from a map with an index leaves a HOLE (key MAP_HOLE, value 0) where it stood: nothing has to move, so a removal costs one step and not one for every entry.  The
+// number of holes stands in the header above the flags (bit 16 and up); the count of the map is that of the entries without them.  WHOEVER WALKS THROUGH THE ENTRIES CALLS rt_map_tidy
+// FIRST: it closes the holes, and then the first `count` entries are the map, in order.  rt_map_find, rt_map_put and rt_map_remove live with holes.  More holes than entries are closed at once.
+let MAP_SMALL = 8
+let MAP_HOLE = 6
 
 fn rt_map_new() {
     let m = alloc(48)
@@ -15,7 +23,9 @@ fn rt_map_new() {
 // So the hash depends on two words that the operating system draws for every process, at the first key.  Without a source of randomness there is an error, never a fixed value.  Nothing
 // that a program sees depends on the hash: a map keeps the order in which its keys came.  One step is the 128-bit product with a secret word, both halves folded together.
 // At the end every bit of the result goes into the low ones, which choose the place: without it numbers with 2^k between them stay in rows, and one process in a hundred is slow for them.
-// native_runtime/src/collections.rs has the same formula.
+// Eight whole numbers that follow each other (8k .. 8k + 7) fall into one row of eight places, in an order that nobody outside knows: programs count upwards, and then the next key is found
+// where the last one was, in the same line of the cache.  More than eight cannot meet this way, so the keys still cannot be chosen against the program.
+// (native_runtime/src/collections.rs mixes every number alone; nothing that a program sees depends on it.)
 var hash_key = 0
 var hash_odd = 0
 
@@ -39,9 +49,9 @@ fn rt_hash_keys() {
 
 fn rt_hash_word(x) {
     if hash_odd == 0 { rt_hash_keys() }
-    let w = bxor(x, hash_key)
+    let w = bxor(sar(x, 3), hash_key)
     let h = bxor(w * hash_odd, rt_mulh(w, hash_odd)) * -7046029254386353131
-    return bxor(h, shr(h, 32))
+    return bxor(bxor(h, shr(h, 32)), band(x, 7))
 }
 
 // n bytes at p; the word that holds the last ones belongs to the object as a whole
@@ -63,18 +73,40 @@ fn rt_hash_bytes(p, n) {
     return bxor(h, shr(h, 32))
 }
 
+fn rt_map_slot_set(index, i, v) {
+    let p = index + i * 4
+    st(p, 0, bor(band(ld(p, 0), -4294967296), v))
+    return 0
+}
+
+// texts that were hashed not long ago, 256 rows [text, header, hash]: `row["name"]` hashes the same text for every row, `if not (k in m) { m[k] = 0 }` asks for one key several times.  A text that
+// grows in place gets another header; the collector empties the table (mem.yus mem_collect), so an address never stands for another text
+var hash_seen = 0
+
+fn rt_hash_text(k) {
+    let head = ld(k, 0)
+    if hash_seen == 0 { hash_seen = rt_blk_alloc_raw(8192, 1) }
+    let row = hash_seen + band(shl(bxor(shr(k, 4), shr(k, 11)), 5), 8160)
+    if ld(row, 0) == k and ld(row, 8) == head { return ld(row, 16) }
+    let h = rt_hash_bytes(k + 8, shr(head, 16))
+    st(row, 0, k)
+    st(row, 8, head)
+    st(row, 16, h)
+    return h
+}
+
 // raw hash of a key; unhashable values fail like the reference
 fn rt_hash(k) {
     if band(k, 1) == 1 {
         if hash_odd == 0 { rt_hash_keys() }
-        let w = bxor(sar(k, 1), hash_key)
+        let w = bxor(sar(k, 4), hash_key)
         let h = bxor(w * hash_odd, rt_mulh(w, hash_odd)) * -7046029254386353131
-        return bxor(h, shr(h, 32))
+        return bxor(bxor(h, shr(h, 32)), band(sar(k, 1), 7))
     }
     if k == 0 { return rt_hash_word(7919) }
     if k == FALSE { return rt_hash_word(0) }
     if k == TRUE { return rt_hash_word(1) }
-    if band(ld(k, 0), 8447) == T_STR { return rt_hash_bytes(k + 8, shr(ld(k, 0), 16)) }
+    if band(ld(k, 0), 8447) == T_STR { return rt_hash_text(k) }
     let t = rt_tag(k)
     if t == T_FLOAT { return rt_hash_word(rt_float_hash(k)) }
     if t == T_BIGINT { return rt_hash_word(rt_big_hash(k)) }
@@ -94,6 +126,9 @@ fn rt_hash(k) {
 
 fn rt_key_eq(a, b) {
     if a == b { return 1 }
+    if band(bor(a, b), 1) == 0 and a >= 4096 and b >= 4096 {
+        if band(ld(a, 0), 8447) == T_STR and band(ld(b, 0), 8447) == T_STR { return rt_str_eq(a, b) }
+    }
     if band(a, 1) == 1 or band(b, 1) == 1 or a < 4096 or b < 4096 {
         if rt_dec_any(a, b) == 1 { return rt_dec_key_eq(a, b) }
         if rt_isnum(a) == 1 and rt_isnum(b) == 1 { return rt_numval(a) == rt_numval(b) }
@@ -110,23 +145,99 @@ fn rt_key_eq(a, b) {
     return 0
 }
 
+// A set that came out of two others has its entries in their size but no index yet: many are only counted or walked through.  The first question makes it
+fn rt_map_index(m) {
+    let cap = ld(m, 16)
+    if rt_mem_can(cap * 8) == 0 { return rt_fail("out of memory") }
+    let index = rt_blk_alloc_raw(cap * 8 + 8, 1)
+    st(m, 32, index)
+    st(m, 40, cap * 2 - 1)
+    return rt_map_reindex(m, ld(m, 24), ld(m, 8), index, cap * 2 - 1)
+}
+
 // entry number of key k (hash h) or -1
 fn rt_map_find(m, k, h) {
-    if ld(m, 16) == 0 { return -1 }
-    let mask = ld(m, 40)
-    let index = ld(m, 32)
     let entries = ld(m, 24)
+    let index = ld(m, 32)
+    if index == 0 {
+        // (without an index there are no holes)
+        if ld(m, 8) > MAP_SMALL {
+            rt_map_index(m)
+            return rt_map_find(m, k, h)
+        }
+        let end = entries + ld(m, 8) * 24
+        var ent = entries
+        while ent < end {
+            if ld(ent, 16) == h {
+                if ld(ent, 0) == k or rt_key_eq(ld(ent, 0), k) == 1 { return wdiv(ent - entries, 24) }
+            }
+            ent = ent + 24
+        }
+        return -1
+    }
+    let mask = ld(m, 40)
     var i = band(h, mask)
     while true {
-        let slot = ld(index, i * 8)
+        let slot = band(ld(index, i * 4), 4294967295)
         if slot == 0 { return -1 }
         let ent = entries + (slot - 1) * 24
         if ld(ent, 16) == h {
-            if rt_key_eq(ld(ent, 0), k) == 1 { return slot - 1 }
+            if ld(ent, 0) == k or rt_key_eq(ld(ent, 0), k) == 1 { return slot - 1 }
         }
         i = band(i + 1, mask)
     }
     return -1
+}
+
+// the entry of the text k, or 0.  In a small map the key is mostly the very text that the program asks with: then nothing is hashed
+fn rt_map_text(m, k) {
+    if ld(m, 32) == 0 {
+        let entries = ld(m, 24)
+        let end = entries + ld(m, 8) * 24
+        if end <= entries + MAP_SMALL * 24 {
+            var ent = entries
+            while ent < end {
+                if ld(ent, 0) == k { return ent }
+                ent = ent + 24
+            }
+        }
+    }
+    let e = rt_map_find(m, k, rt_hash_text(k))
+    if e < 0 { return 0 }
+    return ld(m, 24) + e * 24
+}
+
+// close the holes: the first `count` entries are the map again, in the order in which the keys came
+fn rt_map_tidy(m) {
+    let holes = shr(ld(m, 0), 16)
+    if holes == 0 { return 0 }
+    let entries = ld(m, 24)
+    let count = ld(m, 8)
+    let end = entries + (count + holes) * 24
+    var from = entries
+    var to = entries
+    while from < end {
+        if ld(from, 0) != MAP_HOLE {
+            if from != to {
+                st(to, 0, ld(from, 0))
+                st(to, 8, ld(from, 8))
+                st(to, 16, ld(from, 16))
+            }
+            to = to + 24
+        }
+        from = from + 24
+    }
+    // (nothing behind the last entry may keep a value alive)
+    while to < end {
+        st(to, 0, 0)
+        st(to, 8, 0)
+        to = to + 24
+    }
+    st(m, 0, band(ld(m, 0), 65535))
+    let mask = ld(m, 40)
+    sys(-4, ld(m, 32), shr(mask + 1, 1))
+    rt_map_reindex(m, entries, count, ld(m, 32), mask)
+    return 0
 }
 
 // what an error calls a key that is not there: a number of std.decimal is no text
@@ -146,82 +257,155 @@ fn rt_map_reindex(m, entries, count, index, mask) {
     var e = 0
     while e < count {
         var i = band(ld(entries + e * 24, 16), mask)
-        while ld(index, i * 8) != 0 { i = band(i + 1, mask) }
-        st(index, i * 8, e + 1)
+        while band(ld(index, i * 4), 4294967295) != 0 { i = band(i + 1, mask) }
+        rt_map_slot_set(index, i, e + 1)
         e = e + 1
     }
     return 0
 }
 
+// an empty map that will get about n entries: the tables are made in one step
+fn rt_map_room(m, n) {
+    var cap = 16
+    if n <= MAP_SMALL or ld(m, 16) != 0 { return 0 }
+    while cap < n { cap = cap * 2 }
+    if rt_mem_can(cap * 32) == 0 { return 0 }
+    st(m, 24, rt_blk_alloc(cap * 24, 0))
+    st(m, 32, rt_blk_alloc_raw(cap * 8 + 8, 1))
+    st(m, 16, cap)
+    st(m, 40, cap * 2 - 1)
+    return 0
+}
+
+// room for one more entry
 fn rt_map_grow(m) {
     let oldcap = ld(m, 16)
+    if shr(ld(m, 0), 16) > shr(oldcap, 2) {
+        rt_map_tidy(m)
+        return 0
+    }
+    rt_map_tidy(m)
     var cap = oldcap * 2
-    if cap < 8 { cap = 8 }
-    if rt_mem_can(cap * 40) == 0 { return rt_fail("out of memory") }
+    if cap < 4 { cap = 4 }
+    if rt_mem_can(cap * 32) == 0 { return rt_fail("out of memory") }
     let entries = rt_blk_alloc(cap * 24, 0)
     let count = ld(m, 8)
-    memcpy(entries, ld(m, 24), count * 24)
-    let index = rt_blk_alloc_raw(cap * 16, 1)
+    var i = 0
+    if count > 8 { memcpy(entries, ld(m, 24), count * 24) } else {
+        let old = ld(m, 24)
+        while i < count * 24 {
+            st(entries, i, ld(old, i))
+            i = i + 8
+        }
+    }
+    var index = 0
+    if cap > MAP_SMALL { index = rt_blk_alloc_raw(cap * 8 + 8, 1) }
     if oldcap != 0 {
         rt_blk_free(ld(m, 24), oldcap * 24)
-        rt_blk_free(ld(m, 32), oldcap * 16)
+        if ld(m, 32) != 0 { rt_blk_free(ld(m, 32), oldcap * 8 + 8) }
     }
     st(m, 16, cap)
     st(m, 24, entries)
     st(m, 32, index)
     st(m, 40, cap * 2 - 1)
-    rt_map_reindex(m, entries, count, index, cap * 2 - 1)
+    if index != 0 { rt_map_reindex(m, entries, count, index, cap * 2 - 1) }
     return 0
 }
 
 fn rt_map_put(m, k, v) {
     let h = rt_hash(k)
-    let found = rt_map_find(m, k, h)
-    if found >= 0 {
-        st(ld(m, 24) + found * 24, 8, v)
+    let index = ld(m, 32)
+    if index == 0 {
+        let found = rt_map_find(m, k, h)
+        if found >= 0 {
+            st(ld(m, 24) + found * 24, 8, v)
+            return 0
+        }
+        rt_map_append(m, k, v, h)
         return 0
     }
+    // one walk finds the key or the free place for it
+    let entries = ld(m, 24)
+    let mask = ld(m, 40)
+    var i = band(h, mask)
+    var slot = band(ld(index, i * 4), 4294967295)
+    while slot != 0 {
+        let ent = entries + (slot - 1) * 24
+        if ld(ent, 16) == h {
+            if ld(ent, 0) == k or rt_key_eq(ld(ent, 0), k) == 1 {
+                st(ent, 8, v)
+                return 0
+            }
+        }
+        i = band(i + 1, mask)
+        slot = band(ld(index, i * 4), 4294967295)
+    }
     let count = ld(m, 8)
-    if count == ld(m, 16) { rt_map_grow(m) }
-    let ent = ld(m, 24) + count * 24
+    let place = count + shr(ld(m, 0), 16)
+    if place == ld(m, 16) {
+        rt_map_append(m, k, v, h)
+        return 0
+    }
+    let ent = entries + place * 24
     st(ent, 0, k)
     st(ent, 8, v)
     st(ent, 16, h)
-    let mask = ld(m, 40)
-    let index = ld(m, 32)
-    var i = band(h, mask)
-    while ld(index, i * 8) != 0 { i = band(i + 1, mask) }
-    st(index, i * 8, count + 1)
     st(m, 8, count + 1)
+    rt_map_slot_set(index, i, place + 1)
     return 0
 }
 
-// the value of the key, which the map (nothing else holds it) loses; the later entries move up, so the order stays
+// a key that is not in the map, behind all others
+fn rt_map_append(m, k, v, h) {
+    if ld(m, 8) + shr(ld(m, 0), 16) == ld(m, 16) { rt_map_grow(m) }
+    let count = ld(m, 8)
+    let place = count + shr(ld(m, 0), 16)
+    let ent = ld(m, 24) + place * 24
+    st(ent, 0, k)
+    st(ent, 8, v)
+    st(ent, 16, h)
+    st(m, 8, count + 1)
+    let index = ld(m, 32)
+    if index == 0 { return 0 }
+    let mask = ld(m, 40)
+    var i = band(h, mask)
+    while band(ld(index, i * 4), 4294967295) != 0 { i = band(i + 1, mask) }
+    rt_map_slot_set(index, i, place + 1)
+    return 0
+}
+
+// the value of the key, which the map (nothing else holds it) loses; the order of the others stays
 fn rt_map_remove(m, k) {
     let e = rt_map_find(m, k, rt_hash(k))
     if e < 0 { return rt_fail(rt_key_text(k)) }
-    let entries = ld(m, 24)
-    let v = ld(entries + e * 24, 8)
+    let ent = ld(m, 24) + e * 24
+    let v = ld(ent, 8)
     let count = ld(m, 8) - 1
-    var i = e * 3
-    while i < count * 3 {
-        st(entries, i * 8, ld(entries, i * 8 + 24))
-        i = i + 1
-    }
-    st(entries + count * 24, 0, 0)
-    st(entries + count * 24, 8, 0)
     st(m, 8, count)
-    let index = ld(m, 32)
-    i = 0
-    while i <= ld(m, 40) {
-        st(index, i * 8, 0)
-        i = i + 1
+    if ld(m, 32) == 0 {
+        // a few entries: the later ones move up
+        let last = ld(m, 24) + count * 24
+        var at = ent
+        while at < last {
+            st(at, 0, ld(at, 24))
+            st(at, 8, ld(at, 32))
+            st(at, 16, ld(at, 40))
+            at = at + 24
+        }
+        st(last, 0, 0)
+        st(last, 8, 0)
+        return v
     }
-    rt_map_reindex(m, entries, count, index, ld(m, 40))
+    st(ent, 0, MAP_HOLE)
+    st(ent, 8, 0)
+    let head = ld(m, 0) + 65536
+    st(m, 0, head)
+    if shr(head, 16) > count + 8 { rt_map_tidy(m) }
     return v
 }
 
 fn rt_map_copy(m) {
+    rt_map_tidy(m)
     let r = rt_map_new()
     let cap = ld(m, 16)
     st(r, 0, bor(ld(r, 0), band(ld(m, 0), 2048)))   // a copy of a set is still a set
@@ -229,10 +413,12 @@ fn rt_map_copy(m) {
     if cap == 0 { return r }
     st(r, 16, cap)
     st(r, 24, rt_blk_alloc(cap * 24, 0))
-    st(r, 32, rt_blk_alloc_raw(cap * 16, 0))
+    if ld(m, 32) != 0 {
+        st(r, 32, rt_blk_alloc_raw(cap * 8 + 8, 0))
+        memcpy(ld(r, 32), ld(m, 32), cap * 8)
+    }
     st(r, 40, ld(m, 40))
     memcpy(ld(r, 24), ld(m, 24), ld(m, 8) * 24)
-    memcpy(ld(r, 32), ld(m, 32), cap * 16)
     var i = 0
     while i < ld(m, 8) {
         rt_share(ld(ld(r, 24) + i * 24, 8))
@@ -243,6 +429,7 @@ fn rt_map_copy(m) {
 
 // every item of b goes into a, which nothing else holds: `a + b` of two maps (docs/yep/YEP-0028-join-maps.md)
 fn rt_map_join(a, b) {
+    rt_map_tidy(b)
     let n = ld(b, 8)
     var i = 0
     while i < n {
@@ -254,6 +441,7 @@ fn rt_map_join(a, b) {
 }
 
 fn rt_map_keys(m) {
+    rt_map_tidy(m)
     let n = ld(m, 8)
     let r = rt_list_new(n)
     var i = 0
@@ -265,6 +453,7 @@ fn rt_map_keys(m) {
 }
 
 fn rt_map_eq(a, b) {
+    rt_map_tidy(a)
     let n = ld(a, 8)
     if n != ld(b, 8) { return 0 }
     var i = 0

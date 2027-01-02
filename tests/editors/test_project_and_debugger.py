@@ -142,6 +142,14 @@ class Folder(unittest.TestCase):
         self.assertNotIn("later", got, "a value counts below its line only")
         self.assertIn("later_too", got)
 
+    def test_parts_of_a_page_in_braces(self):
+        page = 'web.get("/", fn() => page("A {") {\n    title("B")\n    grid(width = 3) {\n        for x in xs {\n            '
+        for text, there in ((page + "ca", True), (page + "}\n    }\n    ca", True), (page + "}\n    }\n})\nca", False), ("if xs.has(1) {\n    ca", False), ("fn grid() {\n    ca", False), ("// card {\nca", False)):
+            with self.subTest(text=text):
+                got = self.list_after(text, before="let xs = [1]\n")
+                self.assertEqual({"card", "button", "title"} <= set(got), there)
+                self.assertIn("print", got)
+
     def test_where_a_name_was_made(self):
         for piece, step, file, line in (("util.double(2)", 7, "util.yus", 2), ("util.LIMIT", 6, "util.yus", 1), ("util.Dog", 6, "util.yus", 5), ("$total", 2, None, None), ("names {", 1, "main.yus", 3), ("util.double(2)", 1, "util.yus", 1)):
             with self.subTest(piece=piece):

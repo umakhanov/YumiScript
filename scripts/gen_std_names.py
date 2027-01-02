@@ -25,11 +25,11 @@ MORE_PREFIX = "let STD_MORE = "
 APPLICATIONS = ("web", "ui", "game", "ai", "telegram")
 ONE_ARGUMENT = ("sorted",)  # functions of _more_NAME.yus whose call with one argument every executor has
 WIDER = {"json": ("encode", "parse"), "files": ("read_text",)}  # json.encode(value, indent) is a wider form of a function that every executor has: it is not native only
-NATIVE_ONLY = ("api", "archive", "chart", "draw", "email", "grpc", "html", "image", "parallel", "qr", "video", "clib", "secrets")  # modules in YumiScript that no reference has
+NATIVE_ONLY = ("api", "archive", "chart", "draw", "email", "grpc", "html", "image", "parallel", "qr", "video", "accounts", "clib", "secrets", "site")  # modules in YumiScript that no reference has
 
 
 # hidden native modules (leading underscore: not in the coverage tables) that bundled std files import: module -> members
-HIDDEN = {"_bits": ["two"], "_clib": ["buffer", "call", "copy", "have", "open", "read", "symbol", "write"], "_cls": ["missing", "of", "row"], "_dbg": ["frames", "global", "mark", "mode", "object", "value"], "_dec": ["is", "make", "minor", "parts", "read"], "_bytes": ["find", "move", "receive", "save"], "_draw": ["pack"], "_ec": ["check", "open", "public", "reduce", "seal", "shared", "sign"], "_fn": ["missing", "params"], "_image": ["do", "room", "write"], "_lines": ["piece"], "_par": ["collect", "cores", "deep", "exit", "fork", "next", "raise", "send", "stop"], "_re": ["all", "ask", "replace"], "_run": ["close", "folder", "hold", "memory"], "_sort": ["by"]}
+HIDDEN = {"_bits": ["between", "two"], "_clib": ["buffer", "call", "copy", "have", "open", "read", "symbol", "write"], "_cls": ["missing", "of", "row"], "_dbg": ["frames", "global", "mark", "mode", "object", "value"], "_dec": ["is", "make", "minor", "parts", "read"], "_bytes": ["find", "move", "receive", "save"], "_draw": ["pack"], "_ec": ["check", "open", "public", "reduce", "seal", "shared", "sign"], "_fn": ["missing", "params"], "_image": ["do", "room", "write"], "_lines": ["piece"], "_par": ["collect", "cores", "deep", "exit", "fork", "next", "raise", "send", "stop"], "_re": ["all", "ask", "replace"], "_run": ["close", "folder", "hold", "memory"], "_sort": ["by", "form", "texts"]}
 
 
 def yumiscript_names(module):

@@ -361,7 +361,7 @@ def safe_message(exc):
     return f"database error{' ' + str(code) if code else ''}: {text[:300]}"
 
 
-def open_database(url, pool=8):
+def open_database(url, pool=8, idle=600):
     if isinstance(url, Database):
         return url
     if not isinstance(url, str) or not url:
@@ -375,7 +375,7 @@ def open_database(url, pool=8):
         return SQLiteDB(url[len("sqlite:///"):] if url.startswith("sqlite:///") else fail("use sqlite:///path"))
     if scheme:
         fail("unsupported database URL scheme")
-    if url == ":memory:":
+    if url in (":memory:", "sqlite::memory:"):
         fail("in-memory databases are not supported (every call opens its own connection); use a file")
     return SQLiteDB(url)
 
@@ -543,9 +543,193 @@ class Condition:
 
 
 def plain(value, column):
-    if isinstance(value, (list, dict, Condition)):
+    if isinstance(value, (list, dict, Condition, Where)):
         kind = "a list" if isinstance(value, list) else "a map" if isinstance(value, dict) else "a condition inside of another one"
         fail(f"the condition of {column} is {kind}, expected one value, or database.is_not(\"\"), database.more(5), database.any_of([1, 2]) and the like")
+
+
+class Where:
+    """several rules at once: every one of `all` has to hold, and of every list in `any` at least one"""
+    def __init__(self, all_, any_):
+        self.all, self.any = all_, any_
+
+
+def any_case(text, kind):
+    """a pattern that names both letters: SQLite compares only A-Z with a-z, and ILIKE depends on how the database was made"""
+    out = []
+    for c in text:
+        both = c
+        for other in (c.lower(), c.upper()):
+            if len(other) == 1 and other not in both:
+                both += other
+        if set(both) & set("еЕёЁ"):
+            both = "еЕёЁ"
+        if len(both) > 1:
+            out.append("[" + both + "]")
+        elif kind == "sqlite":
+            out.append("[" + c + "]" if c in "*?[" else c)
+        else:
+            out.append(c if ord(c) > 127 or c.isdigit() or c in " _" else "\\" + c)
+    return "".join(out)
+
+
+def search_text(text):
+    if not isinstance(text, str):
+        fail("expected a text, not " + ("null" if text is None else type(text).__name__))
+    if len(text) > 1000:
+        fail("the text to look for has up to 1000 letters")
+    if "\0" in text:
+        fail("NUL in a text to look for")
+    return text
+
+
+def always_rules(given):
+    if given is None:
+        return []
+    if not isinstance(given, (dict, Where)):
+        fail('always is a map of conditions: always = {"user": 5}')
+    return [given]
+
+
+def either(choices, always=None):
+    if not isinstance(choices, list) or not 1 <= len(choices) <= 100:
+        fail('expected a list of 1 to 100 maps: database.either([{"a": 1}, {"b": 2}])')
+    if any(not isinstance(one, Where) and (not isinstance(one, dict) or not one) for one in choices):
+        fail("expected maps of conditions, and an empty one is none")
+    return Where(always_rules(always), [choices])
+
+
+def search(text, columns, always=None):
+    # what a visitor typed: of a longer text the first 20 words count
+    words = search_text("" if text is None else text).split()[:20]
+    if not isinstance(columns, list) or not 1 <= len(columns) <= 20:
+        fail('expected the columns to look in: database.search(text, ["name", "about"])')
+    for column in columns:
+        ident(column)
+    return Where(always_rules(always), [[{column: Condition("HAS", word)} for column in columns] for word in words])
+
+
+def has_rules(where):
+    return bool(where.any or any(has_rules(one) for one in where.all)) if isinstance(where, Where) else bool(where)
+
+
+def where_part(kind, where):
+    if not isinstance(where, Where):
+        clause, params = where_sql(kind, where)
+        return clause[7:], params
+    clauses, params = [], []
+    for one in where.all:
+        clause, more = where_part(kind, one)
+        if clause:
+            clauses.append(f"({clause})")
+            params += more
+    for choices in where.any:
+        sides = []
+        for one in choices:
+            clause, more = where_part(kind, one)
+            sides.append(f"({clause or '1 = 1'})")
+            params += more
+        clauses.append(f"({' OR '.join(sides)})")
+    return " AND ".join(clauses), params
+
+
+def table_of(name, target, table):
+    if isinstance(target, Model):
+        if table is not None:
+            fail(f"a model has its table already: database.{name}(goods, ...) without the name; the rest by name: page = 2, where = {{...}}")
+        return target.db, target.table, target
+    if not isinstance(table, str):
+        fail("expected the name of a table")
+    return target, table, None
+
+
+def page_of(target, table=None, page=1, size=20, where=None, order=None, columns=None):
+    target, table, of = table_of("page", target, table)
+    if type(page) is not int:
+        fail("page is a whole number, from 1")
+    if type(size) is not int or not 1 <= size <= 1000:
+        fail("size is 1 to 1000 rows")
+    total = count(target, table, where)
+    last = max(1, (total + size - 1) // size)
+    at = max(1, min(page, last))
+    if order is None:
+        order = "id" if of is not None or "id" in table_names(target, table) else None
+    rows = find(target, table, where, order, size, (at - 1) * size, columns)
+    return {"rows": [decode_row(of, row) for row in rows] if of is not None else rows, "page": at, "pages": last, "total": total}
+
+
+def table_names(target, table):
+    if kind_of(target) == "sqlite":
+        return [row["name"] for row in query(target, "SELECT name FROM pragma_table_info(?)", [table])]
+    return [row["name"] for row in query(target, "SELECT column_name AS name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ?", [table])]
+
+
+def add_to(target, table, changes, where):
+    if not isinstance(changes, dict) or not changes:
+        fail('expected what to add: {"stock": -1}')
+    if not has_rules(where):
+        fail("add needs a where condition")
+    kind = kind_of(target)
+    clause, params = where_sql(kind, where)
+    for c, v in changes.items():
+        if type(v) not in (int, float):
+            fail(f"{c}: expected a number to add, below 0 to take away")
+    sets = ", ".join(f"{ident(c)} = COALESCE({expr(ident(c), kind)}, 0) + ?" for c in changes)
+    return execute(target, f"UPDATE {ident(table)} SET {sets}{clause}", [*changes.values(), *params])
+
+
+def totals(target, table, by=None, of=None, where=None):
+    kind = kind_of(target)
+    clause, params = where_sql(kind, where)
+    cols = "COUNT(*) AS n_rows"
+    if of is not None:
+        c = expr(ident(of), kind)
+        cols += f", SUM({c}) AS n_sum, MIN({c}) AS n_min, MAX({c}) AS n_max, AVG({c}) AS n_avg"
+
+    def number(v):
+        return v if v is None or type(v) in (int, float) else float(v) if "." in str(v) else int(str(v))
+
+    def told(row):
+        out = {"count": row["n_rows"]}
+        if of is not None:
+            out.update(sum=number(row["n_sum"]) or 0, min=number(row["n_min"]), max=number(row["n_max"]), average=None if row["n_avg"] is None else float(row["n_avg"]))
+        return out
+    if by is None:
+        return told(query(target, f"SELECT {cols} FROM {ident(table)}{clause}", params)[0])
+    group = expr(ident(by), kind)
+    rows = query(target, f"SELECT {group} AS n_by, {cols} FROM {ident(table)}{clause} GROUP BY {group} ORDER BY COUNT(*) DESC, CASE WHEN {group} IS NULL THEN 0 ELSE 1 END, {group} LIMIT 10000", params)
+    return [{by: row["n_by"], **told(row)} for row in rows]
+
+
+def linked(target, rows, links=None):
+    db = target
+    if isinstance(target, Model):
+        db = target.db
+        if links is None:
+            links = {}
+            for name, spec in target.columns.items():
+                words = str(spec).split()
+                if "->" in words[:-1]:
+                    links[name] = words[words.index("->") + 1]
+    if not isinstance(rows, list) or not isinstance(links, dict) or not links:
+        fail('expected rows and where their numbers point to: database.linked(db, orders, {"user": "users"})')
+    out = rows
+    for column, table in links.items():
+        for row in rows:
+            if not isinstance(row, dict) or column not in row:
+                fail(f"a row has no {column!r}")
+        ids = list(dict.fromkeys(row[column] for row in rows if row[column] is not None))
+        known = {}
+        for at in range(0, len(ids), 500):
+            known.update((row["id"], row) for row in find(db, table, {"id": Condition("IN", ids[at:at + 500])}))
+        out = [{**row, column: known.get(row[column])} for row in out]
+    return out
+
+
+def storable(table, values):
+    for c, v in values.items():
+        if isinstance(v, dict):
+            fail(f"{table}.{c} cannot keep a map; a column of the kind \"json\" of database.model does, or take one value of it")
 
 
 def condition(name, sign):
@@ -570,10 +754,14 @@ def of_list(name, sign):
 
 
 CONDITIONS = {name: condition(name, sign) for name, sign in (("is_not", "<>"), ("more", ">"), ("less", "<"), ("at_least", ">="), ("at_most", "<="), ("like", "LIKE"), ("ilike", "ILIKE"))}
+CONDITIONS.update(has=lambda text: Condition("HAS", search_text(text)), same=lambda text: Condition("SAME", search_text(text)), either=either, search=search, page=page_of, add=add_to, totals=totals, linked=linked)
 CONDITIONS.update(any_of=of_list("any_of", "IN"), none_of=of_list("none_of", "NOT IN"))
 
 
 def where_sql(db_kind, where):
+    if isinstance(where, Where):
+        clause, params = where_part(db_kind, where)
+        return (" WHERE " + clause if clause else ""), params
     if where is None or where == {}:
         return "", []
     if not isinstance(where, dict):
@@ -586,7 +774,12 @@ def where_sql(db_kind, where):
         elif isinstance(cond, Condition):
             if cond.sign == "ILIKE" and db_kind != "postgres":
                 fail("ilike is for PostgreSQL. In SQLite like() makes no difference between a and A already")
-            if cond.value is None:
+            if cond.sign in ("HAS", "SAME"):
+                inside = any_case(cond.value, db_kind)
+                lite = db_kind == "sqlite"
+                clauses.append(f"{col} GLOB ?" if lite else f"CAST({col} AS TEXT) ~ ?")
+                params.append((f"*{inside}*" if lite else inside) if cond.sign == "HAS" else inside if lite else f"^{inside}$")
+            elif cond.value is None:
                 clauses.append(f"{col} IS NOT NULL")
             elif cond.sign in ("IN", "NOT IN"):
                 clauses.append(f"{col} {cond.sign} ({', '.join('?' * len(cond.value))})")
@@ -655,6 +848,7 @@ def insert(target, table, values, returning="id"):
         return insert_all(target, table, values)
     if not isinstance(values, dict) or not values:
         fail("insert needs a nonempty map of values")
+    storable(table, values)
     cols = ", ".join(ident(c) for c in values)
     marks = ", ".join("?" * len(values))
     sql = f"INSERT INTO {ident(table)} ({cols}) VALUES ({marks})"
@@ -701,7 +895,8 @@ def insert_all(target, table, rows):
 def update(target, table, values, where):
     if not isinstance(values, dict) or not values:
         fail("update needs a nonempty map of values")
-    if not where:
+    storable(table, values)
+    if not has_rules(where):
         fail("update needs a where condition (use database.execute for a whole-table update)")
     clause, wparams = where_sql(kind_of(target), where)
     sets = ", ".join(f"{ident(c)} = ?" for c in values)
@@ -709,7 +904,7 @@ def update(target, table, values, where):
 
 
 def delete(target, table, where):
-    if not where:
+    if not has_rules(where):
         fail("delete needs a where condition (use database.execute for a whole-table delete)")
     clause, params = where_sql(kind_of(target), where)
     return execute(target, f"DELETE FROM {ident(table)}{clause}", params)
@@ -1031,6 +1226,9 @@ def restore(target, source, replace=False):
     if result.returncode:
         fail("pg_restore failed: " + re.sub(r"postgres(ql)?://\S+", "postgresql://***", result.stderr.decode("utf-8", "replace")[:300]))
 
+
+for _named in (either, search, page_of, totals, find, add_to, linked):
+    _named.yumiscript_names = True
 
 BINDINGS = {"open": open_database, "close": close, "query": query, "execute": execute,
             "transaction": transaction, "atomic": atomic, "find": find, "get": get, "count": count,

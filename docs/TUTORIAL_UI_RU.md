@@ -23,11 +23,11 @@ cd ~/my-app
 var count = 0
 
 fn view() {
-    return ui.column([
-        ui.title("Hello"),
-        ui.text("Pressed: " + str(count)),
-        ui.button("Press me", fn() { count += 1 })
-    ], {"padding": 24})
+    return ui.column(padding = 24) {
+        title("Hello")
+        text("Pressed: " + str(count))
+        button("Press me", fn() { count += 1 })
+    }
 }
 
 ui.run("Hello", view)
@@ -76,15 +76,15 @@ fn view() {
     for i in range(len(items)) {
         lines.add(ui.toggle(items[i]["name"], items[i]["bought"], fn(on) { turn(i, on) }))
     }
-    return ui.column([
-        ui.title("Shopping"),
-        ui.card([
-            ui.field("What to buy", typed, fn(value) { typed = value }, add),
-            ui.button("Add", add, enabled = typed != "")
-        ]),
-        ui.card(lines),
-        ui.button("Clear the list", fn() { save([]) }, {"background": "#b42318"})
-    ], {"max_width": 480, "margin": "0 auto", "padding": 24})
+    return ui.column(max_width = 480, margin = "0 auto", padding = 24) {
+        title("Shopping")
+        card {
+            field("What to buy", typed, fn(value) { typed = value }, add)
+            button("Add", add, enabled = typed != "")
+        }
+        card { lines }
+        button("Clear the list", fn() { save([]) }, background = "#b42318")
+    }
 }
 
 ui.run("Shopping", view, {"accent": "#0f7b6c", "background": "#f3f7f5"})
@@ -154,7 +154,7 @@ fn frame(event) {
 fn view() {
     var parts = [ui.title("Catch the ball"), ui.text("Score: " + str(score)), draw.canvas(400, 300, [player, ball])]
     if over { parts.add(ui.button("Play again", again)) }
-    return ui.column(parts, {"max_width": 440, "margin": "0 auto", "padding": 20})
+    return ui.column(max_width = 440, margin = "0 auto", padding = 20) { parts }
 }
 
 ui.run("Catch the ball", view, {"background": "#0b1020", "text": "#e5e9f0"}, frame)

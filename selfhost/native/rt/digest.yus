@@ -29,19 +29,18 @@ fn rt_dg_text(name, v) {
 // the bytes of a list of ints 0..255, copied into a temporary block that rt_dg_done releases
 fn rt_dg_list(name, v) {
     dg_tmp = 0
+    if rt_form(v) == T_BYTES {
+        dg_p = ld(v, 24) - APART
+        dg_n = ld(v, 8)
+        return 0
+    }
     if rt_tag(v) != T_LIST or rt_type_name(v) != "list" { return rt_fail(rt_concat(name, ": expected list of bytes (integers in 0..255)")) }
     let n = ld(v, 8)
     let d = ld(v, 24)
     let blk = rt_blk_alloc_raw(n + 8, 0)
-    var i = 0
-    while i < n {
-        let x = ld(d, i * 8)
-        if band(x, 1) == 0 or x < 1 or x > 511 {
-            rt_blk_free(blk, n + 8)
-            return rt_fail(rt_concat(name, ": expected list of bytes (integers in 0..255)"))
-        }
-        stb(blk, i, sar(x, 1))
-        i = i + 1
+    if rt_bytes_of(blk, d, n) == 0 {
+        rt_blk_free(blk, n + 8)
+        return rt_fail(rt_concat(name, ": expected list of bytes (integers in 0..255)"))
     }
     dg_p = blk
     dg_n = n
@@ -313,6 +312,51 @@ fn rt_b64_char(v, url) {
     return 47
 }
 
+// two letters for every 12 bits, made when the first long text is written (one table for each alphabet)
+var b64_pairs = 0
+var b64_pairs_url = 0
+
+fn rt_b64_pairs(url) {
+    if url == 1 and b64_pairs_url != 0 { return b64_pairs_url }
+    if url == 0 and b64_pairs != 0 { return b64_pairs }
+    let t = rt_blk_alloc_raw(8200, 0)
+    var i = 0
+    while i < 4096 {
+        stb(t, i * 2, rt_b64_char(shr(i, 6), url))
+        stb(t, i * 2 + 1, rt_b64_char(band(i, 63), url))
+        i = i + 1
+    }
+    if url == 1 { b64_pairs_url = t } else { b64_pairs = t }
+    return t
+}
+
+// four tables of 256 words: what a letter means at the first, second, third, fourth place of its group of four, in the order in which the bytes lie in the memory; -1: no letter
+var b64_means = 0
+var b64_means_url = 0
+
+fn rt_b64_means(url) {
+    if url == 1 and b64_means_url != 0 { return b64_means_url }
+    if url == 0 and b64_means != 0 { return b64_means }
+    let t = rt_blk_alloc_raw(8192, 0)
+    var i = 0
+    while i < 256 {
+        let v = rt_b64_value(i, url)
+        var k = 0
+        while k < 4 {
+            var w = -1
+            if v >= 0 {
+                let bits = shl(v, 18 - k * 6)
+                w = bor(bor(shr(bits, 16), band(bits, 65280)), shl(band(bits, 255), 16))
+            }
+            st(t, k * 2048 + i * 8, w)
+            k = k + 1
+        }
+        i = i + 1
+    }
+    if url == 1 { b64_means_url = t } else { b64_means = t }
+    return t
+}
+
 fn rt_b64_encode(name, values, url) {
     rt_dg_list(name, values)
     let n = dg_n
@@ -326,7 +370,21 @@ fn rt_b64_encode(name, values, url) {
     let s = rt_str_new(len)
     var i = 0
     var o = 0
-    if n > 96 {
+    if n > 4096 {
+        // six bytes are eight letters
+        let t = rt_b64_pairs(url)
+        let p = dg_p
+        let q = s + 8
+        while i + 8 <= n {
+            let a = bor(bor(shl(ldb(p, i), 16), shl(ldb(p, i + 1), 8)), ldb(p, i + 2))
+            let b = bor(bor(shl(ldb(p, i + 3), 16), shl(ldb(p, i + 4), 8)), ldb(p, i + 5))
+            let left = bor(band(ld(t, shr(a, 12) * 2), 65535), shl(band(ld(t, band(a, 4095) * 2), 65535), 16))
+            let right = bor(band(ld(t, shr(b, 12) * 2), 65535), shl(band(ld(t, band(b, 4095) * 2), 65535), 16))
+            st(q, o, bor(left, shl(right, 32)))
+            i = i + 6
+            o = o + 8
+        }
+    } else if n > 96 {
         // whole groups with the 64 characters in a row, four letters in one store
         let t = rt_blk_alloc_raw(64, 0)
         while i < 64 {
@@ -368,7 +426,8 @@ fn rt_b64_encode(name, values, url) {
         o = o + 4
     }
     rt_dg_done()
-    return rt_seal(s)
+    st(s, 0, bor(ld(s, 0), 512))
+    return s
 }
 
 fn rt_base64(values) { return rt_b64_encode("std.encoding.base64", values, 0) }
@@ -406,6 +465,13 @@ fn rt_b64_decode(name, text, url) {
     var n = shr(ld(text, 0), 16)
     var i = 0
     var pads_in = 0
+    // (eight letters of ASCII without a "=" in one look: the signs lie at the end)
+    while i + 8 <= n {
+        let w = ld(text + 8, i)
+        let x = bxor(w, 4412750543122677053)
+        if band(bor(w, band(x - 72340172838076673, bxor(x, -1))), -9187201950435737472) != 0 { break }
+        i = i + 8
+    }
     while i < n {
         let c = ldb(text + 8, i)
         if c >= 128 { return rt_fail(rt_concat(name, ": string argument should contain only ASCII characters")) }
@@ -423,14 +489,28 @@ fn rt_b64_decode(name, text, url) {
     var pads = 0
     var failure = 0
     i = 0
-    if n > 64 {
+    if n > 4096 {
+        // eight letters are six bytes (a store writes eight), up to the end or the first that is none
+        let t = rt_b64_means(url)
+        let p = text + 8
+        while i + 8 <= n {
+            let w = ld(p, i)
+            let left = bor(bor(ld(t, band(w, 255) * 8), ld(t + 2048, band(shr(w, 5), 2040))), bor(ld(t + 4096, band(shr(w, 13), 2040)), ld(t + 6144, band(shr(w, 21), 2040))))
+            let right = bor(bor(ld(t, band(shr(w, 29), 2040)), ld(t + 2048, band(shr(w, 37), 2040))), bor(ld(t + 4096, band(shr(w, 45), 2040)), ld(t + 6144, band(shr(w, 53), 2040))))
+            if bor(left, right) < 0 { break }
+            st(out, o, bor(left, shl(right, 24)))
+            o = o + 6
+            i = i + 8
+        }
+    }
+    if n - i > 64 {
         // four letters at a time, up to the end or the first that is none
         let values = rt_blk_alloc_raw(256, 0)
         while i < 256 {
             stb(values, i, band(rt_b64_value(i, url), 255))
             i = i + 1
         }
-        i = 0
+        i = wdiv(o, 3) * 4
         while i + 4 <= n {
             let a = ldb(values, ldb(text + 8, i))
             let b = ldb(values, ldb(text + 8, i + 1))
@@ -508,14 +588,7 @@ fn rt_b64_decode(name, text, url) {
         if quad == 1 { return rt_fail(rt_b64_msg(name, rt_b64_invalid_count(o))) }
         return rt_fail(rt_b64_msg(name, "Incorrect padding"))
     }
-    let l = rt_list_new(o)
-    var k = 0
-    while k < o {
-        st(ld(l, 24), k * 8, shl(ldb(out, k), 1) + 1)
-        k = k + 1
-    }
-    rt_blk_free(out, total + 8)
-    return l
+    return rt_bytes_take(out, o)
 }
 
 fn rt_b64_msg(name, text) { return rt_concat(rt_concat(name, ": "), text) }

@@ -9,7 +9,7 @@
 **Появление**
 
 ```yumiscript native
-ui.appear(ui.card([ui.text("Hello")]), "blur", delay = 0.2)
+ui.appear(ui.card { text("Hello") }, "blur", delay = 0.2)
 ```
 
 Виды: `up`, `down`, `left`, `right`, `zoom`, `blur`, `fade`, `flip`. `again = true`: каждый раз.
@@ -17,7 +17,11 @@ ui.appear(ui.card([ui.text("Hello")]), "blur", delay = 0.2)
 **Список по очереди**
 
 ```yumiscript native
-ui.appear(ui.grid([ui.text("one"), ui.text("two"), ui.text("three")]), stagger = 0.1)
+ui.appear(ui.grid {
+    text("one")
+    text("two")
+    text("three")
+}, stagger = 0.1)
 ```
 
 `stagger`: пауза между частями в секундах.
@@ -33,7 +37,7 @@ ui.hover(ui.link("Buy", "/buy"), "shine")
 **Наклон к мыши**
 
 ```yumiscript native
-ui.tilt(ui.card([ui.text("Card")]), 8)
+ui.tilt(ui.card { text("Card") }, 8)
 ```
 
 Число в градусах.
@@ -41,7 +45,7 @@ ui.tilt(ui.card([ui.text("Card")]), 8)
 **Свет под мышью**
 
 ```yumiscript native
-ui.glow(ui.card([ui.text("Card")]), "#7aa2ff")
+ui.glow(ui.card { text("Card") }, "#7aa2ff")
 ```
 
 **Своё движение**
@@ -85,7 +89,9 @@ ui.reading_bar()
 **Страница стоит на месте**
 
 ```yumiscript native
-ui.pinned([ui.on_scroll(ui.title("Big"), [{"scale": 0.4}, {"scale": 1.5}])], screens = 3)
+ui.pinned(screens = 3) {
+    on_scroll(ui.title("Big"), [{"scale": 0.4}, {"scale": 1.5}])
+}
 ```
 
 Три экрана прокрутки. `on_scroll` внутри идёт всё это время.
@@ -93,7 +99,11 @@ ui.pinned([ui.on_scroll(ui.title("Big"), [{"scale": 0.4}, {"scale": 1.5}])], scr
 **Сцены по очереди**
 
 ```yumiscript native
-ui.scenes([ui.title("Morning"), ui.title("Day"), ui.title("Night")])
+ui.scenes {
+    title("Morning")
+    title("Day")
+    title("Night")
+}
 ```
 
 **Текст по частям**
@@ -121,7 +131,7 @@ ui.count_up(12500, after = "+")
 **Бегущая строка**
 
 ```yumiscript native
-ui.marquee(["Fast", "Quiet", "Light"].map(fn(word) => ui.span(word)), seconds = 30)
+ui.marquee(seconds = 30) { ["Fast", "Quiet", "Light"].map(fn(word) => span(word)) }
 ```
 
 Под мышью останавливается.
@@ -129,7 +139,10 @@ ui.marquee(["Fast", "Quiet", "Light"].map(fn(word) => ui.span(word)), seconds = 
 **Карусель**
 
 ```yumiscript native
-ui.carousel([ui.card([ui.text("One")]), ui.card([ui.text("Two")])], "Reviews", seconds = 5)
+ui.carousel(label = "Reviews", seconds = 5) {
+    card { text("One") }
+    card { text("Two") }
+}
 ```
 
 Без `seconds` листается только рукой.
@@ -137,7 +150,7 @@ ui.carousel([ui.card([ui.text("One")]), ui.card([ui.text("Two")])], "Reviews", s
 **Живой фон**
 
 ```yumiscript native
-ui.over(ui.backdrop("silk", ["#13d39a", "#4a62ff"]), [ui.title("On light")])
+ui.over(ui.backdrop("silk", ["#13d39a", "#4a62ff"])) { title("On light") }
 ```
 
 Виды: `aurora`, `silk`, `orb`, `stars`, `particles`, `grid`, `grain`. `ui.over` ставит части поверх любого фона: картинки, видео, 3D-сцены.
@@ -145,7 +158,7 @@ ui.over(ui.backdrop("silk", ["#13d39a", "#4a62ff"]), [ui.title("On light")])
 **Стекло**
 
 ```yumiscript native
-ui.glass(ui.card([ui.text("Clear")]))
+ui.glass(ui.card { text("Clear") })
 ```
 
 `ui.glass(item, tint = "#0b0f17", cover = 0.95)`: тёмное стекло для полосы поверх текста.
@@ -153,7 +166,7 @@ ui.glass(ui.card([ui.text("Clear")]))
 **Картинка ближе**
 
 ```yumiscript native
-ui.zoom(ui.picture("/files/hill.jpg", "A hill", {"aspect": "16 / 9", "fit": "cover"}))
+ui.zoom(ui.picture("/files/hill.jpg", "A hill", aspect = "16 / 9", fit = "cover"))
 ```
 
 `fit` обрезает картинку по рамке.
@@ -169,7 +182,7 @@ ui.video("/files/sea.mp4", "The sea")
 **Программа на странице**
 
 ```yumiscript native
-ui.embed("/lamp", "A lamp in 3D", {"height": 400})
+ui.embed("/lamp", "A lamp in 3D", height = 400)
 ```
 
 На сервере: `web.program(app, "/lamp", "lamp.yus", {"inside": true})`. Так 3D-сцена `std.draw` попадает на страницу.
@@ -177,7 +190,9 @@ ui.embed("/lamp", "A lamp in 3D", {"height": 400})
 **Картинка, которая открывается крупно**
 
 ```yumiscript native
-ui.lightbox(ui.picture("/small.jpg", "The sea"), [ui.picture("/large.jpg", "The sea")], "sea", "The sea")
+ui.lightbox(ui.picture("/small.jpg", "The sea"), name = "sea", label = "The sea") {
+    picture("/large.jpg", "The sea")
+}
 ```
 
 Стрелки и смахивание ведут к следующей, Escape закрывает. У каждого окна своё имя.
@@ -191,19 +206,27 @@ ui.compare(ui.picture("/before.jpg", "Before"), ui.picture("/after.jpg", "After"
 **Картинки разной высоты без дыр**
 
 ```yumiscript native
-ui.masonry([ui.picture("/a.jpg", "One"), ui.picture("/b.jpg", "Two")], 260, gap = 12)
+ui.masonry(width = 260, gap = 12) {
+    picture("/a.jpg", "One")
+    picture("/b.jpg", "Two")
+}
 ```
 
 **Слова поверх картинки, под мышью**
 
 ```yumiscript native
-ui.column([ui.picture("/a.jpg", "One"), ui.reveal(ui.text("One"))], {"position": "relative"})
+ui.column(position = "relative") {
+    picture("/a.jpg", "One")
+    reveal(ui.text("One"))
+}
 ```
 
 **Свой живой свет**
 
 ```yumiscript native
-ui.over(ui.paint([["fog", "#ff8f6b", {"size": 1.4, "speed": 0.5}], ["rays", "#ffd9a0", {"amount": 0.6}]]), [ui.title("Morning")])
+ui.over(ui.paint([["fog", "#ff8f6b", {"size": 1.4, "speed": 0.5}], ["rays", "#ffd9a0", {"amount": 0.6}]])) {
+    title("Morning")
+}
 ```
 
 Слои: `fog`, `waves`, `rays`, `rings`, `lights`, `dots`. Видеокарта складывает их для каждой точки.
@@ -219,7 +242,13 @@ ui.bend(ui.picture("/sea.jpg", "The sea"), 1)
 **Одна фигура перетекает в другую**
 
 ```yumiscript native
-ui.morph(["M12 2l3 7 7 3-7 3-3 7-3-7-7-3 7-3z", "M4 4h16v16H4z", "M12 3l9 18H3z"], 6, "#ffb86b", {"width": 200, "height": 200})
+ui.morph(
+    ["M12 2l3 7 7 3-7 3-3 7-3-7-7-3 7-3z", "M4 4h16v16H4z", "M12 3l9 18H3z"],
+    6,
+    "#ffb86b",
+    width = 200,
+    height = 200
+)
 ```
 
 **Меню для клавиатуры**
@@ -247,61 +276,66 @@ ui.wave([0.2, 0.7, 1, 0.5, 0.3], share = 0.4, color = "#7aa2ff")
 **Градиент**
 
 ```yumiscript native
-ui.card([], {"background": ui.gradient(["#7aa2ff", ["#ff7ad9", 80]], 135)})
+ui.card(background = ui.gradient(["#7aa2ff", ["#ff7ad9", 80]], 135)) { }
 ```
 
 **Буквы с градиентом**
 
 ```yumiscript native
-ui.title("Dawn", {"fill": ui.gradient(["#4aa8ff", "#ffc9a3"], 90)})
+ui.title("Dawn", fill = ui.gradient(["#4aa8ff", "#ffc9a3"], 90))
 ```
 
 **Размер для любого экрана**
 
 ```yumiscript native
-ui.title("Large", {"size": ui.fluid(40, 120)})
+ui.title("Large", size = ui.fluid(40, 120))
 ```
 
 **Телефон, планшет, компьютер**
 
 ```yumiscript native
-ui.grid([ui.text("a")], {"columns": [2, 1], "tablet": {"columns": [1]}, "phone": {"gap": 8}, "desktop": {"gap": 40}})
+ui.grid(columns = [2, 1], tablet = {"columns": [1]}, phone = {"gap": 8}, desktop = {"gap": 40}) {
+    text("a")
+}
 ```
 
 **Мышь, палец, клавиатура**
 
 ```yumiscript native
-ui.link("Go", "/", {"hover": {"color": "#7aa2ff"}, "active": {"scale": 0.97}, "focus": {"outline": "2px solid"}})
+ui.link("Go", "/", hover = {"color": "#7aa2ff"}, active = {"scale": 0.97}, focus = {"outline": "2px solid"})
 ```
 
 **Сетка с именами**
 
 ```yumiscript native
-ui.grid([ui.text("menu", {"area": "menu"}), ui.text("page", {"area": "page"})], {"areas": ["menu page"], "columns": [1, 3]})
+ui.grid(areas = ["menu page"], columns = [1, 3]) {
+    text("menu", area = "menu")
+    text("page", area = "page")
+}
 ```
 
 **Растворение**
 
 ```yumiscript native
-ui.picture("/files/hill.jpg", "A hill", {"mask": ui.fade_out("bottom")})
+ui.picture("/files/hill.jpg", "A hill", mask = ui.fade_out("bottom"))
 ```
 
 **Смешение с фоном**
 
 ```yumiscript native
-ui.title("Light", {"blend": "screen"})
+ui.title("Light", blend = "screen")
 ```
 
 **Свой шрифт**
 
 ```yumiscript native
-ui.title("Mine", {"font": ui.font("Mine", "/files/mine.woff2")})
+ui.title("Mine", font = ui.font("Mine", "/files/mine.woff2"))
 ```
 
 **Вид без движения**
 
 ```yumiscript native
-ui.card([], {"rotate": 4, "still": {"rotate": 0}})
+ui.card(rotate = 4, still = {"rotate": 0}) { }
 ```
 
 ## Переход между страницами

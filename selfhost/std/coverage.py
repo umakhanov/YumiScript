@@ -56,6 +56,17 @@ NOT_PORTED_REASON = {
     ("cli", "options"): "written in YumiScript in selfhost/std/_more_cli.yus, which only a native build loads (`yumiscript run` builds such a program natively); compared with the reference in tests/test_std_more.py",
     ("json", "load"): "written in YumiScript in selfhost/std/_more_json.yus, which only a native build loads; compared with the reference in tests/test_std_more.py",
     ("json", "save"): "written in YumiScript in selfhost/std/_more_json.yus, which only a native build loads; compared with the reference in tests/test_std_more.py",
+    ("math", "acos"): "written in YumiScript in selfhost/std/_more_math.yus, which only a native build loads; compared with Python in tests/test_std_more.py",
+    ("math", "asin"): "written in YumiScript in selfhost/std/_more_math.yus, which only a native build loads; compared with Python in tests/test_std_more.py",
+    ("math", "atan"): "written in YumiScript in selfhost/std/_more_math.yus, which only a native build loads; compared with Python in tests/test_std_more.py",
+    ("math", "atan2"): "written in YumiScript in selfhost/std/_more_math.yus, which only a native build loads; compared with Python in tests/test_std_more.py",
+    ("math", "degrees"): "written in YumiScript in selfhost/std/_more_math.yus, which only a native build loads; compared with Python in tests/test_std_more.py",
+    ("math", "exp"): "written in YumiScript in selfhost/std/_more_math.yus, which only a native build loads; compared with Python in tests/test_std_more.py",
+    ("math", "hypot"): "written in YumiScript in selfhost/std/_more_math.yus, which only a native build loads; compared with Python in tests/test_std_more.py",
+    ("math", "log10"): "written in YumiScript in selfhost/std/_more_math.yus, which only a native build loads; compared with Python in tests/test_std_more.py",
+    ("math", "log2"): "written in YumiScript in selfhost/std/_more_math.yus, which only a native build loads; compared with Python in tests/test_std_more.py",
+    ("math", "radians"): "written in YumiScript in selfhost/std/_more_math.yus, which only a native build loads; compared with Python in tests/test_std_more.py",
+    ("math", "tan"): "written in YumiScript in selfhost/std/_more_math.yus, which only a native build loads; compared with Python in tests/test_std_more.py",
     ("math", "bit_and"): "written in YumiScript in selfhost/std/_more_math.yus, which only a native build loads; compared with Python in tests/test_std_more.py",
     ("math", "bit_or"): "written in YumiScript in selfhost/std/_more_math.yus, which only a native build loads; compared with Python in tests/test_std_more.py",
     ("math", "bit_xor"): "written in YumiScript in selfhost/std/_more_math.yus, which only a native build loads; compared with Python in tests/test_std_more.py",
@@ -159,6 +170,8 @@ def copy_for_the_vm(folder):
     beside = os.path.relpath(HERE.parent, os.path.realpath(folder)).replace(os.sep, "/")
     for source in HERE.glob("*.yus"):
         text = source.read_text(encoding="utf-8").replace('import "../', f'import "{beside}/')
+        if source.name == "random.yus":  # the short way of the native runtime (std._bits.between) answers null: the library draws every number itself
+            text = text.replace("import std._bits as word\n", "fn _none(a, b) { return null }\n").replace("word.between(", "_none(")
         (Path(folder) / source.name).write_text(text, encoding="utf-8")
     shutil.copy(ROOT / "tests" / "fixtures" / "regex_model.yus", Path(folder) / "regex.yus")
 

@@ -5,11 +5,11 @@ test methods (`def test_*` in a class; subTests and generated cases are not expa
 
 | class | tests | meaning |
 |---|---|---|
-| oracle-run | 354 | the test (or a helper it calls) runs the oracle `python3 yumiscript.py run` on a program: a recorded reference run can replay the run part (`devtools/record_reference.py`, `selfhost/build/replay.yus`) |
-| environment | 40 | needs a network peer, browser, database server, emulator or Wine: stays a test of its own |
+| oracle-run | 357 | the test (or a helper it calls) runs the oracle `python3 yumiscript.py run` on a program: a recorded reference run can replay the run part (`devtools/record_reference.py`, `selfhost/build/replay.yus`) |
+| environment | 41 | needs a network peer, browser, database server, emulator or Wine: stays a test of its own |
 | internals | 106 | calls the Python implementation directly (`yumiscript_core`, `get_module`, parser, VM): checks the oracle's inside; stays an optional oracle test |
-| other | 1858 | tests of the YumiScript tools themselves (build tools, ypm, release, native-to-native); not oracle runs |
-| **all** | **2358** | in 222 modules |
+| other | 1887 | tests of the YumiScript tools themselves (build tools, ypm, release, native-to-native); not oracle runs |
+| **all** | **2391** | in 229 modules |
 
 | module | tests | oracle-run | environment | internals | other |
 |---|---|---|---|---|---|
@@ -39,9 +39,9 @@ test methods (`def test_*` in a class; subTests and generated cases are not expa
 | test_selfhost.py | 23 | 0 | 0 | 0 | 23 |
 | test_release.py | 22 | 0 | 0 | 0 | 22 |
 | test_native_runtime.py | 21 | 0 | 0 | 0 | 21 |
+| test_std_more.py | 21 | 19 | 0 | 0 | 2 |
 | test_miniapp.py | 20 | 0 | 0 | 0 | 20 |
 | test_source_extension.py | 20 | 0 | 0 | 3 | 17 |
-| test_std_more.py | 20 | 18 | 0 | 0 | 2 |
 | test_native_fsx.py | 18 | 0 | 0 | 0 | 18 |
 | test_native_http.py | 18 | 15 | 0 | 0 | 3 |
 | test_sessions.py | 18 | 0 | 0 | 4 | 14 |
@@ -106,6 +106,7 @@ test methods (`def test_*` in a class; subTests and generated cases are not expa
 | test_native_builder.py | 9 | 5 | 0 | 0 | 4 |
 | test_native_debugger.py | 9 | 0 | 0 | 0 | 9 |
 | test_native_p256.py | 9 | 0 | 1 | 0 | 8 |
+| test_parts.py | 9 | 0 | 0 | 0 | 9 |
 | test_test_command.py | 9 | 1 | 0 | 0 | 8 |
 | test_vm_yumiscript.py | 9 | 4 | 0 | 0 | 5 |
 | test_vm_yumiscript_imports.py | 9 | 9 | 0 | 0 | 0 |
@@ -150,12 +151,14 @@ test methods (`def test_*` in a class; subTests and generated cases are not expa
 | test_native_workers.py | 6 | 0 | 0 | 0 | 6 |
 | test_secrets_module.py | 6 | 0 | 0 | 0 | 6 |
 | test_ypm_yumiscript.py | 6 | 0 | 0 | 0 | 6 |
+| test_clock.py | 5 | 1 | 0 | 0 | 4 |
 | test_database_models.py | 5 | 0 | 0 | 0 | 5 |
 | test_import_tools.py | 5 | 0 | 0 | 0 | 5 |
 | test_native_database.py | 5 | 2 | 0 | 0 | 3 |
 | test_native_decimal.py | 5 | 0 | 0 | 0 | 5 |
 | test_native_helpers.py | 5 | 5 | 0 | 0 | 0 |
 | test_native_node_names.py | 5 | 5 | 0 | 0 | 0 |
+| test_native_packed_bytes.py | 5 | 0 | 0 | 0 | 5 |
 | test_native_tuples.py | 5 | 0 | 0 | 0 | 5 |
 | test_notes.py | 5 | 0 | 0 | 0 | 5 |
 | test_only_yumiscript.py | 5 | 0 | 0 | 1 | 4 |
@@ -164,6 +167,7 @@ test methods (`def test_*` in a class; subTests and generated cases are not expa
 | test_testrun_equivalence.py | 5 | 0 | 0 | 1 | 4 |
 | test_vm_index_marks.py | 5 | 1 | 0 | 0 | 4 |
 | test_beginner_errors.py | 4 | 1 | 0 | 0 | 3 |
+| test_database_words.py | 4 | 1 | 1 | 0 | 2 |
 | test_dev_native.py | 4 | 0 | 1 | 0 | 3 |
 | test_exercises.py | 4 | 0 | 0 | 0 | 4 |
 | test_exit_text.py | 4 | 1 | 0 | 0 | 3 |
@@ -174,6 +178,7 @@ test methods (`def test_*` in a class; subTests and generated cases are not expa
 | test_native_database_sqlite_h2.py | 4 | 0 | 0 | 0 | 4 |
 | test_native_nb.py | 4 | 4 | 0 | 0 | 0 |
 | test_native_pdeathsig.py | 4 | 0 | 0 | 0 | 4 |
+| test_native_quick_texts.py | 4 | 0 | 0 | 0 | 4 |
 | test_native_range.py | 4 | 0 | 0 | 0 | 4 |
 | test_native_sets.py | 4 | 0 | 0 | 0 | 4 |
 | test_native_stack_use.py | 4 | 0 | 3 | 0 | 1 |
@@ -185,6 +190,7 @@ test methods (`def test_*` in a class; subTests and generated cases are not expa
 | test_stability.py | 4 | 0 | 0 | 0 | 4 |
 | test_store.py | 4 | 0 | 0 | 0 | 4 |
 | test_api_client.py | 3 | 0 | 0 | 0 | 3 |
+| test_beside_calls.py | 3 | 0 | 0 | 0 | 3 |
 | test_check_elided.py | 3 | 0 | 0 | 0 | 3 |
 | test_native_config.py | 3 | 0 | 0 | 0 | 3 |
 | test_native_fastpaths.py | 3 | 0 | 0 | 0 | 3 |
@@ -215,6 +221,7 @@ test methods (`def test_*` in a class; subTests and generated cases are not expa
 | test_native_float_lists.py | 2 | 1 | 0 | 0 | 1 |
 | test_native_localtypes.py | 2 | 0 | 0 | 0 | 2 |
 | test_native_network.py | 2 | 0 | 0 | 0 | 2 |
+| test_native_number_sets.py | 2 | 0 | 0 | 0 | 2 |
 | test_native_quick_checks.py | 2 | 2 | 0 | 0 | 0 |
 | test_native_random.py | 2 | 0 | 0 | 0 | 2 |
 | test_native_readonly_params.py | 2 | 0 | 0 | 0 | 2 |

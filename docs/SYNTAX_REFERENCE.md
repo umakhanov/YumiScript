@@ -33,6 +33,8 @@ let long = {
 print(long)
 ```
 
+Numbers: `42`, `1_000_000` (one `_` between two digits means nothing), `0x1F`, `0b101`; with a fraction `2.5`, `3e8`, `2.5e-3`.
+
 In a text that starts with `f`, `$name` is the value of a variable and `${...}` the value of any expression; `$$` is the character `$`. A format may follow a colon: `${price:.2f}`, `${n:05}`, `${total:,}`, `${share:.1%}`, `${name:>10}`.
 
 ```yumiscript
@@ -123,6 +125,31 @@ print(clicks)
 ```
 
 `for` walks a list or a `range(a, b)` (the right end is excluded), also an object whose method `next()` returns the next item and `null` at the end. With two names, `for a, b in E`, the first is WHERE and the second is WHAT: the number from 0 and the item, or the key and the value of a map (a list inside the list is not taken apart, `for a, b in [[1, 2]]` gives `0` and `[1, 2]`; Python differs here). `continue` and `break` work in both loops. Default parameters: `fn f(a, b = a + 1)`; named arguments follow positional ones: `f(a = 2)`.
+
+A function of one value: `fn double(x) => x * 2`. A list made by a loop:
+
+```yumiscript
+let prices = [120, 80, 300]
+print([for p in prices { p * 2 }])
+print([for p in prices { if p > 100 { p } }])
+let goods = [["Tea", 3], ["Milk", 1]]
+for (name, price) in goods { print(name, price) }
+for i, (name, price) in goods { print(i + 1, name) }
+```
+
+Every value on a line of its own is an item. `(name, price)` takes a pair apart ([0036](yep/YEP-0036-lists-by-loops.md), [0037](yep/YEP-0037-short-functions.md), [0039](yep/YEP-0039-pairs-in-loops.md)).
+
+Braces behind a call hold its parts. They arrive as a list in the parameter `children`:
+
+```yumiscript
+fn box(name, children) => f"$name: ${children}"
+print(box("A") {
+    "first"
+    for i in range(2) { i }
+})
+```
+
+Inside, a value on a line of its own is a part, `null` is none and a list is its items. With the parts of `std.ui` this makes pages: [0035](yep/YEP-0035-parts-in-braces.md), [SITES_RU](SITES_RU.md).
 
 ## null
 

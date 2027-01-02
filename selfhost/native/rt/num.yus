@@ -259,190 +259,267 @@ fn fl_put(out, pos, c) {
     return pos + 1
 }
 
-fn rt_float_repr(bits) {
-    let neg = band(shr(bits, 63), 1)
-    let a = band(bits, F_ABS)
-    if a > F_INF { return "nan" }
-    if a == F_INF {
-        if neg == 1 { return "-inf" }
-        return "inf"
+// ---- POWERS OF TEN IN 128 BITS, for the ways between a double and its decimal text.  fl_ten_hi, fl_ten_lo: 10^k * 2^(127 - r) rounded UP to a whole number, r = floor(log2(10^k)), so the
+// highest bit is 1; exact for 0 <= k <= 55.  Each one is worked out with the big integers when it is asked for the first time, and kept: a program meets few of them.
+let TEN_LEAST = -345
+let TEN_MOST = 345
+var fl_tens = 0
+var fl_ten_hi = 0
+var fl_ten_lo = 0
+
+fn fl_ten(k) {
+    if fl_tens == 0 { fl_tens = rt_blk_alloc_raw((TEN_MOST - TEN_LEAST + 1) * 16, 1) }
+    let row = fl_tens + (k - TEN_LEAST) * 16
+    if ld(row, 0) == 0 {
+        let n = if k < 0 { 0 - k } else { k }
+        let power = rt_int_pow(21, n)
+        let limbs = rt_blk_alloc(FCAP * 8, 0)
+        var bits = 0
+        if band(power, 1) == 1 { bits = bg_bitlen(sar(power, 1)) } else { bits = bg_bits(power + 8, shr(ld(power, 0), 16)) }
+        var q = 0
+        var lost = 0
+        if k >= 0 and bits <= 128 { q = rt_mul(power, rt_int_pow(5, 128 - bits)) } else {
+            var top = power
+            var low = 0
+            if k >= 0 { low = rt_int_pow(5, bits - 128) } else {
+                top = rt_int_pow(5, 127 + bits)
+                low = power
+            }
+            q = rt_big_div(top, low)
+            lost = rt_big_mod(top, low) != 1
+        }
+        if lost == 1 { q = rt_add(q, 3) }
+        let from = bg_load(q, limbs)
+        var hi = 0
+        var lo = 0
+        var i = 0
+        while i < bg_n {
+            let limb = ld(from, i * 8)
+            let at = i * LBITS
+            if at < 64 {
+                lo = bor(lo, shl(limb, at))
+                if at > 64 - LBITS { hi = bor(hi, shr(limb, 64 - at)) }
+            } else if at < 128 { hi = bor(hi, shl(limb, at - 64)) }
+            i = i + 1
+        }
+        st(row, 8, lo)
+        st(row, 0, hi)
+        rt_blk_free(limbs, FCAP * 8)
     }
-    if a == 0 {
-        if neg == 1 { return "-0.0" }
-        return "0.0"
-    }
+    fl_ten_hi = ld(row, 0)
+    fl_ten_lo = ld(row, 8)
+    return 0
+}
+
+// a < b for words without a sign
+fn fl_below(a, b) { return bxor(a, F_SIGN) < bxor(b, F_SIGN) }
+
+// the 128-bit power times c, without its lower 128 bits; the last bit says whether anything stood there
+fn fl_round_to_odd(c) {
+    let hi = fl_ten_hi
+    let x = rt_mulh(fl_ten_lo, c)
+    let low = hi * c + x
+    var top = rt_mulh(hi, c)
+    if fl_below(low, x) { top = top + 1 }
+    if low != 0 and low != 1 { return bor(top, 1) }
+    return top
+}
+
+// THE SHORTEST DIGITS that give the double back, and of those the nearest: fl_digits (a whole number without zeros at its end) times 10^fl_exp.  `a`: the bits of a finite double above 0.
+// Raffaello Giulietti's way (Schubfach): the ends of the interval of the double and the double itself are multiplied by one power of ten, and the digits are read off with a few comparisons.
+// rt_float_digits_long below is the old way with big integers; the tests hold the two against each other.
+var fl_digits = 0
+var fl_exp = 0
+
+fn fl_shortest(a) {
     let ex = shr(a, 52)
-    var f = band(a, M52)
-    var e = -1074
+    var c = band(a, M52)
+    var q = -1074
+    var closer = 0
     if ex != 0 {
-        f = f + B52
-        e = ex - 1075
-    }
-    var even = 0
-    if band(f, 1) == 0 { even = 1 }
-    var edge = 0
-    if f == B52 and ex > 1 { edge = 1 }
-    let r = rt_blk_alloc(FCAP * 8, 0)
-    let s = rt_blk_alloc(FCAP * 8, 0)
-    let mp = rt_blk_alloc(FCAP * 8, 0)
-    let mm = rt_blk_alloc(FCAP * 8, 0)
-    let tmp = rt_blk_alloc(FCAP * 8, 0)
-    let ft = rt_blk_alloc(32, 0)
-    st(ft, 0, band(f, LMASK))
-    st(ft, 8, shr(f, LBITS))
-    var nr = 0
-    var ns = 0
-    var nmp = 0
-    var nmm = 0
-    if e >= 0 {
-        if edge == 0 {
-            nr = bg_shl_mag(ft, 2, e + 1, r)
-            ns = bg_set_pow2(s, 1)
-            nmp = bg_set_pow2(mp, e)
-        } else {
-            nr = bg_shl_mag(ft, 2, e + 2, r)
-            ns = bg_set_pow2(s, 2)
-            nmp = bg_set_pow2(mp, e + 1)
-        }
-        nmm = bg_set_pow2(mm, e)
-    } else {
-        if edge == 0 {
-            nr = bg_shl_mag(ft, 2, 1, r)
-            ns = bg_set_pow2(s, 1 - e)
-            nmp = bg_set_pow2(mp, 0)
-        } else {
-            nr = bg_shl_mag(ft, 2, 2, r)
-            ns = bg_set_pow2(s, 2 - e)
-            nmp = bg_set_pow2(mp, 1)
-        }
-        nmm = bg_set_pow2(mm, 0)
-    }
-    nr = bg_strip(r, nr)
-    // estimate of the decimal exponent k (value = 0.DIGITS * 10^k): never above the true one, raised by the loop below
-    var k = sar((e + bg_bitlen(f) - 1) * 78913, 18) - 1
-    if k >= 0 {
-        ns = bg_mulpow10(s, ns, k)
-    } else {
-        nr = bg_mulpow10(r, nr, 0 - k)
-        nmp = bg_mulpow10(mp, nmp, 0 - k)
-        nmm = bg_mulpow10(mm, nmm, 0 - k)
-    }
-    while true {
-        var nt = bg_add_mag(r, nr, mp, nmp, tmp)
-        nt = bg_strip(tmp, nt)
-        let c = bg_cmp_mag(tmp, nt, s, ns)
-        if (even == 1 and c >= 0) or (even == 0 and c > 0) {
-            ns = bg_mulsmall(s, ns, 10)
-            k = k + 1
-        } else {
-            break
-        }
-    }
-    let dg = rt_blk_alloc(64, 0)
-    var nd = 0
-    while true {
-        nr = bg_mulsmall(r, nr, 10)
-        nmp = bg_mulsmall(mp, nmp, 10)
-        nmm = bg_mulsmall(mm, nmm, 10)
-        var d = 0
-        while bg_cmp_mag(r, nr, s, ns) >= 0 {
-            nr = bg_strip(r, bg_sub_mag(r, nr, s, ns, r))
-            d = d + 1
-        }
-        let c1 = bg_cmp_mag(r, nr, mm, nmm)
-        var tc1 = 0
-        if (even == 1 and c1 <= 0) or (even == 0 and c1 < 0) { tc1 = 1 }
-        var nt = bg_add_mag(r, nr, mp, nmp, tmp)
-        nt = bg_strip(tmp, nt)
-        let c2 = bg_cmp_mag(tmp, nt, s, ns)
-        var tc2 = 0
-        if (even == 1 and c2 >= 0) or (even == 0 and c2 > 0) { tc2 = 1 }
-        if tc1 == 0 and tc2 == 0 {
-            stb(dg, nd, 48 + d)
-            nd = nd + 1
-        } else {
-            var dd = d
-            if tc1 == 0 and tc2 == 1 {
-                dd = d + 1
-            } else if tc1 == 1 and tc2 == 1 {
-                memcpy(tmp, r, nr * 8)
-                let n2 = bg_mulsmall(tmp, nr, 2)
-                let c3 = bg_cmp_mag(tmp, n2, s, ns)
-                if c3 > 0 { dd = d + 1 }
-                if c3 == 0 and band(d, 1) == 1 { dd = d + 1 }
+        if c == 0 and ex > 1 { closer = 1 }
+        c = c + B52
+        q = ex - 1075
+        // a whole number below 2^53: its own digits
+        if q <= 0 and q > -53 {
+            let whole = shr(c, 0 - q)
+            if shl(whole, 0 - q) == c {
+                fl_exp = 0
+                fl_digits = whole
+                fl_strip_zeros()
+                return 0
             }
-            stb(dg, nd, 48 + dd)
-            nd = nd + 1
-            break
         }
     }
-    let out = rt_blk_alloc(64, 0)
+    let odd = band(c, 1)
+    let k = sar(q * 1262611 - closer * 524031, 22)
+    fl_ten(0 - k)
+    let h = q + sar((0 - k) * 1741647, 19) + 1
+    let c4 = c * 4
+    let lower = fl_round_to_odd(shl(c4 - 2 + closer, h)) + odd
+    let mid = fl_round_to_odd(shl(c4, h))
+    let upper = fl_round_to_odd(shl(c4 + 2, h)) - odd
+    let s = shr(mid, 2)
+    fl_exp = k
+    if s >= 10 {
+        let sp = wdiv(s, 10)
+        let under = lower <= 40 * sp
+        let over = 40 * sp + 40 <= upper
+        if under != over {
+            fl_digits = sp + over
+            fl_exp = k + 1
+            fl_strip_zeros()
+            return 0
+        }
+    }
+    let under = lower <= 4 * s
+    let over = 4 * s + 4 <= upper
+    if under != over {
+        fl_digits = s + over
+    } else {
+        let half = 4 * s + 2
+        fl_digits = s
+        if mid > half or (mid == half and band(s, 1) == 1) { fl_digits = s + 1 }
+    }
+    fl_strip_zeros()
+    return 0
+}
+
+fn fl_strip_zeros() {
+    var d = fl_digits
+    var e = fl_exp
+    while true {
+        let t = wdiv(d, 10)
+        if t * 10 != d { break }
+        d = t
+        e = e + 1
+    }
+    fl_digits = d
+    fl_exp = e
+    return 0
+}
+
+// how many decimal digits x > 0 has
+fn fl_count(x) {
+    var n = 1
+    var t = x
+    while t >= 1000 {
+        t = wdiv(t, 1000)
+        n = n + 3
+    }
+    if t >= 100 { return n + 2 }
+    if t >= 10 { return n + 1 }
+    return n
+}
+
+// the `n` digits of x end before p + n
+fn fl_put_digits(p, n, x) {
+    var t = x
+    var i = n
+    // two digits for one division
+    while i >= 2 {
+        let u = wdiv(t, 100)
+        let two = t - u * 100
+        let ten = shr(two * 103, 10)
+        i = i - 2
+        stb(p, i, 48 + ten)
+        stb(p, i + 1, 48 + two - ten * 10)
+        t = u
+    }
+    if i == 1 { stb(p, 0, 48 + t - wdiv(t, 10) * 10) }
+    return 0
+}
+
+// the text of a double, as str() and print show it, at `out` (32 bytes are enough); its length
+fn rt_float_put(out, bits) {
     var pos = 0
-    if neg == 1 { pos = fl_put(out, pos, 45) }
+    let a = band(bits, F_ABS)
+    if a > F_INF { return fl_put_text(out, 0, "nan") }
+    if bits < 0 {
+        stb(out, 0, 45)
+        pos = 1
+    }
+    if a == F_INF { return fl_put_text(out, pos, "inf") }
+    if a == 0 { return fl_put_text(out, pos, "0.0") }
+    fl_shortest(a)
+    let digits = fl_digits
+    let nd = fl_count(digits)
+    let k = nd + fl_exp            // the value is 0.DIGITS * 10^k
     if k > 16 or k <= -4 {
-        pos = fl_put(out, pos, ldb(dg, 0))
-        if nd > 1 {
-            pos = fl_put(out, pos, 46)
-            var i = 1
-            while i < nd {
-                pos = fl_put(out, pos, ldb(dg, i))
-                i = i + 1
-            }
+        if nd == 1 {
+            stb(out, pos, 48 + digits)
+            pos = pos + 1
+        } else {
+            fl_put_digits(out + pos + 1, nd, digits)
+            stb(out, pos, ldb(out, pos + 1))
+            stb(out, pos + 1, 46)
+            pos = pos + nd + 1
         }
-        pos = fl_put(out, pos, 101)
+        stb(out, pos, 101)
+        pos = pos + 1
         var x10 = k - 1
         if x10 < 0 {
-            pos = fl_put(out, pos, 45)
+            stb(out, pos, 45)
             x10 = 0 - x10
-        } else {
-            pos = fl_put(out, pos, 43)
-        }
-        if x10 >= 100 { pos = fl_put(out, pos, 48 + wdiv(x10, 100)) }
-        pos = fl_put(out, pos, 48 + wrem(wdiv(x10, 10), 10))
-        pos = fl_put(out, pos, 48 + wrem(x10, 10))
-    } else if k <= 0 {
-        pos = fl_put(out, pos, 48)
-        pos = fl_put(out, pos, 46)
-        var z = 0
-        while z < 0 - k {
-            pos = fl_put(out, pos, 48)
+        } else { stb(out, pos, 43) }
+        pos = pos + 1
+        let width = if x10 >= 100 { 3 } else { 2 }
+        fl_put_digits(out + pos, width, x10)
+        return pos + width
+    }
+    if k <= 0 {
+        stb(out, pos, 48)
+        stb(out, pos + 1, 46)
+        pos = pos + 2
+        var z = k
+        while z < 0 {
+            stb(out, pos, 48)
+            pos = pos + 1
             z = z + 1
         }
-        var i = 0
-        while i < nd {
-            pos = fl_put(out, pos, ldb(dg, i))
-            i = i + 1
-        }
-    } else if k >= nd {
-        var i = 0
-        while i < nd {
-            pos = fl_put(out, pos, ldb(dg, i))
-            i = i + 1
-        }
-        while i < k {
-            pos = fl_put(out, pos, 48)
-            i = i + 1
-        }
-        pos = fl_put(out, pos, 46)
-        pos = fl_put(out, pos, 48)
-    } else {
-        var i = 0
-        while i < nd {
-            if i == k { pos = fl_put(out, pos, 46) }
-            pos = fl_put(out, pos, ldb(dg, i))
-            i = i + 1
-        }
+        fl_put_digits(out + pos, nd, digits)
+        return pos + nd
     }
-    let text = rt_str_from(out, pos)
-    rt_blk_free(out, 64)
-    rt_blk_free(dg, 64)
-    rt_blk_free(ft, 32)
-    rt_blk_free(tmp, FCAP * 8)
-    rt_blk_free(mm, FCAP * 8)
-    rt_blk_free(mp, FCAP * 8)
-    rt_blk_free(s, FCAP * 8)
-    rt_blk_free(r, FCAP * 8)
-    return text
+    if k >= nd {
+        fl_put_digits(out + pos, nd, digits)
+        pos = pos + nd
+        var i = nd
+        while i < k {
+            stb(out, pos, 48)
+            pos = pos + 1
+            i = i + 1
+        }
+        stb(out, pos, 46)
+        stb(out, pos + 1, 48)
+        return pos + 2
+    }
+    // the digits behind the point stand one place further
+    fl_put_digits(out + pos + 1, nd, digits)
+    var i = 0
+    while i < k {
+        stb(out, pos + i, ldb(out, pos + i + 1))
+        i = i + 1
+    }
+    stb(out, pos + k, 46)
+    return pos + nd + 1
+}
+
+fn fl_put_text(out, pos, text) {
+    let n = shr(ld(text, 0), 16)
+    var i = 0
+    while i < n {
+        stb(out, pos + i, ldb(text + 8, i))
+        i = i + 1
+    }
+    return pos + n
+}
+
+var fl_room = 0
+
+fn rt_float_repr(bits) {
+    if fl_room == 0 { fl_room = rt_blk_alloc_raw(64, 0) }
+    let n = rt_float_put(fl_room, bits)
+    return rt_str_from(fl_room, n)
 }
 
 // ---------------------------------------------------------------------------------------------- text -> float
@@ -503,6 +580,109 @@ fn fl_text_fail(v) {
     return rt_fail(rt_concat("could not convert string to float: ", rt_repr(v)))
 }
 
+// The double nearest to w * 10^q (w > 0, any 64 bits; -342 <= q <= 308), its bits; 0 when this way does not tell.  Daniel Lemire's: the highest bits of w times the power of ten, 128 of them
+// when 64 leave a doubt.
+fn fl_nearest(w0, q) {
+    if w0 > 0 and w0 <= TWO53 and q >= -22 and q <= 22 {
+        // both are doubles without an error, so one operation rounds once
+        let ten = fl_ten_double(if q < 0 { 0 - q } else { q })
+        if q < 0 { return fdiv(i2f(w0), ten) }
+        return fmul(i2f(w0), ten)
+    }
+    fl_ten(q)
+    var w = w0
+    var lz = 0
+    while w > 0 {
+        w = shl(w, 1)
+        lz = lz + 1
+    }
+    var hi = fl_ten_hi
+    var lo = fl_ten_lo
+    if q > 55 {
+        // (this way wants the power rounded down)
+        if lo == 0 { hi = hi - 1 }
+        lo = lo - 1
+    }
+    var high = rt_mulh(w, hi)
+    var low = w * hi
+    if band(high, 511) == 511 {
+        let more = rt_mulh(w, lo)
+        low = low + more
+        if fl_below(low, more) { high = high + 1 }
+        if low == -1 and (q < -27 or q > 55) { return 0 }
+    }
+    let upper = shr(high, 63)
+    let cut = upper + 9
+    var m = shr(high, cut)
+    let e = sar(217706 * q, 16) + 63 + upper - lz + 1023
+    if e <= 0 or e >= 2047 { return 0 }
+    // exactly between two doubles: the even one
+    if (low == 0 or low == 1) and q >= -4 and q <= 23 and band(m, 3) == 1 {
+        if shl(m, cut) == high { m = m - 1 }
+    }
+    m = shr(m + band(m, 1), 1)
+    if m >= TWO53 { return shl(e + 1, 52) * (e < 2046) }
+    return shl(e, 52) + band(m, M52)
+}
+
+// 10^k as a double, k <= 22
+fn fl_ten_double(k) {
+    var x = 1
+    var i = 0
+    let whole = if k > 18 { 18 } else { k }
+    while i < whole {
+        x = x * 10
+        i = i + 1
+    }
+    var d = i2f(x)
+    while i < k {
+        d = fmul(d, i2f(10))
+        i = i + 1
+    }
+    return d
+}
+
+// the bits of the number written in the bytes j .. end of p (without its sign), 0 when it is not written plainly or is 0
+fn fl_read(p, j, end) {
+    var w = 0
+    var k = j
+    var digits = 0
+    var point = -1
+    while k < end {
+        let c = ldb(p, k) - 48
+        if c >= 0 and c <= 9 {
+            w = w * 10 + c
+            if w != 0 { digits = digits + 1 }
+        } else if c == -2 and point < 0 { point = k } else { break }
+        k = k + 1
+    }
+    if w == 0 or digits > 19 { return 0 }
+    if k - j == 1 and point >= 0 { return 0 }
+    var q = 0
+    if point >= 0 { q = point + 1 - k }
+    if k < end {
+        let c = ldb(p, k)
+        if c != 101 and c != 69 { return 0 }
+        k = k + 1
+        var minus = 0
+        if k < end and (ldb(p, k) == 45 or ldb(p, k) == 43) {
+            minus = ldb(p, k) == 45
+            k = k + 1
+        }
+        if k >= end or end - k > 4 { return 0 }
+        var x = 0
+        while k < end {
+            let d = ldb(p, k) - 48
+            if d < 0 or d > 9 { return 0 }
+            x = x * 10 + d
+            k = k + 1
+        }
+        if minus == 1 { q = q - x } else { q = q + x }
+    }
+    if q < -340 or q > 308 { return 0 }
+    return fl_nearest(w, q)
+}
+
 // float("text"): returns the bits of the correctly rounded double
 fn rt_float_text(v) {
     let n = shr(ld(v, 0), 16)
@@ -520,6 +700,9 @@ fn rt_float_text(v) {
     if neg == 1 { sign = F_SIGN }
     if fl_match_ci(p, j, end, "inf") == 1 or fl_match_ci(p, j, end, "infinity") == 1 { return bor(F_INF, sign) }
     if fl_match_ci(p, j, end, "nan") == 1 { return F_NAN }
+    // up to 19 digits, a point and an exponent, nothing else: no digit is copied
+    let quick = fl_read(p, j, end)
+    if quick != 0 { return bor(quick, sign) }
     let dg = rt_blk_alloc(end - j + 8, 0)
     var nd = 0
     var fd = 0
@@ -1398,6 +1581,173 @@ fn dd_small(t, s) {
     return 0
 }
 
+// ---- THE QUICK WAY of sin, cos and log: the same double-doubles, but only for the terms that need them, the rest of the series in doubles.  The error is below hi * 2^-62; when both
+// ends of a bound of 2^-60 round to the same double, that is the correctly rounded one, else the long way below decides (about one call in a hundred).
+let QUICK_OPEN = -1
+
+fn dd_settled(hi, lo) {
+    let e = fmul(band(hi, F_ABS), 4336966441157787648)
+    let a = fadd(hi, fsub(lo, e))
+    if a == fadd(hi, fadd(lo, e)) { return a }
+    return QUICK_OPEN
+}
+
+// THE QUICKEST WAY: the first term of the series and what is lost of it exactly, the rest in doubles.  r = rh + rl (rl is below 2^-53 rh), z = rh^2, |r| <= pi / 4 (and a little more).
+//   sin: rh + (rl (1 - z / 2) - c), c = rh z (1/6 - z / 120 + ...).  In units of 2^-53 c: z 1, the sum of the series 1.7 (its last step, its last constant, what the steps before leave), two products 2,
+//        the sum with rl 1: less than 6.
+//   cos: 1 - z / 2 + (what the subtraction lost, exactly - half of what z lost, exactly - rh rl + q), q = z^2 (1/24 - ...).  In units of 2^-53 q: z twice 2, the series 1.7, two products 2, the sums 2: less than 8.
+// The bounds below take 10, and 2^-61 of the result for what the reduction by pi / 2 leaves (above: 2^-62).  Where the two ends are not the same double the next way decides (about one call in ten).
+fn fl_sin_first(rh, rl) {
+    let z = fmul(rh, rh)
+    // 1/6 - z / 120 + z^2 / 5040 - ... + z^7 / 17!
+    var t = 4311945469071521138
+    t = fadd(fmul(t, z), -4872062899121471145)
+    t = fadd(fmul(t, z), 4389130328383466826)
+    t = fadd(fmul(t, z), -4797767418267846625)
+    t = fadd(fmul(t, z), 4460272573143870729)
+    t = fadd(fmul(t, z), -4730215272828025628)
+    t = fadd(fmul(t, z), 4523617214285662004)
+    t = fadd(fmul(t, z), -4671919876300759014)
+    t = fadd(fmul(t, z), 4575957461383581969)
+    t = fadd(fmul(t, z), -4628199217061079723)
+    let c = fmul(fmul(rh, z), t)
+    let low = fadd(c, fmul(rl, fsub(C_ONE, fmul(C_HALF, z))))
+    let e = fadd(fmul(band(c, F_ABS), 4383128337338335232), fmul(band(rh, F_ABS), 4332462841530417152))
+    let a = fadd(rh, fsub(low, e))
+    if a == fadd(rh, fadd(low, e)) { return a }
+    return QUICK_OPEN
+}
+
+fn fl_cos_first(rh, rl) {
+    let z = dd_two_prod(rh, rh)
+    let zl = dd_l
+    // 1/24 - z / 720 + ... - z^7 / 18!
+    var t = 4331992437988917797
+    t = fadd(fmul(t, z), -4853048094864343657)
+    t = fadd(fmul(t, z), 4407590220077447199)
+    t = fadd(fmul(t, z), -4780226356266894179)
+    t = fadd(fmul(t, z), 4477122120089393304)
+    t = fadd(fmul(t, z), -4714566979057836196)
+    t = fadd(fmul(t, z), 4537941361671905306)
+    t = fadd(fmul(t, z), -4659324094485795817)
+    t = fadd(fmul(t, z), 4586165620538955093)
+    let half = fmul(C_HALF, z)
+    let w = fsub(C_ONE, half)
+    let q = fmul(fmul(z, z), t)
+    let low = fadd(fsub(fsub(fsub(C_ONE, w), half), fadd(fmul(C_HALF, zl), fmul(rh, rl))), q)
+    let e = fadd(fmul(q, 4383128337338335232), 4332462841530417152)
+    let a = fadd(w, fsub(low, e))
+    if a == fadd(w, fadd(low, e)) { return a }
+    return QUICK_OPEN
+}
+
+// sin (want_cos 0) or cos (1) for 2^-27 <= x < 2^20
+fn fl_sincos_quick(x, want_cos) {
+    var rh = x
+    var rl = 0
+    var quad = 0
+    if x >= 4605249457297304856 {
+        let n = f2i(fadd(fmul(x, 4603909380684499075), C_HALF))
+        let nd = i2f(n)
+        // pi / 2 in three parts; the products with the first two are exact
+        let t = fsub(x, fmul(nd, 4609753056924401664))
+        let h = dd_two_sum(t, bxor(fmul(nd, 4454258360616747008), F_SIGN))
+        dd_quick(h, fsub(dd_l, fmul(nd, 4297306550709743731)))
+        rh = dd_h
+        rl = dd_l
+        if band(rh, F_ABS) < 4481081629233643520 { return QUICK_OPEN }
+        quad = band(n, 3)
+    }
+    let use_cos = bxor(want_cos, band(quad, 1))
+    var negate = quad >= 2
+    if want_cos == 1 { negate = quad == 1 or quad == 2 }
+    var first = QUICK_OPEN
+    if use_cos == 1 { first = fl_cos_first(rh, rl) } else { first = fl_sin_first(rh, rl) }
+    if first != QUICK_OPEN {
+        if negate == 1 { return bxor(first, F_SIGN) }
+        return first
+    }
+    let zh = dd_two_prod(rh, rh)
+    let zl = fadd(dd_l, fmul(fmul(C_TWO, rh), rl))
+    if use_cos == 1 {
+        var t = 4331992437988917797
+        t = fadd(fmul(t, zh), -4853048094864343657)
+        t = fadd(fmul(t, zh), 4407590220077447199)
+        t = fadd(fmul(t, zh), -4780226356266894179)
+        t = fadd(fmul(t, zh), 4477122120089393304)
+        t = fadd(fmul(t, zh), -4714566979057836196)
+        t = fadd(fmul(t, zh), 4537941361671905306)
+        t = fadd(fmul(t, zh), -4659324094485795817)
+        dd_quick(4586165620538955093, fadd(4342971240660948309, fmul(t, zh)))
+        dd_mul(dd_h, dd_l, zh, zl)
+        dd_add(-4620693217682128896, 0, dd_h, dd_l)
+        dd_mul(dd_h, dd_l, zh, zl)
+        dd_add(C_ONE, 0, dd_h, dd_l)
+    } else {
+        var t = 4311945469071521138
+        t = fadd(fmul(t, zh), -4872062899121471145)
+        t = fadd(fmul(t, zh), 4389130328383466826)
+        t = fadd(fmul(t, zh), -4797767418267846625)
+        t = fadd(fmul(t, zh), 4460272573143870729)
+        t = fadd(fmul(t, zh), -4730215272828025628)
+        t = fadd(fmul(t, zh), 4523617214285662004)
+        t = fadd(fmul(t, zh), -4671919876300759014)
+        dd_quick(4575957461383581969, fadd(4323755882250834193, fmul(t, zh)))
+        dd_mul(dd_h, dd_l, zh, zl)
+        dd_add(-4628199217061079723, -4871393596939086507, dd_h, dd_l)
+        dd_mul(dd_h, dd_l, zh, zl)
+        dd_mul(dd_h, dd_l, rh, rl)
+        dd_add(rh, rl, dd_h, dd_l)
+    }
+    let r = dd_settled(dd_h, dd_l)
+    if r != QUICK_OPEN and negate == 1 { return bxor(r, F_SIGN) }
+    return r
+}
+
+// the natural logarithm of a finite double x >= 2^-1022
+fn fl_log_quick(x) {
+    var k = shr(x, 52) - 1023
+    var m = bor(band(x, M52), 4607182418800017408)
+    if m > C_SQRT2 {
+        m = m - B52
+        k = k + 1
+    }
+    let num = fsub(m, C_ONE)
+    if num == 0 { return QUICK_OPEN }
+    let below = dd_two_sum(m, C_ONE)
+    dd_div(num, 0, below, dd_l)
+    let sh = dd_h
+    let sl = dd_l
+    dd_mul(sh, sl, sh, sl)
+    let zh = dd_h
+    let zl = dd_l
+    var t = 4584809698070499460
+    t = fadd(fmul(t, zh), 4585130310279789462)
+    t = fadd(fmul(t, zh), 4585498420594159464)
+    t = fadd(fmul(t, zh), 4585925428558828667)
+    t = fadd(fmul(t, zh), 4586426698778222948)
+    t = fadd(fmul(t, zh), 4587023449039406616)
+    t = fadd(fmul(t, zh), 4587745830934523688)
+    t = fadd(fmul(t, zh), 4588638185040256542)
+    t = fadd(fmul(t, zh), 4589468260265693457)
+    t = fadd(fmul(t, zh), 4590207312512236308)
+    t = fadd(fmul(t, zh), 4591215111030249286)
+    t = fadd(fmul(t, zh), 4592670820000712476)
+    t = fadd(fmul(t, zh), 4594314991293244562)
+    dd_quick(4596373779694328218, fadd(-4870192637038454374, fmul(t, zh)))
+    dd_mul(dd_h, dd_l, zh, zl)
+    dd_add(4599676419421066581, 4356482039543059797, dd_h, dd_l)
+    dd_mul(dd_h, dd_l, zh, zl)
+    dd_mul(dd_h, dd_l, sh, sl)
+    dd_add(sh, sl, dd_h, dd_l)
+    let lh = fmul(dd_h, C_TWO)
+    let ll = fmul(dd_l, C_TWO)
+    if k == 0 { return dd_settled(lh, ll) }
+    dd_mul_d(C_LN2_H, C_LN2_L, i2f(k))
+    dd_add(dd_h, dd_l, lh, ll)
+    return dd_settled(dd_h, dd_l)
+}
+
 // natural logarithm of the positive finite double x as a dd (dd_h, dd_l)
 fn dd_log(x) {
     var xb = x
@@ -1622,6 +1972,13 @@ fn fl_sincos(x, want_cos) {
         if want_cos == 1 { return C_ONE }
         return x
     }
+    if ax < 4697254411347427328 {
+        let quick = fl_sincos_quick(ax, want_cos)
+        if quick != QUICK_OPEN {
+            if want_cos == 0 and x < 0 { return bxor(quick, F_SIGN) }
+            return quick
+        }
+    }
     var rh = ax
     var rl = 0
     var quad = 0
@@ -1666,6 +2023,10 @@ fn rt_math_cos(v) {
 
 fn fl_log_double(x) {
     if x == F_INF { return F_INF }
+    if x >= B52 {
+        let quick = fl_log_quick(x)
+        if quick != QUICK_OPEN { return quick }
+    }
     dd_log(x)
     return fadd(dd_h, dd_l)
 }
@@ -1758,12 +2119,260 @@ fn rt_round_f0(bits) {
     return t
 }
 
+// x * 10^n for the double x >= 0 (its bits) and 0 <= n <= 18, rounded to a whole number, half to even, from the exact value of the double; -1 when it does not fit a word
+fn fl_scaled(ax, n) {
+    let ex = shr(ax, 52)
+    var m = band(ax, M52)
+    var cut = 1074
+    if ex != 0 {
+        m = m + B52
+        cut = 1075 - ex
+    }
+    if cut <= 0 { return -1 }
+    var ten = 1
+    var i = 0
+    while i < n {
+        ten = ten * 10
+        i = i + 1
+    }
+    let hi = rt_mulh(m, ten)
+    let lo = m * ten
+    // (the product is below 2^114)
+    if cut >= 116 { return 0 }
+    var q = 0
+    var half = 0           // what is cut off beside one half: -1 below, 0 the same, 1 above
+    if cut >= 64 {
+        let c = cut - 64
+        q = shr(hi, c)
+        let part = hi - shl(q, c)
+        if c == 0 {
+            half = -1
+            if lo < 0 { half = lo != F_SIGN }
+        } else {
+            let middle = shl(1, c - 1)
+            half = -1
+            if part > middle or (part == middle and lo != 0) { half = 1 }
+            if part == middle and lo == 0 { half = 0 }
+        }
+    } else {
+        if shr(hi, cut - 1) != 0 { return -1 }
+        q = bor(shl(hi, 64 - cut), shr(lo, cut))
+        let part = band(lo, shl(1, cut) - 1)
+        let middle = shl(1, cut - 1)
+        half = -1
+        if part > middle { half = 1 }
+        if part == middle { half = 0 }
+    }
+    if half == 1 or (half == 0 and band(q, 1) == 1) { q = q + 1 }
+    return q
+}
+
+// ${VALUE:FORMAT} (docs/yep/YEP-0007-expressions-in-texts.md) for the usual values and formats; null for the rest, which form_as of std/_values.yus works out, or says what is wrong
+var fl_form = 0
+
+fn rt_form_quick(v, spec) {
+    let sh = ld(spec, 0)
+    if band(sh, 512) == 0 { return NULL }
+    let n = shr(sh, 16)
+    let s = spec + 8
+    if n == 0 { return NULL }
+    var at = 0
+    var fill = 32
+    var align = 0
+    var c = ldb(s, 0)
+    if n > 1 {
+        let d = ldb(s, 1)
+        if d == 60 or d == 62 or d == 94 {
+            fill = c
+            align = d
+            at = 2
+        }
+    }
+    if align == 0 and (c == 60 or c == 62 or c == 94) {
+        align = c
+        at = 1
+    }
+    var plus = 0
+    if at < n and (ldb(s, at) == 43 or ldb(s, at) == 45) {
+        plus = ldb(s, at)
+        at = at + 1
+    }
+    var zeros = 0
+    if at < n and ldb(s, at) == 48 {
+        zeros = 1
+        at = at + 1
+    }
+    var width = 0
+    let from = at
+    while at < n and at - from < 4 and ldb(s, at) >= 48 and ldb(s, at) <= 57 {
+        width = width * 10 + ldb(s, at) - 48
+        at = at + 1
+    }
+    var comma = 0
+    if at < n and ldb(s, at) == 44 {
+        comma = 1
+        at = at + 1
+    }
+    var places = -1
+    if at < n and ldb(s, at) == 46 {
+        at = at + 1
+        let begin = at
+        places = 0
+        while at < n and at - begin < 3 and ldb(s, at) >= 48 and ldb(s, at) <= 57 {
+            places = places * 10 + ldb(s, at) - 48
+            at = at + 1
+        }
+        if at == begin { return NULL }
+    }
+    var letter = 0
+    if at < n {
+        letter = ldb(s, at)
+        at = at + 1
+        if letter != 100 and letter != 102 and letter != 37 { return NULL }
+    }
+    if at != n { return NULL }
+    if letter == 100 and (places >= 0 or band(v, 1) == 0) { return NULL }
+    if fl_form == 0 { fl_form = rt_blk_alloc_raw(192, 0) }
+    var body = fl_form
+    var size = 0
+    var signs = size
+    var before = 0
+    var letters = 0
+    let form = rt_form(v)
+    if band(v, 1) == 0 and form == T_STR {
+        if band(ld(v, 0), 8192) != 0 or plus != 0 or zeros == 1 or comma == 1 or places >= 0 or letter != 0 { return NULL }
+        body = v + 8
+        size = shr(ld(v, 0), 16)
+        signs = rt_str_cp(v)
+        if align == 0 { align = 60 }
+    } else {
+        var x = 0
+        if form == T_FLOAT { x = ld(v, 8) } else if band(v, 1) == 0 { return NULL }
+        if align == 0 and zeros == 0 { align = 62 }
+        if letter == 102 or letter == 37 or places >= 0 {
+            if places < 0 { places = 6 }
+            if places > 18 { return NULL }
+            if form != T_FLOAT {
+                let word = sar(v, 1)
+                if word > TWO53 or word < 0 - TWO53 { return NULL }
+                x = i2f(word)
+            }
+            if letter == 37 { x = fmul(x, i2f(100)) }
+            if x < 0 { before = 45 }
+            let ax = band(x, F_ABS)
+            if ax >= F_INF { return NULL }
+            var q = 0
+            if ax != 0 {
+                q = fl_scaled(ax, places)
+                if q < 0 {
+                    if places > 0 { return NULL }
+                    q = shr(ax, 52) - 1075
+                    if q < 0 or q > 9 { return NULL }
+                    q = shl(band(ax, M52) + B52, q)
+                }
+            }
+            var nd = fl_count(q)
+            if nd <= places { nd = places + 1 }
+            if places == 0 {
+                fl_put_digits(body, nd, q)
+                size = nd
+            } else {
+                fl_put_digits(body + 1, nd, q)
+                let whole = nd - places
+                var i = 0
+                while i < whole {
+                    stb(body, i, ldb(body, i + 1))
+                    i = i + 1
+                }
+                stb(body, whole, 46)
+                size = nd + 1
+            }
+            if letter == 37 {
+                stb(body, size, 37)
+                size = size + 1
+            }
+        } else if form == T_FLOAT {
+            if band(x, F_ABS) >= F_INF { return NULL }
+            if x < 0 { before = 45 }
+            size = rt_float_put(body, band(x, F_ABS))
+        } else {
+            var word = sar(v, 1)
+            if word < 0 {
+                before = 45
+                word = 0 - word
+            }
+            size = fl_count(word)
+            fl_put_digits(body, size, word)
+        }
+        if before == 0 and plus == 43 { before = 43 }
+        if comma == 1 {
+            var digits = 0
+            while digits < size and ldb(body, digits) >= 48 and ldb(body, digits) <= 57 { digits = digits + 1 }
+            let out = body + 96
+            var i = 0
+            var pos = 0
+            while i < size {
+                if i > 0 and i < digits and wrem(digits - i, 3) == 0 {
+                    stb(out, pos, 44)
+                    pos = pos + 1
+                }
+                stb(out, pos, ldb(body, i))
+                pos = pos + 1
+                i = i + 1
+            }
+            body = out
+            size = pos
+        }
+        signs = size
+        letters = before != 0
+    }
+    var room = width - letters - signs
+    if room < 0 { room = 0 }
+    var left = 0
+    if align == 62 { left = room }
+    if align == 94 { left = shr(room, 1) }
+    let r = rt_str_new(room + letters + size)
+    let d = r + 8
+    var i = 0
+    if align == 0 {
+        // zeros between the sign and the digits
+        if letters == 1 { stb(d, 0, before) }
+        while i < room {
+            stb(d, letters + i, 48)
+            i = i + 1
+        }
+        rt_move(d + letters + room, body, size)
+        return rt_seal(r)
+    }
+    while i < left {
+        stb(d, i, fill)
+        i = i + 1
+    }
+    if letters == 1 { stb(d, left, before) }
+    rt_move(d + left + letters, body, size)
+    i = left + letters + size
+    while i < room + letters + size {
+        stb(d, i, fill)
+        i = i + 1
+    }
+    return rt_seal(r)
+}
+
 // round(x, n) for a finite double with -308 <= n <= 323: the exact decimal rounding of CPython's double_round (round half to even
 // on the exact binary value, then the correctly rounded double of the decimal result)
 fn rt_round_fd(bits, n) {
     let sign = band(bits, F_SIGN)
     let ax = band(bits, F_ABS)
     if ax == 0 { return fl_box(bits) }
+    if n >= 0 and n <= 18 and ax < 4890909195324358656 {
+        // below 2^63 / 10: a whole number of 10^-n in one word, and the double nearest to that
+        let whole = fl_scaled(ax, n)
+        if whole == 0 { return fl_box(sign) }
+        if whole > 0 {
+            let near = fl_nearest(whole, 0 - n)
+            if near != 0 { return fl_box(bor(near, sign)) }
+        }
+    }
     let ex = shr(ax, 52)
     var m = band(ax, M52)
     var e = -1074

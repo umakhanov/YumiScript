@@ -184,9 +184,9 @@ class DevTests(unittest.TestCase):
         for kind in ("python", "native"):
             r = subprocess.run(command(kind), cwd=empty, capture_output=True, text=True, env=ENV, timeout=30)
             q = subprocess.run(command(kind) + ["extra"], cwd=empty, capture_output=True, text=True, env=ENV, timeout=30)
-            # how a command is written is told in the words of help.yus (tests/test_cli_help.py)
+            # how a command is written is told in the words of help.yus (tests/test_cli_help.py): the native one takes a file and --phone too
             self.assertRegex(q.stderr, r"\Ausage: yumiscript dev")
-            outs.append(((r.returncode, r.stdout, r.stderr), (q.returncode, q.stdout, q.stderr.split("\n", 1)[1])))
+            outs.append(((r.returncode, r.stdout, r.stderr), (q.returncode, q.stdout, q.stderr.splitlines()[-1])))
         self.assertEqual(outs[1], outs[0])
         self.assertEqual(outs[0][0][0], 1)
         self.assertEqual(outs[0][1][0], 2)
